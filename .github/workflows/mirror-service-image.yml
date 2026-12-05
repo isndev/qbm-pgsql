@@ -39,7 +39,7 @@ concurrency:
 jobs:
   mirror:
     name: postgres:17-alpine -> ghcr.io, digest preserved
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # a named image (Huly QB-1283), the organisation's runners' release: an input of the verdict, moved only by a change run green first; it stops the release float alone -- GitHub still rebuilds it weekly
     timeout-minutes: 15
     env:
       # One pin, three spellings of the same bytes: the lane's source, its fallback, the mirror.
