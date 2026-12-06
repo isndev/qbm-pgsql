@@ -114,8 +114,8 @@ reachable PostgreSQL, 14 tests would self-skip, `ctest` would exit 0 and print `
 that outcome fails this lane. A floor may only ever go **up**.
 
 Unlike qbm-http, nothing here is host-varying: 34 registered (18 unit + 2 system + 14 integration) on
-macOS and 34 on `ubuntu-latest`, measured. qbm-http has to derive part of its floor from a capability
-because `ubuntu-latest` cannot build its four HTTP/3 tests. If a capability gate is ever added to this
+macOS and 34 on `ubuntu-24.04`, measured. qbm-http has to derive part of its floor from a capability
+because `ubuntu-24.04` cannot build its four HTTP/3 tests. If a capability gate is ever added to this
 module, its floor has to become derived in the same way — a constant would then be red on a host that
 is merely different, not broken.
 

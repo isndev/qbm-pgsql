@@ -69,6 +69,21 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A startup the server fails keeps the server's error (Huly QB-1283).** A server that fails a session's startup
+  sends a FATAL and closes the link. When the FATAL came after AuthenticationOk -- 53300 when a role's `CONNECTION
+  LIMIT` or `max_connections` is reached, checked once the role is authenticated --, the session was live, and the
+  link's loss, which fails the work in flight with `database disconnected`, also replaced the connection's error: a
+  `connect()` refused for a role's connection limit read `down(peer)` and `database disconnected`, the server's reason
+  and its SQLSTATE lost, where a missing database (3D000, a refusal) read as itself. The loss of a link that never
+  became ready no longer replaces an error the server sent on it (the startup's FATAL): `error()` holds its message,
+  its SQLSTATE and its fields, and the drain that follows fails the work in flight. Nothing else changes -- 53300 and
+  57P03 stay one more attempt, the work in flight still fails with `database disconnected`, a run that spends its
+  policy still ends `reconnection attempts exhausted`, a ready link's loss is as before. Red first against a cluster
+  of the job's own (role `test`, `CONNECTION LIMIT 1`): a second connection read `peer: database disconnected`, it
+  reads `too many connections for role "test"`, SQLSTATE 53300. `qbm-pgsql-test-system-startup-error` holds it with a
+  fake backend: AuthenticationOk then the FATAL 53300, the FATAL 57P03 alone (before authentication: the control), the
+  FATAL 28P01 (down with `handshake_refused`).
+
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
   the callback: its teardown -- the failure of what was queued, `on_disconnected` -- runs when the callback returns.

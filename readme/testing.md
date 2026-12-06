@@ -56,13 +56,20 @@ up?" probe; the skip is per fixture.
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
-        GTEST_SKIP() << kDaemonUnreachableSentinel << " (postgres at " << dsn_tcp_string() << " not reachable)";
+        QB_PG_DAEMON_UNREACHABLE(*db_, dsn_tcp_string());
 }
 ```
 
 Because the skip lives in the fixture, every test in that suite reports as *skipped* (not failed) when the server is
-down. CTest still marks the suite *passed*. A green CTest run on a host with no database therefore proves only that the
-unit suites and the build are sound — it does not prove the integration paths.
+down, and the message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its
+`down_reason()` and `error()`, with the SQLSTATE of an error the server sent: a connection refused, a time-out, an
+authentication method the build cannot answer (no OpenSSL: neither MD5 nor SCRAM), a wrong password, a missing
+database, a role's connection limit (53300). A green CTest run on a host with no database therefore proves only that
+the unit suites and the build are sound — it does not prove the integration paths. The sentinel marks the whole binary
+Skipped, a failing case beside it included, so only the fixtures print it, and only for a daemon the PROCESS never
+reached: `pg_try_connect()` notes every DSN a connection reached, and `QB_PG_DAEMON_UNREACHABLE` makes a fixture that
+cannot reach one of them a failure with the client's error (the daemon went away mid-binary, or refuses this
+connection). A second connection that does not connect after the fixture's did is a failure with its own message.
 
 ### The resource lock
 
@@ -151,10 +158,13 @@ variable yourself — the gate is the `ssl_dsn_pinned()` helper keyed on the `QB
 is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-57,81-90 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
-Both TLS fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest reports the
-binary as **Skipped**. Until 3.0 they did not, and a run with no reachable PostgreSQL reported `connection-ssl` as
-**Passed** while every one of its cases had skipped internally — the one `REQUIRES live` binary that looked like
-coverage it had not produced.
+`connection-ssl`'s two fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest
+reports the binary as **Skipped**: every case of it needs TLS, so its daemon is a PostgreSQL that serves TLS. Until 3.0
+they did not, and a run with no reachable PostgreSQL reported `connection-ssl` as **Passed** while every one of its
+cases had skipped internally — the one `REQUIRES live` binary that looked like coverage it had not produced.
+`listen-notify`'s TLS cases skip with a plain `GTEST_SKIP` instead: the binary's other cases need a plain PostgreSQL,
+and the sentinel would have marked it Skipped whole against a server without TLS, its passing cases and any failing
+one with them.
 
 ## Steps
 

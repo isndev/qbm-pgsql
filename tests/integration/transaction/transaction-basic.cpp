@@ -567,9 +567,10 @@ TEST_F(TransactionBasicTest, ReadCommittedIsolationAcrossConnections) {
         db_->execute("CREATE TABLE IF NOT EXISTS test_iso_shared (id SERIAL PRIMARY KEY, value TEXT)", discard_query, discard_error).await());
     ASSERT_TRUE(db_->execute("DELETE FROM test_iso_shared", discard_query, discard_error).await());
 
+    // db_ connected in the fixture: an observer that does not is a failure, never the binary's daemon-unreachable skip
     qb::pg::tcp::database observer;
-    if (!qb::pg::test::pg_try_connect(observer))
-        GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (observer connection)";
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(observer))
+        << "the observer connection did not connect where the fixture's did: " << qb::pg::test::pg_connect_error(observer);
 
     auto observer_count = [&]() -> int {
         int n = -1;

@@ -735,7 +735,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
 - **A refusal is terminal**: SQLSTATE class 28 (credentials, authorization) or 3D000
   (no such database), a SCRAM server proof that does not verify, or the hook returning
   `false` / throwing — `down(handshake_refused)`, never retried. Any other startup
-  failure, a lost link or a handshake past the attempt's deadline is one more attempt.
+  failure, a lost link or a handshake past the attempt's deadline is one more attempt;
+  a startup the server failed (53300, 57P03) leaves its error in `error()`, SQLSTATE
+  and message, never the loss of the link it closes after.
 - **In-flight work fails once** when a ready link drops (the server's reason, or
   `database disconnected`) and is never replayed: re-issue it after `on_connected`.
 - **`disconnect()` is terminal** whatever the policy, and ends the session: the listened

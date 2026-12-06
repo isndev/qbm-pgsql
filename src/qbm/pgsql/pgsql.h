@@ -4095,15 +4095,15 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
-        if (was_live) {
+        if (was_live && (was_ready || _error.server_fields() == nullptr)) {
             if (_completion_callback_depth != 0)
                 _deferred_disconnect = DeferredDisconnect::transport;
             else
                 on_error_query(error::client_error("database disconnected"));
         }
-        // on_error_query() only fails the single in-flight query. Drain every
-        // queued query too. A nested disconnect during a completion callback defers
-        // this drain until the callback returns, preserving its Transaction owner.
+        // on_error_query() fails the in-flight query -- not on a link the server failed before ready (53300, 57P03, the
+        // LISTEN replay): error() keeps the server's error (QB-1283), the drain fails it. Drain all queued queries too;
+        // a nested disconnect during a completion callback defers the drain until it returns (its Transaction owner).
         if (_completion_callback_depth != 0) {
             if (_deferred_disconnect == DeferredDisconnect::none)
                 _deferred_disconnect = DeferredDisconnect::transport;
