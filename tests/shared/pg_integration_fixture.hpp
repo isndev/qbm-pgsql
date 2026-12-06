@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <qb/io/async.h>
+#include <qb/io/reconnect.h>
 #include <qbm/pgsql/pgsql.h>
 #include "test_config.hpp"
 
@@ -49,11 +50,34 @@ pg_try_connect(qb::pg::tcp::database &db, const std::string &dsn = dsn_tcp_strin
 }
 
 /**
+ * @brief Why @p db did not connect, in the client's own words: its `down_reason()` and the error it holds once a
+ * `connect()` resolved false -- a connection refused, a time-out, an authentication method this build cannot answer
+ * (a build without OpenSSL: neither MD5 nor SCRAM), a wrong password, a missing database each read as themselves in
+ * a skip or a failure, never as "not reachable" alone.
+ */
+template <typename Db>
+[[nodiscard]] std::string
+pg_connect_error(Db const &db) {
+    return std::string{qb::io::down_reason_name(db.down_reason())} + ": " + db.error().what();
+}
+
+/// What a fixture whose first connection to @p dsn failed prints after @ref kDaemonUnreachableSentinel: the DSN and
+/// the client's own error.
+template <typename Db>
+[[nodiscard]] std::string
+pg_unreachable(Db const &db, std::string const &dsn = dsn_tcp_string()) {
+    return " (postgres at " + dsn + ": the client's connect failed -- " + pg_connect_error(db) + ")";
+}
+
+/**
  * @brief Base fixture for pgsql integration tests. Derive and use `db_` in the test body.
  *
- * `SetUp()` connects-or-skips against `QB_PG_DSN`. The `GTEST_SKIP` runs in `SetUp`'s scope
- * (required for the skip to take effect); fixtures that need a different DSN call
- * `pg_try_connect(*db_, dsn)` themselves and skip with @ref kDaemonUnreachableSentinel.
+ * `SetUp()` connects-or-skips against `QB_PG_DSN`, the skip carrying the client's own error. The `GTEST_SKIP` runs in
+ * `SetUp`'s scope (required for the skip to take effect); fixtures that need a different DSN call
+ * `pg_try_connect(*db_, dsn)` themselves and skip with @ref kDaemonUnreachableSentinel. The sentinel marks the whole
+ * BINARY skipped (and hides any failure printed beside it): it is printed only where the binary's daemon is
+ * unreachable, never by an assertion and never for a second connection after the first one connected -- that is a
+ * failure with its own message.
  */
 class PgIntegrationTest : public ::testing::Test {
 protected:
@@ -63,7 +87,7 @@ protected:
     SetUp() override {
         db_ = std::make_unique<qb::pg::tcp::database>();
         if (!pg_try_connect(*db_))
-            GTEST_SKIP() << kDaemonUnreachableSentinel << " (postgres at " << dsn_tcp_string() << " not reachable)";
+            GTEST_SKIP() << kDaemonUnreachableSentinel << pg_unreachable(*db_);
     }
 };
 

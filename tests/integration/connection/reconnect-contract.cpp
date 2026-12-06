@@ -93,7 +93,7 @@ protected:
     SetUp() override {
         observer_ = std::make_unique<qb::pg::tcp::database>();
         if (!qb::io::async::run_sync(observer_->connect(dsn_tcp_string())))
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << dsn_tcp_string() << " not reachable)";
+            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << qb::pg::test::pg_unreachable(*observer_);
     }
 
     void

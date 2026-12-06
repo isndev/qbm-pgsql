@@ -50,7 +50,7 @@ protected:
         // Reachability probe on a throwaway handle: skip (not fail) when PG is down.
         auto probe = std::make_unique<qb::pg::tcp::database>();
         if (!qb::pg::test::pg_try_connect(*probe))
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << dsn_tcp_string() << " not reachable)";
+            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << qb::pg::test::pg_unreachable(*probe);
         probe->disconnect();
         db_ = std::make_unique<qb::pg::tcp::database>();
     }
@@ -189,8 +189,8 @@ TEST_F(ConnectionLifecycle, ClientStartupOptionsAreSentAndApplied) {
     db->application_name("qbm_pgsql_startup_opt_test").set_startup_option("datestyle", "ISO, MDY");
     ASSERT_EQ(db->startup_options().at("application_name"), "qbm_pgsql_startup_opt_test");
 
-    if (!qb::pg::test::pg_try_connect(*db))
-        GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(*db))
+        << "a connection with startup options did not connect where the fixture's probe did: " << qb::pg::test::pg_connect_error(*db);
 
     std::string app, datestyle;
     bool        ok = qb::io::async::run_sync([&]() -> qb::io::async::task<bool> {
