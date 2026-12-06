@@ -588,7 +588,13 @@ no other coroutine can slip a query past the gate while the hook is suspended.
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
 or MD5, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()`
 holding the server's error. Any other startup failure (57P03, the server is starting; 53300, too many connections), a
-link lost during the handshake or a handshake past the attempt's deadline is one more attempt.
+link lost during the handshake or a handshake past the attempt's deadline is one more attempt; the server's error
+that ended an attempt -- a startup the server failed, a FATAL answering a query of the handshake, a LISTEN replay it
+failed -- stays in `error()`, the message and the SQLSTATE, never the loss of the link that follows (a 53300 sent after
+AuthenticationOk used to read `database disconnected`); an ERROR the handshake went on after (a hook's query whose
+failure it tolerated) ended nothing, and a link lost later reads as the loss. A run that spends its policy ends
+`down(retries_exhausted)`, `error()` reading `reconnection attempts exhausted -- the last attempt: ` and that attempt's
+error, ` (SQLSTATE <code>)` when the server sent it -- the words alone when it left none of its own.
 
 **A run recovers a lost ready connection, and only that.** `enable_auto_reconnect(policy)` arms it; the policy is
 `qb::pg::RetryPolicy`, which is qb-io's `qb::io::reconnect_policy` (attempts, exponential jittered backoff, a per-attempt

@@ -69,6 +69,38 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **The server's error that ended a connection attempt is the connection's error, and a run that spends its policy
+  says why its last attempt failed (Huly QB-1283).** A server that fails a session's startup sends a FATAL and closes
+  the link. When the FATAL comes after AuthenticationOk, the session was live: 53300 for a role's or a database's
+  `CONNECTION LIMIT` and for the slots reserved for superusers, checked once the role is authenticated (PostgreSQL's
+  `InitializeSessionUserId`, `CheckMyDatabase`, `InitPostgres`; the `max_connections` refusal, "sorry, too many clients
+  already", is raised when the backend takes its process slot, before authentication, and was never concerned). The
+  link's loss, which fails the work in flight with `database disconnected`, also replaced the connection's error: a
+  `connect()` refused for a role's connection limit read `down(peer)` and `database disconnected`, the server's reason
+  and its SQLSTATE lost, where a missing database (3D000, a refusal) read as itself; a LISTEN replay the server failed
+  was lost the same way. Now the server's error that ENDED the attempt -- the startup's FATAL, a FATAL that answers a
+  query of the handshake (the backend exits after it), the failed replay's error -- is kept through the loss of the
+  link that follows: `error()` holds its message, its SQLSTATE and its fields, and the drain fails the work in flight.
+  An ERROR the handshake went on after ended nothing -- a hook's query whose failure the hook tolerated --: a link lost
+  later in that handshake reads as the loss, as a ready link's loss does.
+  And a run that spends its policy (`connect_with_retry()`, an armed reconnection run) ended with the bare words
+  `reconnection attempts exhausted`, the last attempt's error replaced, so a run against a role at its connection
+  limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`, with
+  ` (SQLSTATE <code>)` when the server sent it -- the words first, the class a `connection_error` with no SQLSTATE of
+  its own and `down_reason()` `retries_exhausted` as before, nothing after the words when the last attempt left no
+  error of its own (a link the server closed before answering). 53300 and 57P03 stay one more attempt, the work in
+  flight still fails with `database disconnected`. Red first against a cluster of the job's own (role `test`,
+  `CONNECTION LIMIT 1`): a second connection read `peer: database disconnected`, it reads `too many connections for role
+  "test"`, SQLSTATE 53300. `qbm-pgsql-test-system-startup-error` holds it with a fake backend that plays the server one
+  scripted connection after another: AuthenticationOk then the FATAL 53300; the FATAL 57P03 alone (before
+  authentication: the control); the FATAL 28P01 (down with `handshake_refused`); a hook that goes on after its query's
+  42P01, its next query in flight when the link is lost (`database disconnected`); a hook's query answered by a FATAL
+  (57P01, kept); a replay answered by a FATAL, the link closed after it (kept, and carried); `connect_with_retry()` of two
+  attempts each failed by the 53300 (the run's error names it), of two closed before any answer (the bare words), and
+  of the 53300 then a link lost under the hook (the loss, never the first attempt's FATAL); a run whose LISTEN replay the
+  server fails (25006) in each attempt (each attempt's error is the replay's, and the run's carries it); a ready link
+  lost with a query in flight after a query the server failed (`database disconnected`).
+
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
   the callback: its teardown -- the failure of what was queued, `on_disconnected` -- runs when the callback returns.

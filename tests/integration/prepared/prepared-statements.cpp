@@ -83,7 +83,7 @@ protected:
     SetUp() override {
         // Connect-or-skip (GTEST_SKIP in the base when the daemon is unreachable).
         PgIntegrationTest::SetUp();
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
 
         auto status = db_->execute("CREATE TEMP TABLE test_prepared (id SERIAL PRIMARY KEY, value TEXT)", discard_query, discard_error).await();

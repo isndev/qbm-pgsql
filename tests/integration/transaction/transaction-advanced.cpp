@@ -42,7 +42,7 @@ protected:
     void
     SetUp() override {
         PgIntegrationTest::SetUp();
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
 
         ASSERT_TRUE(db_->execute("DROP TABLE IF EXISTS test_advanced_transactions", discard_query, discard_error).await());
@@ -420,10 +420,14 @@ TEST_F(AdvancedTransactionTest, SerializableReadOnlyRejectsWrite) {
  * cannot be serialized. We assert that at least one of the two transactions hits 40001.
  */
 TEST_F(AdvancedTransactionTest, SerializableContentionRaises40001) {
+    // The fixture's db_ connected: a second or third connection that does not is a failure of its own, never the
+    // daemon-unreachable sentinel (which would mark the whole binary skipped and hide this failure).
     qb::pg::tcp::database con_a;
     qb::pg::tcp::database con_b;
-    if (!qb::pg::test::pg_try_connect(con_a) || !qb::pg::test::pg_try_connect(con_b))
-        GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (two-connection contention)";
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(con_a))
+        << "a second connection did not connect where the fixture's did: " << qb::pg::test::pg_connect_error(con_a);
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(con_b))
+        << "a third connection did not connect where the fixture's did: " << qb::pg::test::pg_connect_error(con_b);
 
     // Shared, committed table seeded with two rows holding a balance each.
     ASSERT_TRUE(con_a.execute("DROP TABLE IF EXISTS test_serial_skew", discard_query, discard_error).await());

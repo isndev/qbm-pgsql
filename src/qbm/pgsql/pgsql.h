@@ -800,6 +800,7 @@ private:
     bool                       _link_open     = false;                     ///< a link is installed and its teardown has not begun
     bool                       _link_ending   = false;                     ///< the last link's teardown is owed or running: no install yet
     bool                       _cause_set     = false;                     ///< the client named _loss_cause before it dropped the link
+    bool                       _server_failed = false;                     ///< the server's error ended this attempt: its link's loss keeps it
     bool                       _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
@@ -1196,7 +1197,7 @@ private:
         _scram_server_verified = false;
         _password_salt.clear();
         _auth_message.clear();
-        _error                 = error::db_error{"unknown error"};
+        _error                 = error::db_error{no_error_yet_};
         _current_command       = root_transaction();
         _current_query         = nullptr;
         _replan                = replan_phase::none;
@@ -1205,6 +1206,7 @@ private:
         _raw_listen_seen       = false;
         _link_open             = true;
         _cause_set             = false;
+        _server_failed         = false;
         _session_ready         = false;
         _session_live          = false;
         _state                 = qb::io::connection_state::handshaking;
@@ -1305,6 +1307,24 @@ private:
         notify_(_on_connected, "on_connected");
     }
 
+    /// What error() holds once install_link_() ran and until the attempt has an error of its own.
+    static constexpr char const *no_error_yet_ = "unknown error";
+
+    /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
+    /// when the server sent it --, nothing after them when that attempt left none of its own (Huly QB-1283).
+    [[nodiscard]] static error::connection_error
+    exhausted_(error::db_error const &last) {
+        std::string what{"reconnection attempts exhausted"};
+        const bool  server = last.server_fields() != nullptr;
+        if (server || !last.code.empty() || std::string_view{last.what()} != no_error_yet_) {
+            what += " -- the last attempt: ";
+            what += last.what();
+            if (server)
+                what += " (SQLSTATE " + last.code + ")";
+        }
+        return error::connection_error{what};
+    }
+
     /// Terminal: a consumer's stream drains then ends, the user is told. Supersedes the current owner.
     void
     enter_down_(qb::io::down_reason reason) {
@@ -1315,7 +1335,7 @@ private:
         if (reason == qb::io::down_reason::handshake_refused)
             _error = _refusal;
         else if (reason == qb::io::down_reason::retries_exhausted)
-            _error = error::connection_error{"reconnection attempts exhausted"};
+            _error = exhausted_(_error);
         const auto epoch = ++_epoch;
         settle_down_(reason, epoch);
     }
@@ -1462,7 +1482,8 @@ private:
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             if (replay->error) {
                 QB_LOG_WARN("[pgsql] LISTEN replay failed: " << replay->error->what());
-                _error = *replay->error;
+                _error         = *replay->error;
+                _server_failed = true; // the link's loss that finish_attempt_() causes keeps it (QB-1283)
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             }
         }
@@ -2306,11 +2327,20 @@ public:
             on_startup_error_(err);
             return;
         }
+        if (_session_live && !_session_ready && is_fatal_(err)) [[unlikely]]
+            _server_failed = true; // the backend exits after it: it ends this handshake, its link's loss keeps it (QB-1283)
         if (is_stale_cached_plan(err)) [[unlikely]] {
             if (keep_for_replan_())
                 return;
         }
         on_error_query(err);
+    }
+
+    /// FATAL or PANIC: the backend ends the session after this error (its non-localized severity when the server sent one).
+    [[nodiscard]] static bool
+    is_fatal_(error::db_error const &err) noexcept {
+        const std::string_view severity = err.severity_nonlocalized().empty() ? std::string_view{err.severity} : err.severity_nonlocalized();
+        return severity == "FATAL" || severity == "PANIC";
     }
 
     /**
@@ -2426,7 +2456,8 @@ public:
      */
     QB_NOINLINE QB_COLD void
     on_startup_error_(error::db_error const &err) {
-        _error = err;
+        _error         = err;
+        _server_failed = true; // the server closes the link after it: its loss keeps this error (QB-1283)
         if (err.code.size() == 5 && (err.code.starts_with("28") || err.code == "3D000")) {
             refuse_startup_(err);
             return;
@@ -3070,7 +3101,8 @@ public:
      * Attempt 1 is immediate; between attempts the run sleeps the policy's `next_delay()` (jittered) and
      * calls `on_retry(attempt, next_delay)` first. A handshake the server refuses -- SQLSTATE class 28 or
      * 3D000 -- or that the hook refuses ends the run at once, `down` with `handshake_refused`; a spent
-     * policy ends it `down` with `retries_exhausted`. Resolves `false` at once when a connection, a
+     * policy ends it `down` with `retries_exhausted`, `error()` reading `reconnection attempts exhausted --
+     * the last attempt: ` and that attempt's error (Huly QB-1283). Resolves `false` at once when a connection, a
      * handshake or a run is already in progress. If the connection is destroyed while the run waits, the
      * task ends without touching it.
      *
@@ -4095,15 +4127,18 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
-        if (was_live) {
+        if (was_live && !_server_failed) {
             if (_completion_callback_depth != 0)
                 _deferred_disconnect = DeferredDisconnect::transport;
             else
                 on_error_query(error::client_error("database disconnected"));
         }
-        // on_error_query() only fails the single in-flight query. Drain every
-        // queued query too. A nested disconnect during a completion callback defers
-        // this drain until the callback returns, preserving its Transaction owner.
+        // on_error_query() fails the in-flight query and error() reads the loss -- not on a link whose attempt the
+        // server's error ended (_server_failed: the startup's FATAL after AuthenticationOk, a FATAL answering a query of
+        // the handshake, the LISTEN replay's error), where error() keeps that error (QB-1283) and the drain fails the
+        // query. A ready link's attempt ended ready, and an ERROR the handshake went on after (a hook's query) ended
+        // nothing. Drain all queued queries too; a nested disconnect during a completion callback defers the drain until
+        // it returns (its Transaction owner).
         if (_completion_callback_depth != 0) {
             if (_deferred_disconnect == DeferredDisconnect::none)
                 _deferred_disconnect = DeferredDisconnect::transport;
@@ -4190,7 +4225,7 @@ public:
         // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
         _scram_pending         = false;
         _scram_server_verified = false;
-        _error                 = error::db_error{"unknown error"};
+        _error                 = error::db_error{no_error_yet_};
         _current_command       = root_transaction();
         _current_query         = nullptr;
         _replan                = replan_phase::none;

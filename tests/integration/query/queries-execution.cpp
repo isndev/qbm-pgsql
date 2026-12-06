@@ -51,7 +51,7 @@ protected:
     void
     SetUp() override {
         PgIntegrationTest::SetUp(); // connect-or-skip; sets db_
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
 
         ASSERT_TRUE(db_->execute(R"(

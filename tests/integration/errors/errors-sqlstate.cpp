@@ -56,7 +56,7 @@ protected:
     void
     SetUp() override {
         qb::pg::test::PgIntegrationTest::SetUp(); // connect-or-skip
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
         (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();
         ASSERT_TRUE(db_->execute("CREATE TABLE test_errors ("
