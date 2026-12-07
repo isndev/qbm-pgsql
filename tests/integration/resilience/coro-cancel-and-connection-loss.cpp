@@ -120,7 +120,7 @@ protected:
     void
     SetUp() override {
         qb::pg::test::PgIntegrationTest::SetUp(); // connect-or-skip
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
         ASSERT_TRUE(
             db_->execute(std::string("DROP TABLE IF EXISTS ") + std::string(kTable), qb::pg::discard_query, qb::pg::discard_error).await());

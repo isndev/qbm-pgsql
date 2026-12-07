@@ -349,9 +349,9 @@ public:
         message_->reset_read();
         // This is a noexcept boundary: a message handler that throws would call
         // std::terminate. A hostile or misconfigured server can make on_authentication
-        // throw before the connection is established (an unsupported auth method falls
-        // into its `default:` throw; a malformed SCRAM server message makes
-        // parse_header_attributes / the iteration-count parse / PBKDF2 throw). Contain any
+        // throw before the connection is established (a malformed SCRAM server message
+        // makes parse_header_attributes / the iteration-count parse / PBKDF2 throw; an
+        // unsupported auth method is a refusal, never a throw). Contain any
         // handler exception and mark the protocol invalid so the I/O layer disposes and
         // fires event::disconnected, whose handler fails pending queries and resumes a
         // pending connect awaiter with an error instead of crashing the process.
@@ -800,6 +800,7 @@ private:
     bool                       _link_open     = false;                     ///< a link is installed and its teardown has not begun
     bool                       _link_ending   = false;                     ///< the last link's teardown is owed or running: no install yet
     bool                       _cause_set     = false;                     ///< the client named _loss_cause before it dropped the link
+    bool                       _server_failed = false;                     ///< the server's error ended this session: its link's loss keeps it
     bool                       _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
@@ -1196,7 +1197,7 @@ private:
         _scram_server_verified = false;
         _password_salt.clear();
         _auth_message.clear();
-        _error                 = error::db_error{"unknown error"};
+        _error                 = error::db_error{no_error_yet};
         _current_command       = root_transaction();
         _current_query         = nullptr;
         _replan                = replan_phase::none;
@@ -1205,6 +1206,7 @@ private:
         _raw_listen_seen       = false;
         _link_open             = true;
         _cause_set             = false;
+        _server_failed         = false;
         _session_ready         = false;
         _session_live          = false;
         _state                 = qb::io::connection_state::handshaking;
@@ -1305,9 +1307,32 @@ private:
         notify_(_on_connected, "on_connected");
     }
 
-    /// Terminal: a consumer's stream drains then ends, the user is told. Supersedes the current owner.
+    /// Whether `err` is what install_link_() reset error() to: the attempt has no error of its own yet (Huly QB-1283).
+    [[nodiscard]] static bool
+    no_error_of_its_own_(error::db_error const &err) noexcept {
+        return err.server_fields() == nullptr && err.code.empty() && std::string_view{err.what()} == no_error_yet;
+    }
+
+    /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
+    /// when the server sent it. Every attempt that ends leaves an error of its own (a link it never had, a loss, the
+    /// server's, the deadline's), so the words stand alone only for a run that made none: a policy of zero attempts
+    /// (Huly QB-1283).
+    [[nodiscard]] static error::connection_error
+    exhausted_(error::db_error const &last, int attempts) {
+        std::string what{"reconnection attempts exhausted"};
+        if (attempts > 0) {
+            what += " -- the last attempt: ";
+            what += last.what();
+            if (last.server_fields() != nullptr)
+                what += " (SQLSTATE " + last.code + ")";
+        }
+        return error::connection_error{what};
+    }
+
+    /// Terminal: a consumer's stream drains then ends, the user is told. Supersedes the current owner. `attempts`: what
+    /// a run that spent its policy made (retries_exhausted).
     void
-    enter_down_(qb::io::down_reason reason) {
+    enter_down_(qb::io::down_reason reason, int attempts = 0) {
         _state       = qb::io::connection_state::down;
         _down_reason = reason;
         _recovering  = false;
@@ -1315,7 +1340,7 @@ private:
         if (reason == qb::io::down_reason::handshake_refused)
             _error = _refusal;
         else if (reason == qb::io::down_reason::retries_exhausted)
-            _error = error::connection_error{"reconnection attempts exhausted"};
+            _error = exhausted_(_error, attempts);
         const auto epoch = ++_epoch;
         settle_down_(reason, epoch);
     }
@@ -1383,7 +1408,7 @@ private:
         }
         if (!*alive || epoch != _epoch)
             co_return false;
-        enter_down_(mode == run_mode::single ? _loss_cause : qb::io::down_reason::retries_exhausted);
+        enter_down_(mode == run_mode::single ? _loss_cause : qb::io::down_reason::retries_exhausted, attempt);
         co_return false;
     }
 
@@ -1417,7 +1442,11 @@ private:
      *          such database) -- or a server proof that does not verify is a refusal: terminal. Any other
      *          failure of the startup, a link lost on the way or a deadline is one more attempt. The hook
      *          then runs with a `handshake_session`, and the replay queued at AuthenticationOk is awaited:
-     *          a replay the server failed is one more attempt (only class 28 and 3D000 refuse).
+     *          a replay the server failed is one more attempt (only class 28 and 3D000 refuse). A FATAL the
+     *          server sent meanwhile ended the session (`_server_failed`): after the hook -- before its verdict,
+     *          which decides nothing of a session the server ended -- and after the replay, the attempt is over,
+     *          one more attempt with that FATAL its error, whichever of the server's close and the hook's or the
+     *          replay's resumption the loop delivers first (Huly QB-1283).
      */
     qb::io::async::task<attempt_outcome>
     handshake_(std::shared_ptr<bool> alive, std::uint64_t epoch) {
@@ -1445,8 +1474,8 @@ private:
             }
             if (!*alive || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
-            if (!handshake_live_(id))
-                co_return finish_attempt_(attempt_outcome::transport_failed); // the link went away under the hook
+            if (!handshake_live_(id) || _server_failed) // the link went away under the hook, or a FATAL ended the session
+                co_return finish_attempt_(attempt_outcome::transport_failed);
             if (!verdict) {
                 _refusal = error::connection_error{
                     why.empty() ? std::string{"the handshake hook refused the connection"} : "the handshake hook threw: " + why
@@ -1458,11 +1487,12 @@ private:
             co_await slot_awaiter<replay_slot>{replay};
             if (!*alive || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
-            if (!handshake_live_(id))
+            if (!handshake_live_(id) || _server_failed) // a FATAL answered the replay, or followed its answer
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             if (replay->error) {
                 QB_LOG_WARN("[pgsql] LISTEN replay failed: " << replay->error->what());
-                _error = *replay->error;
+                _error         = *replay->error;
+                _server_failed = true; // the link's loss that finish_attempt_() causes keeps it (QB-1283)
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             }
         }
@@ -2012,7 +2042,26 @@ private:
 
 public:
     /**
-     * @brief Handles authentication messages from the server
+     * @brief Handles authentication messages from the server: `answer_authentication_()`, what it throws named in
+     *        error()
+     * @details A throw of the answer -- a SCRAM message it cannot read, a server nonce that does not extend the
+     *          client's, PBKDF2 failing -- ends the link (the protocol marks itself invalid: the loss is `protocol`, and
+     *          a run tries again); error() holds what failed through that loss, "the client could not answer the
+     *          server's authentication: <what it threw>", never the loss's words alone (Huly QB-1283).
+     * @param msg Authentication message from the server
+     */
+    void
+    on_authentication(message &msg) {
+        try {
+            answer_authentication_(msg);
+        } catch (std::exception const &e) {
+            _error = error::connection_error{std::string{"the client could not answer the server's authentication: "} + e.what()};
+            throw;
+        }
+    }
+
+    /**
+     * @brief Answers an authentication message from the server
      *
      * Processes various authentication methods requested by the PostgreSQL server
      * and responds appropriately. Supports multiple authentication mechanisms:
@@ -2024,12 +2073,14 @@ public:
      *
      * For each authentication type, this method constructs and sends the
      * appropriate response message according to the PostgreSQL protocol and
-     * authentication specifications.
+     * authentication specifications. A method it does not implement -- Kerberos V5,
+     * an SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256 --
+     * refuses the session: retrying cannot make it succeed (Huly QB-1283).
      *
      * @param msg Authentication message from the server
      */
     void
-    on_authentication(message &msg) {
+    answer_authentication_(message &msg) {
         integer auth_state(-1);
         msg.read(auth_state);
 
@@ -2086,18 +2137,31 @@ public:
                 // neither exists without OpenSSL.
                 refuse_auth_without_ssl("SCRAM-SHA-256");
 #else
-                QB_LOG_INFO("[pgsql] SCRAM-SHA-256 authentication requested");
-                _scram_pending         = true; // gate AuthenticationOk until SASLFinal verifies (mutual auth)
-                _scram_server_verified = false;
-
                 // AuthenticationSASL body: the NUL-terminated mechanism names the
                 // server offers, ended by an empty string.
                 bool        offers_plus = false;
+                bool        offers      = false;
+                std::string offered;
                 std::string mech;
                 while (msg.read(mech) && !mech.empty()) {
                     if (mech == "SCRAM-SHA-256-PLUS")
                         offers_plus = true;
+                    else if (mech == "SCRAM-SHA-256")
+                        offers = true;
+                    offered += (offered.empty() ? "" : ", ") + mech;
                 }
+                if (!offers && !offers_plus) {
+                    // Another SASL mechanism alone (OAUTHBEARER, ...): retrying cannot make it succeed (Huly QB-1283)
+                    QB_LOG_CRIT("[pgsql] Server offers SASL mechanism(s) " << offered << ", none of which this client implements");
+                    refuse_startup_(error::connection_error{
+                        "the server asks for SASL mechanism " + (offered.empty() ? std::string{"(none named)"} : offered)
+                        + " authentication (code 10), which this client does not implement"
+                    });
+                    break;
+                }
+                QB_LOG_INFO("[pgsql] SCRAM-SHA-256 authentication requested");
+                _scram_pending         = true; // gate AuthenticationOk until SASLFinal verifies (mutual auth)
+                _scram_server_verified = false;
 
                 // Negotiate channel binding (RFC 5802 §6 gs2-cbind-flag / RFC 5929):
                 //   - cleartext link            -> "n,," (binding not applicable)
@@ -2247,9 +2311,33 @@ public:
 #endif // QB_HAS_SSL
             } break;
             default: {
-                QB_LOG_CRIT("[pgsql] Unsupported authentication scheme " << auth_state << "requested by server");
-                throw std::runtime_error("[pgsql] fatal error: check logs");
-            }
+                // Kerberos V5, an SCM credential, GSSAPI, SSPI, or a code this client does not know: retrying cannot make
+                // it succeed -- a refusal, terminal, as a build without OpenSSL asked for SCRAM is (Huly QB-1283)
+                QB_LOG_CRIT("[pgsql] Unsupported authentication scheme " << auth_state << " requested by server");
+                refuse_startup_(error::connection_error{
+                    "the server asks for " + std::string{auth_method_name_(auth_state)} + " authentication (code " + std::to_string(auth_state)
+                    + "), which this client does not implement"
+                });
+            } break;
+        }
+    }
+
+    /// The name of an authentication request this client does not implement (`answer_authentication_`'s default).
+    [[nodiscard]] static char const *
+    auth_method_name_(integer code) noexcept {
+        switch (code) {
+            case KerberosV5:
+                return "Kerberos V5";
+            case SCMCredential:
+                return "SCM credential";
+            case GSS:
+                return "GSSAPI";
+            case GSSContinue:
+                return "GSSAPI or SSPI continuation";
+            case SSPI:
+                return "SSPI";
+            default:
+                return "an unknown";
         }
     }
 
@@ -2306,11 +2394,20 @@ public:
             on_startup_error_(err);
             return;
         }
+        if (_session_live && is_fatal_(err)) [[unlikely]]
+            _server_failed = true; // the backend exits after it: it ends the session, its link's loss keeps it (QB-1283)
         if (is_stale_cached_plan(err)) [[unlikely]] {
             if (keep_for_replan_())
                 return;
         }
         on_error_query(err);
+    }
+
+    /// FATAL or PANIC: the backend ends the session after this error (its non-localized severity when the server sent one).
+    [[nodiscard]] static bool
+    is_fatal_(error::db_error const &err) noexcept {
+        const std::string_view severity = err.severity_nonlocalized().empty() ? std::string_view{err.severity} : err.severity_nonlocalized();
+        return severity == "FATAL" || severity == "PANIC";
     }
 
     /**
@@ -2426,7 +2523,8 @@ public:
      */
     QB_NOINLINE QB_COLD void
     on_startup_error_(error::db_error const &err) {
-        _error = err;
+        _error         = err;
+        _server_failed = true; // the server closes the link after it: its loss keeps this error (QB-1283)
         if (err.code.size() == 5 && (err.code.starts_with("28") || err.code == "3D000")) {
             refuse_startup_(err);
             return;
@@ -2489,6 +2587,11 @@ public:
         auto clock_guard = qb::scope_guard([this] { _ready_clock_set = false; });
         if (startup_pending_() && _session_live) [[unlikely]]
             _startup->settle(startup_outcome::up);
+        // A ReadyForQuery after a FATAL on a ready session: the peer goes on (PostgreSQL never does -- its backend has
+        // exited): that FATAL ended nothing, and the link's later loss reads as the loss (QB-1283). A handshake's attempt
+        // ended at the FATAL whatever follows (handshake_).
+        if (_server_failed && _session_ready) [[unlikely]]
+            _server_failed = false;
         if (_replan == replan_phase::owed || _replan == replan_phase::parsing) [[unlikely]] {
             if (_current_query && _session_live) {
                 continue_replan_(msg);
@@ -3070,7 +3173,9 @@ public:
      * Attempt 1 is immediate; between attempts the run sleeps the policy's `next_delay()` (jittered) and
      * calls `on_retry(attempt, next_delay)` first. A handshake the server refuses -- SQLSTATE class 28 or
      * 3D000 -- or that the hook refuses ends the run at once, `down` with `handshake_refused`; a spent
-     * policy ends it `down` with `retries_exhausted`. Resolves `false` at once when a connection, a
+     * policy ends it `down` with `retries_exhausted`, `error()` reading `reconnection attempts exhausted --
+     * the last attempt: ` and that attempt's error -- the words alone for a policy of zero attempts, which
+     * makes none (Huly QB-1283). Resolves `false` at once when a connection, a
      * handshake or a run is already in progress. If the connection is destroyed while the run waits, the
      * task ends without touching it.
      *
@@ -4055,7 +4160,8 @@ public:
      * @details A handshaking link's loss only fails the handshake's queries: the attempt that installed it
      *          decides (another attempt, or down). A ready link's loss leaves `ready` first -- a failure
      *          callback that submits again is refused, never queued on a link that is gone -- then fails
-     *          the work in flight and queued, once, with `database disconnected`; then `on_disconnected`
+     *          the work in flight and queued, once, with `database disconnected` (error() reading it, or the
+     *          FATAL that ended the session, which the query it answered failed with; Huly QB-1283); then `on_disconnected`
      *          fires with the cause, BEFORE the reconnection decision (a hook that disarms the policy
      *          prevents the run); then a run starts when the cause is not `user` and a policy is armed,
      *          else the connection is down. An error callback or the hook that calls `connect()` owns the
@@ -4095,15 +4201,22 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
-        if (was_live) {
+        if (was_live && !_server_failed) {
             if (_completion_callback_depth != 0)
                 _deferred_disconnect = DeferredDisconnect::transport;
             else
                 on_error_query(error::client_error("database disconnected"));
+        } else if (!was_live && no_error_of_its_own_(_error)) {
+            _error = error::client_error("database disconnected");
         }
-        // on_error_query() only fails the single in-flight query. Drain every
-        // queued query too. A nested disconnect during a completion callback defers
-        // this drain until the callback returns, preserving its Transaction owner.
+        // on_error_query() fails the in-flight query and error() reads the loss -- not on a link whose session the
+        // server's error ended (_server_failed: the startup's FATAL after AuthenticationOk, a FATAL of a live session --
+        // a handshake's or a ready one's --, the LISTEN replay's error), where error() keeps that error (QB-1283) and the
+        // drain fails the query. An ERROR the session went on after (a hook's query, a ready link's) ended nothing. A
+        // link lost before its session was live -- closed or reset before any answer, bytes the protocol refuses --
+        // reads as the loss too when the attempt holds no error of its own (QB-1283); a refusal, a deadline, a startup
+        // error or what the authentication's answer threw keeps its own. Drain all queued queries too; a nested
+        // disconnect during a completion callback defers the drain until it returns (its Transaction owner).
         if (_completion_callback_depth != 0) {
             if (_deferred_disconnect == DeferredDisconnect::none)
                 _deferred_disconnect = DeferredDisconnect::transport;
@@ -4190,7 +4303,7 @@ public:
         // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
         _scram_pending         = false;
         _scram_server_verified = false;
-        _error                 = error::db_error{"unknown error"};
+        _error                 = error::db_error{no_error_yet};
         _current_command       = root_transaction();
         _current_query         = nullptr;
         _replan                = replan_phase::none;

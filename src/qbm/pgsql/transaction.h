@@ -52,6 +52,11 @@
 namespace qb::pg::detail {
 using namespace qb::pg;
 
+/// What a transaction's and a connection's error() hold when nothing has failed: the text every site that makes or
+/// resets one writes -- a Transaction made, its await() done, an error chain restored, a connection's link installed or
+/// prepared again --, one constant, so nothing that reads it can drift from the reset (Huly QB-1283).
+inline constexpr char const no_error_yet[] = "unknown error";
+
 /**
  * @brief Told of each queued query `Transaction::fail_all_pending` fails (Huly QB-115)
  *
@@ -790,7 +795,7 @@ public:
         friend class Transaction;
 
         result_impl     _results;
-        error::db_error _error{"unknown error"};
+        error::db_error _error{no_error_yet};
         /// Reflects `Transaction::_result` after the work queue drained (set in `await()`).
         bool _command_ok{true};
 

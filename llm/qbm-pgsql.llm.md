@@ -733,11 +733,24 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `qb::pg::handshake_session` queues while the session is not ready; a copy kept past
   its handshake fails with `"handshake over"`.
 - **A refusal is terminal**: SQLSTATE class 28 (credentials, authorization) or 3D000
-  (no such database), a SCRAM server proof that does not verify, or the hook returning
-  `false` / throwing — `down(handshake_refused)`, never retried. Any other startup
-  failure, a lost link or a handshake past the attempt's deadline is one more attempt.
+  (no such database), a SCRAM server proof that does not verify, an authentication the
+  client does not implement (GSSAPI, SSPI, Kerberos V5, an SCM credential, a SASL
+  mechanism other than SCRAM-SHA-256), or the hook returning `false` / throwing —
+  `down(handshake_refused)`, never retried. Any other startup failure, a lost link or a
+  handshake past the attempt's deadline is one more attempt, each ending with an error
+  of its own: the server's error that ended it -- a startup it failed (53300, 57P03),
+  a FATAL of the handshake (the attempt is over whatever the hook says), a LISTEN
+  replay it failed -- stays in `error()`, SQLSTATE and message, never the loss of the
+  link that follows; a link closed before any answer reads `database disconnected`;
+  an ERROR the hook went on after ended nothing (the loss).
+  A run that spends its policy (`connect_with_retry()`, an armed run) ends
+  `down(retries_exhausted)` with `error()` = `reconnection attempts exhausted -- the
+  last attempt: <its error>` (` (SQLSTATE <code>)` for a server's), the words alone
+  for a policy of zero attempts.
 - **In-flight work fails once** when a ready link drops (the server's reason, or
   `database disconnected`) and is never replayed: re-issue it after `on_connected`.
+  `error()` reads the loss -- or the FATAL that ended the session (57P01, 57P05,
+  25P03), kept in `on_disconnected` and once `down`.
 - **`disconnect()` is terminal** whatever the policy, and ends the session: the listened
   set is forgotten; a later `connect()` is a fresh session (no replay, no gap).
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp

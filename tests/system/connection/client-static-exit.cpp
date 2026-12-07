@@ -161,12 +161,22 @@ pg_peer() {
 #ifdef QB_STATIC_EXIT_DAEMON
 /// The daemon serves the cases: a connection to it becomes ready, which is what the tier's own fixture asks
 /// (`pg_try_connect`) -- a daemon that is down, and one whose authentication this build cannot answer, are the same
-/// to a case. Asked once, by the process that runs the cases.
+/// to a case. Asked once, by the process that runs the cases; why it does not, in the client's own words, kept in
+/// `g_daemon_unserved` for the skip to say.
+std::string g_daemon_unserved = "asked by an earlier process";
+
 [[nodiscard]] bool
 daemon_serves() {
     return asked_once("QB_STATIC_EXIT_PGSQL_SERVES", [] {
+        if (!daemon().ok) {
+            g_daemon_unserved = "QB_PG_DSN is not tcp://user:password@host:port[database]";
+            return false;
+        }
         database probe;
-        return daemon().ok && qb::pg::test::pg_try_connect(probe);
+        if (qb::pg::test::pg_try_connect(probe))
+            return true;
+        g_daemon_unserved = "the client's connect failed -- " + qb::pg::test::pg_connect_error(probe);
+        return false;
     });
 }
 #endif
@@ -181,7 +191,8 @@ protected:
         Base::SetUp();
 #ifdef QB_STATIC_EXIT_DAEMON
         if (!daemon_serves())
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << qb::pg::test::dsn_tcp_string() << " not reachable)";
+            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << qb::pg::test::dsn_tcp_string() << ": "
+                         << g_daemon_unserved << ")";
 #endif
     }
 };

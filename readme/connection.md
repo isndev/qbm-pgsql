@@ -586,9 +586,20 @@ no other coroutine can slip a query past the gate while the hook is suspended.
 
 **A refusal is terminal; anything else is one more attempt.** SQLSTATE class 28 (credentials, authorization) and
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
-or MD5, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()`
-holding the server's error. Any other startup failure (57P03, the server is starting; 53300, too many connections), a
-link lost during the handshake or a handshake past the attempt's deadline is one more attempt.
+or MD5, an authentication request the client does not implement (Kerberos V5, an SCM credential, GSSAPI, SSPI, a SASL
+mechanism other than SCRAM-SHA-256: "the server asks for <it> authentication (code <n>), which this client does not
+implement"), and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()`
+holding the reason. Any other startup failure (57P03, the server is starting; 53300, too many connections), a link
+lost during the handshake or a handshake past the attempt's deadline is one more attempt, and every attempt ends with
+an error of its own: the server's error that ended it -- a startup the server failed, a FATAL of the handshake (the
+backend exits after it: the attempt is over whatever the hook then says), a LISTEN replay it failed -- stays in
+`error()`, the message and the SQLSTATE, never the loss of the link that follows (a 53300 sent after AuthenticationOk
+used to read `database disconnected`); a link the peer closed before any answer, or bytes the protocol refused, reads
+`database disconnected`; what the client's answer to an authentication request threw is named; an ERROR the handshake
+went on after (a hook's query whose failure it tolerated) ended nothing, and a link lost later reads as the loss. A run
+that spends its policy ends `down(retries_exhausted)`, `error()` reading `reconnection attempts exhausted -- the last
+attempt: ` and that attempt's error, ` (SQLSTATE <code>)` when the server sent it -- the words alone for a policy of
+zero attempts, which makes none.
 
 **A run recovers a lost ready connection, and only that.** `enable_auto_reconnect(policy)` arms it; the policy is
 `qb::pg::RetryPolicy`, which is qb-io's `qb::io::reconnect_policy` (attempts, exponential jittered backoff, a per-attempt
@@ -605,8 +616,11 @@ db.on_down([](qb::io::down_reason why) { /* terminal */ });
 `on_disconnected` fires after the work in flight failed and before the reconnection decision — `state()` reads
 `reconnecting` or `down` as the policy stands, and a hook that disarms the policy prevents the run; it strictly
 alternates with `on_connected`. What was in flight when a ready link dropped fails once — with the server's reason, or
-`database disconnected` — and is never replayed: re-issue it after `on_connected`. `stats().reconnects` counts the
-ready connections reached after a lost one.
+`database disconnected` — and is never replayed: re-issue it after `on_connected`. `error()` reads the loss,
+`database disconnected`, unless the server ended the session with a FATAL (57P01 at a shutdown or a
+`pg_terminate_backend()`, 57P05 at `idle_session_timeout`, 25P03 at `idle_in_transaction_session_timeout`): then it
+keeps that FATAL, its SQLSTATE and its fields, in `on_disconnected` and once `down` (Huly QB-1283) -- an ERROR the
+session went on after ends nothing. `stats().reconnects` counts the ready connections reached after a lost one.
 
 An error callback of that work, like the hook, may itself call `disconnect()` or `connect()`: it owns the connection
 from then on, and the loss decides nothing after it (since 3.4 for the error callbacks, Huly QB-1278). A `disconnect()`

@@ -38,12 +38,12 @@ namespace qb::pg::detail {
 Transaction::Transaction(Transaction *parent) noexcept
     : _parent(parent)
     , _query_storage(parent->_query_storage)
-    , _error{"unknown error"} {}
+    , _error{no_error_yet} {}
 
 Transaction::Transaction(PreparedQueryStorage &storage) noexcept
     : _parent(nullptr)
     , _query_storage(storage)
-    , _error{"unknown error"} {}
+    , _error{no_error_yet} {}
 
 Transaction::~Transaction() {
     while (!_sub_commands.empty()) {
@@ -86,7 +86,7 @@ Transaction::snapshot_error_chain() {
 void
 Transaction::restore_error_chain(error_snapshot const &prior) {
     for (auto *node = this; node; node = node->_parent)
-        node->_error = error::db_error{"unknown error"};
+        node->_error = error::db_error{no_error_yet};
     for (auto const &[node, err] : prior)
         node->_error = err;
 }
@@ -236,7 +236,7 @@ Transaction::await() {
     if (empty_at_entry && !pre_success)
         pre_failure_error = _error;
 
-    _error  = error::db_error{"unknown error"};
+    _error  = error::db_error{no_error_yet};
     _result = true;
 
     // Drive libev with `listener::current.run(EVRUN_ONCE)` — not `async::run_once()`:
@@ -253,7 +253,7 @@ Transaction::await() {
     status out{std::move(results()), std::move(_error), _result};
 
     // Neutral baseline for the next fluent chain; `status` owns the moved error/results.
-    _error  = error::db_error{"unknown error"};
+    _error  = error::db_error{no_error_yet};
     _result = true;
 
     return out;
