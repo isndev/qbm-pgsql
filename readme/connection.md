@@ -254,7 +254,7 @@ The server then drives one of the supported authentication exchanges, handled in
 | Cleartext (3)                       | send the password in a `PasswordMessage`                                                                                                                    |
 | MD5 (5)                             | send `md5` + salted `md5(md5(password+user)+salt)`                                                                                                          |
 | SCRAM-SHA-256(-PLUS) (10 / 11 / 12) | negotiate channel binding → client nonce → **verify the server nonce extends it** → PBKDF2 salted password → client proof, then verify the server signature |
-| anything else                       | reaches the `default:` branch and throws                                                                                                                    |
+| anything else                       | a refusal naming it: "the server asks for <it> authentication (code <n>), which this client does not implement"                                             |
 
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (on_authentication) -->
 
@@ -267,11 +267,16 @@ unless that server signature verified — an impersonating server or active MITM
 sends a bare `AuthenticationOk` is rejected, not trusted, because the client's own proof leaks nothing that would stop
 it — a refusal: `down(handshake_refused)`, never retried. The gate is re-armed at the start of every handshake (where
 the connection installs a new link, the single choke point all connect paths funnel through), so a bare reconnect
-cannot carry a stale "verified" flag across connections. GSS/SSPI/Kerberos and other schemes are **not** implemented:
-they hit the `default:` throw. That throw is contained at the `noexcept` `onMessage` boundary, which drops the
-connection: the attempt fails (a plain `connect()` resolves `false`, a run tries again) — it does **not** call
-`std::terminate`. The same containment applies to a malformed SCRAM server message (including a mismatched
-nonce). You therefore see an unsupported or hostile auth method as a failed connect, not a descriptive auth-method error.
+cannot carry a stale "verified" flag across connections. GSS/SSPI/Kerberos, an SCM credential, a SASL mechanism other
+than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is a refusal that names it --
+`down(handshake_refused)`, never retried (Huly QB-1283) --, and so is SCRAM-SHA-256-PLUS offered alone on a link that
+gives no channel binding (a cleartext link, a TLS end-point hash that is empty): "the server offers only
+SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give". A build without OpenSSL refuses SCRAM and MD5
+the same way, naming the SASL mechanisms the server offered. A malformed SCRAM server message (including a mismatched
+nonce) throws; the throw is contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`):
+the attempt fails with "the client could not answer the server's authentication: <what>" (a plain `connect()` resolves
+`false`, a run tries again) — it does **not** call `std::terminate`. An authentication request once the startup is
+settled -- under the hook, or on a ready session -- is a protocol violation: the link ends (`protocol`), unanswered.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1195-1198,2038-2048,2249-2252 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the default arm's throw) -->
 
 The `AuthenticationOk` row in the table above is therefore conditional: it lets the session go on *only after* the
@@ -586,9 +591,24 @@ no other coroutine can slip a query past the gate while the hook is suspended.
 
 **A refusal is terminal; anything else is one more attempt.** SQLSTATE class 28 (credentials, authorization) and
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
-or MD5, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()`
-holding the server's error. Any other startup failure (57P03, the server is starting; 53300, too many connections), a
-link lost during the handshake or a handshake past the attempt's deadline is one more attempt.
+(the SASL mechanisms offered named) or MD5, an authentication request the client does not implement (Kerberos V5, an
+SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256: "the server asks for <it> authentication (code
+<n>), which this client does not implement"), SCRAM-SHA-256-PLUS offered alone on a link that gives no channel binding,
+and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()` holding the
+reason. Any other startup failure (57P03, the server is starting; 53300, too many connections), a link lost during the
+handshake or a handshake past the attempt's deadline is one more attempt, and every attempt ends with an error of its
+own: the server's error that ended it -- a startup the server failed, a FATAL of the handshake (the backend exits after
+it: the attempt is over whatever the hook then says, and a FATAL read with the startup's ReadyForQuery ends it before
+any hook runs), a LISTEN replay it failed -- stays in `error()`, the message and the SQLSTATE, never the loss of the
+link that follows (a 53300 sent after AuthenticationOk used to read `database disconnected`); a link the peer closed
+before any answer, or bytes the protocol refused, reads `database disconnected`; what the client's answer to an
+authentication request threw is named; an authentication request once the startup is settled ends the link
+(`protocol`); an ERROR the handshake went on after (a hook's query whose failure it tolerated) ended nothing, and a link
+lost later reads as the loss; a `disconnect()` before AuthenticationOk reads `database disconnected by client`, as
+after it. A run that spends its policy ends `down(retries_exhausted)`, `error()` reading `reconnection attempts
+exhausted -- the last attempt: ` and that attempt's error, ` (SQLSTATE <code>)` when the server sent it -- the words
+alone for `connect_with_retry()` of zero attempts, which makes none; an ARMED run of zero attempts, after a ready link's
+loss, reads `reconnection attempts exhausted -- the policy allows none; the session ended with: ` and why it ended.
 
 **A run recovers a lost ready connection, and only that.** `enable_auto_reconnect(policy)` arms it; the policy is
 `qb::pg::RetryPolicy`, which is qb-io's `qb::io::reconnect_policy` (attempts, exponential jittered backoff, a per-attempt
@@ -605,8 +625,12 @@ db.on_down([](qb::io::down_reason why) { /* terminal */ });
 `on_disconnected` fires after the work in flight failed and before the reconnection decision — `state()` reads
 `reconnecting` or `down` as the policy stands, and a hook that disarms the policy prevents the run; it strictly
 alternates with `on_connected`. What was in flight when a ready link dropped fails once — with the server's reason, or
-`database disconnected` — and is never replayed: re-issue it after `on_connected`. `stats().reconnects` counts the
-ready connections reached after a lost one.
+`database disconnected` — and is never replayed: re-issue it after `on_connected`. `error()` reads the loss,
+`database disconnected`, unless the server ended the session with a FATAL (57P01 at a shutdown or a
+`pg_terminate_backend()`, 57P05 at `idle_session_timeout`, 25P03 at `idle_in_transaction_session_timeout`): then it
+keeps that FATAL, its SQLSTATE and its fields, in `on_disconnected` and once `down` (Huly QB-1283), whatever reset
+`error()` in between (a root `await()`: its status then holds the FATAL, the query it sent failing with `database
+disconnected`) -- an ERROR the session went on after ends nothing. `stats().reconnects` counts the ready connections reached after a lost one.
 
 An error callback of that work, like the hook, may itself call `disconnect()` or `connect()`: it owns the connection
 from then on, and the loss decides nothing after it (since 3.4 for the error callbacks, Huly QB-1278). A `disconnect()`

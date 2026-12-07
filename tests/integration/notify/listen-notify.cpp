@@ -61,8 +61,8 @@ protected:
     void
     SetUp() override {
         pub_ = std::make_unique<qb::pg::tcp::database>();
-        if (!qb::io::async::run_sync(pub_->connect(dsn_tcp_string())))
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << dsn_tcp_string() << " not reachable)";
+        if (!qb::pg::test::pg_try_connect(*pub_))
+            QB_PG_DAEMON_UNREACHABLE(*pub_, dsn_tcp_string());
     }
 
     void
@@ -1015,9 +1015,11 @@ TEST_F(ListenNotify, SequentialQueries_AfterListenNotify_NoHang) {
 TEST(ListenNotifyTwoConnections, PeerNotifyDoesNotBreakListener) {
     auto a = std::make_unique<qb::pg::tcp::database>();
     auto b = std::make_unique<qb::pg::tcp::database>();
-    if (!qb::io::async::run_sync(a->connect(dsn_tcp_string())) || !qb::io::async::run_sync(b->connect(dsn_tcp_string()))) {
-        GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel;
-    }
+    // the first connection says whether the daemon is there; a second that does not connect after it did is a failure
+    if (!qb::pg::test::pg_try_connect(*a))
+        QB_PG_DAEMON_UNREACHABLE(*a, dsn_tcp_string());
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(*b))
+        << "a second connection did not connect where the first did: " << qb::pg::test::pg_connect_error(*b);
 
     ASSERT_TRUE(a->execute("LISTEN qb_proto_peer", discard_query, discard_error).await());
     ASSERT_TRUE(b->execute("SELECT pg_notify('qb_proto_peer', 'from_b')", discard_query, discard_error).await());
@@ -1212,12 +1214,19 @@ protected:
     void
     SetUp() override {
         pub_ = std::make_unique<qb::pg::tcp::ssl::database>();
-        if (!qb::io::async::run_sync(pub_->connect(dsn_ssl_string()))) {
+        if (!qb::pg::test::pg_try_connect(*pub_, dsn_ssl_string())) {
+            // A plain skip, never the daemon-unreachable sentinel: these cases need a server that serves TLS, the
+            // binary's others a plain PostgreSQL -- the sentinel would mark the whole binary skipped, its passing
+            // cases and any failing one with it. gtest reports the skip; ctest reads the binary's own verdict. Once
+            // a TLS connection of this process reached that DSN, a failure.
+            if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
+                FAIL() << qb::pg::test::pg_lost(*pub_, dsn_ssl_string());
             if (!ssl_dsn_pinned())
-                GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (TLS postgres at " << dsn_ssl_string()
-                             << " not reachable and QB_PG_SSL_DSN unset)";
+                GTEST_SKIP() << "TLS postgres at " << dsn_ssl_string() << " not reached and QB_PG_SSL_DSN unset -- "
+                             << qb::pg::test::pg_connect_error(*pub_);
             else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string();
+                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
+                       << qb::pg::test::pg_connect_error(*pub_);
         }
     }
 

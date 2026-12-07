@@ -60,7 +60,7 @@ protected:
     void
     SetUp() override {
         PgIntegrationTest::SetUp(); // connect-or-skip
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
         ASSERT_TRUE(db_->execute("SET TIME ZONE 'UTC'", discard_query, discard_error).await());
     }

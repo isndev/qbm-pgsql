@@ -69,6 +69,80 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **The server's error that ended a session is the connection's error, every attempt says how it ended, and a run
+  that spends its policy says why its last attempt failed (Huly QB-1283).** A server that fails a session's startup
+  sends a FATAL and closes the link. When the FATAL comes after AuthenticationOk, the session was live: 53300 for a
+  role's or a database's `CONNECTION LIMIT` and for the reserved slots -- those of superusers and those of roles with
+  `pg_use_reserved_connections`, two checks of `InitPostgres` --, checked once the role is authenticated (PostgreSQL's
+  `InitializeSessionUserId`, `InitPostgres`, `CheckMyDatabase`; the `max_connections` refusal, "sorry, too many clients
+  already", is raised when the backend takes its process slot, before authentication, and was never concerned). The
+  link's loss, which fails the work in flight with `database disconnected`, also replaced the connection's error: a
+  `connect()` refused for a role's connection limit read `down(peer)` and `database disconnected`, the server's reason
+  and its SQLSTATE lost, where a missing database (3D000, a refusal) read as itself; a LISTEN replay the server failed
+  was lost the same way, and so was the FATAL that ends a READY session -- 57P01 at a server's shutdown or a
+  `pg_terminate_backend()`, 57P05 at `idle_session_timeout`, 25P03 at `idle_in_transaction_session_timeout`. Now the
+  server's error that ENDED the session -- the startup's FATAL, a FATAL of a live session, of a handshake or a ready one
+  (the backend exits after it), the failed replay's error -- is kept through the loss of the link that follows:
+  `error()` holds its message, its SQLSTATE and its fields, in `on_disconnected` and once `down` with no policy --
+  kept apart from `error()`, so a root `await()` that reset `error()` before the loss loses nothing (its status holds
+  the FATAL) --; the query it answered fails with it, the rest of the work in flight and queued with `database
+  disconnected`; a run
+  then starts each attempt afresh, and a spent run carries ITS last attempt's error. A FATAL that answered a query of
+  the handshake ends the attempt whatever the hook says: the hook resumed before the server's close was read, and a
+  hook that returned true over it made a ready connection of the session the server had ended (`connect()` true,
+  `on_connected` fired), one that returned false a refusal for good; it is one more attempt, its error the FATAL. So is
+  a FATAL read with the startup's own ReadyForQuery -- a server stopped as the session came up, no hook, nothing
+  listened, which became ready the same way --: the attempt is over before any hook runs. An
+  ERROR the session went on after ended nothing -- a hook's query whose failure the hook tolerated, a ready link's
+  query --: a link lost later reads as the loss; so does a FATAL a peer goes on after (a ReadyForQuery after it: not
+  PostgreSQL). Every attempt now ends with an error of its own: a link the peer closed or reset before any answer, or
+  bytes the protocol refused before AuthenticationOk, read `database disconnected` (with `down_reason()` `peer`, or
+  `protocol`) where `error()` was a placeholder text; what the client's answer to an authentication request threw (a
+  SCRAM message it cannot read, a server nonce that does not extend its own) is named, "the client could not answer
+  the server's authentication: <what>"; an authentication request the client does not implement -- Kerberos V5, an SCM
+  credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256 -- is a refusal, `down` with
+  `handshake_refused`, "the server asks for <it> authentication (code <n>), which this client does not implement",
+  never one more attempt (it threw, and a run tried again what can never succeed), as a build without OpenSSL asked
+  for SCRAM is -- that build now naming the SASL mechanisms the server offered, an OAUTHBEARER list refused in the
+  same words as with OpenSSL --; so is SCRAM-SHA-256-PLUS offered alone on a link that gives no channel binding (a
+  cleartext link, an empty TLS end-point hash), which the client answered with SCRAM-SHA-256, a mechanism the server had
+  not offered: "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give". An
+  authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
+  protocol violation (`protocol`), unanswered, as before, never a refusal written over a session that goes on. A ready
+  link lost under a query callback that runs the loop itself (its drain waits for the callback's return) left
+  `error()` as it was; it reads the loss. A `disconnect()` before AuthenticationOk reads `database disconnected by
+  client`, as after it, where it read `database disconnected`. And a run that spends its policy
+  (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
+  last attempt's error replaced, so a run against a role at its
+  connection limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`,
+  with ` (SQLSTATE <code>)` when the server sent it -- the words first, an error the client raised (no SQLSTATE of its
+  own, no server fields) and `down_reason()` `retries_exhausted` as before; the words alone for `connect_with_retry()`
+  of zero attempts, which makes none; an ARMED run of zero attempts after a ready link's loss says why the session
+  ended, `reconnection attempts exhausted -- the policy allows none; the session ended with: <that error>`. 53300 and
+  57P03 stay one more attempt. Red first against a cluster of the job's own (role
+  `test`, `CONNECTION LIMIT 1`): a second connection read `peer: database disconnected`, it reads `too many connections
+  for role "test"`, SQLSTATE 53300. `qbm-pgsql-test-system-startup-error` holds it with a fake backend that plays the
+  server one scripted connection after another: AuthenticationOk then the FATAL 53300; the FATAL 57P03 alone (before
+  authentication: the control); the FATAL 28P01 (down with `handshake_refused`); a hook that goes on after its query's
+  42P01, its next query in flight when the link is lost (`database disconnected`); a hook's query answered by a FATAL
+  (57P01, kept); a hook whose only query is answered FATAL and which returns true -- the backend closing the link or
+  holding it -- (one more attempt, never ready), the same returning its reply's verdict (never a refusal), a run of two
+  such attempts (the FATAL carried); a replay answered by a FATAL (kept, and carried), a replay answered then a FATAL in
+  the same read (the attempt over); `connect_with_retry()` of two attempts each failed by the 53300 (the run's error
+  names it), of two closed before any answer (the loss), of the 53300 then a link lost under the hook (the loss, never
+  the first attempt's FATAL), of zero attempts after an earlier 53300 (the words alone); a link closed before any
+  answer, bytes the protocol refuses, a GSSAPI request (one startup, a refusal), a SASL mechanism it does not
+  implement, a SCRAM nonce that does not extend its own; a run whose LISTEN replay the server fails (25006) in each
+  attempt (each attempt's error is the replay's, and the run's carries it); a ready link lost with a query in flight
+  after a query the server failed (`database disconnected`); a ready session the server ends with 57P05 unprompted, and
+  with 57P01 answering the query in flight (kept in `on_disconnected` and once down); a FATAL a peer went on after (the
+  loss); the startup's ReadyForQuery and a FATAL in one read, the link closed or held (never ready), a hook never run
+  over it, a run of two such attempts (the FATAL carried); a ready session's 57P05 then a root `await()` before the
+  loss (the FATAL kept, in the status too); a ready link lost under a query callback that runs the loop (the loss);
+  SCRAM-SHA-256-PLUS alone on a cleartext link (a refusal); a build without OpenSSL naming the SASL list; an
+  authentication request on a ready session and under the hook (`protocol`); an armed run of zero attempts (why the
+  session ended); a `disconnect()` before AuthenticationOk ("by client").
+
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
   the callback: its teardown -- the failure of what was queued, `on_disconnected` -- runs when the callback returns.
