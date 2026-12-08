@@ -12,10 +12,11 @@
  *  - `ScramChannelBindingNegotiatedOverTls` — over TLS, SCRAM must negotiate
  *    `SCRAM-SHA-256-PLUS` with `tls-server-end-point` channel binding.
  *
- * Compiled only under `QB_HAS_SSL`. At runtime, when the default DSN cannot complete TLS and
- * `QB_PG_SSL_DSN` is unset, every case skips with a clear message (CI must export
- * `QB_PG_SSL_DSN` for the SCRAM/verify-full cases to actually run). The dead-host connect
- * timeout case lives in `system/connection/connect-timeout.cpp` (shared with cleartext).
+ * Compiled only under `QB_HAS_SSL`. At runtime, when the default DSN cannot complete TLS and `QB_PG_SSL_DSN` is
+ * unset, every case skips with the daemon-unreachable sentinel and the client's own error (CI must export
+ * `QB_PG_SSL_DSN` for the SCRAM/verify-full cases to actually run): every case needs TLS, so this binary's daemon is
+ * a PostgreSQL serving it -- one without TLS (an SSLRequest answered 'N') skips it whole, as the Windows gate
+ * announces. The dead-host connect timeout case lives in `system/connection/connect-timeout.cpp` (cleartext too).
  *
  * @see qb::pg::tcp::ssl::database
  * @see qb::pg::ssl_verify_mode
@@ -62,11 +63,12 @@ ssl_dsn_pinned() noexcept {
  * @return true on a successful TLS connect.
  *
  * On failure: if `QB_PG_SSL_DSN` is unset the caller should GTEST_SKIP (TLS simply isn't
- * available in this environment); if it IS set, a failure is a real error the caller asserts.
+ * available in this environment); if it IS set, a failure is a real error the caller asserts -- and so is one after a
+ * connection of this process reached that DSN (`pg_reached_before`, noted by `pg_try_connect`).
  */
 [[nodiscard]] bool
 ssl_connect(qb::pg::tcp::ssl::database &db) {
-    return static_cast<bool>(qb::io::async::run_sync(db.connect(dsn_ssl_string())));
+    return qb::pg::test::pg_try_connect(db, dsn_ssl_string());
 }
 
 class SslConnection : public ::testing::Test {
@@ -80,12 +82,16 @@ protected:
         // Probe TLS reachability on a throwaway handle so the per-test db_ starts clean.
         auto probe = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*probe)) {
+            if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
+                FAIL() << qb::pg::test::pg_lost(*probe, dsn_ssl_string());
             if (!ssl_dsn_pinned())
                 GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
                              << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset; skipping. Set QB_PG_SSL_DSN to enforce TLS coverage.";
+                                "unset; skipping. Set QB_PG_SSL_DSN to enforce TLS coverage. -- "
+                             << qb::pg::test::pg_connect_error(*probe);
             else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string();
+                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
+                       << qb::pg::test::pg_connect_error(*probe);
         }
         probe->disconnect();
     }
@@ -356,13 +362,19 @@ protected:
         qb::io::async::init();
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*db_)) {
+            const std::string why  = qb::pg::test::pg_connect_error(*db_);
+            const bool        lost = qb::pg::test::pg_reached_before(dsn_ssl_string());
             db_.reset();
+            if (lost)
+                FAIL() << "postgres at " << dsn_ssl_string() << ", which a TLS connection of this process reached before, "
+                       << "refused this one: the client's connect failed -- " << why;
             if (!ssl_dsn_pinned())
                 GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
                              << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset; skipping SSL workload. Set QB_PG_SSL_DSN to enforce.";
+                                "unset; skipping SSL workload. Set QB_PG_SSL_DSN to enforce. -- "
+                             << why;
             else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string();
+                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << why;
         }
     }
 

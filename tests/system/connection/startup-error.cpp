@@ -1,0 +1,1507 @@
+/*
+ * qb - C++ Actor Framework
+ * Copyright (C) 2011-2026 isndev (cpp.actor). All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use it except in compliance with the License.
+ * See the License for the specific terms.
+ */
+
+/**
+ * @file startup-error.cpp
+ * @brief System: the server's error that ENDED a session -- an attempt's or a ready one's -- is the connection's error,
+ *        through the link's loss that follows it and in the error of a run that spends its policy; any other loss reads
+ *        as the loss; an attempt always ends with an error of its own (Huly QB-1283).
+ *
+ * PostgreSQL raises 53300 (too_many_connections) in two phases: "sorry, too many clients already" (max_connections)
+ * when the backend takes its process slot, before authentication; once the role is authenticated -- after
+ * AuthenticationOk -- a role's CONNECTION LIMIT, the slots reserved for superusers and those reserved for roles with
+ * pg_use_reserved_connections (two checks of InitPostgres), and a database's CONNECTION LIMIT. A FATAL after
+ * AuthenticationOk ends an attempt whose session was live, and until 3.4 the loss of the link the server closed after
+ * it replaced the connection's error: a connect() refused for a role's connection limit read `peer: database
+ * disconnected`. A fake backend on a loopback listener plays the server, one scripted connection after another, and
+ * each case says what it runs. No daemon.
+ *  - AuthenticationOk then the FATAL 53300 (nothing listened, no hook: nothing in flight): error() is the 53300.
+ *  - the FATAL 57P03 alone, before authentication (the session never live: the control); the FATAL 28P01 alone (a
+ *    refusal: down with handshake_refused).
+ *  - a hook whose first query the server fails with an ERROR (42P01) and which goes on; its second query in flight
+ *    when the backend closes the link: the hook's error ended nothing, error() is the loss, `database disconnected`.
+ *    The same hook whose query the server answers with a FATAL (57P01), then closes: the FATAL ended the handshake --
+ *    the backend exits after it --, error() keeps it.
+ *  - a hook whose ONLY query the server answers FATAL (57P01) and which returns true whatever the reply says: the
+ *    attempt is over (connect() false, on_connected never fires, error() the FATAL), whether the backend closes the
+ *    link after the FATAL or holds it (the client closes it then); the same hook returning the reply's ok() (false):
+ *    one more attempt with the FATAL, never the hook's refusal; a run of two such attempts carries the FATAL.
+ *  - connect_with_retry, two attempts each answered AuthenticationOk then the FATAL 53300: the run's error is
+ *    `reconnection attempts exhausted` followed by the last attempt's 53300; two attempts the backend closes before
+ *    answering the StartupMessage: the loss, `database disconnected`; an attempt failed by the 53300, then one whose
+ *    hook's query the link's loss failed: the loss, never the first attempt's FATAL; a policy of zero attempts, after
+ *    an attempt failed by the 53300: the words alone, never that older error.
+ *  - an attempt's end names its cause: the backend closing before any answer (`database disconnected`, peer), bytes
+ *    the protocol refuses before AuthenticationOk (the same words, protocol), an authentication request the client
+ *    does not implement (GSSAPI, a SASL mechanism other than SCRAM-SHA-256: a refusal naming it, never retried), a
+ *    SCRAM exchange whose server nonce does not extend the client's (what the client threw, protocol).
+ *  - a database that listened, its ready link lost, a run of two attempts whose LISTEN replay the backend fails with an
+ *    ERROR (25006): each attempt's error is the replay's, kept through the link's loss the client then causes, and the
+ *    run's error carries it; a replay answered by a FATAL, the backend closing after it: the FATAL, read after the
+ *    replay; a replay the backend answers, then a FATAL in the same read: the attempt is over, the FATAL its error.
+ *  - a ready link, a query the server failed (42P01), then a query in flight when the backend closes: error() is the
+ *    loss, `database disconnected`, and the query in flight failed with it. A ready session the server ends with a
+ *    FATAL -- 57P05 sent unprompted, or 57P01 answering the query in flight -- then closes: error() keeps the FATAL in
+ *    on_disconnected and once down, the query it answered failed with it. A peer that sends a FATAL and goes on (a
+ *    ReadyForQuery after it: not PostgreSQL): that FATAL ended nothing, its later loss reads as the loss.
+ *  - review 62: the startup's ReadyForQuery and a FATAL in one read, no hook, nothing listened -- the backend closing
+ *    the link after it or holding it --: the attempt is over (connect() false, on_connected never fires, the FATAL its
+ *    error), no hook runs over it, and a run of two such attempts carries it; a ready session's FATAL (57P05), then a
+ *    root await() before the loss: the FATAL kept in on_disconnected, once down and in the await()'s status, the awaited
+ *    query failed by the drain; a ready link lost under a completion callback that runs the loop (the client's own
+ *    refusal of an unknown statement): on_disconnected reads the loss; SCRAM-SHA-256-PLUS offered alone on this cleartext
+ *    link: a refusal naming why; a build without OpenSSL names the SASL list it refuses; an authentication request on a
+ *    ready session and under the hook: the link ends, `protocol`; a policy of zero attempts armed, a ready link lost:
+ *    the run's error says why the session ended; disconnect() before AuthenticationOk: "database disconnected by
+ *    client". The backend waits for a case's first connection as long as the client's own deadline.
+ *  - review 63: disconnect() leaves error() reading "database disconnected by client" from a completion callback as
+ *    outside one -- the error callback of a query the server failed (42P01), of the client's own refusal, a success
+ *    callback after an earlier query failed --, unless the server's FATAL had already ended the session: a ready
+ *    session's 57P05 read, then disconnect() outside any callback, and disconnect() from the error callback of the query
+ *    a 57P01 answered, keep the FATAL (down_reason `user`); on a connection already down (a ready link the peer
+ *    closed), disconnect() ends no session: error() keeps the loss. On a TLS link whose handshake sent no certificate (the
+ *    anonymous suites: an empty end-point hash), -PLUS and SCRAM-SHA-256 offered: the client answers SCRAM-SHA-256 with
+ *    "n,,", never "y,,", which a server that offered -PLUS must fail; -PLUS offered alone there: the refusal.
+ */
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <initializer_list>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <qb/io/async.h>
+#include <qb/io/async/coroutine.h>
+#include <qb/io/tcp/listener.h>
+#include <qb/io/tcp/socket.h>
+
+#include <qbm/pgsql/pgsql.h>
+
+#include "../../shared/pg_fake_backend.h"
+#include "../../shared/pg_fake_tls.h"
+#include "../../shared/pg_pump.hpp"
+
+using namespace std::chrono_literals;
+using namespace qb::pg::test::fake;
+
+namespace startup_error_test {
+
+/// An ErrorResponse: severity, its non-localized form, the SQLSTATE and the message.
+std::vector<std::uint8_t>
+error_response(std::string const &severity, std::string const &code, std::string const &message) {
+    std::vector<std::uint8_t> body;
+
+    auto field = [&body](char type, std::string const &value) {
+        body.push_back(static_cast<std::uint8_t>(type));
+        body.insert(body.end(), value.begin(), value.end());
+        body.push_back(0);
+    };
+    field('S', severity);
+    field('V', severity);
+    field('C', code);
+    field('M', message);
+    body.push_back(0);
+    return backend_msg('E', body);
+}
+
+std::vector<std::uint8_t>
+fatal(std::string const &code, std::string const &message) {
+    return error_response("FATAL", code, message);
+}
+
+/// An authentication request: its code, then what follows it.
+std::vector<std::uint8_t>
+authentication(std::uint32_t code, std::vector<std::uint8_t> const &rest = {}) {
+    std::vector<std::uint8_t> body;
+    put_i32(body, code);
+    body.insert(body.end(), rest.begin(), rest.end());
+    return backend_msg('R', body);
+}
+
+std::vector<std::uint8_t>
+authentication_ok() {
+    return authentication(0);
+}
+
+/// AuthenticationSASL (10): the mechanisms the server offers, each NUL-terminated, then an empty one.
+std::vector<std::uint8_t>
+authentication_sasl(std::vector<std::string> const &mechanisms) {
+    std::vector<std::uint8_t> rest;
+    for (auto const &m : mechanisms) {
+        rest.insert(rest.end(), m.begin(), m.end());
+        rest.push_back(0);
+    }
+    rest.push_back(0);
+    return authentication(10, rest);
+}
+
+/// AuthenticationSASLContinue (11) carrying `data`.
+std::vector<std::uint8_t>
+authentication_sasl_continue(std::string const &data) {
+    std::vector<std::uint8_t> rest(data.begin(), data.end());
+    rest.push_back(0);
+    return authentication(11, rest);
+}
+
+std::vector<std::uint8_t>
+ready_for_query() {
+    return backend_msg('Z', {'I'});
+}
+
+std::vector<std::uint8_t>
+command_complete(std::string const &tag) {
+    std::vector<std::uint8_t> body(tag.begin(), tag.end());
+    body.push_back(0);
+    return backend_msg('C', body);
+}
+
+/// Several messages in one send: the client reads them in one read, one dispatch.
+std::vector<std::uint8_t>
+together(std::initializer_list<std::vector<std::uint8_t>> parts) {
+    std::vector<std::uint8_t> out;
+    for (auto const &p : parts)
+        out.insert(out.end(), p.begin(), p.end());
+    return out;
+}
+
+/// One step of a scripted connection, after the StartupMessage was read: send a message, read one message of a type
+/// (a simple query by default), read until the client closes the link, or wait until the case releases the backend
+/// (`Backend::release()`). The backend closes the link after the last step.
+struct Step {
+    enum class Kind { send, query, until_closed, until_released } kind;
+    std::vector<std::uint8_t> bytes{};
+    char                      tag = 'Q';
+};
+
+Step
+say(std::vector<std::uint8_t> message) {
+    return Step{Step::Kind::send, std::move(message)};
+}
+
+Step
+read_query() {
+    return Step{Step::Kind::query, {}, 'Q'};
+}
+
+/// One message of type `tag` from the client (a SASLInitialResponse is a 'p').
+Step
+read_message(char tag) {
+    return Step{Step::Kind::query, {}, tag};
+}
+
+Step
+read_until_closed() {
+    return Step{Step::Kind::until_closed, {}};
+}
+
+/// Hold the link until the case calls `Backend::release()` (5 s at most), then go on.
+Step
+until_released() {
+    return Step{Step::Kind::until_released, {}};
+}
+
+using Script = std::vector<Step>;
+
+const Script      kTooManyForRole = {say(authentication_ok()), say(fatal("53300", "too many connections for role \"test\""))};
+const std::string kAdminText      = "terminating connection due to administrator command";
+const std::string kAdminError     = kAdminText + " (SQLSTATE 57P01)";
+
+/// How long the backend waits for the client's FIRST connection: as long as the longest deadline a case gives its client
+/// (a plain connect()'s 10 s), so a client thread that starts late never ends the play before it began.
+constexpr auto kFirstAcceptWait = 10s;
+
+/// A loopback listener and the thread that plays the server: one connection per script, in order. The first connection
+/// is waited for `kFirstAcceptWait`; a later one that does not come within `later_accept_wait` ends the play
+/// (`scripted()` false) -- a case that expects no second connection bounds that wait short.
+class Backend {
+public:
+    explicit Backend(std::vector<Script> scripts, qb::duration later_accept_wait = 5s)
+        : _scripts(std::move(scripts))
+        , _accept_wait(later_accept_wait) {
+        _listening = _listener.listen_v4(0, "127.0.0.1") == qb::io::SocketStatus::Done;
+        if (!_listening)
+            return;
+        _dsn    = "tcp://test:test@127.0.0.1:" + std::to_string(_listener.local_endpoint().port()) + "[test]";
+        _thread = std::thread([this] {
+            serve();
+            _ended = true;
+        }); // the listener is the thread's from here until join()
+    }
+    Backend(Backend const &)            = delete;
+    Backend &operator=(Backend const &) = delete;
+    ~Backend() {
+        join();
+    }
+
+    [[nodiscard]] std::string const &
+    dsn() const noexcept {
+        return _dsn;
+    }
+    [[nodiscard]] bool
+    listening() const noexcept {
+        return _listening;
+    }
+    /// Waits for the thread; then: how many connections read their StartupMessage, and whether every step ran.
+    void
+    join() {
+        if (_thread.joinable())
+            _thread.join();
+        if (std::exchange(_listening, false))
+            _listener.disconnect();
+    }
+    [[nodiscard]] int
+    startups() const noexcept {
+        return _startups.load();
+    }
+    [[nodiscard]] bool
+    scripted() const noexcept {
+        return _scripted.load();
+    }
+    /// Ends an `until_released()` step.
+    void
+    release() noexcept {
+        _released = true;
+    }
+    /// The play is over: every script ran or one stopped (a client's close the backend waits for needs the client's
+    /// loop to pass -- pump until this holds before join()).
+    [[nodiscard]] bool
+    ended() const noexcept {
+        return _ended.load();
+    }
+
+private:
+    void
+    serve() {
+        bool first = true;
+        for (auto const &script : _scripts) {
+            const qb::duration wait = std::exchange(first, false) ? qb::duration{kFirstAcceptWait} : _accept_wait;
+            if (qb::io::socket::handle_read_ready(_listener.native_handle(), wait) <= 0) {
+                _scripted = false;
+                return;
+            }
+            qb::io::tcp::socket peer;
+            if (_listener.accept(peer) != qb::io::SocketStatus::Done) {
+                _scripted = false;
+                return;
+            }
+            std::vector<std::uint8_t> startup;
+            if (!read_startup(peer, startup)) {
+                _scripted = false;
+                return;
+            }
+            ++_startups;
+            for (auto const &step : script) {
+                bool done = true;
+                switch (step.kind) {
+                    case Step::Kind::send:
+                        done = send_all(peer, step.bytes);
+                        break;
+                    case Step::Kind::query: {
+                        std::vector<std::uint8_t> body;
+                        done = read_typed(peer, step.tag, body);
+                        break;
+                    }
+                    case Step::Kind::until_closed: {
+                        auto outcome = read_one(peer, 5s);
+                        while (outcome == peer_read_outcome::data)
+                            outcome = read_one(peer, 5s);
+                        done = outcome == peer_read_outcome::eof;
+                        break;
+                    }
+                    case Step::Kind::until_released: {
+                        const auto until = std::chrono::steady_clock::now() + 5s;
+                        while (!_released.load() && std::chrono::steady_clock::now() < until)
+                            std::this_thread::sleep_for(1ms);
+                        done = _released.load();
+                        break;
+                    }
+                }
+                if (!done) {
+                    _scripted = false;
+                    break;
+                }
+            }
+            peer.disconnect();
+        }
+    }
+
+    std::vector<Script>   _scripts;
+    qb::duration          _accept_wait;
+    qb::io::tcp::listener _listener;
+    bool                  _listening = false;
+    std::string           _dsn;
+    std::atomic<int>      _startups{0};
+    std::atomic<bool>     _scripted{true};
+    std::atomic<bool>     _released{false};
+    std::atomic<bool>     _ended{false};
+    std::thread           _thread;
+};
+
+/// What the connection held once it ended.
+struct Outcome {
+    int                 startups  = 0;
+    bool                scripted  = false;
+    bool                connected = false;
+    std::string         code;
+    std::string         what;
+    bool                from_server  = false;
+    qb::io::down_reason reason       = qb::io::down_reason::user;
+    int                 on_connected = 0;
+};
+
+Outcome
+outcome_of(Backend &backend, qb::pg::tcp::database const &db, bool connected, int on_connected = 0) {
+    backend.join();
+    Outcome out;
+    out.startups     = backend.startups();
+    out.scripted     = backend.scripted();
+    out.connected    = connected;
+    out.code         = db.error().code;
+    out.what         = db.error().what();
+    out.from_server  = db.error().server_fields() != nullptr;
+    out.reason       = db.down_reason();
+    out.on_connected = on_connected;
+    return out;
+}
+
+/// One connect() against a backend that reads the StartupMessage, runs `script`, then closes the link; `hook` the
+/// handshake's, if any; on_connected counted.
+Outcome
+connect_through(Script const &script, qb::pg::tcp::database::handshake_hook hook = {}) {
+    Backend backend({script});
+    if (!backend.listening())
+        return {};
+    qb::pg::tcp::database db;
+    int                   connected_events = 0;
+    db.on_connected([&connected_events] { ++connected_events; });
+    if (hook)
+        db.set_handshake(std::move(hook));
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    return outcome_of(backend, db, connected, connected_events);
+}
+
+/// The policy of a run: `attempts` (two by default), 10 ms apart, each attempt's error() read when it failed (before each
+/// wait).
+qb::pg::RetryPolicy
+two_attempts(qb::pg::tcp::database const &db, std::vector<std::string> &read_between, int attempts = 2) {
+    return qb::pg::RetryPolicy{}.with_max_attempts(attempts).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(5s).with_on_retry(
+        [&db, &read_between](int, qb::duration) {
+            read_between.push_back(db.error().what() + (db.error().server_fields() ? " (SQLSTATE " + db.error().code + ")" : std::string{}));
+        });
+}
+
+/// connect_with_retry of two attempts, one connection of the backend each; `later_accept_wait` bounds the backend's wait
+/// for every connection after the first.
+Outcome
+run_through(std::vector<Script> scripts, std::vector<std::string> &read_between, qb::pg::tcp::database::handshake_hook hook = {},
+            qb::duration later_accept_wait = 5s) {
+    Backend backend(std::move(scripts), later_accept_wait);
+    if (!backend.listening())
+        return {};
+    qb::pg::tcp::database db;
+    int                   connected_events = 0;
+    db.on_connected([&connected_events] { ++connected_events; });
+    if (hook)
+        db.set_handshake(std::move(hook));
+    const bool connected = qb::io::async::run_sync(db.connect_with_retry(backend.dsn(), two_attempts(db, read_between)));
+    return outcome_of(backend, db, connected, connected_events);
+}
+
+/// A hook whose only query is answered by the server -- or failed by the link's loss --, and which returns true
+/// whatever the reply says (best-effort session setup: `(void) co_await hs.execute("SET ..."); co_return true;`).
+qb::io::async::task<bool>
+one_query(qb::pg::handshake_session &hs) {
+    (void) co_await hs.execute("SELECT 2");
+    co_return true;
+}
+
+/// The same, returning what the reply says: its ok().
+qb::io::async::task<bool>
+one_query_judged(qb::pg::handshake_session &hs) {
+    auto r = co_await hs.execute("SELECT 2");
+    co_return r.ok();
+}
+
+/// A hook whose first query the server fails (42P01), which goes on, and whose second query is in flight when the
+/// backend closes the link. `first` and `second`: what each query's Reply said.
+qb::io::async::task<bool>
+tolerant_hook(qb::pg::handshake_session &hs, std::string *first, std::string *second) {
+    auto a  = co_await hs.execute("SELECT * FROM missing_table");
+    *first  = a.ok() ? std::string{"ok"} : std::string{a.error().code};
+    auto b  = co_await hs.execute("SELECT 2");
+    *second = b.ok() ? std::string{"ok"} : std::string{b.error().what()};
+    co_return true;
+}
+
+/// A hook that counts its runs and accepts the session.
+qb::io::async::task<bool>
+counted_hook(qb::pg::handshake_session &, int *runs) {
+    ++*runs;
+    co_return true;
+}
+
+/// connect() in a coroutine: whether it answered, and what.
+qb::io::async::task<void>
+connect_in_a_coroutine(qb::pg::tcp::database &db, std::string dsn, bool *answered, bool *ok) {
+    *ok       = co_await db.connect(dsn);
+    *answered = true;
+}
+
+/// What on_disconnected and on_down read in error(), and the reasons each got.
+struct Watched {
+    std::string                      at_disconnected;
+    std::string                      code_at_disconnected;
+    bool                             fields_at_disconnected = false;
+    std::vector<qb::io::down_reason> disconnects;
+    std::string                      at_down;
+    std::vector<qb::io::down_reason> downs;
+
+    void
+    watch(qb::pg::tcp::database &db) {
+        db.on_disconnected([this, &db](qb::io::down_reason r) {
+            at_disconnected        = db.error().what();
+            code_at_disconnected   = db.error().code;
+            fields_at_disconnected = db.error().server_fields() != nullptr;
+            disconnects.push_back(r);
+        });
+        db.on_down([this, &db](qb::io::down_reason r) {
+            at_down = db.error().what();
+            downs.push_back(r);
+        });
+    }
+};
+
+#ifdef QB_HAS_SSL
+/// A raw TLS context that offers the anonymous suites alone -- TLS 1.2 at most, security level 0, no certificate --:
+/// the handshake sends no certificate, so qb-io's tls_server_end_point() finds no peer certificate and the client's
+/// end-point hash is empty. Falsy when this OpenSSL refuses the settings.
+qb::io::ssl::Context
+anonymous_tls(bool server) {
+    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
+    if (ctx == nullptr)
+        return {};
+    if (SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) != 1 || SSL_CTX_set_cipher_list(ctx, "aNULL:@SECLEVEL=0") != 1) {
+        SSL_CTX_free(ctx);
+        return {};
+    }
+    SSL_CTX_set_security_level(ctx, 0);
+    if (server)
+        SSL_CTX_set_dh_auto(ctx, 1);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    return qb::io::ssl::Context::adopt(ctx);
+}
+
+/// Read until the peer closes the TLS link (true) or 5 s pass (false).
+bool
+tls_read_until_closed(qb::io::tcp::ssl::socket &session) {
+    const auto   deadline = std::chrono::steady_clock::now() + 5s;
+    std::uint8_t sink[256];
+    for (;;) {
+        const int n = session.read(sink, sizeof sink);
+        if (n < 0)
+            return true;
+        if (n == 0 && !wait_tls_io(session, deadline))
+            return false;
+    }
+}
+
+/// A backend on one TLS link of the anonymous suites: it negotiates PostgreSQL's TLS, reads the StartupMessage, offers
+/// `mechanisms` (AuthenticationSASL), then reads the client's SASLInitialResponse -- its mechanism and its first
+/// message kept -- and closes the link; or, when the client sends none, sees it close the link.
+class TlsSaslBackend {
+public:
+    explicit TlsSaslBackend(std::vector<std::string> mechanisms)
+        : _mechanisms(std::move(mechanisms))
+        , _tls(anonymous_tls(true)) {
+        _listening = _tls.ok() && _listener.listen_v4(0, "127.0.0.1") == qb::io::SocketStatus::Done;
+        if (!_listening)
+            return;
+        _port   = _listener.local_endpoint().port();
+        _thread = std::thread([this] {
+            qb::io::tcp::ssl::socket session;
+            serve(session);
+            session.disconnect(); // the backend closes the link after the last step
+            _ended = true;
+        });
+    }
+    TlsSaslBackend(TlsSaslBackend const &)            = delete;
+    TlsSaslBackend &operator=(TlsSaslBackend const &) = delete;
+    ~TlsSaslBackend() {
+        join();
+    }
+
+    [[nodiscard]] bool
+    listening() const noexcept {
+        return _listening;
+    }
+    [[nodiscard]] std::uint16_t
+    port() const noexcept {
+        return _port;
+    }
+    /// The link is over (pump the client's loop until it holds: its close goes out from there).
+    [[nodiscard]] bool
+    ended() const noexcept {
+        return _ended.load();
+    }
+    /// Waits for the thread; what it saw is read after.
+    void
+    join() {
+        if (_thread.joinable())
+            _thread.join();
+        if (std::exchange(_listening, false))
+            _listener.disconnect();
+    }
+    [[nodiscard]] bool
+    answered() const noexcept {
+        return _answered;
+    }
+    [[nodiscard]] bool
+    closed_by_client() const noexcept {
+        return _closed_by_client;
+    }
+    [[nodiscard]] std::string const &
+    mechanism() const noexcept {
+        return _mechanism;
+    }
+    [[nodiscard]] std::string const &
+    first_message() const noexcept {
+        return _first_message;
+    }
+
+private:
+    void
+    serve(qb::io::tcp::ssl::socket &session) {
+        if (!accept_postgres_tls(_listener, _tls, session))
+            return;
+        std::uint8_t length[4];
+        if (!tls_recv_exact(session, length, sizeof length) || get_i32(length) < 8u || get_i32(length) > 65536u)
+            return;
+        std::vector<std::uint8_t> startup(get_i32(length) - 4u);
+        if (!tls_recv_exact(session, startup.data(), startup.size()) || !tls_send_all(session, authentication_sasl(_mechanisms)))
+            return;
+        std::uint8_t tag = 0;
+        if (!tls_recv_exact(session, &tag, 1)) {
+            _closed_by_client = tls_read_until_closed(session);
+            return;
+        }
+        std::uint8_t size[4];
+        if (tag != 'p' || !tls_recv_exact(session, size, sizeof size) || get_i32(size) < 4u || get_i32(size) > 65536u)
+            return;
+        std::vector<std::uint8_t> body(get_i32(size) - 4u);
+        if (!tls_recv_exact(session, body.data(), body.size()))
+            return;
+        // SASLInitialResponse: the mechanism, NUL-terminated; the first message's length (int32); the first message.
+        const auto nul = std::find(body.begin(), body.end(), std::uint8_t{0});
+        if (nul == body.end() || body.end() - nul < 5)
+            return;
+        _mechanism.assign(body.begin(), nul);
+        _first_message.assign(nul + 5, body.end());
+        _answered = true;
+    }
+
+    std::vector<std::string> _mechanisms;
+    qb::io::ssl::Context     _tls;
+    qb::io::tcp::listener    _listener;
+    bool                     _listening        = false;
+    std::uint16_t            _port             = 0;
+    bool                     _answered         = false;
+    bool                     _closed_by_client = false;
+    std::string              _mechanism;
+    std::string              _first_message;
+    std::atomic<bool>        _ended{false};
+    std::thread              _thread;
+};
+
+/// What connect() over such a link gave: whether the test's TLS negotiation ran, whether the link gave no end-point
+/// hash (the case's premise), whether the connection became ready.
+struct AnonymousTlsConnect {
+    bool negotiated        = false;
+    bool no_end_point_hash = false;
+    bool connected         = false;
+    bool backend_ended     = false;
+};
+
+/// connect() of a secure database through a transport whose TLS negotiation -- the anonymous suites -- the test ran,
+/// against `backend`.
+AnonymousTlsConnect
+connect_over_anonymous_tls(TlsSaslBackend &backend, qb::pg::tcp::ssl::database &db) {
+    AnonymousTlsConnect out;
+    auto                client_tls = anonymous_tls(false);
+    qb::io::tcp::socket plain;
+    if (!client_tls.ok() || plain.connect_v4("127.0.0.1", backend.port()) != 0)
+        return out;
+    qb::io::tcp::ssl::socket negotiated;
+    if (!negotiate_postgres_tls(plain, client_tls, negotiated))
+        return out;
+    out.negotiated        = true;
+    out.no_end_point_hash = negotiated.tls_server_end_point().empty();
+    const std::string dsn = "tcp://test:test@127.0.0.1:" + std::to_string(backend.port()) + "[test]";
+    out.connected         = static_cast<bool>(qb::io::async::run_sync(db.connect(dsn, std::move(negotiated))));
+    out.backend_ended     = qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+    return out;
+}
+#endif // QB_HAS_SSL
+
+} // namespace startup_error_test
+
+using namespace startup_error_test;
+
+// The defect: the FATAL after AuthenticationOk -- the session live -- was replaced by the link's loss.
+TEST(PgsqlStartupError, AFatalAfterAuthenticationOkIsTheConnectionsError) {
+    const auto o = connect_through(kTooManyForRole);
+    ASSERT_EQ(o.startups, 1) << "the fake backend read no StartupMessage: the handshake was not tested";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "53300") << "error() is not the server's: " << o.what;
+    EXPECT_NE(o.what.find("too many connections for role \"test\""), std::string::npos) << o.what;
+    EXPECT_TRUE(o.from_server) << "error() carries no server fields: " << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer) << "53300 is one more attempt, never a refusal";
+}
+
+// The control: a FATAL before authentication never met the live session's loss.
+TEST(PgsqlStartupError, AFatalBeforeAuthenticationIsTheConnectionsError) {
+    const auto o = connect_through({say(fatal("57P03", "the database system is starting up"))});
+    ASSERT_EQ(o.startups, 1) << "the fake backend read no StartupMessage: the handshake was not tested";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "57P03") << o.what;
+    EXPECT_NE(o.what.find("the database system is starting up"), std::string::npos) << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// A refusal stays a refusal: class 28 ends the connection down with handshake_refused, the server's error kept.
+TEST(PgsqlStartupError, ARefusalIsDownRefusedWithTheServersError) {
+    const auto o = connect_through({say(fatal("28P01", "password authentication failed for user \"test\""))});
+    ASSERT_EQ(o.startups, 1) << "the fake backend read no StartupMessage: the handshake was not tested";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "28P01") << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+}
+
+// Review 60 m1: a server error the hook went on after ended nothing -- the link's loss later in that handshake is the
+// connection's error, never the tolerated 42P01.
+TEST(PgsqlStartupError, AnErrorTheHookWentOnAfterIsNotTheConnectionsError) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(error_response("ERROR", "42P01", "relation \"missing_table\" does not exist")), say(ready_for_query()), read_query()}});
+    ASSERT_TRUE(backend.listening());
+    std::string           first, second;
+    qb::pg::tcp::database db;
+    db.set_handshake([&first, &second](qb::pg::handshake_session &hs) { return tolerant_hook(hs, &first, &second); });
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    const auto o         = outcome_of(backend, db, connected);
+    ASSERT_EQ(o.startups, 1);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the hook's two queries";
+    EXPECT_EQ(first, "42P01") << "the hook's first query was not failed by the server";
+    EXPECT_EQ(second, "database disconnected") << "the query in flight did not fail with the loss";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.what, "database disconnected") << "error() is not the link's loss";
+    EXPECT_FALSE(o.from_server) << "error() carries the tolerated error's fields: " << o.what << " (" << o.code << ")";
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// A FATAL that answers a query of the handshake ends it -- the backend exits after it --: error() keeps it through the
+// loss of the link the server closes after it (tree60's proxy kept it; the member must as well).
+TEST(PgsqlStartupError, AFatalAnsweringTheHooksQueryIsTheConnectionsError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))}});
+    ASSERT_TRUE(backend.listening());
+    std::string           first, second;
+    qb::pg::tcp::database db;
+    db.set_handshake([&first, &second](qb::pg::handshake_session &hs) { return tolerant_hook(hs, &first, &second); });
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    const auto o         = outcome_of(backend, db, connected);
+    ASSERT_EQ(o.startups, 1);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the hook's query";
+    EXPECT_EQ(first, "57P01") << "the hook's query was not failed by the server's FATAL";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "57P01") << "error() is not the server's FATAL: " << o.what;
+    EXPECT_TRUE(o.from_server);
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// Review 61 m1: a hook whose LAST query the server answers FATAL, and which returns true whatever the reply says: the
+// loop delivers the hook's resumption before it reads the server's close, so the hook's verdict came first and the
+// session the server had ended became ready (connect() true, on_connected fired). The FATAL ends the attempt whatever
+// the hook says: connect() false, the FATAL error()'s.
+TEST(PgsqlStartupError, AFatalAnsweringTheHooksLastQueryEndsTheAttempt) {
+    const auto o = connect_through({say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))},
+                                   [](qb::pg::handshake_session &hs) { return one_query(hs); });
+    ASSERT_EQ(o.startups, 1);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the hook's query";
+    EXPECT_FALSE(o.connected) << "a session the server ended with a FATAL became ready";
+    EXPECT_EQ(o.on_connected, 0) << "on_connected fired for a session the server had ended";
+    EXPECT_EQ(o.code, "57P01") << o.what;
+    EXPECT_TRUE(o.from_server) << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// The same, the backend HOLDING the link after the FATAL (its close never comes): the order no longer decides -- the
+// attempt is over, and the client closes the link itself.
+TEST(PgsqlStartupError, AFatalAnsweringTheHooksLastQueryEndsTheAttemptOnAHeldLink) {
+    const auto o =
+        connect_through({say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText)), read_until_closed()},
+                        [](qb::pg::handshake_session &hs) { return one_query(hs); });
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link the server had ended";
+    EXPECT_FALSE(o.connected) << "a session the server ended with a FATAL became ready";
+    EXPECT_EQ(o.on_connected, 0);
+    EXPECT_EQ(o.code, "57P01") << o.what;
+    EXPECT_TRUE(o.from_server) << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// The same FATAL, a hook that returns its reply's ok() (false): the hook's verdict on a session the server ended decides
+// nothing -- one more attempt with the FATAL, never a refusal "the handshake hook refused the connection".
+TEST(PgsqlStartupError, AFatalBeforeTheHooksRefusalIsOneMoreAttempt) {
+    const auto o = connect_through({say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))},
+                                   [](qb::pg::handshake_session &hs) { return one_query_judged(hs); });
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer) << "the FATAL read as the hook's refusal: " << o.what;
+    EXPECT_EQ(o.code, "57P01") << o.what;
+}
+
+// A run of two such attempts: spent, carrying the FATAL.
+TEST(PgsqlStartupError, ARunOfAttemptsEndedByTheHooksFatalCarriesIt) {
+    const Script             ended = {say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))};
+    std::vector<std::string> between;
+    const auto               o = run_through({ended, ended}, between, [](qb::pg::handshake_session &hs) { return one_query(hs); });
+    ASSERT_EQ(o.startups, 2) << "the run did not make its two attempts";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.on_connected, 0);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(between, (std::vector<std::string>{kAdminError}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
+}
+
+// The pilot's decision 1: a run that spends its policy keeps its words and its class, and says why the last attempt
+// failed -- here the 53300 of a role at its connection limit, which each attempt read.
+TEST(PgsqlStartupError, ASpentRunCarriesTheLastAttemptsServerError) {
+    std::vector<std::string> between;
+    const auto               o = run_through({kTooManyForRole, kTooManyForRole}, between);
+    ASSERT_EQ(o.startups, 2) << "the run did not make its two attempts";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: too many connections for role \"test\" (SQLSTATE 53300)");
+    EXPECT_EQ(o.code, "") << "the run's error is the client's, never the server's: no SQLSTATE of its own";
+    EXPECT_FALSE(o.from_server);
+    EXPECT_EQ(between, (std::vector<std::string>{"too many connections for role \"test\" (SQLSTATE 53300)"}));
+}
+
+// Review 61 d2: attempts the backend closed before answering the StartupMessage (the session never live) end with the
+// loss's words -- every attempt names its cause; the run's error carries it.
+TEST(PgsqlStartupError, ASpentRunWhoseAttemptsTheBackendClosedCarriesTheLoss) {
+    std::vector<std::string> between;
+    const auto               o = run_through({{}, {}}, between);
+    ASSERT_EQ(o.startups, 2);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(between, (std::vector<std::string>{"database disconnected"}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: database disconnected");
+    EXPECT_FALSE(o.from_server);
+}
+
+// Review 61 d2: a policy of zero attempts makes none -- its error is the words alone, never an older lifecycle's error
+// named as its "last attempt".
+TEST(PgsqlStartupError, ARunOfZeroAttemptsSaysItsWordsAlone) {
+    Backend backend({kTooManyForRole});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_EQ(std::string{db.error().code}, "53300") << "the first lifecycle's error is not the 53300: " << db.error().what();
+    std::vector<std::string> between;
+    const bool               connected = qb::io::async::run_sync(db.connect_with_retry(backend.dsn(), two_attempts(db, between, 0)));
+    const auto               o         = outcome_of(backend, db, connected);
+    ASSERT_EQ(o.startups, 1) << "a policy of zero attempts made one";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(o.what, "reconnection attempts exhausted") << "a run that made no attempt named an older error";
+    EXPECT_TRUE(between.empty());
+}
+
+// Each attempt's error is its own: the first attempt's FATAL does not stay the error of a second attempt whose link was
+// lost under the hook (install_link_ clears what the first one set).
+TEST(PgsqlStartupError, AnAttemptsErrorIsNotTheEarlierAttemptsFatal) {
+    std::vector<std::string> between;
+    const auto               o = run_through({kTooManyForRole, {say(authentication_ok()), say(ready_for_query()), read_query()}}, between,
+                                             [](qb::pg::handshake_session &hs) { return one_query(hs); });
+    ASSERT_EQ(o.startups, 2);
+    ASSERT_TRUE(o.scripted) << "the second attempt's hook sent no query";
+    EXPECT_EQ(between, (std::vector<std::string>{"too many connections for role \"test\" (SQLSTATE 53300)"}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: database disconnected");
+}
+
+// Review 61 d2 (a): the backend closes the link before any answer (a proxy with no backend, a service that is not
+// PostgreSQL): connect() is false with the loss's words, never the reset text.
+TEST(PgsqlStartupError, ALinkLostBeforeAnyAnswerReadsAsTheLoss) {
+    const auto o = connect_through({});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.what, "database disconnected");
+    EXPECT_FALSE(o.from_server);
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// Review 61 d2 (b): bytes the protocol refuses before AuthenticationOk (a message length below 4): the same words, the
+// loss's reason protocol.
+TEST(PgsqlStartupError, BytesTheProtocolRefusesBeforeAuthenticationReadAsTheLoss) {
+    const auto o = connect_through({say({'R', 0, 0, 0, 2}), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.what, "database disconnected");
+    EXPECT_EQ(o.reason, qb::io::down_reason::protocol);
+}
+
+// Review 61 d2 (c): an authentication request the client does not implement (AuthenticationGSS, code 7) can never
+// succeed: a refusal naming it, after ONE startup -- a run of two never tries again (the second connection, which must
+// not come, is waited for 1 s; the first as long as the client's own deadline).
+TEST(PgsqlStartupError, AnAuthenticationTheClientDoesNotImplementIsARefusal) {
+    const Script             gss = {say(authentication(7)), read_until_closed()};
+    std::vector<std::string> between;
+    const auto               o = run_through({gss, gss}, between, {}, 1s);
+    EXPECT_EQ(o.startups, 1) << "the run tried again a method it cannot perform";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(o.what, "the server asks for GSSAPI authentication (code 7), which this client does not implement");
+    EXPECT_TRUE(between.empty());
+}
+
+// The same for a SASL mechanism other than SCRAM-SHA-256 (the client used to answer SCRAM-SHA-256 anyway) -- in a build
+// with OpenSSL and in one without it alike (review 62 d2: a build without it named SCRAM-SHA-256 for this list).
+TEST(PgsqlStartupError, ASaslMechanismTheClientDoesNotImplementIsARefusal) {
+    const auto o = connect_through({say(authentication_sasl({"OAUTHBEARER"})), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(o.what, "the server asks for SASL mechanism OAUTHBEARER authentication (code 10), which this client does not implement");
+}
+
+#ifndef QB_HAS_SSL
+// Review 62 d2: a build without OpenSSL refuses SCRAM, naming the mechanisms the server offered as the build with it does.
+TEST(PgsqlStartupError, AScramListIsNamedByABuildWithoutOpenSsl) {
+    const auto o = connect_through({say(authentication_sasl({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"})), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(o.what, "the server requested SASL mechanism SCRAM-SHA-256-PLUS, SCRAM-SHA-256 authentication, which this build cannot "
+                      "perform (qb built without OpenSSL)");
+}
+#endif // !QB_HAS_SSL
+
+#ifdef QB_HAS_SSL
+// Review 62 d2: SCRAM-SHA-256-PLUS offered ALONE on a link that gives no channel binding (this cleartext one) can never
+// succeed: a refusal naming why, never an answer naming SCRAM-SHA-256, which the server did not offer.
+TEST(PgsqlStartupError, ScramPlusAloneWithNoChannelBindingIsARefusal) {
+    const auto o = connect_through({say(authentication_sasl({"SCRAM-SHA-256-PLUS"})), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(o.what, "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give");
+}
+
+// Review 61 d2 (d): a throw of the authentication's answer -- a SCRAM server nonce that does not extend the client's --
+// is named in error(), never the reset text.
+TEST(PgsqlStartupError, WhatTheAuthenticationsAnswerThrewIsTheAttemptsError) {
+    const auto o = connect_through(
+        {say(authentication_sasl({"SCRAM-SHA-256"})), read_message('p'),
+         say(authentication_sasl_continue("r=not-the-client-nonce,s=c2FsdA==,i=4096")), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not answer the SASL request, or did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.what, "the client could not answer the server's authentication: SCRAM: server nonce does not extend the client nonce");
+    EXPECT_EQ(o.reason, qb::io::down_reason::protocol);
+}
+#endif // QB_HAS_SSL
+
+// The pilot's decision 2: the LISTEN replay the server fails ends the attempt with ITS error, kept through the link's
+// loss the client causes then (finish_attempt_), and carried by the error of the run that spends its policy.
+TEST(PgsqlStartupError, AFailedListenReplayIsTheAttemptsError) {
+    const Script failed_replay = {say(authentication_ok()),
+                                  say(ready_for_query()),
+                                  read_query(),
+                                  say(error_response("ERROR", "25006", "cannot execute LISTEN during recovery")),
+                                  say(ready_for_query()),
+                                  read_until_closed()};
+    Backend      backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(command_complete("LISTEN")), say(ready_for_query())},
+         failed_replay,
+         failed_replay});
+    ASSERT_TRUE(backend.listening());
+    std::vector<std::string>         between;
+    std::vector<qb::io::down_reason> downs;
+    qb::pg::tcp::database            db;
+    db.enable_auto_reconnect(two_attempts(db, between));
+    db.on_down([&downs](qb::io::down_reason r) { downs.push_back(r); });
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_TRUE(db.listen(std::string("startup_error_channel"), qb::pg::discard_query, qb::pg::discard_error).await())
+        << "the first session's LISTEN failed: " << db.error().what();
+    EXPECT_TRUE(qb::pg::test::pump_until([&downs] { return !downs.empty(); }, 15s)) << "the run never ended";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_EQ(o.startups, 3) << "the run did not make its two attempts";
+    ASSERT_TRUE(o.scripted) << "the backend's script did not run whole: a replay was not sent, or the client did not close";
+    EXPECT_EQ(between, (std::vector<std::string>{"cannot execute LISTEN during recovery (SQLSTATE 25006)"}))
+        << "the first attempt's error is not the replay's";
+    EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::retries_exhausted}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: cannot execute LISTEN during recovery (SQLSTATE 25006)");
+}
+
+// The replay answered by a FATAL, the backend closing after it. The loop resumes the handshake from the replay's
+// answer before it reads the server's close (one read per dispatch, the wake queued): the read after the replay finds
+// the FATAL that ended the session (_server_failed, set where the FATAL was read) and ends the attempt with it -- were the
+// close read first, the same line would end it, the link gone. The run of one attempt carries the FATAL.
+TEST(PgsqlStartupError, AFatalAnsweringTheListenReplayIsTheAttemptsError) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(command_complete("LISTEN")), say(ready_for_query())},
+         {say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))}});
+    ASSERT_TRUE(backend.listening());
+    std::vector<std::string>         between;
+    std::vector<qb::io::down_reason> downs;
+    qb::pg::tcp::database            db;
+    db.enable_auto_reconnect(two_attempts(db, between, 1));
+    db.on_down([&downs](qb::io::down_reason r) { downs.push_back(r); });
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_TRUE(db.listen(std::string("startup_error_channel"), qb::pg::discard_query, qb::pg::discard_error).await())
+        << "the first session's LISTEN failed: " << db.error().what();
+    EXPECT_TRUE(qb::pg::test::pump_until([&downs] { return !downs.empty(); }, 15s)) << "the run never ended";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_EQ(o.startups, 2) << "the run did not make its attempt";
+    ASSERT_TRUE(o.scripted) << "the backend's script did not run whole: the replay was not sent";
+    EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::retries_exhausted}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
+}
+
+// Review 61 m1, after the replay: the replay answered (CommandComplete, ReadyForQuery), then a FATAL in the same read,
+// the backend holding the link -- the handshake resumes from the replay's answer with the session already ended: the
+// attempt is over (the client closes the link), never ready; the run of one attempt carries the FATAL.
+TEST(PgsqlStartupError, AFatalAfterTheReplaysAnswerEndsTheAttempt) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(command_complete("LISTEN")), say(ready_for_query())},
+         {say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(together({command_complete("LISTEN"), ready_for_query(), fatal("57P01", kAdminText)})), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    std::vector<std::string>         between;
+    std::vector<qb::io::down_reason> downs;
+    int                              connected_events = 0;
+    qb::pg::tcp::database            db;
+    db.enable_auto_reconnect(two_attempts(db, between, 1));
+    db.on_down([&downs](qb::io::down_reason r) { downs.push_back(r); });
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_TRUE(db.listen(std::string("startup_error_channel"), qb::pg::discard_query, qb::pg::discard_error).await())
+        << "the first session's LISTEN failed: " << db.error().what();
+    db.on_connected([&connected_events] { ++connected_events; });
+    EXPECT_TRUE(qb::pg::test::pump_until([&downs] { return !downs.empty(); }, 15s)) << "the run never ended";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_EQ(o.startups, 2) << "the run did not make its attempt";
+    EXPECT_TRUE(o.scripted) << "the client did not close the link the server had ended";
+    EXPECT_EQ(connected_events, 0) << "the session the server had ended became ready";
+    EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::retries_exhausted}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
+}
+
+// A ready link's loss is the connection's error, whatever ERROR the session went on after: the query in flight fails
+// with the loss, and error() reads it.
+TEST(PgsqlStartupError, AReadyLinksLossIsTheConnectionsError) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(error_response("ERROR", "42P01", "relation \"missing_table\" does not exist")), say(ready_for_query()), read_query()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    // Callbacks, never await(): await() hands the error to its status and resets error() (Transaction::await).
+    std::string first_code;
+    db.execute("SELECT * FROM missing_table", qb::pg::discard_query, [&first_code](qb::pg::error::db_error const &e) { first_code = e.code; });
+    ASSERT_TRUE(qb::pg::test::pump_until([&first_code] { return !first_code.empty(); }, 10s)) << "the first query never failed";
+    EXPECT_EQ(first_code, "42P01");
+    ASSERT_EQ(std::string{db.error().code}, "42P01") << "the ready link's error() does not hold the server's error before the loss";
+    bool        failed = false;
+    std::string in_flight;
+    db.execute("SELECT 2", qb::pg::discard_query, [&failed, &in_flight](qb::pg::error::db_error const &e) {
+        failed    = true;
+        in_flight = e.what();
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&failed] { return failed; }, 10s)) << "the query in flight never failed";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the two queries";
+    EXPECT_EQ(in_flight, "database disconnected");
+    EXPECT_EQ(o.what, "database disconnected") << "error() is not the ready link's loss";
+    EXPECT_FALSE(o.from_server) << "error() kept the earlier server error: " << o.code;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// Review 61 m2 (the pilot's decision 3): a READY session the server ends with a FATAL -- 57P05, idle_session_timeout,
+// sent unprompted, no query in flight -- then closes: error() keeps the FATAL with its fields in on_disconnected and
+// once down (no policy), never `database disconnected`.
+TEST(PgsqlStartupError, AFatalThatEndsAReadySessionIsTheConnectionsError) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 0"), ready_for_query()})),
+          say(fatal("57P05", "terminating connection due to idle-session timeout"))}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool answered = false;
+    db.execute("SELECT 0", [&answered](qb::pg::transaction &, qb::pg::results) { answered = true; }, qb::pg::discard_error);
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the query";
+    EXPECT_TRUE(answered) << "the query before the FATAL was not answered";
+    EXPECT_EQ(seen.code_at_disconnected, "57P05") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_TRUE(seen.fields_at_disconnected);
+    EXPECT_EQ(o.code, "57P05") << "error() once down: " << o.what;
+    EXPECT_TRUE(o.from_server);
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+}
+
+// The same, the FATAL (57P01) answering the query in flight: the query fails with it (as before), and error() keeps it
+// through the loss.
+TEST(PgsqlStartupError, AFatalAnsweringAReadySessionsQueryIsTheConnectionsError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string in_flight;
+    db.execute("SELECT 2", qb::pg::discard_query, [&in_flight](qb::pg::error::db_error const &e) { in_flight = e.code; });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted);
+    EXPECT_EQ(in_flight, "57P01") << "the query in flight did not fail with the server's FATAL";
+    EXPECT_EQ(seen.code_at_disconnected, "57P01") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_EQ(o.code, "57P01") << "error() once down: " << o.what;
+    EXPECT_TRUE(o.from_server);
+}
+
+// A peer that sends a FATAL and goes on -- a ReadyForQuery after it, a query answered (not PostgreSQL, whose backend
+// exits) -- before its close: that FATAL ended nothing, and the loss is the loss (error() never the stale FATAL).
+TEST(PgsqlStartupError, AFatalThePeerWentOnAfterEndsNothing) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText)), say(ready_for_query()), read_query(),
+          say(together({command_complete("SELECT 0"), ready_for_query()}))}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string first;
+    bool        second = false;
+    db.execute("SELECT 2", qb::pg::discard_query, [&first](qb::pg::error::db_error const &e) { first = e.code; });
+    db.execute("SELECT 0", [&second](qb::pg::transaction &, qb::pg::results) { second = true; }, qb::pg::discard_error);
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the two queries";
+    EXPECT_EQ(first, "57P01");
+    EXPECT_TRUE(second) << "the query after the peer's ReadyForQuery was not answered";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected");
+    EXPECT_EQ(o.what, "database disconnected") << "error() kept a FATAL the session went on after";
+    EXPECT_FALSE(o.from_server);
+}
+
+// Review 62 m1: the startup's ReadyForQuery and a FATAL in ONE read -- a server stopped (57P01) as the session came up --,
+// no hook, nothing listened. The handshake resumes from the ReadyForQuery with the FATAL already read: it became ready
+// over a session the server had ended (connect() true, on_connected fired). The attempt is over: connect() false, the
+// FATAL its error. The backend closes the link after the FATAL, as PostgreSQL does.
+TEST(PgsqlStartupError, AReadyForQueryAndAFatalInOneReadEndTheAttempt) {
+    const auto o = connect_through({say(authentication_ok()), say(together({ready_for_query(), fatal("57P01", kAdminText)}))});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_FALSE(o.connected) << "a session the server ended with a FATAL became ready";
+    EXPECT_EQ(o.on_connected, 0) << "on_connected fired for a session the server had ended";
+    EXPECT_EQ(o.code, "57P01") << o.what;
+    EXPECT_TRUE(o.from_server) << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// The same bytes, the backend HOLDING the link after the FATAL: whatever the loop reads next, the attempt is over and
+// the client closes the link itself.
+TEST(PgsqlStartupError, AReadyForQueryAndAFatalInOneReadEndTheAttemptOnAHeldLink) {
+    const auto o =
+        connect_through({say(authentication_ok()), say(together({ready_for_query(), fatal("57P01", kAdminText)})), read_until_closed()});
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link the server had ended";
+    EXPECT_FALSE(o.connected) << "a session the server ended with a FATAL became ready";
+    EXPECT_EQ(o.on_connected, 0) << "on_connected fired for a session the server had ended";
+    EXPECT_EQ(o.code, "57P01") << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// A hook is never run over that session: the attempt ends before it (the hook would query a server that is gone).
+TEST(PgsqlStartupError, NoHookRunsOverASessionTheStartupsFatalEnded) {
+    int        hooked = 0;
+    const auto o =
+        connect_through({say(authentication_ok()), say(together({ready_for_query(), fatal("57P01", kAdminText)})), read_until_closed()},
+                        [&hooked](qb::pg::handshake_session &hs) { return counted_hook(hs, &hooked); });
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_EQ(hooked, 0) << "the hook ran over a session the server had ended";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.on_connected, 0);
+    EXPECT_EQ(o.code, "57P01") << o.what;
+}
+
+// In a run, each such attempt is one more attempt, and the spent run carries the FATAL.
+TEST(PgsqlStartupError, ARunOfAttemptsEndedByTheStartupsFatalCarriesIt) {
+    const Script ended = {say(authentication_ok()), say(together({ready_for_query(), fatal("57P01", kAdminText)})), read_until_closed()};
+    std::vector<std::string> between;
+    const auto               o = run_through({ended, ended}, between);
+    ASSERT_EQ(o.startups, 2) << "the run did not make its two attempts";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.on_connected, 0);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(between, (std::vector<std::string>{kAdminError}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
+}
+
+// Review 62 d1: a ready session the server ended with a FATAL (57P05, unprompted), then a root await() before the link's
+// loss -- await() resets error() on entry. The FATAL was kept in error() alone, which await() reset: the loss read the
+// placeholder `unknown error` in on_disconnected, once down and in the await()'s status. The FATAL is kept apart: the
+// loss leaves it in error() whatever reset it. The awaited query, sent on the ended session, fails with the drain's
+// `database disconnected`; the await()'s status holds error() as the loss left it -- the FATAL.
+TEST(PgsqlStartupError, AReadySessionsFatalSurvivesAnAwaitBeforeTheLoss) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 0"), ready_for_query()})),
+          say(fatal("57P05", "terminating connection due to idle-session timeout")), read_query()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.execute("SELECT 0", qb::pg::discard_query, qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&db] { return std::string{db.error().code} == "57P05"; }, 10s))
+        << "the FATAL never reached error(): " << db.error().what();
+    std::string in_query;
+    auto st = db.execute("SELECT 1", qb::pg::discard_query, [&in_query](qb::pg::error::db_error const &e) { in_query = e.what(); }).await();
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted) << "the backend did not read the two queries";
+    EXPECT_EQ(in_query, "database disconnected") << "the awaited query did not fail with the drain";
+    EXPECT_FALSE(static_cast<bool>(st));
+    EXPECT_EQ(std::string{st.error().code}, "57P05") << "the await()'s status: " << st.error().what();
+    EXPECT_EQ(seen.code_at_disconnected, "57P05") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_NE(seen.at_down.find("idle-session timeout"), std::string::npos) << "on_down read " << seen.at_down;
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+}
+
+// Review 62 d1, the branch a callback holds: a ready link lost while a completion callback runs -- the client's own
+// refusal of a statement it does not know, called back from execute() itself, whose callback runs the loop -- defers
+// the drain until the callback returns; error() read the refusal it held, never the loss. The loss is the connection's
+// error there as everywhere: on_disconnected reads it.
+TEST(PgsqlStartupError, AReadyLinksLossUnderACallbackIsTheConnectionsError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), until_released()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string refused;
+    bool        lost_under_the_callback = false;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &e) {
+        refused = e.what();
+        backend.release(); // the backend closes the link now
+        lost_under_the_callback = qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s);
+    });
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_FALSE(refused.empty()) << "the client did not refuse the unknown statement from execute()";
+    ASSERT_TRUE(lost_under_the_callback) << "the link's loss was not read under the callback";
+    EXPECT_TRUE(o.scripted);
+    EXPECT_EQ(seen.at_disconnected, "database disconnected") << "on_disconnected read the refusal the callback held";
+    EXPECT_EQ(o.what, "database disconnected");
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+}
+
+// Review 62 d2: an authentication request once the startup is settled -- on a ready session -- is a protocol violation:
+// the link ends (`protocol`), never a refusal written over a session that goes on (the client answered nothing, and the
+// session went on until the backend gave up).
+TEST(PgsqlStartupError, AnAuthenticationRequestOnAReadySessionEndsTheLink) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(authentication(7)), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string in_flight;
+    db.execute("SELECT 2", qb::pg::discard_query, [&in_flight](qb::pg::error::db_error const &e) { in_flight = e.what(); });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::protocol}));
+    EXPECT_EQ(in_flight, "database disconnected");
+    EXPECT_EQ(o.what, "database disconnected") << "error() is not the link's loss";
+}
+
+// The same under the hook (the startup settled, the session not ready yet): the attempt ends with the link, `protocol`.
+TEST(PgsqlStartupError, AnAuthenticationRequestUnderTheHookEndsTheAttempt) {
+    const auto o =
+        connect_through({say(authentication_ok()), say(ready_for_query()), read_query(), say(authentication(7)), read_until_closed()},
+                        [](qb::pg::handshake_session &hs) { return one_query(hs); });
+    ASSERT_EQ(o.startups, 1);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.on_connected, 0);
+    EXPECT_EQ(o.reason, qb::io::down_reason::protocol) << o.what;
+    EXPECT_EQ(o.what, "database disconnected");
+}
+
+// Review 62 d3: a policy of zero attempts ARMED, a ready link lost -- the run makes none, and its error says why the
+// session ended, never the words alone (which read as if nothing had happened), never "the last attempt".
+TEST(PgsqlStartupError, AnArmedRunOfZeroAttemptsKeepsWhyTheSessionEnded) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}});
+    ASSERT_TRUE(backend.listening());
+    std::vector<std::string> between;
+    qb::pg::tcp::database    db;
+    Watched                  seen;
+    seen.watch(db);
+    db.enable_auto_reconnect(two_attempts(db, between, 0));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error);
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted);
+    EXPECT_EQ(o.startups, 1) << "a policy of zero attempts made one";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected");
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::retries_exhausted}));
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the policy allows none; the session ended with: database disconnected");
+    EXPECT_TRUE(between.empty());
+}
+
+// Review 62 d3: disconnect() during a handshake before AuthenticationOk ends it as after it: error() reads
+// "database disconnected by client", never the words of a loss the peer caused.
+TEST(PgsqlStartupError, ADisconnectBeforeAuthenticationIsTheClients) {
+    Backend backend({{read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    bool                  answered = false, ok = true;
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), &answered, &ok));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "the StartupMessage never came";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 10s)) << "connect() never answered";
+    const auto o = outcome_of(backend, db, ok);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.what, "database disconnected by client");
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// Review 63 m1 (a), the pilot's rule: a ready session the server ended with a FATAL (57P05, unprompted), read before
+// the server's close, then disconnect() outside any callback -- the server ended the session first: error() keeps the
+// FATAL, in on_disconnected and once down; the down reason is the client's, `user`.
+TEST(PgsqlStartupError, ADisconnectAfterAReadySessionsFatalKeepsTheFatal) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 0"), ready_for_query()})),
+          say(fatal("57P05", "terminating connection due to idle-session timeout")), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.execute("SELECT 0", qb::pg::discard_query, qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&db] { return std::string{db.error().code} == "57P05"; }, 10s))
+        << "the FATAL never reached error(): " << db.error().what();
+    ASSERT_TRUE(seen.disconnects.empty()) << "the link was lost before disconnect(): the case tests nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(o.code, "57P05") << "error() after disconnect(): " << o.what;
+    EXPECT_TRUE(o.from_server);
+    EXPECT_EQ(seen.code_at_disconnected, "57P05") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// Review 63 m1 (a), from a callback: disconnect() in the error callback of the query a FATAL (57P01) answered -- the
+// FATAL ended the session before the callback ran: error() keeps it, on_disconnected too; the down reason is `user`.
+TEST(PgsqlStartupError, ADisconnectFromTheCallbackOfAQueryAFatalAnsweredKeepsTheFatal) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText)), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string in_callback, after_disconnect;
+    db.execute("SELECT 2", qb::pg::discard_query, [&in_callback, &after_disconnect, &db](qb::pg::error::db_error const &e) {
+        in_callback = e.code;
+        db.disconnect();
+        after_disconnect = db.error().code; // under the callback, before the teardown: the FATAL already
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(in_callback, "57P01") << "the query was not failed by the server's FATAL";
+    EXPECT_EQ(after_disconnect, "57P01") << "error() under the callback, after its disconnect()";
+    EXPECT_EQ(o.code, "57P01") << "error() after the callback's disconnect(): " << o.what;
+    EXPECT_EQ(seen.code_at_disconnected, "57P01") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// Review 63 m1 (b): disconnect() in the error callback of a query the server failed (42P01, the session going on --
+// a ReadyForQuery after it): the session's end is the client's, never that query's error. Before round 65 error() kept
+// the 42P01: the callback's disconnect() deferred its drain and wrote nothing, and the link's loss kept it as its own.
+TEST(PgsqlStartupError, ADisconnectFromTheErrorCallbackOfAFailedQueryIsTheClients) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(together({error_response("ERROR", "42P01", "relation \"missing_table\" does not exist"), ready_for_query()})),
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string in_callback, after_disconnect;
+    db.execute("SELECT * FROM missing_table", qb::pg::discard_query, [&in_callback, &after_disconnect, &db](qb::pg::error::db_error const &e) {
+        in_callback = e.code;
+        db.disconnect();
+        after_disconnect = db.error().what(); // under the callback, before the teardown
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(in_callback, "42P01");
+    EXPECT_EQ(after_disconnect, "database disconnected by client") << "error() under the callback, after its disconnect()";
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() after the callback's disconnect() (" << o.code << ")";
+    EXPECT_FALSE(o.from_server);
+    EXPECT_EQ(seen.at_disconnected, "database disconnected by client") << "on_disconnected";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// The same from the error callback of the client's own refusal (an unknown prepared statement, called back from
+// execute() itself): the teardown runs inside that callback, on_disconnected with it -- both read the client's end.
+TEST(PgsqlStartupError, ADisconnectFromTheErrorCallbackOfTheClientsRefusalIsTheClients) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string refused;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&refused, &db](qb::pg::error::db_error const &e) {
+        refused = e.what();
+        db.disconnect();
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_FALSE(refused.empty()) << "the client did not refuse the unknown statement from execute()";
+    EXPECT_NE(refused, "database disconnected by client") << "the callback was handed the client's end, not its refusal";
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() after the callback's disconnect()";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected by client") << "on_disconnected";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// From a SUCCESS callback, after an earlier query of the session failed (42P01): error() held that earlier error, which
+// a success never resets; the session's end is the client's.
+TEST(PgsqlStartupError, ADisconnectFromASuccessCallbackAfterAFailedQueryIsTheClients) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(together({error_response("ERROR", "42P01", "relation \"missing_table\" does not exist"), ready_for_query()})), read_query(),
+          say(together({command_complete("SELECT 0"), ready_for_query()})), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string first;
+    bool        answered = false;
+    db.execute("SELECT * FROM missing_table", qb::pg::discard_query, [&first](qb::pg::error::db_error const &e) { first = e.code; });
+    db.execute(
+        "SELECT 0",
+        [&answered, &db](qb::pg::transaction &, qb::pg::results) {
+            answered = true;
+            db.disconnect();
+        },
+        qb::pg::discard_error);
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted) << "the backend did not read the two queries, or the client did not close the link";
+    EXPECT_EQ(first, "42P01");
+    EXPECT_TRUE(answered);
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() after the success callback's disconnect() (" << o.code << ")";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected by client") << "on_disconnected";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// The rule's scope: disconnect() on a connection already `down` -- a ready link the peer closed, no policy -- ends no
+// session: error() keeps the loss it holds, the down reason stays the loss's, and nothing is said again.
+TEST(PgsqlStartupError, ADisconnectWithNoSessionToEndKeepsTheError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query())}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    ASSERT_EQ(std::string{db.error().what()}, "database disconnected") << "the loss is not error()'s before disconnect()";
+    db.disconnect();
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_TRUE(o.scripted);
+    EXPECT_EQ(o.what, "database disconnected") << "disconnect() with no session to end rewrote error()";
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer) << "disconnect() on a down connection changed its reason";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+}
+
+#ifdef QB_HAS_SSL
+// Review 63 d1: a TLS link whose handshake sent no certificate (the anonymous suites) gives no end-point hash, so the
+// client cannot bind on it. SCRAM-SHA-256-PLUS and SCRAM-SHA-256 offered: the client answers SCRAM-SHA-256 with the
+// gs2 flag "n" (it does not bind here), never "y" -- "the client supports binding and thinks the server does not",
+// which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL: 28000 "SCRAM channel binding negotiation
+// error"). The backend reads the answer, then closes the link.
+TEST(PgsqlStartupError, ScramOnATlsLinkThatCannotBindAnswersWithoutBinding) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"});
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL gives no server context of the anonymous suites";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_anonymous_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation of the anonymous suites failed";
+    ASSERT_TRUE(c.no_end_point_hash) << "the link gives an end-point hash: the case tests nothing";
+    EXPECT_TRUE(c.backend_ended);
+    ASSERT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse";
+    EXPECT_FALSE(c.connected);
+    EXPECT_EQ(backend.mechanism(), "SCRAM-SHA-256");
+    EXPECT_EQ(backend.first_message().substr(0, 3), "n,,") << "the client's first message: " << backend.first_message();
+}
+
+// Review 62 d2 (a), its TLS branch: SCRAM-SHA-256-PLUS offered ALONE on that link -- the refusal, as on a cleartext link.
+TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkThatCannotBindIsARefusal) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS"});
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL gives no server context of the anonymous suites";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_anonymous_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation of the anonymous suites failed";
+    ASSERT_TRUE(c.no_end_point_hash) << "the link gives an end-point hash: the case tests nothing";
+    EXPECT_TRUE(c.backend_ended) << "the backend never saw the client's close";
+    EXPECT_FALSE(backend.answered()) << "the client answered a mechanism with " << backend.first_message();
+    EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link";
+    EXPECT_FALSE(c.connected);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(std::string{db.error().what()}, "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give");
+}
+#endif // QB_HAS_SSL
+
+int
+main(int argc, char **argv) {
+    qb::io::async::init();
+    testing::InitGoogleTest(&argc, argv);
+    return RUN_ALL_TESTS();
+}

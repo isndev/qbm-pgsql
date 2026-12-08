@@ -83,7 +83,7 @@ protected:
     SetUp() override {
         // Connect-or-skip (GTEST_SKIP in the base when the daemon is unreachable).
         PgIntegrationTest::SetUp();
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
 
         auto status = db_->execute("CREATE TEMP TABLE test_prepared (id SERIAL PRIMARY KEY, value TEXT)", discard_query, discard_error).await();
@@ -94,8 +94,9 @@ protected:
     TearDown() override {
         // The TEMP table dies with the session; this DROP keeps the (shared-lock) session
         // tidy between tests that recreate test_prepared with a different schema. Skip when
-        // the daemon was unreachable — db_ exists but is not connected.
-        if (db_ && !IsSkipped())
+        // the daemon was unreachable or SetUp failed (a base SetUp that failed never
+        // connected) -- db_ exists but is not connected (Huly QB-1283).
+        if (db_ && !IsSkipped() && !HasFatalFailure())
             (void) db_->execute("DROP TABLE IF EXISTS test_prepared", discard_query, discard_error).await();
     }
 };

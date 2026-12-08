@@ -733,13 +733,38 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `qb::pg::handshake_session` queues while the session is not ready; a copy kept past
   its handshake fails with `"handshake over"`.
 - **A refusal is terminal**: SQLSTATE class 28 (credentials, authorization) or 3D000
-  (no such database), a SCRAM server proof that does not verify, or the hook returning
-  `false` / throwing — `down(handshake_refused)`, never retried. Any other startup
-  failure, a lost link or a handshake past the attempt's deadline is one more attempt.
+  (no such database), a SCRAM server proof that does not verify, an authentication the
+  client does not implement (GSSAPI, SSPI, Kerberos V5, an SCM credential, a SASL
+  mechanism other than SCRAM-SHA-256), SCRAM-SHA-256-PLUS offered alone on a link with
+  no channel binding, or the hook returning `false` / throwing —
+  `down(handshake_refused)`, never retried. Any other startup failure, a lost link or a
+  handshake past the attempt's deadline is one more attempt, each ending with an error
+  of its own: the server's error that ended it -- a startup it failed (53300, 57P03),
+  a FATAL of the handshake (the attempt is over whatever the hook says; one read with
+  the startup's ReadyForQuery: no hook runs), a LISTEN replay it failed -- stays in
+  `error()`, SQLSTATE and message, never the loss of the link that follows; a link
+  closed before any answer reads `database disconnected`; an ERROR the hook went on
+  after ended nothing (the loss); an authentication request once the startup is
+  settled ends the link (`protocol`), `error()` reading the loss.
+  A run that spends its policy (`connect_with_retry()`, an armed run) ends
+  `down(retries_exhausted)` with `error()` = `reconnection attempts exhausted -- the
+  last attempt: <its error>` (` (SQLSTATE <code>)` for a server's), the words alone
+  for `connect_with_retry()` of zero attempts; an armed run of zero attempts after a
+  ready link's loss: `... -- the policy allows none; the session ended with: <why>`.
 - **In-flight work fails once** when a ready link drops (the server's reason, or
   `database disconnected`) and is never replayed: re-issue it after `on_connected`.
+  `error()` reads the loss -- or the FATAL that ended the session (57P01, 57P05,
+  25P03), kept in `on_disconnected` and once `down`, a root `await()` before the loss
+  included.
 - **`disconnect()` is terminal** whatever the policy, and ends the session: the listened
   set is forgotten; a later `connect()` is a fresh session (no replay, no gap).
+  Ending a ready session or a handshake (before AuthenticationOk too), it leaves
+  `error()` reading `database disconnected by client` -- from a completion callback as
+  outside one, whatever error that callback was handed or an earlier query left --,
+  unless the server's error had already ended the session (a FATAL read, a LISTEN
+  replay it failed): that error stays, the server having ended the session first. With
+  no session to end -- the connection already `down`, a run between two attempts --
+  `error()` keeps what it holds.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

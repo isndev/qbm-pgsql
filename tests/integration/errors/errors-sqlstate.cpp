@@ -56,7 +56,7 @@ protected:
     void
     SetUp() override {
         qb::pg::test::PgIntegrationTest::SetUp(); // connect-or-skip
-        if (IsSkipped())
+        if (IsSkipped() || HasFatalFailure())
             return;
         (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();
         ASSERT_TRUE(db_->execute("CREATE TABLE test_errors ("
@@ -72,14 +72,13 @@ protected:
 
     void
     TearDown() override {
-        // `&& !IsSkipped()`: when SetUp skipped because no PostgreSQL was reachable, `db_` is
-        // still a live object that was never connected. Issuing a statement on it and .await()ing
-        // the reply waits for a response that can never arrive — the binary spins its event loop
-        // until ctest kills it (measured: 300.01 s wall, ~117 s CPU), instead of the ~20 s clean
-        // skip every sibling suite reports. The same guard is already on the TearDowns of
-        // transaction-advanced.cpp and prepared-statements.cpp, the other two integration suites
-        // that issue a statement here; this one was the odd member out.
-        if (db_ && !IsSkipped()) {
+        // Not when SetUp skipped (no PostgreSQL reachable) or failed (HasFatalFailure(): a base
+        // SetUp that failed never connected): `db_` is then an object that was never connected,
+        // and a statement on it is only refused (Huly QB-1283). The same guard is on the TearDowns
+        // of transaction-advanced.cpp and prepared-statements.cpp, the other two integration
+        // suites that issue a statement here. A test body's fatal failure skips the DROP too: the
+        // next SetUp drops the table first.
+        if (db_ && !IsSkipped() && !HasFatalFailure()) {
             (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();
             db_->disconnect();
         }
