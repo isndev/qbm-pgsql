@@ -611,6 +611,15 @@ What a completion callback may and may not do with the connection's lifecycle fo
   that throws at a `disconnect()` or at a link's loss stops neither: the `disconnect()` completes and throws it last,
   the loss contains it.
 
+Three hooks may destroy their `Database`: `on_connected`, the policy's `on_retry`, and `on_down` when it ends a
+`connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` -- the connection reads nothing
+of itself after them (Huly QB-1283). No other may, as no completion callback may: `on_disconnected`, `on_down` told at
+a link's loss or by a `disconnect()` (inside the teardown, or the call that ended the link), `on_notice`,
+`on_query_complete`, the handshake hook, and a notify consumer's `on_notify`, `on_gap`, `on_notify_dropped` and
+`on_pg_notify_*` -- qb-io's dispatch, or the connection itself, reads the object after them (since 3.3.0). Defer the
+destruction past the callback: `qb::io::async::defer([&db] { db.reset(); })` runs it from the loop once the callback
+has returned (`async::callback(fn)` without a delay would run it inline).
+
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
 `disconnect()` made outside a callback): what it would reset is still read by the frames under the callback, and the
@@ -657,9 +666,9 @@ coroutine, from the loop when it is reclaimed from a drain (`with_deadline()`, `
 be alive, until it can be destroyed, while the next attempt's hook runs -- two hooks of one connection at once; the
 first one's session refuses, what its closure captured does not. "No coroutine of the thread is executing" is qb-io's
 answer for the thread's scheduler: a hook resumed by ANOTHER scheduler's drain that runs the loop from its body is
-destroyed under it -- keep a hook's frames on the thread's scheduler. A hook may destroy the connection, as any hook
-the connection calls may: nothing of the connection is read after it then. What a cancelled hook had begun elsewhere
-is its own to undo: keep it in objects whose destructors do (Huly QB-1283).
+destroyed under it -- keep a hook's frames on the thread's scheduler. The hook must not destroy the connection (the
+hooks that may are listed with the completion callbacks' rule). What a cancelled hook had begun elsewhere is its own to
+undo: keep it in objects whose destructors do (Huly QB-1283).
 
 **A refusal is terminal; anything else is one more attempt.** SQLSTATE class 28 (credentials, authorization) and
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM

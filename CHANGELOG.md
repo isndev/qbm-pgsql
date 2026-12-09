@@ -175,12 +175,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   its drain -- a drained query's, and a fluent node's, whose `.error()` chained on the connection is handed `error()`
   (one chained inside a block is handed the drain's error, which the node the drain fails now carries: it was handed
   `unknown error`) --, when the drain is over, before a hook is told and when it has returned (a hook is a callback
-  too, and `on_down` the last one told) -- unless the hook destroyed the connection, which a hook may do: nothing of
-  it is read again then (the restore after the hook read the freed connection: a heap-use-after-free under
-  AddressSanitizer, through `on_retry`, `on_down` and `on_connected`) --, and where the connection reads `error()` to
-  decide; a teardown that runs after a `connect()` began writes nothing, whatever ended the old link. `disconnect()`
-  puts the word back only where it ends something: on a connection that is idle or `down`, a refused query whose error
-  callback calls it still reports its refusal to its statement. An `await()` made while the connection calls back -- a
+  too, and `on_down` the last one told) -- unless the hook destroyed the connection, which three hooks may do,
+  `on_retry`, `on_connected` and `on_down` ending a `connect()`, a `connect_with_retry()` or a run that did not reach
+  `ready`: nothing of it is read again then (the restore after the hook read the freed connection: a
+  heap-use-after-free under AddressSanitizer, through each of the three) --, and where the connection reads
+  `error()` to decide; a teardown that runs after a `connect()` began writes nothing, whatever ended the old link.
+  Every other callback and hook must not destroy the connection, as a completion callback must not --
+  `on_disconnected`, `on_down` told at a link's loss or by a `disconnect()`, `on_notice`, `on_query_complete`, the
+  handshake hook, a notify consumer's `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*`: qb-io's
+  dispatch, or the connection, reads the object after them (since 3.3.0); the way through is to defer the
+  destruction past the callback (`qb::io::async::defer()`). `disconnect()` puts the word back only where it ends
+  something: on a connection that is idle or `down`, a refused query whose error callback calls it still reports its
+  refusal to its statement. An `await()` made while the connection calls back -- a
   drain, a completion callback or a hook of it on the stack -- reports its own statement and leaves `error()` and the
   root's result as it found them: it dropped the owner's word for good (the later callbacks and `on_down` read
   `unknown error`), and reset the result the drain had set, so a `.then()` queued behind a fluent `.error()` that

@@ -795,8 +795,14 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   loop, never while it executes on the thread's scheduler; resumed first by its own
   query's failure) by its link's loss, its attempt's deadline, a `disconnect()` or the
   destruction; it goes with a destroyed run and is never started once its attempt ended;
-  a hook let go may still be alive while the next attempt's hook runs. A hook may
-  destroy its connection: nothing of it is read after. `await()` made while the
+  a hook let go may still be alive while the next attempt's hook runs. Only
+  `on_connected`, the policy's `on_retry` and `on_down` ending a `connect()` /
+  `connect_with_retry()` / run that did not reach `ready` may destroy the connection;
+  every other callback and hook must not (completion callbacks, `on_disconnected`,
+  `on_down` at a loss or a `disconnect()`, `on_notice`, `on_query_complete`, the
+  handshake hook, a notify consumer's callbacks and hooks): qb-io's dispatch or the
+  connection reads it after them -- defer it past the callback (qb-io's `async::defer`).
+  `await()` made while the
   connection calls back (a drain, a callback, a hook) leaves `error()` and the drain's
   result as found; a database destroyed runs no callback of its queued work.
   A run whose awaiting coroutine is destroyed leaves `connecting` (or `handshaking`)

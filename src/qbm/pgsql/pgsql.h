@@ -390,7 +390,8 @@ namespace qb::pg {
  *
  * The same type as `qb::redis::RetryPolicy` and `qb::http::RetryPolicy` (Huly QB-111): exponential backoff
  * from `initial_delay` by `multiplier` up to `max_delay`, jittered by a quarter either way, `max_attempts`
- * per run (-1 = unlimited), `on_retry(attempt, next_delay)` before each wait. Its `connect_timeout` bounds
+ * per run (-1 = unlimited), `on_retry(attempt, next_delay)` before each wait -- it may destroy the connection (see
+ * `Database::on_connected()`). Its `connect_timeout` bounds
  * each attempt -- the transport and the whole handshake; zero (the default) means the connection's own
  * `connect_timeout`, else 10 s. An attempt begun while the previous link's teardown is owed or running -- from a
  * callback of that link -- connects its transport, then waits for that teardown before it installs the link,
@@ -3770,8 +3771,8 @@ public:
      *          its own body. So a hook let go may still be alive while the next attempt's hook runs: its session
      *          refuses. A hook that had not begun is never started; the hook of a run whose awaiting coroutine is
      *          destroyed goes with it -- at once from outside any coroutine, from the loop when reclaimed from a
-     *          drain. A hook may destroy the connection: nothing of it is read after. What it had begun elsewhere
-     *          is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
+     *          drain. The hook must not destroy the connection (`on_connected()` says which hooks may). What it
+     *          had begun elsewhere is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
      * @return *this
      */
     Database<QB_IO_, NotifyDerived> &
@@ -3780,8 +3781,19 @@ public:
         return *this;
     }
 
-    /** @brief Called each time the connection becomes ready: the first connection, and after every
-     *         reconnection (Huly QB-111). */
+    /**
+     * @brief Called each time the connection becomes ready: the first connection, and after every
+     *        reconnection (Huly QB-111).
+     * @details Three hooks may DESTROY the connection: this one, the policy's `on_retry`, and `on_down` when it
+     *          ends a `connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` --
+     *          nothing of the connection is read after them (Huly QB-1283). Every other callback and hook must
+     *          not, as a completion callback must not: `on_disconnected`, `on_down` told at a link's loss or by a
+     *          `disconnect()`, `on_notice`, `on_query_complete`, the handshake hook, a notify consumer's
+     *          `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the
+     *          connection itself, reads the object after them (since 3.3.0). Defer the destruction past the
+     *          callback: `qb::io::async::defer([&db] { db.reset(); })` runs it from the loop once the callback has
+     *          returned (`async::callback(fn)` without a delay would run it inline).
+     */
     Database<QB_IO_, NotifyDerived> &
     on_connected(std::function<void()> hook) {
         _on_connected = std::move(hook);
@@ -3793,7 +3805,9 @@ public:
      *        (Huly QB-111).
      * @details After the work in flight on it failed, before the reconnection decision: `state()` reads
      *          `reconnecting` or `down` as the policy stands, and a hook that disarms the policy prevents
-     *          the run. `on_connected` and `on_disconnected` strictly alternate.
+     *          the run. `on_connected` and `on_disconnected` strictly alternate. It must not destroy the
+     *          connection: it runs inside the link's teardown, which reads the object after it (see
+     *          `on_connected()`).
      */
     Database<QB_IO_, NotifyDerived> &
     on_disconnected(std::function<void(qb::io::down_reason)> hook) {
@@ -3805,6 +3819,9 @@ public:
      * @brief Called each time the connection settles `down`, with the reason (Huly QB-111).
      * @details A loss whose error callback, or `on_disconnected` hook, began another connection does not settle
      *          `down` -- that call owns the state -- and reports none, although `state()` read `down` inside it.
+     *          It may destroy the connection when it ends a `connect()`, a `connect_with_retry()` or a reconnection
+     *          run that did not reach `ready`; told at a link's loss or by a `disconnect()`, it runs inside the
+     *          teardown or the call that ended the link, and must not (see `on_connected()`).
      */
     Database<QB_IO_, NotifyDerived> &
     on_down(std::function<void(qb::io::down_reason)> hook) {
@@ -5032,7 +5049,9 @@ private:
  * calls three more hooks, defaulted here, that a consumer hides when it needs them (Huly QB-111):
  * `on_pg_notify_gap(gap_info)` when a session that follows an earlier ready one becomes ready, before any
  * notification of that session; `on_pg_notify_down()` when the connection settles `down` (as `on_down`);
- * `on_pg_notify_lifecycle_start()` when a `connect()` leaves `idle` or `down`.
+ * `on_pg_notify_lifecycle_start()` when a `connect()` leaves `idle` or `down`. None of them may destroy the
+ * connection, nor may a consumer's `on_notify`, `on_gap` or `on_notify_dropped`: qb-io's dispatch, or the connection
+ * itself, reads the object after them (see `Database::on_connected()`: defer the destruction past the callback).
  */
 template <typename QB_IO_, typename Derived>
 class notify_consumer : public Database<QB_IO_, Derived> {
@@ -5066,7 +5085,8 @@ public:
  * NOTIFYs of the gap are lost, so `on_gap({qb::io::gap_reason::reconnect, 0})` is called when the new
  * session is ready, before its first `on_notify` and before `on_connected` -- the moment to resynchronise
  * from the source of truth, on this very connection if need be: it accepts queries already. An exception
- * escaping either callback is contained and logged. Normal queries run on the same connection.
+ * escaping either callback is contained and logged; neither may destroy the connection (`notify_consumer`). Normal
+ * queries run on the same connection.
  */
 template <typename QB_IO_>
 class notify_cb_consumer : public notify_consumer<QB_IO_, notify_cb_consumer<QB_IO_>> {
