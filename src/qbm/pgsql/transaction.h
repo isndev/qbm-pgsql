@@ -122,13 +122,13 @@ protected:
      *          hook is told and when it has returned; and where the connection reads error() to decide -- the link's
      *          teardown, a disconnect() that ends an attempt, the end of a run. So no callback the connection calls
      *          on an ended session is handed, or leaves behind, what another one wrote -- but a hook that destroyed
-     *          the connection leaves nothing to put back, and nothing of it is read. An await() made where the
-     *          connection calls back while not ready (calling_back(), read on the connection) -- or under which the
-     *          session ended -- leaves error() and the result as it found them, or what the connection said during its
-     *          pump; any other leaves the neutral baseline, as 3.3.0 did. A statement
-     *          refused with no session to end keeps its refusal until then: disconnect() on a connection that is idle
-     *          or down puts nothing back. A callback that calls connect*() or disconnect() makes the connection speak:
-     *          that is the owner's word from there (Huly QB-1283).
+     *          the connection leaves nothing to put back, and nothing of it is read. An await() leaves error() and the
+     *          result as the connection left them if a session ended while it waited, as it found them where
+     *          calling_back(), and otherwise resets both (see await()). A statement refused with no session to end
+     *          keeps its refusal until then: disconnect() on a connection that is idle or down puts nothing back. A
+     *          callback that calls connect*() or disconnect() makes the connection speak: that is the owner's word from
+     *          there. restore_error_chain() -- a savepoint's recovery, on a live session only -- rewrites the nodes'
+     *          error up to the root's: not a word of the connection, and no session's end (Huly QB-1283).
      */
     void
     keep_error_() {
@@ -147,9 +147,9 @@ protected:
         _error = std::move(err);
         _error_kept.reset();
     }
-    /// On the ROOT, the Database overrides it: how many times the connection has said its word (own_error_()).
+    /// On the ROOT, the Database overrides it: how many sessions of the connection have ended.
     [[nodiscard]] virtual std::uint64_t
-    own_events_() const noexcept {
+    sessions_ended_() const noexcept {
         return 0;
     }
 
@@ -276,12 +276,12 @@ public:
     }
 
     /**
-     * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or a
-     *        callback told once its state is not ready (a session that ended, or one not begun yet).
-     * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits. Made
-     *          there, `await()` reports its own statement and leaves that node's error() and result as it found
-     *          them: they are the connection's word and the drain's failure, not the awaiting caller's to reset. A
-     *          hook of a live session is not this: it awaits as any caller (Huly QB-1283).
+     * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or callback
+     *        of it made while its state is not ready (a session that ended, or one not begun yet).
+     * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits: made
+     *          there, `await()` leaves that node's error() and result as it found them -- the connection's word and the
+     *          drain's failure --, unless a session ended while it waited (then as the connection left them). A hook of
+     *          a live session is not this (Huly QB-1283).
      */
     [[nodiscard]] virtual bool
     calling_back() const noexcept {
@@ -292,8 +292,9 @@ public:
      * @brief Why an `await()` made now, that finds work queued, could never return, or null; the root `Database`
      *        overrides it.
      * @details Under a completion callback of its own connection the queue does not advance -- nothing is sent, and the
-     *          drain of an ended session waits for the callback's return --: an `await()` that finds work queued on
-     *          its node is refused at once with this reason; one that finds none returns as before (Huly QB-1283).
+     *          drain of an ended session waits for the callback's return --, and under a handler of its read dispatch
+     *          nothing of the connection is read until the handler returns: an `await()` that finds work queued on its
+     *          node is refused at once with this reason; one that finds none returns as before (Huly QB-1283).
      */
     [[nodiscard]] virtual char const *
     refuses_await() const noexcept {

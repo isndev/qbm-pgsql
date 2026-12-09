@@ -806,14 +806,14 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
   and let nothing run the loop until every callback and hook of the connection on the
   stack has returned (the drain, the teardown, its hooks).
-  `await()` (on the connection or a block) where
-  it is owned (a drain, or a hook or callback while the connection is not `ready`)
-  leaves `error()` and the result as found, or what the connection said during its pump;
-  in `on_connected` it awaits as any caller; any other `await()` resets `error()`, as
-  3.3.0 did; under a completion callback of its own connection, with work queued, it is
-  refused at once (it would never return). A new session starts with the connection's
-  result true at `ready` (a failed statement skips later top-level `.then()` until an
-  `await()`, within the session). A database destroyed runs no callback of its queued
+  `await()` (on the connection or a block) keeps `error()` and the result as the
+  connection left them if a session ended while it waited (loss, FATAL, `disconnect()`),
+  as it found them if made from the connection's drain or a hook/callback while not
+  `ready`, and otherwise resets both, as 3.3.0 did; under a completion callback or a
+  read-dispatch handler (`on_notify`, `on_notice`) with work queued it is refused at
+  once (it would never return). A session begins at `ready`: result true, `error()`
+  neutral (a failed statement skips later top-level `.then()` until an `await()`, within
+  the session). A database destroyed runs no callback of its queued
   work. A run whose awaiting coroutine is destroyed leaves `connecting` (or
   `handshaking`) until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp

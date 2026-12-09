@@ -101,12 +101,15 @@ entry but a failure was recorded (for example client-side validation of a prepar
 into the snapshot instead of reporting a false success. `qb::pg::await(db)` is a free-function forwarder to
 `db.await()`.
 
-After `await()` the connection's `error()` is reset, as in 3.3.0 -- the failure is in the snapshot --, except where the
-connection is calling back (a drain, or a hook or callback of it once it is not `ready`): there `await()` leaves what it
-found, or what the connection itself said meanwhile. Under a completion callback of the same
-connection -- a query's callback, a fluent `.then()` / `.error()` -- nothing is sent until the callback returns, so an
-`await()` there that finds work queued could never return: it is refused at once, `status` false with an error that
-says why (3.3.0 hung there); one that finds nothing queued returns at once (Huly QB-1283).
+An `await()` -- on the connection or through a block -- reports its own statements in the `status` it returns, then
+leaves `error()` and the result by one rule (Huly QB-1283). If a session of the connection ENDED while it waited -- the
+link's loss, after a FATAL too, or a `disconnect()` --, it leaves them as the connection left them: the connection's
+word, whoever awaited. If it is made from the connection's own drain, or from one of its hooks or callbacks while the
+connection is not `ready` (its session ended before), it leaves them as it found them. Otherwise it resets both, as
+3.3.0 did. Under a completion callback of the connection, or a handler of its read dispatch (`on_notify`, `on_notice`)
+-- where nothing of the connection is sent or read until the handler returns --, an `await()` that finds work queued
+could never return: it is refused at once, its `status` saying why. A session begins at `ready`, with the result true
+and `error()` neutral, whatever its handshake failed.
 
 ### `Reply<T>` (coroutine results)
 

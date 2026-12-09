@@ -237,19 +237,19 @@ Transaction::await() {
     // client validation, etc.). When the queue is already empty at entry, snapshot outcome
     // before resetting if that snapshot is not a clean success.
     results() = {};
-    // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback of its own connection
-    // the queue does not advance: work found queued here could never leave -- refused at once. Owned -- the connection
-    // calls back while not ready (a drain, a hook or a callback of it, calling_back()) --, this node's error() and
-    // result are the connection's word and the drain's failure: kept as found, the word kept beside them included.
-    // Otherwise the caller's own reading: the neutral baseline, as in 3.3.0.
+    // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback or a read-dispatch
+    // handler of its own connection nothing is sent or read: work found queued here could never leave -- refused at
+    // once. Then one rule: a session of the connection ended while it waited -- error() and the result as the
+    // connection left them; made where the connection calls back while not ready (calling_back(): a drain, a hook or a
+    // callback of it) -- as found, the word kept beside them included; otherwise the neutral baseline, as in 3.3.0.
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
     if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
         return status{result_impl{}, error::db_error{error::client_error{why}}, false};
-    const bool                     owned        = root->calling_back();
-    const bool                     found_result = _result;
-    const std::uint64_t            said_before  = root->own_events_();
+    const bool                     owned          = root->calling_back();
+    const bool                     found_result   = _result;
+    const std::uint64_t            sessions_ended = root->sessions_ended_();
     std::optional<error::db_error> found_error;
     if (owned)
         found_error = _error;
@@ -276,19 +276,20 @@ Transaction::await() {
         _error  = std::move(*pre_failure_error);
     }
 
-    // Owned -- at entry, or once the pump is over: a session that ended under it (a hook of a live session whose link
-    // was lost meanwhile) --, what the connection said during the pump is its word: it stays. Not owned: the neutral
-    // baseline, as in 3.3.0 -- kept there, a statement's error passed for a failure of the next empty await() and was
-    // handed to a later .error() (QB-1283).
-    std::optional<error::db_error> said;
-    if (this == root && (owned || root->calling_back()) && root->own_events_() != said_before)
-        said = _error;
-    status out{std::move(results()), std::move(_error), _result};
+    // A session of the connection ended under it -- the loss, a FATAL's, a disconnect() --: error() and the result keep
+    // the connection's word as the pump left them, whoever awaits. Otherwise the neutral baseline, as in 3.3.0 -- unless
+    // owned (above), what was found (QB-1283).
+    const bool                     ended_under = root->sessions_ended_() != sessions_ended;
+    std::optional<error::db_error> word;
+    if (ended_under)
+        word = _error_kept ? *_error_kept : _error;
+    const bool result_at_exit = _result;
+    status     out{std::move(results()), std::move(_error), _result};
 
-    // Neutral baseline for the next fluent chain; `status` owns the moved error/results. Owned: what the connection
-    // said meanwhile, else what was found.
-    _error  = said ? std::move(*said) : owned ? std::move(*found_error) : error::db_error{no_error_yet};
-    _result = owned ? found_result : true;
+    _error  = ended_under ? std::move(*word) : owned ? std::move(*found_error) : error::db_error{no_error_yet};
+    _result = ended_under ? result_at_exit : owned ? found_result : true;
+    if (ended_under)
+        _error_kept.reset();
 
     return out;
 }

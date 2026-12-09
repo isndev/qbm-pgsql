@@ -736,15 +736,16 @@ fails carries, unless a callback of that block wrote over it since), when the
 drain is over, before a hook is told and when it has returned (a hook is such a callback; one that destroyed the
 connection leaves nothing to put back), and where the connection reads `error()` to decide: its link's teardown, a
 `disconnect()` that ends an attempt, the end of a run --, and a teardown that runs after a `connect()` began writes
-nothing, whatever ended the old link. An `await()` -- on the connection or through a block -- reports its own
-statement and, where it is owned (a drain on the stack, or a hook or callback of the connection told while it is not
-`ready`), leaves that node's `error()` and result as it found them, or what the connection's own events said during its
-pump -- as does one under which the session ended; in a hook of a live session (`on_connected`) it awaits as any caller
-does, and any other `await()` leaves `error()` reset, as 3.3.0 did; and under a completion callback of its own
-connection, where one that finds work queued could never return (the queue does not advance there, and an ended
-session's drain waits for the callback), it is refused at once, its status saying why. On a live session what a fluent
-callback threw stays: it is that block's failure. A new session starts with the connection's result true, when it
-becomes `ready`: what its handshake failed is the handshake's. The hooks report the transitions once each:
+nothing, whatever ended the old link. An `await()` -- on the connection or through a block -- reports its own statements
+in the `status` it returns, then leaves `error()` and the result by one rule (Huly QB-1283). If a session of the
+connection ENDED while it waited -- the link's loss, after a FATAL too, or a `disconnect()` --, it leaves them as the
+connection left them: the connection's word, whoever awaited. If it is made from the connection's own drain, or from one
+of its hooks or callbacks while the connection is not `ready` (its session ended before), it leaves them as it found
+them. Otherwise it resets both, as 3.3.0 did. Under a completion callback of the connection, or a handler of its read
+dispatch (`on_notify`, `on_notice`) -- where nothing of the connection is sent or read until the handler returns --, an
+`await()` that finds work queued could never return: it is refused at once, its `status` saying why. A session begins at
+`ready`, with the result true and `error()` neutral, whatever its handshake failed. On a live session what a fluent
+callback threw stays: it is that block's failure. The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

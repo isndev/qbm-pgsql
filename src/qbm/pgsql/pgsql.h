@@ -813,7 +813,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
-    std::uint64_t              _own_events    = 0;                         ///< own_error_() calls: the words it said
+    std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -1029,18 +1029,11 @@ private:
         }
     }
 
-    /// The connection's word, written by its own events -- and counted, on the connection only: an owned `await()` that
-    /// sees the count move during its pump leaves what the connection said (Huly QB-1283). Hides
-    /// Transaction::own_error_(), which counts nothing.
-    void
-    own_error_(error::db_error err) {
-        Transaction::own_error_(std::move(err));
-        ++_own_events;
-    }
-
+    /// How many sessions of this connection have ended -- a live link lost (a FATAL ends it there), a client's end
+    /// (disconnect()): an `await()` under which it moves keeps the connection's word (Huly QB-1283).
     [[nodiscard]] std::uint64_t
-    own_events_() const noexcept override {
-        return _own_events;
+    sessions_ended_() const noexcept override {
+        return _session_ends;
     }
 
     /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
@@ -1503,6 +1496,7 @@ private:
         _password_salt.clear();
         _auth_message.clear();
         _error                 = error::db_error{no_error_yet};
+        _result                = true;  // the drain's false is the session's that ended; the handshake starts neutral
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
@@ -1592,9 +1586,11 @@ private:
         _state         = qb::io::connection_state::ready;
         _session_ready = true;
         _result        = true; // the session begins here: a drain's, a handshake's failure is not its (QB-1283)
+        _error         = error::db_error{no_error_yet};
         _recovering    = false;
         _ever_ready    = true;
         _gate->live    = 0;
+        _error_kept.reset(); // nor a word kept beside error(): the session begins with none
         _startup.reset();
         _replay.reset();
         connect_deadline_timer_.reset();
@@ -4140,9 +4136,9 @@ public:
     }
 
     /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a
-    /// completion callback told once its state is not `ready` (a session that ended, or one not begun yet): `await()`
-    /// then leaves error() and the result as it found them. A hook of a live session (`on_connected`) is not: it awaits
-    /// as any caller (Huly QB-1283).
+    /// completion callback of it made while its state is not `ready` (a session that ended, or one not begun yet):
+    /// `await()` then leaves error() and the result as it found them, unless a session ended while it waited. A hook of
+    /// a live session (`on_connected`) is not (Huly QB-1283).
     [[nodiscard]] bool
     calling_back() const noexcept override {
         return _drain_depth != 0 || ((_completion_callback_depth | _hooks_told) != 0 && _state != qb::io::connection_state::ready);
@@ -4150,12 +4146,16 @@ public:
 
     /// Why an `await()` made now on this connection, that finds work queued, could never return, or null: under a
     /// completion callback of it the queue does not advance -- nothing is sent, and the drain of an ended session waits
-    /// for the callback's return (no drain is ever on the stack there) (Huly QB-1283).
+    /// for the callback's return (no drain is ever on the stack there); under a handler of its read dispatch
+    /// (`on_notify`, `on_notice`) nothing of this connection is read until the handler returns (Huly QB-1283).
     [[nodiscard]] char const *
     refuses_await() const noexcept override {
         if (_completion_callback_depth != 0)
             return "await() under a completion callback of its own connection would never return: the queue does not "
                    "advance under the callback -- refused";
+        if (_dispatching != dispatch_state::off)
+            return "await() under a handler of its own connection's read dispatch would never return: nothing of the "
+                   "connection is read until the handler returns -- refused";
         return nullptr;
     }
 
@@ -4786,6 +4786,8 @@ public:
         _session_live        = false;
         _link_open           = false;
         _gate->live          = 0; // no session of this link may queue any more
+        if (was_live)
+            ++_session_ends; // the loss ends the session
         // What drop_link_() named for THIS link, never what an attempt that failed since wrote in _loss_cause: an attempt
         // made from a callback of the read dispatch fails -- its transport, its deadline -- before this teardown runs, and
         // the client's end then read as the peer's: on_disconnected(peer), and a run started after a disconnect() (QB-1283).
@@ -5069,6 +5071,7 @@ private:
         if (!_session_live)
             return {};
         _session_live = false;
+        ++_session_ends; // the client's end ends the session
         std::exception_ptr thrown;
         say_client_end_();
         if (_completion_callback_depth != 0) {
