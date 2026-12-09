@@ -799,20 +799,29 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `on_connected`, the policy's `on_retry` and `on_down` ending a `connect()` /
   `connect_with_retry()` / run that did not reach `ready` may destroy the connection,
   and only with no callback of it on the stack under them (touch nothing the hook
-  captured afterwards: its closure goes with it);
+  captured afterwards: its closure goes with it; an `await()` pumping on it returns
+  false at once);
   every other callback and hook must not (completion callbacks, `on_disconnected`,
   `on_down` at a loss or a `disconnect()`, `on_notice`, `on_query_complete`, the
   handshake hook, a notify consumer's callbacks and hooks): qb-io's dispatch or the
   connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
   and let nothing run the loop until every callback and hook of the connection on the
   stack has returned (the drain, the teardown, its hooks).
-  `await()` (on the connection or a block): its `status` is what failed in its own
-  window, recorded when written (a later install, session start or nested `await()` in
-  the same turn never turns it into success), else a failure found at entry not reported
-  yet. It leaves `error()`/result as found from the connection's drain or a
-  hook/callback while not `ready`; the connection's word at return if a session (a live
-  link) ended while it waited; `error()` as found if made while not `ready`; else resets
-  both, as 3.3.0. A refused `await()` (under a completion callback or a read-dispatch
+  `await()` (on the connection or a block): its `status` is the first failure written on
+  the awaiting NODE during its window (per node: an `await()` reports its node's
+  outcome), recorded when written -- a later refusal, install, session start or nested
+  `await()` in the same turn never replaces it or turns it into success; a session's end
+  is recorded as the connection says it --, else, with nothing queued at entry, a
+  failure found there not reported yet; never a success for a failure recorded on that
+  node (a savepoint's recovery is none). If what it waits on is destroyed meanwhile (a
+  hook destroying the connection, a block awaited outside its callbacks completing), it
+  returns at once: false `the connection was destroyed while this await() waited`, or
+  the block's outcome. It leaves `error()`/result as found from the connection's drain
+  or a hook/callback while not `ready`; the connection's word at return if a session (a
+  live link) ended while it waited (the new attempt's, `unknown error`, once its link is
+  installed); as the connection left it if a session began meanwhile; `error()` as found
+  if made while not `ready`; else resets both, as 3.3.0. A word put back keeps its
+  reported mark. A refused `await()` (under a completion callback or a read-dispatch
   handler, work queued) cancels nothing: the work runs; do not resubmit. A session
   begins at `ready`: result true, `error()` neutral (a failed statement skips later
   top-level `.then()` until an `await()`, within the session). A database destroyed runs

@@ -616,16 +616,17 @@ Three hooks may destroy their `Database`: `on_connected`, the policy's `on_retry
 of itself after them (Huly QB-1283) --, and only when no callback of this connection is on the stack under them: a
 drained or completion callback that runs the loop (`qb::io::async::run_sync()`, `qb::io::async::run()`, an `await()` on
 another connection) resumes the coroutine that tells them, and a destruction there frees the connection under that
-callback. A hook that destroys its connection destroys its own closure (`on_connected`, `on_down` are the connection's
-members; `on_retry`'s is the run's copy): touch nothing it captured afterwards. No other hook or callback may, as no
-completion callback may: `on_disconnected`, `on_down` told at a link's loss or by a `disconnect()` (inside the teardown,
-or the call that ended the link), `on_notice`, `on_query_complete`, the handshake hook, and a notify consumer's
-`on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the connection itself, reads the
-object after them (as in 3.3.0). Defer the destruction past the callback --
-`qb::io::async::defer([&db] { db.reset(); })` -- and let nothing run the loop until every callback and hook of this
-connection on the stack has returned -- the drain, the teardown and its hooks included: the deferred destruction runs
-at the tail of the next loop pass ANYONE runs, which a loop run by any of them would be (`async::callback(fn)` without
-a delay would run it inline).
+callback. An `await()` made outside every callback and pumping on the connection when such a hook destroys it returns at
+once, false (`the connection was destroyed while this await() waited`), and reads nothing of it again. A hook that
+destroys its connection destroys its own closure (`on_connected`, `on_down` are the connection's members; `on_retry`'s
+is the run's copy): touch nothing it captured afterwards. No other hook or callback may, as no completion callback may:
+`on_disconnected`, `on_down` told at a link's loss or by a `disconnect()` (inside the teardown, or the call that ended
+the link), `on_notice`, `on_query_complete`, the handshake hook, and a notify consumer's `on_notify`, `on_gap`,
+`on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the connection itself, reads the object after them (as
+in 3.3.0). Defer the destruction past the callback -- `qb::io::async::defer([&db] { db.reset(); })` -- and let nothing
+run the loop until every callback and hook of this connection on the stack has returned -- the drain, the teardown and
+its hooks included: the deferred destruction runs at the tail of the next loop pass ANYONE runs, which a loop run by any
+of them would be (`async::callback(fn)` without a delay would run it inline).
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
@@ -737,25 +738,34 @@ drain is over, before a hook is told and when it has returned (a hook is such a 
 connection leaves nothing to put back), and where the connection reads `error()` to decide: its link's teardown, a
 `disconnect()` that ends an attempt, the end of a run --, and a teardown that runs after a `connect()` began writes
 nothing, whatever ended the old link. An `await()` -- on the connection or through a block -- reports in its `status`
-what failed while it waited (Huly QB-1283): a failure written on the awaiting node during its window -- a statement's
-ERROR, the drain of a loss, a FATAL, a refusal -- is recorded at that moment, and nothing written later in the same loop
-turn (a new attempt's install, the next session's start, a nested `await()`) turns it into a success; with nothing
-recorded, a failure found at entry that no `await()` reported yet; else success. It then leaves `error()` and the
-result: made from the connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session
-that ended, or one not begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost or ended
-by the client -- ended while it waited, `error()` is the connection's word at return (the loss, the FATAL, the client's
-end; the new attempt's, when one already began); made while the connection is not `ready`, `error()` and the word kept
-beside it as found -- the connection's last word, which `disconnect()` and every "once down" reading read; otherwise
-both reset, as 3.3.0 did. Outside the first case the result is reset: a failure is reported once -- the `status`, what
-failed since the last `await()` reported; `error()`, the connection's last word. Under a completion callback of the
-connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where nothing of the connection is sent or
-read until the handler returns, an `await()` that finds work queued could never return: it is refused at once, its
-`status` saying why, and cancels nothing -- the work stays queued and runs (under a read-dispatch handler it was already
-sent): do not submit it again. On the connection during a handshake, an `await()` waits for the handshake's own
-statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`, with the result true and
-`error()` neutral, whatever its handshake failed; the link's install sets no result, as in 3.3.0, so an `await()` with
-nothing queued made during a later handshake reports the earlier drain's failure if no `await()` reported it. On a live
-session what a fluent callback threw stays: it is that block's failure. The hooks report the transitions once each:
+the failures of its own window (Huly QB-1283): the first failure written on the awaiting node while it waits -- a
+statement's ERROR, a session's end (the loss, a FATAL, the client's end, recorded as the connection says it, before any
+callback of the user runs), a refusal -- is recorded at that moment, the cause, and nothing written later in the same
+loop turn (a callback's refused push, a new attempt's install, the next session's start, a nested `await()`) replaces it
+or turns it into a success; with nothing recorded and nothing queued at entry, a failure found there that no `await()`
+reported yet (with work queued, it stays `error()`'s word); else success -- never a success for a failure recorded on
+the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()` reports its node's
+outcome. What it waits on may be destroyed while it waits -- the connection by a hook allowed to destroy it, a block's
+node by its own completion when the block is awaited outside its callbacks --: it then returns at once and reads nothing
+of it again, false with `the connection was destroyed while this await() waited`, or the block's outcome. It then leaves
+`error()` and the result: made from the connection's own drain, or from one of its hooks or callbacks while it is not
+`ready` (a session that ended, or one not begun yet), as it found them; if a session -- a live link, from
+AuthenticationOk, lost or ended by the client -- ended while it waited, `error()` is the connection's word at return
+(the loss, the FATAL, the client's end -- or, once a new attempt's link is installed, that attempt's: nothing yet,
+`unknown error`); if a session began while it waited, `error()` as the connection left it, neutral at `ready`; made
+while the connection is not `ready`, `error()` and the word kept beside it as found -- the connection's last word, which
+`disconnect()` and every "once down" reading read; otherwise both reset, as 3.3.0 did. Outside the first case the result
+is reset: a failure is reported once -- the `status`, what failed in its window or was found unreported with nothing
+queued; `error()`, the connection's last word; a word put back (`disconnect()` between two attempts) keeps its reported
+mark. Under a completion callback of the connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where
+nothing of the connection is sent or read until the handler returns, an `await()` that finds work queued could never
+return: it is refused at once, its `status` saying why, and cancels nothing -- the work stays queued and runs (under a
+read-dispatch handler it was already sent): do not submit it again. On the connection during a handshake, an `await()`
+waits for the handshake's own statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`,
+with the result true and `error()` neutral, whatever its handshake failed; the link's install sets no result, as in
+3.3.0, so an `await()` with nothing queued made during a later handshake reports the earlier drain's failure if no
+`await()` reported it. On a live session what a fluent callback threw stays: it is that block's failure. The hooks
+report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

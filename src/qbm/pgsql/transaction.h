@@ -102,12 +102,18 @@ class Transaction;
 
 /// An await()'s record of its own window (Huly QB-1283): a frame on the await()'s stack, linked on the connection's
 /// root while it pumps. A failure written on the awaiting node meanwhile -- the drain's, the server's, a refusal's -- is
-/// recorded in it at that moment; nothing that resets the shared state later in the same loop turn (a link's install,
-/// the session's start, a nested await()'s exit, a hook's restoration) touches a record.
+/// recorded in it at that moment -- the first one, the cause; nothing written later in the same loop turn (a link's
+/// install, the session's start, a nested await()'s exit, a hook's restoration, a callback's refused push) touches a
+/// record. What the await() waits on may be destroyed under it: the frame then says so, and the await() reads nothing
+/// of it again (`gone`).
 struct await_frame {
+    /// What ended the frame while its await() pumped: nothing; its node, destroyed by its completion (a block popped);
+    /// the connection, destroyed (a hook the texts allow to destroy it). Either way it is out of the list.
+    enum class gone_t : std::uint8_t { no, node_completed, connection_destroyed };
     Transaction const             *node   = nullptr;
     await_frame                   *prev   = nullptr;
     bool                           failed = false;
+    gone_t                         gone   = gone_t::no;
     std::optional<error::db_error> error;
 };
 
@@ -138,25 +144,28 @@ protected:
      *          on an ended session is handed, or leaves behind, what another one wrote -- but a hook that destroyed
      *          the connection leaves nothing to put back, and nothing of it is read. An await() reports in its status
      *          what failed in its own window (await_frame); it leaves error() and the result as found where
-     *          calling_back(), the connection's word at return if a session ended while it waited, error() as found if
-     *          made while the connection is not ready, and otherwise resets both (see await()). A statement refused
-     *          with no session to end keeps its refusal until then: disconnect() on a connection that is idle or down
-     *          puts nothing back. A callback that calls connect*() or disconnect() makes the connection speak: that is
-     *          the owner's word from there. restore_error_chain() -- a savepoint's recovery, on a live session only --
+     *          calling_back(), the connection's word at return if a session ended while it waited, as the connection
+     *          left it if a session began meanwhile, error() as found if made while the connection is not ready, and
+     *          otherwise resets both (see await()); a word put back keeps its reported mark. A statement refused with
+     *          no session to end keeps its refusal until then: disconnect() on a connection that is idle or down puts
+     *          nothing back. A callback that calls connect*() or disconnect() makes the connection speak: that is the
+     *          owner's word from there. restore_error_chain() -- a savepoint's recovery, on a live session only --
      *          rewrites the nodes' error up to the root's: not a word of the connection, and no session's end (Huly
      *          QB-1283).
      */
     void
     keep_error_() {
-        if (_parent == nullptr && !_error_kept)
-            _error_kept = std::make_unique<error::db_error>(_error);
+        if (_parent == nullptr && !_error_kept) {
+            _error_kept    = std::make_unique<error::db_error>(_error);
+            _kept_reported = _reported; // the word's mark goes with it
+        }
     }
     void
     restore_error_() noexcept {
         if (_error_kept) [[unlikely]] {
             _error = std::move(*_error_kept);
             _error_kept.reset();
-            _reported = false; // a word put back: no await() has reported it
+            _reported = _kept_reported; // a word put back with its mark: one an await() reported is not reported again
         }
     }
     void
@@ -182,12 +191,22 @@ protected:
     sessions_ended_() const noexcept {
         return 0;
     }
+    /// On the ROOT, the Database overrides it: how many sessions of the connection have begun (reached ready).
+    [[nodiscard]] virtual std::uint64_t
+    sessions_begun_() const noexcept {
+        return 0;
+    }
+    /// This node goes while an await() on it may pump: each of its frames is told (`node_completed`), with the node's
+    /// failure if it failed and nothing was recorded, and taken out of the list.
+    void end_frames_() noexcept;
 
     /// On the ROOT of a connection that is being destroyed: what it queued goes with it, and none of its callbacks
     /// runs -- a fluent node's, which runs in its destructor, included (Huly QB-1283). See discard_().
     bool _discarded{false};
     /// The error() this node holds was reported by an await() already: the next empty await() reports success.
     bool _reported{false};
+    bool _kept_reported{false}; ///< on the ROOT: the reported mark of the word kept beside error() (keep_error_())
+    bool _awaited{false};       ///< an await() linked a frame on this node once: its destruction tells the frames
     void
     discard_() noexcept {
         _discarded = true;

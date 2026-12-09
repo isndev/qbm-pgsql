@@ -46,6 +46,8 @@ Transaction::Transaction(PreparedQueryStorage &storage) noexcept
     , _error{no_error_yet} {}
 
 Transaction::~Transaction() {
+    if (_awaited) [[unlikely]]
+        end_frames_();
     while (!_sub_commands.empty()) {
         pop_transaction();
     }
@@ -73,10 +75,33 @@ Transaction::note_failure_() {
     if (head == nullptr)
         return;
     for (auto *frame = *head; frame != nullptr; frame = frame->prev)
-        if (frame->node == this) {
+        if (frame->node == this && !frame->failed) { // the first failure of the window, its cause, is kept
             frame->failed = true;
             frame->error  = _error;
         }
+}
+
+void
+Transaction::end_frames_() noexcept {
+    Transaction *root = this;
+    while (root->_parent != nullptr)
+        root = root->_parent;
+    auto **link = root->await_frames_(); // null once the connection's destruction began: its frames are told already
+    if (link == nullptr)
+        return;
+    while (*link != nullptr) {
+        auto *const frame = *link;
+        if (frame->node != this) {
+            link = &frame->prev;
+            continue;
+        }
+        if (!frame->failed && !_result) {
+            frame->failed = true;
+            frame->error  = _error;
+        }
+        frame->gone = await_frame::gone_t::node_completed;
+        *link       = frame->prev;
+    }
 }
 
 bool
@@ -89,7 +114,8 @@ Transaction::fail(error::db_error const &err) {
     _result = false;
     for (auto *node = this; node; node = node->_parent) {
         node->keep_error_(); // on the connection's root: the owner's word, put back at the session's end (keep_error_())
-        node->_error = err;
+        node->_error    = err;
+        node->_reported = false; // a new word: no await() reported it
     }
     note_failure_();
 }
@@ -125,8 +151,9 @@ Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
         const error::connection_error err{"connection is not established; query rejected (the handle is disconnected)"};
         for (auto *node = this; node; node = node->_parent) {
             node->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
-            node->_result = false;
-            node->_error  = err;
+            node->_result   = false;
+            node->_error    = err;
+            node->_reported = false;
             node->note_failure_();
         }
         cmd->fail_all_pending(err);
@@ -170,9 +197,11 @@ Transaction::pop_query() {
 void
 Transaction::fail_all_pending(error::db_error const &err, drained_query_observer *observer) {
     _result = false;
-    if (_parent != nullptr)
-        _error = err; // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
-    note_failure_();  // on the root, the connection's word -- the loss, the FATAL, the client's end -- written before
+    if (_parent != nullptr) {
+        _error    = err; // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
+        _reported = false;
+    }
+    note_failure_(); // on the root, the connection's word -- the loss, the FATAL, the client's end -- written before
     // Swap the queues out before draining so an on_error callback that enqueues
     // new work (or otherwise mutates this node) cannot make the loops re-enter
     // or invalidate their own iteration.
@@ -268,13 +297,15 @@ Transaction::await() {
     if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
         return status{result_impl{}, error::db_error{error::client_error{why}}, false};
     // What it leaves in error() and the result: owned (calling_back(): a drain, a hook or a callback while the connection
-    // is not ready) -- as found; made while the connection is not ready -- error() and the word kept beside it as found
-    // (the connection's word, which disconnect() and every "once down" reading read), the result reset; a session
-    // ended under it -- the connection's word at return; otherwise the neutral baseline, as in 3.3.0.
+    // is not ready) -- as found; a session ended under it -- the connection's word at return; a session begun under it
+    // -- error() as the connection left it, neutral at ready; made while the connection is not ready -- error() and the
+    // word kept beside it as found (the connection's word, which disconnect() and every "once down" reading read), the
+    // result reset; otherwise the neutral baseline, as in 3.3.0.
     const bool                     owned          = root->calling_back();
     const bool                     not_ready      = !owned && !root->connection_ready_();
     const bool                     found_result   = _result;
     const std::uint64_t            sessions_ended = root->sessions_ended_();
+    const std::uint64_t            sessions_begun = root->sessions_begun_();
     std::optional<error::db_error> found_error;
     if (owned || not_ready)
         found_error = _error;
@@ -291,21 +322,22 @@ Transaction::await() {
     _error  = error::db_error{no_error_yet};
     _result = true;
 
-    // The record of its own window: linked on the root while it pumps, a failure written on this node meanwhile is
-    // recorded in it at that moment (note_failure_()); what resets the shared state afterwards in the same loop turn -- a
-    // link's install, the session's start, a nested await()'s exit -- does not touch it. No allocation (QB-1283).
+    // The record of its own window: linked on the root while it pumps, the first failure written on this node meanwhile
+    // is recorded in it at that moment (note_failure_()); what resets the shared state afterwards in the same loop turn
+    // -- a link's install, the session's start, a nested await()'s exit -- does not touch it. No allocation (QB-1283).
     await_frame   frame;
     await_frame **head = root->await_frames_();
     frame.node         = this;
     if (head != nullptr) {
         frame.prev = *head;
         *head      = &frame;
+        _awaited   = true;
     }
     struct unlink {
         await_frame **head;
         await_frame  *frame;
         ~unlink() {
-            if (head != nullptr)
+            if (head != nullptr && frame->gone == await_frame::gone_t::no) // a destroyed root is never written
                 *head = frame->prev;
         }
     } const unlink_frame{head, &frame};
@@ -313,16 +345,26 @@ Transaction::await() {
     // Drive libev with `listener::current.run(EVRUN_ONCE)` — not `async::run_once()`:
     // fluent `.await()` may run from inside a coroutine body (under `run_ready()`);
     // `async::*` entry points reject that nesting to prevent re-entrant blocking pumps.
-    while (!_sub_commands.empty() || !_queries.empty())
+    // What it waits on may be destroyed in a turn -- the connection by a hook the texts allow to destroy it, a block's
+    // node by its own completion --: the frame says so, tested after EACH turn before this node or the root is read
+    // again, and the await() returns at once, touching neither (QB-1283).
+    while (!_sub_commands.empty() || !_queries.empty()) {
         qb::io::async::listener::current.run(EVRUN_ONCE);
+        if (frame.gone == await_frame::gone_t::connection_destroyed) [[unlikely]]
+            return status{result_impl{}, error::db_error{error::client_error{"the connection was destroyed while this await() waited"}}, false};
+        if (frame.gone == await_frame::gone_t::node_completed) [[unlikely]]
+            return frame.failed ? status{result_impl{}, std::move(*frame.error), false}
+                                : status{result_impl{}, error::db_error{no_error_yet}, true};
+    }
 
-    // The status: the failure recorded in its window, else a failure found at entry, else what the node holds -- never
-    // a success for a statement whose failure callback ran.
+    // The status: the failure recorded in its window, else a failure found at entry, else what the node holds -- never a
+    // success for a failure recorded on the awaiting node.
     status out = frame.failed        ? status{std::move(results()), std::move(*frame.error), false}
                  : pre_failure_error ? status{std::move(results()), std::move(*pre_failure_error), false}
                                      : status{std::move(results()), _error, _result};
 
     const bool ended_under = root->sessions_ended_() != sessions_ended;
+    const bool began_under = root->sessions_begun_() != sessions_begun;
     if (owned) {
         _error  = std::move(*found_error);
         _result = found_result;
@@ -330,6 +372,11 @@ Transaction::await() {
         // The connection's word at return: the loss, the FATAL, the client's end -- or, a new attempt begun meanwhile,
         // that attempt's (install_link_(): from this link on, error() is its). Reported: the next empty await() succeeds.
         restore_error_();
+        _result   = true;
+        _reported = true;
+    } else if (began_under) {
+        // A session began while it waited: error() as the connection left it -- neutral at ready, whatever the
+        // handshake failed --, never what was found before it (QB-1283).
         _result   = true;
         _reported = true;
     } else if (not_ready) {

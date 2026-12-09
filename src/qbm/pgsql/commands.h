@@ -133,8 +133,8 @@ public:
     /**
      * @brief Handles sub-command status updates
      *
-     * Updates this transaction's result status based on
-     * the status of sub-commands.
+     * Updates this block's result, recording nothing in an await() frame: the block's failure reaches a frame of this
+     * node when it goes (end_frames_()), the root's through the pop -- as a statement node's own result writes (QB-1283).
      *
      * @param status Result status of the sub-command
      */
@@ -329,8 +329,8 @@ public:
     /**
      * @brief Handles sub-command status updates
      *
-     * Updates this savepoint's result status. The parent sees the outcome of
-     * the queued rollback/release cleanup instead of the handled child error.
+     * Updates this savepoint's result, recording nothing in an await() frame (QB-1283): the parent sees the outcome
+     * of the queued rollback/release cleanup instead of the handled child error -- a recovery, never a recorded one.
      *
      * @param status Result status of the sub-command
      */

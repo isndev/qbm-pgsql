@@ -815,6 +815,7 @@ private:
     dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
     await_frame               *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
     std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
+    std::uint64_t              _ready_times   = 0;                         ///< sessions begun: enter_ready_()
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -1040,6 +1041,11 @@ private:
     [[nodiscard]] await_frame **
     await_frames_() noexcept override {
         return &_await_frames;
+    }
+
+    [[nodiscard]] std::uint64_t
+    sessions_begun_() const noexcept override {
+        return _ready_times;
     }
 
     [[nodiscard]] bool
@@ -1593,6 +1599,7 @@ private:
         const bool follows_gap = _ever_ready; // an earlier ready session of this lifecycle: the server published meanwhile
         if (follows_gap)
             ++_stats.reconnects; // a ready connection reached after a lost one
+        ++_ready_times;          // a session begins (sessions_begun_())
         _state         = qb::io::connection_state::ready;
         _session_ready = true;
         _result        = true; // the session begins here: a drain's, a handshake's failure is not its (QB-1283)
@@ -3550,6 +3557,9 @@ public:
      * base class.
      */
     ~Database() {
+        // An await() pumping on it -- a hook destroyed it -- returns at once, reading nothing of it again (QB-1283).
+        for (auto *frame = std::exchange(_await_frames, nullptr); frame != nullptr; frame = frame->prev)
+            frame->gone = await_frame::gone_t::connection_destroyed;
         discard_(); // what is queued goes with it: none of its callbacks runs, a fluent node's included
         *_alive          = false;
         _gate->live      = 0;
@@ -3817,12 +3827,13 @@ public:
     /**
      * @brief Called each time the connection becomes ready: the first connection, and after every
      *        reconnection (Huly QB-111).
-     * @details Three hooks may DESTROY the connection: this one, the policy's `on_retry`, and `on_down` when it
-     *          ends a `connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` --
-     *          nothing of the connection is read after them (Huly QB-1283) --, and only with no callback of this
-     *          connection on the stack under them: a drained or completion callback that runs the loop resumes the
-     *          coroutine that tells them, and the connection would be freed under it. The hook's own closure goes
-     *          with the connection: touch nothing it captured afterwards. Every other callback and hook must
+     * @details Three hooks may DESTROY the connection: this one, the policy's `on_retry`, and `on_down` when it ends a
+     *          `connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` -- nothing of the
+     *          connection is read after them (Huly QB-1283) --, and only with no callback of this connection on the
+     *          stack under them: a drained or completion callback that runs the loop resumes the coroutine that tells
+     *          them, and the connection would be freed under it. An `await()` made outside every callback and pumping
+     *          on the connection returns at once, false, reading nothing of it again (QB-1283). The hook's own closure
+     *          goes with the connection: touch nothing it captured afterwards. Every other callback and hook must
      *          not, as a completion callback must not: `on_disconnected`, `on_down` told at a link's loss or by a
      *          `disconnect()`, `on_notice`, `on_query_complete`, the handshake hook, a notify consumer's
      *          `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the
@@ -4834,6 +4845,8 @@ public:
                 own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
                                                               : error::db_error{error::client_error("database disconnected")});
         }
+        if (was_live)
+            note_failure_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
         if (was_live && !_server_failed) {
             if (_completion_callback_depth != 0) {
                 _deferred_disconnect = DeferredDisconnect::transport;
@@ -5084,6 +5097,7 @@ private:
         ++_session_ends; // the client's end ends the session
         std::exception_ptr thrown;
         say_client_end_();
+        note_failure_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
         } else {
