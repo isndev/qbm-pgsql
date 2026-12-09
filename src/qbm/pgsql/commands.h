@@ -534,7 +534,7 @@ public:
      * will be caught and will cause the parent transaction to be marked as failed.
      */
     ~Then() {
-        if (!parent()->result())
+        if (discarded_() || !parent()->result())
             return;
         try {
             _on_success(*(parent()));
@@ -578,7 +578,7 @@ public:
      * will be caught and will cause the parent transaction to be marked as failed.
      */
     ~Error() {
-        if (parent()->result())
+        if (discarded_() || parent()->result())
             return;
 
         try {

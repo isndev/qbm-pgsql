@@ -790,10 +790,15 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   refusal's callback that throws under a handler of the read dispatch sends nothing
   more: the link ends where the exception reaches qb-io, and under `on_notify` /
   `on_notice`, which contain it, the session goes on and its queue leaves when the
-  handler returns. The handshake hook is cancelled (its coroutine destroyed where it
-  waits, from the loop, never while it executes; resumed first by its own query's
-  failure) by its link's loss, its attempt's deadline, a `disconnect()` or the
-  destruction; it goes with a destroyed run and is never started once its attempt ended.
+  handler returns (a refusal reached there that throws too is contained and logged).
+  The handshake hook is cancelled (its coroutine destroyed where it waits, from the
+  loop, never while it executes on the thread's scheduler; resumed first by its own
+  query's failure) by its link's loss, its attempt's deadline, a `disconnect()` or the
+  destruction; it goes with a destroyed run and is never started once its attempt ended;
+  a hook let go may still be alive while the next attempt's hook runs. A hook may
+  destroy its connection: nothing of it is read after. `await()` made while the
+  connection calls back (a drain, a callback, a hook) leaves `error()` and the drain's
+  result as found; a database destroyed runs no callback of its queued work.
   A run whose awaiting coroutine is destroyed leaves `connecting` (or `handshaking`)
   until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp

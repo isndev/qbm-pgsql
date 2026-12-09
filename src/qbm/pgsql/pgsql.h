@@ -812,6 +812,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
+    unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -1027,12 +1028,19 @@ private:
     }
 
     /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
-    /// hook is a callback the connection calls: what its own push wrote is undone when it has returned.
+    /// hook is a callback the connection calls: what its own push wrote is undone when it has returned. A hook may
+    /// destroy the connection -- the code after each one reads the alive token first --: nothing of it is read again
+    /// then, the token copied before the hook says so (Huly QB-1283).
     template <typename Fn, typename... Args>
     void
     tell_(Fn &hook, char const *what, Args... args) noexcept {
+        const auto alive = _alive;
         restore_error_();
+        ++_hooks_told;
         notify_(hook, what, args...);
+        if (!*alive)
+            return;
+        --_hooks_told;
         restore_error_();
     }
 
@@ -1373,7 +1381,11 @@ private:
      *          an inline resume. While one is, the cancel waits: it is tried again from the loop, a millisecond
      *          later. So a hook let go by what ended its attempt is destroyed from the loop, after what was already
      *          queued has run -- one that was already made ready runs to where it next waits --, and a hook whose
-     *          run is destroyed from outside any coroutine goes at once (Huly QB-1283).
+     *          run is destroyed from outside any coroutine goes at once. The retry is an `async::callback()`: an
+     *          allocation that fails there, under `noexcept`, ends the process, as qb's `push` / `send` do. The
+     *          test answers for this thread's scheduler alone: a hook resumed by ANOTHER scheduler's drain that runs
+     *          the loop from its body is not seen executing -- qb-io has no thread-wide answer --, and is destroyed
+     *          under its own body; keep a hook's frames on the thread's scheduler (Huly QB-1283).
      */
     static void
     end_hook_(std::shared_ptr<hook_state> state) noexcept {
@@ -2227,7 +2239,7 @@ private:
                 // from here: the exception leaves at once, the session left ready to send (nothing was dispatched).
                 // Where it reaches qb-io it ends the link, whose loss fails the queue; a handler that contains it
                 // (on_notify, on_notice) returns to a session that goes on, and on(message) then gives the queue its
-                // next step (QB-1283).
+                // next step, containing what a refusal reached there throws (QB-1283).
                 std::exception_ptr thrown;
                 try {
                     on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
@@ -3504,6 +3516,7 @@ public:
      * base class.
      */
     ~Database() {
+        discard_(); // what is queued goes with it: none of its callbacks runs, a fluent node's included
         *_alive          = false;
         _gate->live      = 0;
         _gate->admitting = false;
@@ -3659,7 +3672,8 @@ public:
      * caller's next loop pass, not when the back-off is over, and touches nothing of a connection that is gone.
      * An attempt whose transport is still being made is let go the same way. A run whose awaiting coroutine
      * is DESTROYED leaves the connection as it was -- `connecting`, or `handshaking` when its handshake was running:
-     * its hook is destroyed with it, its link stays installed until the attempt's deadline drops it -- and every
+     * its hook goes with it -- at once from outside any coroutine, from the loop when it is reclaimed from a drain
+     * (`with_deadline()`, `when_any()`) --, its link stays installed until the attempt's deadline drops it -- and every
      * `connect()` answers `false` at once, until a `disconnect()`, which whoever destroyed it must call.
      *
      * @param policy The attempts and their backoff (defaults: unlimited attempts).
@@ -3748,11 +3762,16 @@ public:
      *          attempt: at the loss of its link, at the attempt's deadline, at a `disconnect()` and at the
      *          connection's destruction a hook that has not returned is cancelled -- its coroutine destroyed where
      *          it waits. One that awaits a query of its own session is resumed by that query's failure first, and
-     *          goes on to where it next waits, or to its end. The destruction is made from the loop, once no
-     *          coroutine of the thread is executing -- a millisecond after its handshake went on, at the earliest:
-     *          a hook that something else had made ready by then runs until it next waits. A hook that had not
-     *          begun is never started; the hook of a run whose awaiting coroutine is destroyed goes with it. What
-     *          it had begun elsewhere is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
+     *          goes on to where it next waits, or to its end -- held twice: it is let go after the work in flight
+     *          failed, and its end is deferred behind what was queued. The destruction is made from the loop, once
+     *          no coroutine of this thread's scheduler is executing -- a millisecond after its handshake went on,
+     *          at the earliest: a hook that something else had made ready by then runs until it next waits; one
+     *          resumed by ANOTHER scheduler's drain that runs the loop is not seen executing, and is destroyed under
+     *          its own body. So a hook let go may still be alive while the next attempt's hook runs: its session
+     *          refuses. A hook that had not begun is never started; the hook of a run whose awaiting coroutine is
+     *          destroyed goes with it -- at once from outside any coroutine, from the loop when reclaimed from a
+     *          drain. A hook may destroy the connection: nothing of it is read after. What it had begun elsewhere
+     *          is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
      * @return *this
      */
     Database<QB_IO_, NotifyDerived> &
@@ -4069,6 +4088,13 @@ public:
     [[nodiscard]] bool
     in_transaction() const noexcept override {
         return _txn_status == 'T' || _txn_status == 'E';
+    }
+
+    /// Whether this connection is calling back -- a drain, a completion callback or a hook of it on the stack:
+    /// `await()` then leaves the connection's error() and result as it found them (Huly QB-1283).
+    [[nodiscard]] bool
+    calling_back() const noexcept override {
+        return (_completion_callback_depth | _drain_depth | _hooks_told) != 0;
     }
 
     /**
@@ -4650,9 +4676,19 @@ public:
         else
             on_unhandled_message(*msg);
         // The handler returned, so it contained that exception (on_notify, on_notice): the session goes on, and what
-        // was queued behind the refusal leaves now -- nothing of the refusal is on the stack any more.
-        if (_dispatching == dispatch_state::refused) [[unlikely]]
-            process_if_query_ready();
+        // was queued behind the refusal leaves now -- nothing of the refusal is on the stack any more. This step is the
+        // library's, no handler's: what a refusal reached in it throws is contained and logged here, and the queue goes
+        // on -- the same outcome whichever callback of the chain threw first.
+        while (_dispatching == dispatch_state::refused) [[unlikely]] {
+            _dispatching = dispatch_state::on;
+            try {
+                process_if_query_ready();
+            } catch (std::exception const &ex) {
+                QB_LOG_WARN("[pgsql] the error callback of a refused query threw: " << ex.what());
+            } catch (...) {
+                QB_LOG_WARN("[pgsql] the error callback of a refused query threw a non-std exception");
+            }
+        }
     }
 
     /**
@@ -4870,8 +4906,9 @@ public:
      * whatever a failure callback of the work it drains writes after it (a query submitted again and refused, what
      * a fluent callback threw): once its teardown and its drain are over, error() reads the client's end --,
      * unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that
-     * error stays, the server having ended the session first. With no session to end -- the connection already
-     * `down`, a run between two attempts -- error() keeps what it holds; ending an attempt whose transport is still
+     * error stays, the server having ended the session first. With no session to end -- the connection idle or
+     * already `down` -- error() keeps what it holds; between two attempts it ends the run, error() reading the last
+     * attempt's error whatever a statement refused meanwhile wrote; ending an attempt whose transport is still
      * being made (TCP, the SSLRequest, the TLS handshake), which holds no error of its own yet -- error() reading
      * nothing, or the error an earlier `connect()` left --, it reads `database disconnected by client` too (Huly
      * QB-1283).

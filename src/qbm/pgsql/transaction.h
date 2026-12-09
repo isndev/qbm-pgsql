@@ -75,8 +75,9 @@ public:
     virtual void on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept = 0;
 
     /// One drained sub-command is about to go, its own queue failed: a fluent node's callback runs in its destructor,
-    /// and a fluent `.error()` READS error() there (Huly QB-1283).
-    virtual void on_drained_node() noexcept = 0;
+    /// and a fluent `.error()` READS error() there (Huly QB-1283). Does nothing by default.
+    virtual void
+    on_drained_node() noexcept {}
 
 protected:
     ~drained_query_observer() = default;
@@ -119,10 +120,12 @@ protected:
      *          each callback of the drain, a drained query's or a fluent node's, and when the drain is over; before a
      *          hook is told and when it has returned; and where the connection reads error() to decide -- the link's
      *          teardown, a disconnect() that ends an attempt, the end of a run. So no callback the connection calls
-     *          on an ended session is handed, or leaves behind, what another one wrote. A statement refused with no
-     *          session to end keeps its refusal until then: disconnect() on a connection that is idle or down puts
-     *          nothing back. A callback that calls connect*() or disconnect() makes the connection speak: that is the
-     *          owner's word from there (Huly QB-1283).
+     *          on an ended session is handed, or leaves behind, what another one wrote -- but a hook that destroyed
+     *          the connection leaves nothing to put back, and nothing of it is read. An await() made while the
+     *          connection calls back (calling_back()) leaves error() and the result as it found them. A statement
+     *          refused with no session to end keeps its refusal until then: disconnect() on a connection that is idle
+     *          or down puts nothing back. A callback that calls connect*() or disconnect() makes the connection speak:
+     *          that is the owner's word from there (Huly QB-1283).
      */
     void
     keep_error_() {
@@ -140,6 +143,22 @@ protected:
     own_error_(error::db_error err) {
         _error = std::move(err);
         _error_kept.reset();
+    }
+
+    /// On the ROOT of a connection that is being destroyed: what it queued goes with it, and none of its callbacks
+    /// runs -- a fluent node's, which runs in its destructor, included (Huly QB-1283). See discard_().
+    bool _discarded{false};
+    void
+    discard_() noexcept {
+        _discarded = true;
+    }
+    /// Whether the connection this node belongs to is being destroyed: a fluent node then runs nothing.
+    [[nodiscard]] bool
+    discarded_() const noexcept {
+        for (auto const *node = this; node != nullptr; node = node->_parent)
+            if (node->_discarded)
+                return true;
+        return false;
     }
 
     // Statement timeout: applied on the server in the same simple-query batch as `BEGIN`
@@ -246,6 +265,17 @@ public:
     in_transaction() const noexcept {
         const Transaction *p = parent();
         return p != nullptr && p->in_transaction();
+    }
+
+    /**
+     * @brief Whether the connection is calling back: a drain, a completion callback or a hook of it on the stack.
+     * @details The root `Database` overrides it. `await()` made there reports its own statement and leaves the
+     *          connection's error() and result as it found them: they are the connection's word and the drain's
+     *          failure, not the awaiting caller's to reset (Huly QB-1283).
+     */
+    [[nodiscard]] virtual bool
+    calling_back() const noexcept {
+        return false;
     }
 
     /**

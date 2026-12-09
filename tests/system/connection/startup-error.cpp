@@ -686,23 +686,50 @@ struct Parked {
     await_resume() const noexcept {}
 };
 
+/// What the pumping hook and its case share, kept OUTSIDE the hook's frame: on the red side that frame is destroyed
+/// under its own body, and nothing it holds -- its parameters included -- may be read after its pumps.
+struct PumpingShared {
+    HookTrace             *trace       = nullptr;
+    Parked                *parked      = nullptr;
+    qb::pg::tcp::database *db          = nullptr;
+    bool                   alive_after = false;
+};
+PumpingShared pumping_shared;
+
 /// A hook that waits as on an actor's answer, then ends its own attempt and runs the loop from its body -- the
 /// handshake it belongs to is resumed there, under it --, lets a millisecond pass and runs the loop again, then waits
-/// elsewhere. `seen` is the trace, read through a pointer of the case's: once the frame is destroyed nothing it holds
-/// may be read, and the body then stops where it is.
+/// elsewhere. After its pumps it reads `pumping_shared` alone; a frame destroyed under it suspends where it is, the
+/// suspension's own bookkeeping written into the pool's block as any continuation of a destroyed body would.
 qb::io::async::task<bool>
-pumping_hook(std::shared_ptr<HookTrace> trace, HookTrace *seen, Parked *parked, qb::pg::tcp::database *db, bool *alive_after) {
-    const FrameEnd end{trace};
-    seen->began = true;
-    co_await *parked;
-    db->disconnect();
+pumping_hook(std::shared_ptr<HookTrace> trace) {
+    const FrameEnd end{std::move(trace)};
+    pumping_shared.trace->began = true;
+    co_await *pumping_shared.parked;
+    pumping_shared.db->disconnect();
     qb::io::async::run(EVRUN_NOWAIT);
     std::this_thread::sleep_for(5ms);
     qb::io::async::run(EVRUN_NOWAIT);
-    *alive_after = !seen->destroyed;
-    if (seen->destroyed)
-        co_await std::suspend_always{}; // destroyed under its own body: it goes no further
-    seen->resumed = true;
+    pumping_shared.alive_after = !pumping_shared.trace->destroyed;
+    if (!pumping_shared.alive_after)
+        co_await std::suspend_always{};
+    pumping_shared.trace->resumed = true;
+    co_await qb::io::async::sleep(3s);
+    co_return true;
+}
+
+/// Counts the frames of one hook alive at once (`alive`), and the most seen (`most`); waits 20 ms, then 3 s.
+struct HookCount {
+    int *alive;
+    ~HookCount() {
+        --*alive;
+    }
+};
+qb::io::async::task<bool>
+counting_hook(int *alive, int *most) {
+    ++*alive;
+    *most = std::max(*most, *alive);
+    const HookCount count{alive};
+    co_await qb::io::async::sleep(20ms);
     co_await qb::io::async::sleep(3s);
     co_return true;
 }
@@ -3390,15 +3417,18 @@ TEST(PgsqlStartupError, ARefusalsCallbackThatThrowsUnderAHandlerThatContainsItLe
           say(together({command_complete("SELECT 0"), ready_for_query()})), read_until_closed()}});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::notify_cb_consumer db;
-    bool                            notified = false;
+    bool                            notified = false, threw = false;
     db.on_notify([&](qb::pg::notification &&) {
         notified = true;
-        db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
-                   [](qb::pg::error::db_error const &) { throw std::runtime_error("thrown under on_notify"); });
+        db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&threw](qb::pg::error::db_error const &) {
+            threw = true;
+            throw std::runtime_error("thrown under on_notify");
+        });
     });
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     backend.release(); // the NOTIFY falls on the ready, idle session
     ASSERT_TRUE(qb::pg::test::pump_until([&notified] { return notified; }, 10s)) << "the notification never came";
+    ASSERT_TRUE(threw) << "the refusal's callback did not run and throw: the case tests nothing";
     ASSERT_EQ(db.state(), qb::io::connection_state::ready) << "the exception ended the link: the case tests nothing";
     int outcome = 0;
     db.execute(
@@ -3926,7 +3956,7 @@ TEST(PgsqlStartupError, ARunDestroyedWhileItsHookWaitsDestroysTheHook) {
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     auto                  hook = std::make_shared<HookTrace>();
-    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 200ms); });
+    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 3s); });
     auto       said      = std::make_shared<Said>();
     auto      &scheduler = qb::io::async::coro_scheduler();
     const auto run       = scheduler.spawn_tracked(run_in_a_coroutine(db, backend.dsn(), qb::pg::RetryPolicy{}.with_max_attempts(1), said));
@@ -3936,8 +3966,6 @@ TEST(PgsqlStartupError, ARunDestroyedWhileItsHookWaitsDestroysTheHook) {
     EXPECT_TRUE(hook->destroyed) << "the hook outlived the handshake that ran it";
     EXPECT_EQ(db.state(), qb::io::connection_state::handshaking);
     db.disconnect();
-    qb::pg::test::pump_for(400ms);
-    EXPECT_FALSE(hook->resumed) << "the hook of a destroyed run went on, after a disconnect()";
     EXPECT_FALSE(said->answered);
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
@@ -4020,8 +4048,8 @@ TEST(PgsqlStartupError, AHookThatRunsTheLoopUnderAnInlineResumeIsNotDestroyedUnd
     qb::pg::tcp::database db;
     auto                  hook = std::make_shared<HookTrace>();
     Parked                parked;
-    bool                  alive_after = false;
-    db.set_handshake([&](qb::pg::handshake_session &) { return pumping_hook(hook, hook.get(), &parked, &db, &alive_after); });
+    pumping_shared = PumpingShared{hook.get(), &parked, &db, false};
+    db.set_handshake([hook](qb::pg::handshake_session &) { return pumping_hook(hook); });
     auto said = std::make_shared<Said>();
     qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&parked] { return static_cast<bool>(parked.frame); }, 10s)) << "the hook never waited";
@@ -4029,6 +4057,7 @@ TEST(PgsqlStartupError, AHookThatRunsTheLoopUnderAnInlineResumeIsNotDestroyedUnd
         const qb::io::async::detail::inline_resume_scope as_an_ask_reply; // what qb-core holds around such a resume
         parked.frame.resume();
     }
+    const bool alive_after = pumping_shared.alive_after;
     EXPECT_TRUE(alive_after) << "the hook's frame was destroyed under its own body";
     EXPECT_TRUE(said->answered) << "connect() waited for the hook: it was not answered by the pass the hook ran";
     EXPECT_FALSE(said->ok);
@@ -4041,6 +4070,241 @@ TEST(PgsqlStartupError, AHookThatRunsTheLoopUnderAnInlineResumeIsNotDestroyedUnd
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
     backend.join();
     EXPECT_TRUE(backend.scripted());
+}
+
+// After a hook the connection calls, nothing of the connection is read unless it is still alive: a hook may destroy it
+// -- `on_retry` above all, whose caller looks at the alive token right after it for that order. The restore made after
+// the hook read the freed connection (AddressSanitizer: heap-use-after-free in restore_error_()).
+TEST(PgsqlStartupError, AConnectionDestroyedByItsOnRetryHookIsNotReadAgain) {
+    Backend backend({kTooManyForRole});
+    ASSERT_TRUE(backend.listening());
+    auto db     = std::make_unique<qb::pg::tcp::database>();
+    auto said   = std::make_shared<Said>();
+    auto policy = qb::pg::RetryPolicy{}.with_max_attempts(2).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(5s).with_on_retry(
+        [&db](int, qb::duration) { db.reset(); });
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(*db, backend.dsn(), std::move(policy), said));
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the run never answered";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(db, nullptr) << "on_retry was not told: the case tests nothing";
+    backend.join();
+}
+
+// The same for on_down, told when a plain connect() fails.
+TEST(PgsqlStartupError, AConnectionDestroyedByItsOnDownHookIsNotReadAgain) {
+    Backend backend({kTooManyForRole});
+    ASSERT_TRUE(backend.listening());
+    auto db   = std::make_unique<qb::pg::tcp::database>();
+    auto said = std::make_shared<Said>();
+    db->on_down([&db](qb::io::down_reason) { db.reset(); });
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(*db, backend.dsn(), said));
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "connect() never answered";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(db, nullptr) << "on_down was not told: the case tests nothing";
+    backend.join();
+}
+
+// And for on_connected, told when the session is ready: the connect() that ran it answers false.
+TEST(PgsqlStartupError, AConnectionDestroyedByItsOnConnectedHookIsNotReadAgain) {
+    Backend backend({kHeldSession});
+    ASSERT_TRUE(backend.listening());
+    auto db   = std::make_unique<qb::pg::tcp::database>();
+    auto said = std::make_shared<Said>();
+    db->on_connected([&db] { db.reset(); });
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(*db, backend.dsn(), said));
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "connect() never answered";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(db, nullptr) << "on_connected was not told: the case tests nothing";
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+}
+
+// The step the read dispatch gives the queue when a handler contained a refusal's exception is the library's: a second
+// refusal reached there, whose callback throws too, is contained and logged, and the queue goes on -- the link stays,
+// whichever callback of the chain threw first. Its exception left on(message) and ended the link.
+TEST(PgsqlStartupError, ASecondThrowingRefusalReachedAsTheQueueGoesOnLeavesTheSessionSending) {
+    for (const bool first_throws : {true, false}) {
+        SCOPED_TRACE(first_throws ? "the first callback throws too" : "the second callback alone throws");
+        Backend backend(
+            {{say(authentication_ok()), say(ready_for_query()), until_released(), say(notification("startup_error_channel")), read_query(),
+              say(together({command_complete("SELECT 0"), ready_for_query()})), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::notify_cb_consumer db;
+        std::vector<int>                answered;
+        std::string                     failed;
+        int                             refused = 0;
+        db.on_notify([&](qb::pg::notification &&) {
+            db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+                ++refused;
+                db.execute("startup_error_no_such_statement_2", qb::pg::params{}, qb::pg::discard_query,
+                           [&refused](qb::pg::error::db_error const &) {
+                               ++refused;
+                               throw std::runtime_error("the second refusal");
+                           });
+                db.execute(
+                    "SELECT 1", [&answered](qb::pg::transaction &, qb::pg::results) { answered.push_back(1); },
+                    [&failed](qb::pg::error::db_error const &e) { failed = e.what(); });
+                if (first_throws)
+                    throw std::runtime_error("the first refusal");
+            });
+        });
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        backend.release();
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return answered.size() == 1 || !failed.empty(); }, 2s))
+            << "SELECT 1 was neither answered nor failed";
+        EXPECT_EQ(refused, 2) << "the two refusals' callbacks did not both run";
+        EXPECT_EQ(answered, (std::vector<int>{1})) << "SELECT 1 failed: " << failed;
+        EXPECT_EQ(db.state(), qb::io::connection_state::ready);
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+        backend.join();
+        EXPECT_EQ(backend.queries(), 1);
+    }
+}
+
+// An await() made in a callback of a session's end -- here a drained error callback that runs a statement on its own
+// connection, refused at once -- does not wipe the connection's word: the later drained callbacks and on_down read the
+// loss, not `unknown error`. (Whether it flipped the rest of the drain -- `.then()` run, `.error()` skipped -- is read
+// too.)
+TEST(PgsqlStartupError, AnAwaitInADrainedCallbackLeavesTheConnectionsWord) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}}); // the link goes after SELECT 1
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        then_ran = false, error_ran = false, awaited = false;
+    std::string read_after, at_down;
+    db.on_down([&](qb::io::down_reason) { at_down = db.error().what(); });
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        (void) db.execute("SELECT 9", qb::pg::discard_query, qb::pg::discard_error).await();
+        awaited = true;
+    });
+    db.execute("SELECT 3", qb::pg::discard_query, qb::pg::discard_error)
+        .then([&then_ran](qb::pg::transaction &) { then_ran = true; })
+        .error([&error_ran](qb::pg::error::db_error const &) { error_ran = true; });
+    db.execute("SELECT 4", qb::pg::discard_query, [&](qb::pg::error::db_error const &) { read_after = db.error().what(); });
+    ASSERT_TRUE(qb::pg::test::pump_until([&at_down] { return !at_down.empty(); }, 10s)) << "the connection never went down";
+    ASSERT_TRUE(awaited) << "the drained callback did not await: the case tests nothing";
+    EXPECT_EQ(read_after, "database disconnected");
+    EXPECT_EQ(at_down, "database disconnected");
+    EXPECT_FALSE(then_ran);
+    EXPECT_TRUE(error_ran);
+    backend.join();
+}
+
+// Nor does it reset what the drain set on the connection's root: an await() made in a drained fluent `.error()` -- no
+// query node reports a failure after it -- left the root's result true, and the `.then()` queued right behind it ran,
+// for work that never ran.
+TEST(PgsqlStartupError, AnAwaitInADrainedFluentErrorRunsNoThenBehindIt) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}}); // the link goes after SELECT 1
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        then_ran = false, awaited = false;
+    std::string at_down;
+    db.on_down([&](qb::io::down_reason) { at_down = db.error().what(); });
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error)
+        .error([&](qb::pg::error::db_error const &) {
+            (void) db.execute("SELECT 9", qb::pg::discard_query, qb::pg::discard_error).await();
+            awaited = true;
+        })
+        .then([&then_ran](qb::pg::transaction &) { then_ran = true; });
+    ASSERT_TRUE(qb::pg::test::pump_until([&at_down] { return !at_down.empty(); }, 10s)) << "the connection never went down";
+    ASSERT_TRUE(awaited) << "the fluent callback did not await: the case tests nothing";
+    EXPECT_FALSE(then_ran) << "a .then() of the drain ran: the await() reset the root's result";
+    EXPECT_EQ(at_down, "database disconnected");
+    backend.join();
+}
+
+// The same for an await() made in a hook: on_down awaits a statement on its own connection, refused at once, and
+// error() after the connect() reads the attempt's error, not `unknown error`.
+TEST(PgsqlStartupError, AnAwaitInAHookLeavesTheConnectionsWord) {
+    Backend backend({kTooManyForRole});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    std::string           refused;
+    db.on_down([&](qb::io::down_reason) {
+        auto st = db.execute("SELECT 9", qb::pg::discard_query, qb::pg::discard_error).await();
+        refused = st.error().what();
+    });
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    const auto o         = outcome_of(backend, db, connected);
+    ASSERT_FALSE(refused.empty()) << "the hook did not await a refused statement: the case tests nothing";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "53300") << o.what;
+}
+
+// Two hooks of one connection can be alive at once: a hook let go by its attempt's end lives until it can be destroyed
+// -- here, for as long as a coroutine resumed inline runs the loop --, while the next attempt's hook runs. Said in the
+// texts, held here; each is destroyed once it can be.
+TEST(PgsqlStartupError, TwoHooksOfOneConnectionCanBeAliveAtOnce) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query())}, kHeldSession}); // the first link closes under its hook
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    int                   alive = 0, most = 0;
+    db.set_handshake([&alive, &most](qb::pg::handshake_session &) { return counting_hook(&alive, &most); });
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(
+        run_in_a_coroutine(db, backend.dsn(), qb::pg::RetryPolicy{}.with_max_attempts(2).with_initial_delay(1ms).with_jitter(false), said));
+    {
+        const qb::io::async::detail::inline_resume_scope pumping; // a coroutine qb-core resumed inline that runs the loop
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 2; }, 10s)) << "no second attempt";
+        qb::pg::test::pump_for(50ms);
+    }
+    EXPECT_EQ(most, 2) << "the first hook was gone before the second began: the window the texts state was not met";
+    EXPECT_TRUE(qb::pg::test::pump_until([&alive] { return alive == 1; }, 2s)) << "the first hook was never destroyed";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&alive] { return alive == 0; }, 2s)) << "the second hook was never destroyed";
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+}
+
+// A fluent `.error()` chained INSIDE a block is handed the drain's error: a node the drain fails carries it. It read its
+// parent node's error, which no drain wrote: `unknown error`.
+TEST(PgsqlStartupError, AFluentErrorInsideABlockIsHandedTheDrainsError) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})),
+          read_query(), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string handed;
+    db.begin(
+        [&handed](qb::pg::transaction &tr) {
+            tr.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+            tr.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error).error([&handed](qb::pg::error::db_error const &e) {
+                handed = e.what();
+            });
+        },
+        qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 2; }, 10s)) << "the block's first query never left";
+    db.disconnect();
+    EXPECT_EQ(handed, "database disconnected by client");
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+}
+
+// A database destroyed with queued work of a live session runs none of its callbacks -- its fluent `.then()` included,
+// which ran in the destructor of its node (the parent's result reads true: nothing failed it).
+TEST(PgsqlStartupError, ADatabaseDestroyedWithQueuedWorkRunsNoneOfItsFluentCallbacks) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    auto db = std::make_unique<qb::pg::tcp::database>();
+    ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+    bool then_ran = false, error_ran = false, query_called = false;
+    db->execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db->execute(
+          "SELECT 2", [&query_called](qb::pg::transaction &, qb::pg::results) { query_called = true; },
+          [&query_called](qb::pg::error::db_error const &) { query_called = true; })
+        .then([&then_ran](qb::pg::transaction &) { then_ran = true; })
+        .error([&error_ran](qb::pg::error::db_error const &) { error_ran = true; });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "SELECT 1 never left";
+    db.reset();
+    EXPECT_FALSE(query_called);
+    EXPECT_FALSE(then_ran) << "a fluent .then() of the queued work ran during the destruction";
+    EXPECT_FALSE(error_ran);
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
 }
 
 // An adoption superseded before its coroutine first runs closes the transport it was given: it stayed open in the

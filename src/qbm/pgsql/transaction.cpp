@@ -151,6 +151,8 @@ Transaction::pop_query() {
 void
 Transaction::fail_all_pending(error::db_error const &err, drained_query_observer *observer) {
     _result = false;
+    if (_parent != nullptr)
+        _error = err; // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
     // Swap the queues out before draining so an on_error callback that enqueues
     // new work (or otherwise mutates this node) cannot make the loops re-enter
     // or invalidate their own iteration.
@@ -235,7 +237,16 @@ Transaction::await() {
     // client validation, etc.). When the queue is already empty at entry, snapshot outcome
     // before resetting if that snapshot is not a clean success.
     results() = {};
-    _error_kept.reset(); // the caller's own reading of error(): nothing is put back over what await() leaves
+    // Made while the connection is calling back (a drain, a completion callback, a hook): its error() and result are
+    // the connection's word and the drain's failure -- kept as found, the word kept beside them included. Otherwise
+    // the caller's own reading: nothing is put back over what await() leaves (Huly QB-1283).
+    const bool                     owned        = _parent == nullptr && calling_back();
+    const bool                     found_result = _result;
+    std::optional<error::db_error> found_error;
+    if (owned)
+        found_error = _error;
+    else
+        _error_kept.reset();
 
     const bool                     empty_at_entry = _sub_commands.empty() && _queries.empty();
     const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code);
@@ -259,9 +270,10 @@ Transaction::await() {
 
     status out{std::move(results()), std::move(_error), _result};
 
-    // Neutral baseline for the next fluent chain; `status` owns the moved error/results.
-    _error  = error::db_error{no_error_yet};
-    _result = true;
+    // Neutral baseline for the next fluent chain; `status` owns the moved error/results. Under the connection's
+    // callbacks, what was found.
+    _error  = owned ? std::move(*found_error) : error::db_error{no_error_yet};
+    _result = owned ? found_result : true;
 
     return out;
 }
