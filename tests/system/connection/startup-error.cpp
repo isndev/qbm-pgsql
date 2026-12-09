@@ -593,6 +593,50 @@ run_in_a_coroutine(qb::pg::tcp::database &db, std::string dsn, qb::pg::RetryPoli
     said->answered = true;
 }
 
+/// What a hook that waits did: it began; it went on after its wait; its frame was destroyed.
+struct HookTrace {
+    bool began     = false;
+    bool resumed   = false;
+    bool destroyed = false;
+};
+
+/// Says so when the frame that holds it is destroyed.
+struct FrameEnd {
+    std::shared_ptr<HookTrace> trace;
+    ~FrameEnd() {
+        trace->destroyed = true;
+    }
+};
+
+/// A hook that waits on a timer -- not on its own session -- then accepts.
+qb::io::async::task<bool>
+sleeping_hook(std::shared_ptr<HookTrace> trace, qb::duration nap) {
+    const FrameEnd end{trace};
+    trace->began = true;
+    co_await qb::io::async::sleep(nap);
+    trace->resumed = true;
+    co_return true;
+}
+
+enum class HookWaits { timer, own_query, another_connection };
+
+/// A hook that waits on a timer, on a query of its own session, or on the connect() of another connection.
+qb::io::async::task<bool>
+waiting_hook(std::shared_ptr<HookTrace> trace, HookWaits on, qb::pg::handshake_session *hs, qb::pg::tcp::database *elsewhere, std::string dsn) {
+    const FrameEnd end{trace};
+    trace->began = true;
+    if (on == HookWaits::timer) {
+        co_await qb::io::async::sleep(3s);
+    } else if (on == HookWaits::own_query) {
+        (void) co_await hs->execute("SELECT 0");
+    } else {
+        const bool up = co_await elsewhere->connect(dsn);
+        (void) up;
+    }
+    trace->resumed = true;
+    co_return true;
+}
+
 /// A hook that disconnects the connection once its query was answered (`reply`: what the answer said), then accepts.
 qb::io::async::task<bool>
 disconnecting_hook(qb::pg::handshake_session &hs, qb::pg::tcp::database *db, std::string *reply) {
@@ -3325,6 +3369,115 @@ TEST(PgsqlStartupError, ACallbackThatDisconnectsSubmitsAgainThenThrowsLeavesTheC
     EXPECT_EQ(o.what, "database disconnected by client");
     EXPECT_EQ(seen.at_down, "database disconnected by client") << "on_down";
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// The handshake hook is ended by what ends its attempt. A hook that waits on anything but its own session -- here a
+// timer -- was ended by nothing: at the attempt's deadline the link was dropped and the hook slept on, connect()
+// unanswered and `state()` reading `handshaking` until it returned. The deadline cancels it: its frame is destroyed.
+TEST(PgsqlStartupError, AHookThatWaitsElsewhereIsEndedByItsAttemptsDeadline) {
+    Backend backend({kHeldSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    auto                  hook = std::make_shared<HookTrace>();
+    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 3s); });
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(with_deadline(backend, kShortDeadline)), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&hook] { return hook->began; }, 10s)) << "the hook never ran";
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5 * kShortDeadline))
+        << "connect() was not answered at its attempt's deadline: it waits for the hook";
+    EXPECT_FALSE(said->ok);
+    EXPECT_NE(db.state(), qb::io::connection_state::handshaking) << "the connection still reads `handshaking` on a link long gone";
+    EXPECT_EQ(std::string{db.error().what()}, "connection timeout");
+    qb::pg::test::pump_for(50ms);
+    EXPECT_FALSE(hook->resumed) << "the cancelled hook went on";
+    EXPECT_TRUE(hook->destroyed) << "the cancelled hook's frame was not destroyed";
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
+// By a disconnect(): the awaiting connect() is answered at the caller's next pass, the hook's frame destroyed.
+TEST(PgsqlStartupError, ADisconnectEndsAHookThatWaitsElsewhere) {
+    Backend backend({kHeldSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    auto                  hook = std::make_shared<HookTrace>();
+    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 3s); });
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&hook] { return hook->began; }, 10s)) << "the hook never ran";
+    ASSERT_EQ(db.state(), qb::io::connection_state::handshaking);
+    db.disconnect();
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "connect() was not answered at the caller's next pass: it waits for the hook";
+    EXPECT_FALSE(said->ok);
+    EXPECT_TRUE(hook->destroyed) << "the cancelled hook's frame was not destroyed";
+    qb::pg::test::pump_for(50ms);
+    EXPECT_FALSE(hook->resumed) << "the cancelled hook went on";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
+// By the connection's destruction, whatever the hook waits on: a timer, a query of its own session, another
+// connection. Each hook's frame is destroyed where it waits (under AddressSanitizer: no report), and connect() is
+// answered at the next pass.
+TEST(PgsqlStartupError, AConnectionDestroyedEndsItsHookWhereverItWaits) {
+    for (const auto waits_on : {HookWaits::timer, HookWaits::own_query, HookWaits::another_connection}) {
+        SCOPED_TRACE(waits_on == HookWaits::timer       ? "a timer"
+                     : waits_on == HookWaits::own_query ? "a query of its own session"
+                                                        : "another connection");
+        // The hook's own query is read and never answered; the other connection's backend reads its startup and holds.
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
+        Backend other({{until_released()}});
+        ASSERT_TRUE(backend.listening() && other.listening());
+        auto                  hook = std::make_shared<HookTrace>();
+        qb::pg::tcp::database elsewhere;
+        auto                  db = std::make_unique<qb::pg::tcp::database>();
+        db->set_handshake([hook, waits_on, &elsewhere, dsn = other.dsn()](qb::pg::handshake_session &hs) {
+            return waiting_hook(hook, waits_on, &hs, &elsewhere, dsn);
+        });
+        auto said = std::make_shared<Said>();
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(*db, backend.dsn(), said));
+        ASSERT_TRUE(qb::pg::test::pump_until([&hook] { return hook->began; }, 10s)) << "the hook never ran";
+        qb::pg::test::pump_for(20ms); // it waits now
+        ASSERT_FALSE(hook->resumed) << "the hook is not waiting: the case tests nothing";
+        db.reset();
+        qb::io::async::run(EVRUN_NOWAIT);
+        EXPECT_TRUE(said->answered) << "connect() was not answered at the next pass";
+        EXPECT_FALSE(said->ok);
+        EXPECT_TRUE(hook->destroyed) << "the hook's frame was not destroyed";
+        elsewhere.disconnect();
+        other.release();
+        qb::pg::test::pump_for(50ms);
+        EXPECT_FALSE(hook->resumed) << "the destroyed hook was resumed";
+        backend.join();
+        other.join();
+    }
+}
+
+// An adoption superseded before its coroutine first runs closes the transport it was given: it stayed open in the
+// connection until the next adoption or the destructor.
+TEST(PgsqlStartupError, AnAdoptionSupersededBeforeItRunsClosesItsTransport) {
+    Backend backend({may_not_start(kHeldSession)});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    qb::io::tcp::socket   fresh;
+    ASSERT_EQ(fresh.connect_v4("127.0.0.1", backend.port()), 0);
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(backend.dsn(), std::move(fresh)), said));
+    qb::io::async::coro_scheduler().run_ready(1); // the awaiting coroutine alone: the adoption is begun, its coroutine has not run
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the adoption was not begun: the case tests nothing";
+    ASSERT_FALSE(said->answered);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 2s)) << "the superseded adoption never answered";
+    EXPECT_FALSE(said->ok);
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 2s))
+        << "the transport was not closed: the backend still holds it";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+    EXPECT_EQ(backend.unstarted(), 1);
 }
 
 // Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,

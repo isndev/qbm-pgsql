@@ -970,6 +970,14 @@ private:
             waiting->let_go();
         if (auto *waiting = std::exchange(_transport, nullptr))
             waiting->let_go();
+        release_hook_();
+    }
+
+    /// What ends the attempt lets go the handshake that waits for its hook: it cancels the hook and goes on.
+    void
+    release_hook_() noexcept {
+        if (auto *waiting = std::exchange(_hook, nullptr))
+            waiting->let_go();
     }
 
     /// Owned handshake-deadline timer. MUST be a ScopedTimeout (cancelled on destruction),
@@ -1304,6 +1312,89 @@ private:
         }
     };
     transport_awaiter *_transport = nullptr; ///< the transport wait the attempt is in, if any
+
+    /// What the hook's runner leaves for the handshake that waits for it.
+    struct hook_state {
+        bool                    done    = false;
+        bool                    verdict = false;
+        std::string             why; ///< what the hook threw
+        std::coroutine_handle<> waiter{};
+    };
+
+    /**
+     * @brief Runs the handshake hook to its end in a frame of its own, so that what ends the attempt can CANCEL it.
+     * @details The handshake awaited the hook itself, and nothing but the hook's return ended that wait: a hook that
+     *          waits on anything but its own session -- a timer, another connection, an actor's answer -- outlived the
+     *          attempt's deadline (which drops the link and resumes nobody), a `disconnect()` and the connection's
+     *          destruction; `connect()` was unanswered and `state()` read `handshaking` on a link long gone until it
+     *          returned. The hook runs here, spawned; the handshake waits in `hook_awaiter`, which the hook's end or
+     *          what ends the attempt lets go; and a hook that has not ended when the handshake goes on is cancelled
+     *          -- this frame destroyed where it waits, with qb-io's `cancel_spawned()`. Whatever it had begun elsewhere
+     *          is its own to undo, by the destructors of what its frame holds. Not `make_cancellable()`: its cancel
+     *          destroys the frame inline, and a hook may call `disconnect()` itself (Huly QB-1283).
+     */
+    static qb::io::async::task<void>
+    run_hook_(handshake_hook hook, handshake_session session, std::shared_ptr<hook_state> state) {
+        try {
+            state->verdict = co_await hook(session);
+        } catch (std::exception const &ex) {
+            state->why = ex.what();
+        } catch (...) {
+            state->why = "the handshake hook threw";
+        }
+        state->done = true;
+        if (const auto waiter = std::exchange(state->waiter, {}))
+            qb::io::async::schedule_via_current(waiter);
+    }
+
+    /// The handshake's wait for its hook: let go by the hook's end (run_hook_()) or by what ends the attempt -- the
+    /// loss of its link (the deadline drops it), `release_waits_()` --, once: whoever comes first takes the waiter.
+    struct hook_awaiter {
+        Database                   &db;
+        std::shared_ptr<bool>       alive;
+        std::shared_ptr<hook_state> state;
+
+        hook_awaiter(Database &d, std::shared_ptr<bool> a, std::shared_ptr<hook_state> s)
+            : db(d)
+            , alive(std::move(a))
+            , state(std::move(s)) {}
+        hook_awaiter(hook_awaiter const &)            = delete;
+        hook_awaiter &operator=(hook_awaiter const &) = delete;
+        ~hook_awaiter() {
+            state->waiter = {}; // a frame destroyed while it waits is never resumed
+            leave_();
+        }
+
+        [[nodiscard]] bool
+        await_ready() const noexcept {
+            return state->done;
+        }
+
+        void
+        await_suspend(std::coroutine_handle<> h) {
+            qb::io::async::track_suspension(h, "pgsql handshake hook");
+            state->waiter = h;
+            db._hook      = this;
+        }
+
+        void
+        await_resume() noexcept {
+            leave_();
+        }
+
+        void
+        leave_() noexcept {
+            if (*alive && db._hook == this)
+                db._hook = nullptr;
+        }
+
+        void
+        let_go() noexcept {
+            if (const auto waiter = std::exchange(state->waiter, {}))
+                qb::io::async::schedule_via_current(waiter);
+        }
+    };
+    hook_awaiter *_hook = nullptr; ///< the handshake's wait for its hook, if any
 
     /**
      * @brief Install an opened socket as the connection's link and start the PostgreSQL session on it.
@@ -1648,25 +1739,22 @@ private:
         if (startup->outcome != startup_outcome::up || !handshake_live_(id) || _server_failed)
             co_return finish_attempt_(attempt_outcome::transport_failed);
         if (_hs_hook) {
-            // A copy: the hook may be replaced while it runs, and the closure it calls must outlive it.
-            auto              hook    = _hs_hook;
-            bool              verdict = false;
-            std::string       why;
-            handshake_session session{*root_transaction(), _gate, id};
-            try {
-                verdict = co_await hook(session);
-            } catch (std::exception const &ex) {
-                why = ex.what();
-            } catch (...) {
-                why = "the handshake hook threw";
-            }
+            // The hook runs in a frame of its own, with a copy of the closure (it may be replaced while it runs): the
+            // handshake waits here, and what ends the attempt -- its link dropped, at the deadline too; a disconnect();
+            // the destruction -- ends this wait. A hook that has not ended by then is cancelled where it waits.
+            auto       state = std::make_shared<hook_state>();
+            const auto runner =
+                qb::io::async::coro_scheduler().spawn_tracked(run_hook_(_hs_hook, handshake_session{*root_transaction(), _gate, id}, state));
+            co_await hook_awaiter{*this, alive, state};
+            if (!state->done)
+                qb::io::async::coro_scheduler().cancel_spawned(runner);
             if (!*alive || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
             if (!handshake_live_(id) || _server_failed) // the link went away under the hook, or a FATAL ended the session
                 co_return finish_attempt_(attempt_outcome::transport_failed);
-            if (!verdict) {
+            if (!state->verdict) {
                 _refusal = error::connection_error{
-                    why.empty() ? std::string{"the handshake hook refused the connection"} : "the handshake hook threw: " + why
+                    state->why.empty() ? std::string{"the handshake hook refused the connection"} : "the handshake hook threw: " + state->why
                 };
                 co_return finish_attempt_(attempt_outcome::refused);
             }
@@ -4606,6 +4694,10 @@ public:
             _replan          = replan_phase::none;
             _ready_for_query = false;
         }
+        // The hook of this link's handshake: its link is gone. Let go AFTER the work above was failed -- a hook that
+        // waited on a query of its own session is resumed by that failure first, and goes on; one that still waits
+        // elsewhere when the handshake runs again is cancelled there.
+        release_hook_();
         if (!was_ready)
             return;
         if (cause == qb::io::down_reason::user) {
@@ -4764,6 +4856,7 @@ public:
                 // For a run that waits between two attempts, or an attempt whose transport is being made, that step is
                 // the scheduler's next drain -- not the back-off's end, not the connector's report.
                 release_waits_();
+                _adopted.reset(); // an adoption superseded before its coroutine ran: its transport closes here
                 name_cause_(qb::io::down_reason::user);
                 const auto thrown = end_session_();
                 drop_link_(qb::io::down_reason::user);
