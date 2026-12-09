@@ -1736,7 +1736,8 @@ TEST(PgsqlStartupError, AConnectBegunUnderTheRefusalsCallbackAfterItsDisconnectC
     });
     EXPECT_FALSE(answered_under) << "connect() answered under the callback: " << ok;
     EXPECT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
-    ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 10s)) << "the connect() begun under the callback never answered";
+    // Half the attempt's deadline: an attempt that nothing let go when the callback returned would answer only then.
+    ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 5s)) << "the callback's return did not let the attempt go";
     EXPECT_TRUE(ok) << db.error().what();
     EXPECT_EQ(db.state(), qb::io::connection_state::ready);
     EXPECT_EQ(answer_of(db), 1) << "the session that came up after the callback answers nothing";
@@ -1913,7 +1914,8 @@ TEST(PgsqlStartupError, AnAttemptLetGoByOneCallbackWaitsForTheNext) {
     EXPECT_FALSE(answered_under_first) << "connect() answered under the error callback of the query in flight: " << ok;
     EXPECT_FALSE(answered_under_second) << "connect() answered under the drained callback: " << ok;
     EXPECT_EQ(startups_under_second, 0) << "a StartupMessage left under the drained callback";
-    ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 10s)) << "the connect() begun under the callback never answered";
+    // Half the attempt's deadline: an attempt that the teardown's end did not let go would answer only then.
+    ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 5s)) << "the end of disconnect() did not let the attempt go";
     EXPECT_TRUE(ok) << db.error().what();
     EXPECT_EQ(db.state(), qb::io::connection_state::ready);
     EXPECT_EQ(answer_of(db), 1) << "the session that came up after disconnect() answers nothing";
