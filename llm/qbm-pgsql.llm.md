@@ -765,9 +765,14 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   outside one, whatever error that callback was handed or an earlier query left (the
   callback's own argument is a copy, never `error()` itself: it keeps what it said) --,
   unless the server's error had already ended the session (a FATAL read, a LISTEN
-  replay it failed): that error stays, the server having ended the session first. With
-  no session to end -- the connection already `down`, a run between two attempts --
-  `error()` keeps what it holds.
+  replay it failed): that error stays, the server having ended the session first. It
+  is the last word once the teardown and the drain are over: a drained failure
+  callback that submits again (refused: the handle is down) or a `.then()` that
+  disconnects then throws does not replace it. With no session to end -- the
+  connection already `down`, a run between two attempts -- `error()` keeps what it
+  holds; an attempt ended while its transport is still being made (TCP, SSLRequest,
+  TLS handshake), with no error of its own yet, reads `database disconnected by
+  client` too.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

@@ -648,9 +648,14 @@ session ended with: ` and why it ended.
 `error()` reading `database disconnected by client` -- from a completion callback as outside one, whatever error that
 callback was handed or an earlier query left; the callback's own argument is a value of its own, never `error()`
 itself, and keeps what it said --, unless the server's error had already ended the session (a FATAL
-read, a LISTEN replay it failed): that error stays, the server having ended the session first. With no session to end
--- the connection already `down`, a run between two attempts -- `error()` keeps what it holds (Huly QB-1283). The
-hooks report the transitions once each:
+read, a LISTEN replay it failed): that error stays, the server having ended the session first. That holds once its
+teardown and its drain are over, whatever a failure callback of the drained work wrote meanwhile -- a query it
+submits again is refused on the handle now down, a fluent `.then()` that disconnects and then throws has its
+exception written up to the connection: `error()` and `on_disconnected` read the client's end (or the server's FATAL)
+all the same. With no session to end -- the connection already `down`, a run between two attempts -- `error()` keeps
+what it holds; an attempt ended while its transport is still being made (TCP, and for a secure database the
+SSLRequest and the TLS handshake), which holds no error of its own yet, reads `database disconnected by client` too
+(Huly QB-1283). The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

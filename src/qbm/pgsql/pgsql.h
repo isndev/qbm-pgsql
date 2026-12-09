@@ -804,6 +804,7 @@ private:
     bool                       _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
+    bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -1343,6 +1344,16 @@ private:
         return err.server_fields() == nullptr && err.code.empty() && std::string_view{err.what()} == no_error_yet;
     }
 
+    /// The last word of a disconnect() that ended a session, once its drain is over: error() reads the client's end --
+    /// or the server's error that had ended the session first --, whatever a failure callback of the drain wrote after
+    /// it (a push refused on the handle now down, what a fluent callback threw). Not once a callback began another
+    /// connection: its attempt owns error() from there (Huly QB-1283).
+    void
+    leave_client_end_() {
+        if (_client_ended)
+            _error = _server_failed ? _server_error : error::db_error{error::connection_error("database disconnected by client")};
+    }
+
     /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
     /// when the server sent it. Every attempt that ends leaves an error of its own (a link it never had, a loss, the
     /// server's, the deadline's), so the words stand alone only for a run that made none: a policy of zero attempts.
@@ -1566,8 +1577,9 @@ private:
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
             return false; // a connection, a handshake or a run is in progress: it owns the state
         ++_epoch;
-        _stay_down = false;
-        _state     = qb::io::connection_state::connecting;
+        _stay_down    = false;
+        _client_ended = false;
+        _state        = qb::io::connection_state::connecting;
         consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
         return true;
     }
@@ -1868,10 +1880,12 @@ private:
         if (_deferred_disconnect != DeferredDisconnect::none) {
             const auto reason    = _deferred_disconnect;
             _deferred_disconnect = DeferredDisconnect::none;
-            if (reason == DeferredDisconnect::client)
+            if (reason == DeferredDisconnect::client) {
                 fail_all_pending_counted(error::connection_error("database disconnected by client"));
-            else
+                leave_client_end_();
+            } else {
                 fail_all_pending_counted(error::client_error("database disconnected"));
+            }
             _current_command = root_transaction();
             _current_query   = nullptr;
             _replan          = replan_phase::none;
@@ -4489,10 +4503,14 @@ public:
      * the failure callbacks this call runs, may begin a `connect()` but not await it to its end: no link is
      * installed under them (see `connect_awaiter`).
      * Ending a ready session or a handshake, it leaves error() reading `database disconnected by client` -- from a
-     * completion callback as outside one, whatever error the callback was handed or an earlier query left --,
+     * completion callback as outside one, whatever error the callback was handed or an earlier query left, and
+     * whatever a failure callback of the work it drains writes after it (a query submitted again and refused, what
+     * a fluent callback threw): once its teardown and its drain are over, error() reads the client's end --,
      * unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that
      * error stays, the server having ended the session first. With no session to end -- the connection already
-     * `down`, a run between two attempts -- error() keeps what it holds (Huly QB-1283).
+     * `down`, a run between two attempts -- error() keeps what it holds; ending an attempt whose transport is still
+     * being made (TCP, the SSLRequest, the TLS handshake), which holds no error of its own yet, it reads
+     * `database disconnected by client` too (Huly QB-1283).
      * Outside message dispatch, `on(disconnected)` has run and the watcher is stopped. It runs no loop pass, so no other
      * watcher and no coroutine is resumed under the caller -- safe from a coroutine body; the
      * coroutines awaiting a failed query resume at the caller's next pass (Huly QB-253). From
@@ -4527,6 +4545,10 @@ public:
                 ++_epoch; // the attempt or the run in progress steps aside at its next step
                 end_session_();
                 drop_link_(qb::io::down_reason::user);
+                // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
+                // its own ends by the client; a run between two attempts keeps its last attempt's (QB-1283).
+                if (no_error_of_its_own_(_error))
+                    _error = error::connection_error("database disconnected by client");
                 enter_down_(qb::io::down_reason::user);
                 return;
         }
@@ -4541,8 +4563,10 @@ private:
      *          drains pending work at that point. Outside a callback, fail synchronously. Either way error()
      *          reads `database disconnected by client` -- under a callback written here, never left to the query's
      *          error the callback was handed or an earlier query's, which the link's loss then keeps as the
-     *          attempt's own --, unless the server's error ended the session first (`_server_failed`): the loss
-     *          keeps that one (Huly QB-1283).
+     *          attempt's own, and written again once the drain is over (`leave_client_end_()`): a failure callback
+     *          of the drain that submits again, or a fluent one that throws, writes error() after the client's end
+     *          --, unless the server's error ended the session first (`_server_failed`): the loss keeps that one,
+     *          and so does the drain (Huly QB-1283).
      */
     void
     end_session_() {
@@ -4551,6 +4575,7 @@ private:
         if (!_session_live)
             return;
         _session_live = false;
+        _client_ended = true;
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
             if (!_server_failed)
@@ -4561,6 +4586,7 @@ private:
             // that query's answer, read under a drained callback that runs the loop, finds no command (QB-1283).
             _current_command = root_transaction();
             fail_all_pending_counted(error::connection_error("database disconnected by client"));
+            leave_client_end_(); // before the link is dropped: on_disconnected reads it
         }
     }
 };

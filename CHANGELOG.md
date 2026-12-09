@@ -135,11 +135,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `error()` itself, by reference, so the callback's argument read `database disconnected by client` after its
   `disconnect()` -- the 42P01 it was told of had no SQLSTATE and no server fields any more --, and a `what()` taken
   before it pointed at released storage (a heap-use-after-free under AddressSanitizer); both hand a copy. The rule,
-  one for every caller: ending a ready
-  session or a handshake, `disconnect()` leaves `error()` reading `database disconnected by client`, unless the
-  server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that error stays, the server
-  having ended the session first; with no session to end -- the connection already `down`, a run between two attempts
-  -- `error()` keeps what it holds. And a run that spends its policy
+  one for every caller: ending a ready session or a handshake, `disconnect()` leaves `error()` reading `database
+  disconnected by client` once its teardown and its drain are over -- whatever a failure callback of the work it
+  drains writes after the client's end: a query that callback submits again is refused on the handle now down, and a
+  fluent `.then()` that disconnects and then throws has what it threw written up to the connection, and `error()` and
+  `on_disconnected` read those (`connection is not established; query rejected (the handle is disconnected)`) --,
+  unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that error stays,
+  the server having ended the session first, through the drain as well; with no session to end -- the connection
+  already `down`, a run between two attempts -- `error()` keeps what it holds; and ending an attempt whose transport is
+  still being made -- TCP, and for a secure database the SSLRequest and the TLS handshake --, which holds no error of
+  its own yet, it reads `database disconnected by client` too, where the connection went `down(user)` reading `unknown
+  error`. And a run that spends its policy
   (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
   last attempt's error replaced, so a run against a role at its
   connection limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`,
@@ -177,7 +183,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   signature algorithm rewritten to one whose digest cannot be computed, the premise asserted: a peer certificate, an
   empty hash --, -PLUS offered with SCRAM-SHA-256 and alone, on a transport the test negotiated and on the client's own
   default link (the refusal, where it sent `y`); and the rows around it on the wire: `p=tls-server-end-point` on a link
-  that gives the hash, `y` where the server offers no -PLUS, `n` on a cleartext link.
+  that gives the hash, `y` where the server offers no -PLUS, `n` on a cleartext link; a `disconnect()` whose drained
+  failure callback submits again -- made from an error callback of the read dispatch, and outside any callback -- and
+  one made from a fluent `.then()` that then throws ("by client", where `error()` read the refused push or what was
+  thrown); the same drain after the server's FATAL was read under a callback (the FATAL kept); a `disconnect()` while a
+  secure database's TLS negotiation is pending ("by client", where it read `unknown error`), between two attempts of
+  a run (the last attempt's error kept), from a fluent `.then()` and `.error()` callback and from the handshake hook
+  once its query was answered ("by client").
 
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
