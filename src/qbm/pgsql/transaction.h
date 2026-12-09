@@ -123,8 +123,9 @@ protected:
      *          teardown, a disconnect() that ends an attempt, the end of a run. So no callback the connection calls
      *          on an ended session is handed, or leaves behind, what another one wrote -- but a hook that destroyed
      *          the connection leaves nothing to put back, and nothing of it is read. An await() made where the
-     *          session has ended (calling_back(), read on the connection) leaves error() and the result as it found
-     *          them; what the connection says during an await()'s pump stands. A statement
+     *          connection calls back while not ready (calling_back(), read on the connection) -- or under which the
+     *          session ended -- leaves error() and the result as it found them, or what the connection said during its
+     *          pump; any other leaves the neutral baseline, as 3.3.0 did. A statement
      *          refused with no session to end keeps its refusal until then: disconnect() on a connection that is idle
      *          or down puts nothing back. A callback that calls connect*() or disconnect() makes the connection speak:
      *          that is the owner's word from there (Huly QB-1283).
@@ -145,11 +146,12 @@ protected:
     own_error_(error::db_error err) {
         _error = std::move(err);
         _error_kept.reset();
-        ++_own_events;
     }
-    /// On the ROOT: how many times the connection has said its word (own_error_()); an `await()` that sees it move during
-    /// its pump leaves what the connection said.
-    std::uint64_t _own_events{0};
+    /// On the ROOT, the Database overrides it: how many times the connection has said its word (own_error_()).
+    [[nodiscard]] virtual std::uint64_t
+    own_events_() const noexcept {
+        return 0;
+    }
 
     /// On the ROOT of a connection that is being destroyed: what it queued goes with it, and none of its callbacks
     /// runs -- a fluent node's, which runs in its destructor, included (Huly QB-1283). See discard_().
@@ -274,8 +276,8 @@ public:
     }
 
     /**
-     * @brief Whether the connection is calling back on a session that has ENDED: a drain on the stack, or a hook or a
-     *        callback told once the session is no longer ready.
+     * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or a
+     *        callback told once its state is not ready (a session that ended, or one not begun yet).
      * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits. Made
      *          there, `await()` reports its own statement and leaves that node's error() and result as it found
      *          them: they are the connection's word and the drain's failure, not the awaiting caller's to reset. A

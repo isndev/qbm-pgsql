@@ -804,18 +804,18 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `on_down` at a loss or a `disconnect()`, `on_notice`, `on_query_complete`, the
   handshake hook, a notify consumer's callbacks and hooks): qb-io's dispatch or the
   connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
-  and run no loop under that callback afterwards.
+  and let nothing run the loop until every callback and hook of the connection on the
+  stack has returned (the drain, the teardown, its hooks).
   `await()` (on the connection or a block) where
-  the session has ended (a drain, a hook or a callback of the ended session) leaves
-  `error()` and the result as found; in `on_connected` it awaits as any caller; what the
-  connection says during its pump (the statement's ERROR, a FATAL, a loss) stays in
-  `error()` after it (3.3.0 reset `error()` after every `await()`); under a
-  completion callback of its own connection, with work queued, it is refused at once (it
-  would never return). A new session starts with the connection's result true (a failed statement
-  skips later top-level `.then()` until an `await()`, within the session). A database
-  destroyed runs no callback of its queued work.
-  A run whose awaiting coroutine is destroyed leaves `connecting` (or `handshaking`)
-  until a `disconnect()`.
+  it is owned (a drain, or a hook or callback while the connection is not `ready`)
+  leaves `error()` and the result as found, or what the connection said during its pump;
+  in `on_connected` it awaits as any caller; any other `await()` resets `error()`, as
+  3.3.0 did; under a completion callback of its own connection, with work queued, it is
+  refused at once (it would never return). A new session starts with the connection's
+  result true at `ready` (a failed statement skips later top-level `.then()` until an
+  `await()`, within the session). A database destroyed runs no callback of its queued
+  work. A run whose awaiting coroutine is destroyed leaves `connecting` (or
+  `handshaking`) until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

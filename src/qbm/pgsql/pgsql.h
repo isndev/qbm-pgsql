@@ -813,6 +813,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
+    std::uint64_t              _own_events    = 0;                         ///< own_error_() calls: the words it said
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -1026,6 +1027,20 @@ private:
         } catch (...) {
             QB_LOG_WARN("[pgsql] " << what << " hook threw a non-std exception");
         }
+    }
+
+    /// The connection's word, written by its own events -- and counted, on the connection only: an owned `await()` that
+    /// sees the count move during its pump leaves what the connection said (Huly QB-1283). Hides
+    /// Transaction::own_error_(), which counts nothing.
+    void
+    own_error_(error::db_error err) {
+        Transaction::own_error_(std::move(err));
+        ++_own_events;
+    }
+
+    [[nodiscard]] std::uint64_t
+    own_events_() const noexcept override {
+        return _own_events;
     }
 
     /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
@@ -1488,7 +1503,6 @@ private:
         _password_salt.clear();
         _auth_message.clear();
         _error                 = error::db_error{no_error_yet};
-        _result                = true;  // a drain's failure is the session's that ended, never the next one's (QB-1283)
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
@@ -1577,6 +1591,7 @@ private:
             ++_stats.reconnects; // a ready connection reached after a lost one
         _state         = qb::io::connection_state::ready;
         _session_ready = true;
+        _result        = true; // the session begins here: a drain's, a handshake's failure is not its (QB-1283)
         _recovering    = false;
         _ever_ready    = true;
         _gate->live    = 0;
@@ -2855,6 +2870,14 @@ public:
             on_startup_error_(err);
             return;
         }
+        // Read once the session is over, with no query in flight -- the answer to a query a disconnect() already
+        // failed, read under a drained callback that runs the loop --: not the connection's word, which is the
+        // session's end (Huly QB-1283). Logged above, nothing written.
+        if (!_session_live && !_current_query) [[unlikely]] {
+            QB_LOG_DEBUG("[pgsql] an error read after the session ended, with no query in flight: "
+                         "not taken as the connection's");
+            return;
+        }
         if (_session_live && is_fatal_(err)) [[unlikely]] {
             _server_failed = true; // the backend exits after it: it ends the session, its link's loss keeps it (QB-1283)
             _server_error  = err;
@@ -3797,10 +3820,11 @@ public:
      *          not, as a completion callback must not: `on_disconnected`, `on_down` told at a link's loss or by a
      *          `disconnect()`, `on_notice`, `on_query_complete`, the handshake hook, a notify consumer's
      *          `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the
-     *          connection itself, reads the object after them (as in 3.3.0). Defer the destruction past the
-     *          callback -- `qb::io::async::defer([&db] { db.reset(); })` -- and run no loop under that callback
-     *          afterwards: the deferred destruction runs at the tail of the next loop pass, which a loop run under
-     *          the callback would be (`async::callback(fn)` without a delay would run it inline).
+     *          connection itself, reads the object after them (as in 3.3.0). Defer the destruction past the callback --
+     *          `qb::io::async::defer([&db] { db.reset(); })` -- and let nothing run the loop until every callback and
+     *          hook of this connection on the stack has returned -- the drain, the teardown and its hooks included: the
+     *          deferred destruction runs at the tail of the next loop pass anyone runs (`async::callback(fn)` without a
+     *          delay would run it inline).
      */
     Database<QB_IO_, NotifyDerived> &
     on_connected(std::function<void()> hook) {
@@ -4115,20 +4139,21 @@ public:
         return _txn_status == 'T' || _txn_status == 'E';
     }
 
-    /// Whether this connection is calling back on a session that has ENDED -- a drain on the stack, or a hook or a
-    /// completion callback told once the session is no longer `ready`: `await()` then leaves error() and the result
-    /// as it found them. A hook of a live session (`on_connected`) is not: it awaits as any caller (Huly QB-1283).
+    /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a
+    /// completion callback told once its state is not `ready` (a session that ended, or one not begun yet): `await()`
+    /// then leaves error() and the result as it found them. A hook of a live session (`on_connected`) is not: it awaits
+    /// as any caller (Huly QB-1283).
     [[nodiscard]] bool
     calling_back() const noexcept override {
         return _drain_depth != 0 || ((_completion_callback_depth | _hooks_told) != 0 && _state != qb::io::connection_state::ready);
     }
 
     /// Why an `await()` made now on this connection, that finds work queued, could never return, or null: under a
-    /// completion callback of it, no drain on the stack, the queue does not advance -- nothing is sent, and the drain
-    /// of an ended session waits for the callback's return (Huly QB-1283).
+    /// completion callback of it the queue does not advance -- nothing is sent, and the drain of an ended session waits
+    /// for the callback's return (no drain is ever on the stack there) (Huly QB-1283).
     [[nodiscard]] char const *
     refuses_await() const noexcept override {
-        if (_completion_callback_depth != 0 && _drain_depth == 0)
+        if (_completion_callback_depth != 0)
             return "await() under a completion callback of its own connection would never return: the queue does not "
                    "advance under the callback -- refused";
         return nullptr;

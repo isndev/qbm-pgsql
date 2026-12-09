@@ -101,9 +101,9 @@ entry but a failure was recorded (for example client-side validation of a prepar
 into the snapshot instead of reporting a false success. `qb::pg::await(db)` is a free-function forwarder to
 `db.await()`.
 
-What the connection itself says while `await()` pumps -- the statement's own ERROR, a FATAL, the link's loss -- stays in
-`db.error()` after it returns: `db.execute("SELECT bad", ...).await()` leaves the 42703 there as well as in the
-snapshot (3.3.0 reset `error()` to `unknown error` after every `await()`). Under a completion callback of the same
+After `await()` the connection's `error()` is reset, as in 3.3.0 -- the failure is in the snapshot --, except where the
+connection is calling back (a drain, or a hook or callback of it once it is not `ready`): there `await()` leaves what it
+found, or what the connection itself said meanwhile. Under a completion callback of the same
 connection -- a query's callback, a fluent `.then()` / `.error()` -- nothing is sent until the callback returns, so an
 `await()` there that finds work queued could never return: it is refused at once, `status` false with an error that
 says why (3.3.0 hung there); one that finds nothing queued returns at once (Huly QB-1283).
@@ -198,7 +198,8 @@ sub-commands — not inline after the C++ statement. Where you chain matters:
 There is no separate "next" type: `then` passes `*parent()`, the parent transaction reference. Chained on the
 connection itself, the parent is the connection: once a statement of the session failed, every later top-level
 `.then()` is skipped and its `.error()` runs until an `await()` resets the connection's result -- as in 3.3.0 --, and a
-new session (a reconnection, a `connect()` made again) starts with it true (Huly QB-1283).
+new session (a reconnection, a `connect()` made again) starts with it true when it becomes `ready` -- a handshake's
+failed statement is the handshake's (Huly QB-1283).
 
 ---
 
