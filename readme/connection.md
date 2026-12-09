@@ -272,9 +272,9 @@ than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is 
 `down(handshake_refused)`, never retried (Huly QB-1283) --, and so are SCRAM-SHA-256-PLUS offered alone on a cleartext
 link ("the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give") and
 SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRAM-SHA-256 beside it or alone ("the
-server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no server certificate, or
-one whose signature digest cannot be computed)"; see channel binding below). A build without OpenSSL refuses SCRAM and
-MD5
+server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server certificate, a
+certificate whose signature has no digest of its own (Ed25519), or one whose digest cannot be computed"; see channel
+binding below). A build without OpenSSL refuses SCRAM and MD5
 the same way, naming the SASL mechanisms the server offered. A malformed SCRAM server message (including a mismatched
 nonce) throws; the throw is contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`):
 the attempt fails with "the client could not answer the server's authentication: <what>" (a plain `connect()` resolves
@@ -293,12 +293,17 @@ valid credentials cannot relay it onto another channel — the bound proof would
 RFC 5802: `p=tls-server-end-point` when bound; `y` over TLS when the server did *not* advertise `-PLUS` (so the server
 can detect a downgrade that stripped it); `n` on a cleartext link, and there alone. Over TLS, `-PLUS` advertised and
 no end-point hash to bind with is a **refusal** since 3.4 (Huly QB-1283), `SCRAM-SHA-256` advertised beside it or
-not: `down(handshake_refused)`, no SASL answer sent. The link gives no hash when the server sent no certificate, or
-one whose signature algorithm names a digest OpenSSL cannot compute -- the peer's choice, on a link whose certificate
-the client does not verify by default; a `y` there is what a server that advertised `-PLUS` must fail (RFC 5802 §6 --
-PostgreSQL answers 28000, "SCRAM channel binding negotiation error"; what the client sent through 3.3), and an `n`,
-which a server accepts, would let whoever answers the TLS handshake relay the exchange unbound. libpq fails that link
-too. This closes one row of the SCRAM table by name, nothing more: on an unverified link the same party can ask for a
+not: `down(handshake_refused)`, no SASL answer sent. The link gives no hash when the server sent no certificate, a
+certificate whose signature has no digest of its own (Ed25519), or one whose signature algorithm names a digest OpenSSL
+cannot compute -- the peer's choice, on a link whose certificate the client does not verify by default; a `y` there is
+what a server that advertised `-PLUS` must fail (RFC 5802 §6 -- PostgreSQL answers 28000, "SCRAM channel binding
+negotiation error"; what the client sent through 3.3 on a link with no hash), and an `n`, which a server accepts, would
+let whoever answers the TLS handshake relay the exchange unbound. libpq fails that link too. **Over TLS, a server that
+presents an Ed25519 certificate cannot be authenticated with SCRAM by this client**: RFC 5929 defines no end-point hash for a
+signature with no digest of its own, PostgreSQL computes none and offers `-PLUS` on every TLS link, and the client
+refuses (through 3.3 it bound with a SHA-256 of the certificate, which PostgreSQL ends with an error of its own). libpq
+connects to such a server over TLS only with `channel_binding=disable`; qbm-pgsql has no such switch.
+This closes one row of the SCRAM table by name, nothing more: on an unverified link the same party can ask for a
 cleartext or an MD5 password instead, which the client answers on any link -- the TLS channel itself and any non-SCRAM
 auth stay unprotected until `ssl_verify_mode::full` verifies the server. Negotiation is automatic; check the result
 with `db.used_channel_binding()`.

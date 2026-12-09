@@ -83,8 +83,9 @@
  *  - round 66 (P2): SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash -- a server certificate
  *    whose signature digest cannot be computed, made here; the premise asserted: a peer certificate, an empty hash --
  *    is a refusal, with SCRAM-SHA-256 beside it or alone, on a transport the test negotiated and on the client's own
- *    default link; the rows around it: "p=tls-server-end-point" on a link that gives the hash, "y" where the server
- *    offers no -PLUS, "n" on a cleartext link.
+ *    default link, and behind an Ed25519 certificate -- a signature with no digest of its own, for which no end-point
+ *    hash is defined: the cause an operator meets with nobody in the way; the rows around it: "p=tls-server-end-point"
+ *    on a link that gives the hash, "y" where the server offers no -PLUS, "n" on a cleartext link.
  *  - round 66 (d1, d2, review 64-A d8): "by client" is the last word of a disconnect() once its drain is over -- a
  *    drained failure callback that submits again (from an error callback of the read dispatch, outside any callback),
  *    a fluent `.then()` that disconnects then throws --, and the server's FATAL read under a callback stays through
@@ -644,13 +645,16 @@ struct Watched {
 };
 
 #ifdef QB_HAS_SSL
-/// A self-signed RSA certificate and its key, made once: the server's on the TLS links of this suite.
+/// A self-signed certificate and its key, made once: the server's on the TLS links of this suite. RSA signed with
+/// SHA-256, or Ed25519 -- a signature that has no digest of its own.
 struct TestIdentity {
+    enum class Signed { rsa_sha256, ed25519 };
+
     X509     *certificate = nullptr;
     EVP_PKEY *key         = nullptr;
 
-    TestIdentity() {
-        key             = EVP_RSA_gen(2048);
+    explicit TestIdentity(Signed how = Signed::rsa_sha256) {
+        key             = how == Signed::ed25519 ? EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519") : EVP_RSA_gen(2048);
         certificate     = X509_new();
         X509_NAME *name = X509_NAME_new();
         const bool made =
@@ -659,7 +663,7 @@ struct TestIdentity {
             && X509_gmtime_adj(X509_getm_notAfter(certificate), 3600) != nullptr && X509_set_pubkey(certificate, key) == 1
             && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("localhost"), -1, -1, 0) == 1
             && X509_set_subject_name(certificate, name) == 1 && X509_set_issuer_name(certificate, name) == 1
-            && X509_sign(certificate, key, EVP_sha256()) > 0;
+            && X509_sign(certificate, key, how == Signed::ed25519 ? nullptr : EVP_sha256()) > 0;
         X509_NAME_free(name);
         if (!made) {
             X509_free(certificate);
@@ -675,9 +679,11 @@ struct TestIdentity {
 };
 
 /// Whether the server's certificate lets qb-io compute the TLS end-point hash.
-enum class EndPointHash { computable, not_computable };
+enum class EndPointHash { computable, not_computable, no_digest };
 
-/// A server TLS context presenting the suite's certificate. `not_computable`: the same certificate with its two
+/// A server TLS context presenting the suite's certificate. `no_digest`: the suite's Ed25519 certificate, as a
+/// PostgreSQL server may be given one -- its signature has no digest of its own, so RFC 5929 defines no end-point hash
+/// for it and qb-io's tls_server_end_point() is empty. `not_computable`: the RSA certificate with its two
 /// signatureAlgorithm OIDs -- the certificate's and its TBS's, sha256WithRSAEncryption (1.2.840.113549.1.1.11) --
 /// rewritten in the DER to md2WithRSAEncryption (1.2.840.113549.1.1.2). It still parses and its signature no longer
 /// verifies; the digest its signature names is one OpenSSL has no method for, so qb-io's tls_server_end_point() is
@@ -687,11 +693,13 @@ enum class EndPointHash { computable, not_computable };
 /// 1.3). Falsy when this OpenSSL does not take it.
 qb::io::ssl::Context
 server_tls(EndPointHash hash) {
-    static const TestIdentity identity;
+    static const TestIdentity rsa;
+    static const TestIdentity ed25519{TestIdentity::Signed::ed25519};
+    const TestIdentity       &identity = hash == EndPointHash::no_digest ? ed25519 : rsa;
     if (identity.certificate == nullptr)
         return {};
     X509 *presented = nullptr;
-    if (hash == EndPointHash::computable) {
+    if (hash != EndPointHash::not_computable) {
         presented = X509_dup(identity.certificate);
     } else {
         static const unsigned char sha256_with_rsa[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
@@ -874,8 +882,8 @@ connect_over_tls(TlsSaslBackend &backend, qb::pg::tcp::ssl::database &db) {
 
 /// The refusal of SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash (qbm-pgsql's words).
 const std::string kNoEndPointHash =
-    "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no server "
-    "certificate, or one whose signature digest cannot be computed)";
+    "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server "
+    "certificate, a certificate whose signature has no digest of its own (Ed25519), or one whose digest cannot be computed";
 #endif // QB_HAS_SSL
 
 } // namespace startup_error_test
@@ -2504,6 +2512,28 @@ TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkWithNoEndPointHashIsARefusal) {
     ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the test's certificate failed";
     ASSERT_TRUE(c.peer_certificate) << "the link has no peer certificate: the case tests another cause of an empty hash";
     ASSERT_FALSE(c.end_point_hash) << "the link gives an end-point hash: the case tests nothing";
+    EXPECT_TRUE(c.backend_ended) << "the backend never saw the client's close";
+    EXPECT_FALSE(backend.answered()) << "the client answered " << backend.mechanism() << " with " << backend.first_message();
+    EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link";
+    EXPECT_FALSE(c.connected);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(std::string{db.error().what()}, kNoEndPointHash);
+}
+
+// The cause an operator meets with nobody in the way: a server whose certificate is signed Ed25519, and which offers
+// -PLUS as PostgreSQL does on every TLS link. That signature has no digest of its own: RFC 5929 defines no end-point
+// hash for it, and PostgreSQL and libpq compute none. The client bound all the same -- SCRAM-SHA-256-PLUS, "p=", a
+// SHA-256 of the certificate that no server shares --, which PostgreSQL ends with an error of its own (measured on
+// 18.7: FATAL XX000 "could not find digest for NID UNDEF"). It refuses, in words that name the cause.
+TEST(PgsqlStartupError, ScramPlusBehindAnEd25519CertificateIsARefusal) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::no_digest));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not make the Ed25519 certificate";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the Ed25519 certificate failed";
+    ASSERT_TRUE(c.peer_certificate) << "the link has no peer certificate: the case tests another cause of an empty hash";
+    EXPECT_FALSE(c.end_point_hash) << "the link gives an end-point hash for a signature that has no digest";
     EXPECT_TRUE(c.backend_ended) << "the backend never saw the client's close";
     EXPECT_FALSE(backend.answered()) << "the client answered " << backend.mechanism() << " with " << backend.first_message();
     EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link";

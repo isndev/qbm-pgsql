@@ -2291,12 +2291,13 @@ public:
                 //                                   detects a MITM that stripped -PLUS)
                 //   - TLS + -PLUS, no end-point  -> a refusal, SCRAM-SHA-256 offered beside it or not. Who
                 //     hash                          decides that the hash is empty is the PEER -- no certificate,
-                //                                   or one whose signature digest cannot be computed -- and by
-                //                                   default the client does not verify that certificate: "n,,"
-                //                                   there let whoever answers the TLS handshake relay the exchange
-                //                                   unbound (a server accepts "n"), and "y,," is what a server that
-                //                                   offered -PLUS must fail (PostgreSQL: 28000). The client fails
-                //                                   closed (Huly QB-1283)
+                //                                   one signed Ed25519 (no digest of its own: PostgreSQL computes
+                //                                   no hash for it either), one whose signature digest cannot be
+                //                                   computed -- and by default the client does not verify that
+                //                                   certificate: "n,," there let whoever answers the TLS handshake
+                //                                   relay the exchange unbound (a server accepts "n"), and "y,," is
+                //                                   what a server that offered -PLUS must fail (PostgreSQL: 28000).
+                //                                   The client fails closed (Huly QB-1283)
                 //   - cleartext + -PLUS alone    -> a refusal: the only mechanism offered
                 //                                   cannot run on this link (Huly QB-1283)
                 using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
@@ -2307,8 +2308,9 @@ public:
                         if (_channel_binding.empty()) {
                             QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS, and this TLS link gives no end-point hash to bind with");
                             refuse_startup_(error::connection_error{
-                                "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no "
-                                "server certificate, or one whose signature digest cannot be computed)"
+                                "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no "
+                                "server certificate, a certificate whose signature has no digest of its own (Ed25519), or one whose "
+                                "digest cannot be computed"
                             });
                             break;
                         }

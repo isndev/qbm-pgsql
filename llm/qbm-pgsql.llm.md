@@ -736,9 +736,12 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   (no such database), a SCRAM server proof that does not verify, an authentication the
   client does not implement (GSSAPI, SSPI, Kerberos V5, an SCM credential, a SASL
   mechanism other than SCRAM-SHA-256), SCRAM-SHA-256-PLUS offered on a TLS link that
-  gives no end-point hash (no server certificate, or one whose signature digest cannot
-  be computed -- the peer's choice on an unverified link; never answered `n` or `y`
-  there) or alone on a cleartext link, or the hook returning `false` / throwing —
+  gives no end-point hash (no server certificate, one signed Ed25519 -- a signature
+  with no digest of its own: over TLS, a PostgreSQL server presenting one cannot be
+  authenticated with SCRAM by this client, which has no `channel_binding=disable` --, or one whose
+  signature digest cannot be computed: the peer's choice on an unverified link; never
+  answered `n` or `y` there) or alone on a cleartext link, or the hook returning
+  `false` / throwing —
   `down(handshake_refused)`, never retried. Any other startup failure, a lost link or a
   handshake past the attempt's deadline is one more attempt, each ending with an error
   of its own: the server's error that ended it -- a startup it failed (53300, 57P03),

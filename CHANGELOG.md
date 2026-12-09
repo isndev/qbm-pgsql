@@ -108,18 +108,29 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   with SCRAM-SHA-256, a mechanism the server had not offered: "the server offers only SCRAM-SHA-256-PLUS, which needs
   channel binding this link cannot give"; and so is SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point
   hash, with SCRAM-SHA-256 beside it or alone: "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point
-  hash this link does not give (no server certificate, or one whose signature digest cannot be computed)". Whether
-  that hash is empty is the peer's to decide -- it sends no certificate, or one whose signature algorithm names a digest
-  OpenSSL cannot compute (measured on OpenSSL 4.1.0: md2WithRSAEncryption or md4WithRSAEncryption written in the place
-  of sha256WithRSAEncryption; a server presents such a certificate at its default security level, and a client that
-  does not verify completes TLS 1.3 over it) --, and the client does not verify the server's certificate by default.
+  hash, and this link gives none: no server certificate, a certificate whose signature has no digest of its own
+  (Ed25519), or one whose digest cannot be computed". Whether that hash is empty is the peer's to decide -- it sends no
+  certificate, one signed Ed25519, or one whose signature algorithm names a digest OpenSSL cannot compute (measured on
+  OpenSSL 4.1.0: md2WithRSAEncryption or md4WithRSAEncryption written in the place of sha256WithRSAEncryption; a server
+  presents such a certificate at its default security level, and a client that does not verify completes TLS 1.3 over
+  it) --, and the client does not verify the server's certificate by default.
   Through 3.3.0 that row was answered with SCRAM-SHA-256 and the gs2 flag `y` -- "the client supports channel binding
   and thinks the server does not" --, which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL answers
   28000, "SCRAM channel binding negotiation error"): closed, but late and unnamed, and with -PLUS offered alone the
   answer named a mechanism the server had not offered. The client now refuses by name, before any SASL answer; the flag
   `n`, which a server accepts, would let whoever answers the TLS handshake relay the exchange unbound. libpq fails the
   same link (18.7 and 14.25, run against the same certificate: "could not determine server certificate signature
-  algorithm"). The bound is unchanged, and is not this entry's to move: on a link whose certificate is not verified the
+  algorithm"). The Ed25519 cause needs nobody in the way. An Ed25519 signature has no digest of its own: RFC 5929
+  section 4.1 defines no end-point hash for it, PostgreSQL and libpq compute none, and qb-io now gives none (qb's
+  CHANGELOG); PostgreSQL offers -PLUS on every TLS link. Over TLS, a server that presents an Ed25519 certificate can
+  therefore not be authenticated with SCRAM by this client -- and never could: through 3.3.0 the client bound there, with a
+  SHA-256 of the certificate that the server does not compute (read in 3.3.0's lines), and PostgreSQL ended that
+  authentication with a FATAL of its own, XX000 "could not find digest for NID UNDEF" (run against PostgreSQL 18.7
+  presenting an Ed25519 certificate, with the client as it was before this change, whose hash for that certificate is
+  3.3.0's). The client now refuses before any SASL answer, in the words above. libpq fails that server by default with
+  the server's own words, and connects to it over TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has no such
+  switch.
+  The bound is unchanged, and is not this entry's to move: on a link whose certificate is not verified the
   same party can ask for a cleartext or an MD5 password instead, which the client answers on any link -- one row of the
   SCRAM table fails closed by name, an unverified link does not thereby resist an active party
   (`ssl_verify_mode::full` is what verifies the server). An
@@ -182,7 +193,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   already down (the loss kept); on a TLS link whose server certificate gives no end-point hash -- made in the test, its
   signature algorithm rewritten to one whose digest cannot be computed, the premise asserted: a peer certificate, an
   empty hash --, -PLUS offered with SCRAM-SHA-256 and alone, on a transport the test negotiated and on the client's own
-  default link (the refusal, where it sent `y`); and the rows around it on the wire: `p=tls-server-end-point` on a link
+  default link (the refusal, where it sent `y`), and behind an Ed25519 certificate made in the test (the refusal, where
+  it bound with a hash no server shares); and the rows around it on the wire: `p=tls-server-end-point` on a link
   that gives the hash, `y` where the server offers no -PLUS, `n` on a cleartext link; a `disconnect()` whose drained
   failure callback submits again -- made from an error callback of the read dispatch, and outside any callback -- and
   one made from a fluent `.then()` that then throws ("by client", where `error()` read the refused push or what was
