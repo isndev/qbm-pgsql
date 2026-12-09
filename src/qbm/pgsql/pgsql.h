@@ -908,6 +908,64 @@ private:
         }
     };
 
+    /**
+     * @brief The wait of a run between two attempts: qb-io's `sleep()`, which whatever supersedes the run ends at once.
+     * @details `disconnect()` left the connection `down` at once and the run asleep: the coroutine that awaits
+     *          `connect_with_retry()` was resumed when the back-off was over -- up to the policy's `max_delay` late --,
+     *          and the coroutine of a reconnection run stayed parked as long, after a `disconnect()` as after the
+     *          connection's destruction (Huly QB-1283). The connection knows the one wait of its run (`_backoff`) and
+     *          lets it go (`release_backoff_()`): the run is resumed from the scheduler's next drain and reads there
+     *          that it was superseded. Nothing is allocated for a run that is not superseded: the timer is the
+     *          sleep's own, held in the run's frame as before, and the connection holds a pointer. A frame destroyed
+     *          while it waits takes that pointer back (the connection's token says whether there is still a
+     *          connection to take it from); the sleep's own destructor stops its timer.
+     */
+    struct backoff_awaiter {
+        Database                    &_db;
+        std::shared_ptr<bool>        _alive;
+        qb::io::async::timer_awaiter _sleep;
+
+        backoff_awaiter(Database &db, std::shared_ptr<bool> alive, qb::duration wait)
+            : _db(db)
+            , _alive(std::move(alive))
+            , _sleep(qb::io::async::sleep(wait)) {}
+        ~backoff_awaiter() {
+            if (*_alive && _db._backoff == this)
+                _db._backoff = nullptr; // resumed, or destroyed while it waits: nothing of this frame stays behind
+        }
+
+        [[nodiscard]] bool
+        await_ready() const noexcept {
+            return _sleep.await_ready();
+        }
+
+        void
+        await_suspend(std::coroutine_handle<> h) {
+            _db._backoff = this;
+            _sleep.await_suspend(h);
+        }
+
+        void
+        await_resume() {
+            _sleep.await_resume();
+        }
+
+        /// Ends the wait as its timer would: the frame is resumed from the scheduler's next drain -- once, a frame
+        /// its timer has already queued is not queued again.
+        void
+        let_go() noexcept {
+            _sleep.on_event_ready();
+        }
+    };
+    backoff_awaiter *_backoff = nullptr; ///< the wait between two attempts the run is in, if any
+
+    /// What supersedes a run -- disconnect(), the connection's destruction -- lets go the wait it is in.
+    void
+    release_backoff_() noexcept {
+        if (auto *waiting = std::exchange(_backoff, nullptr))
+            waiting->let_go();
+    }
+
     /// Owned handshake-deadline timer. MUST be a ScopedTimeout (cancelled on destruction),
     /// not a fire-and-forget async::callback: the latter is a self-deleting heap Timeout that
     /// outlives this Database and would dereference a freed `this` if the connection is dropped
@@ -1455,7 +1513,8 @@ private:
             notify_(policy.on_retry, "on_retry", attempt, wait);
             if (!*alive || epoch != _epoch)
                 co_return false; // on_retry disconnected
-            co_await qb::io::async::sleep(wait);
+            // The back-off: let go by what supersedes the run -- disconnect(), the connection's destruction.
+            co_await backoff_awaiter{*this, alive, wait};
         }
         if (!*alive || epoch != _epoch)
             co_return false;
@@ -3215,7 +3274,8 @@ public:
      *
      * Marks the connection gone for every engine coroutine that is still suspended (they check the
      * liveness token before touching `*this`), and settles the protocol-handshake wait, which no message
-     * can settle any more, so its attempt unwinds instead of staying suspended. A session copied out of
+     * can settle any more, so its attempt unwinds instead of staying suspended; a run that waits between
+     * two attempts is let go the same way, and answers `false` at the next loop pass. A session copied out of
      * a handshake hook fails from here on with "handshake over". The socket is closed by the TCP client
      * base class.
      */
@@ -3227,6 +3287,7 @@ public:
             startup->settle(startup_outcome::failed);
         if (auto replay = std::exchange(_replay, nullptr))
             replay->settle(error::connection_error{"database destroyed"});
+        release_backoff_();
     }
 
     /**
@@ -3357,8 +3418,9 @@ public:
      * policy ends it `down` with `retries_exhausted`, `error()` reading `reconnection attempts exhausted --
      * the last attempt: ` and that attempt's error -- the words alone for a policy of zero attempts, which
      * makes none (Huly QB-1283). Resolves `false` at once when a connection, a
-     * handshake or a run is already in progress. If the connection is destroyed while the run waits, the
-     * task ends without touching it.
+     * handshake or a run is already in progress. A `disconnect()` made while the run waits between two
+     * attempts ends that wait, and so does the connection's destruction: the task answers `false` at the
+     * caller's next loop pass, not when the back-off is over, and touches nothing of a connection that is gone.
      *
      * @param policy The attempts and their backoff (defaults: unlimited attempts).
      * @return A task yielding `true` once the connection is ready, `false` otherwise.
@@ -4557,6 +4619,8 @@ public:
                 return;
             default:
                 ++_epoch; // the attempt or the run in progress steps aside at its next step
+                // For a run that waits between two attempts, that step is the scheduler's next drain, not its back-off's end.
+                release_backoff_();
                 end_session_();
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of

@@ -781,7 +781,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;
   `qb::pg::RetryPolicy` is `qb::io::reconnect_policy` (`max_attempts`, `initial_delay`,
-  `max_delay`, `multiplier`, `jitter`, `connect_timeout`, `on_retry`).
+  `max_delay`, `multiplier`, `jitter`, `connect_timeout`, `on_retry`). A `disconnect()`
+  (or the connection's destruction) while a run waits between two attempts ends that
+  wait: the run answers `false` at the caller's next loop pass, not after its back-off.
 
 ---
 

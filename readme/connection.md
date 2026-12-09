@@ -651,8 +651,11 @@ session ended with: ` and why it ended.
 
 **A run recovers a lost ready connection, and only that.** `enable_auto_reconnect(policy)` arms it; the policy is
 `qb::pg::RetryPolicy`, which is qb-io's `qb::io::reconnect_policy` (attempts, exponential jittered backoff, a per-attempt
-`connect_timeout`, an `on_retry` hook). `connect_with_retry(policy)` makes the same attempts up front. An explicit
-`disconnect()` is terminal whatever the policy, and ends the session. Ending a ready session or a handshake, it leaves
+`connect_timeout`, an `on_retry` hook). `connect_with_retry(policy)` makes the same attempts up front. A run that
+waits between two attempts is let go by what supersedes it -- a `disconnect()`, the connection's destruction --:
+`connect_with_retry()` answers `false` at the caller's next loop pass, not when its back-off is over (Huly QB-1283).
+An explicit `disconnect()` is terminal whatever the policy, and ends the session. Ending a ready session or a
+handshake, it leaves
 `error()` reading `database disconnected by client` -- from a completion callback as outside one, whatever error that
 callback was handed or an earlier query left; the callback's own argument is a value of its own, never `error()`
 itself, and keeps what it said --, unless the server's error had already ended the session (a FATAL

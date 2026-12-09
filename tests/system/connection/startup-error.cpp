@@ -94,6 +94,10 @@
  *    run it keeps the last attempt's error (an attempt the server failed, an attempt that never had a link); a
  *    disconnect() from a fluent `.then()` / `.error()` callback and from the handshake hook follows the rule, and from
  *    the hook after a FATAL answered its query it keeps the FATAL.
+ *  - round 66 (the run's back-off): what supersedes a run that waits between two attempts lets that wait go -- a
+ *    disconnect() (connect_with_retry() answers at the caller's next pass; a reconnection run leaves no coroutine
+ *    parked), the connection's destruction --, and a run whose awaiting coroutine is destroyed while it waits leaves
+ *    the connection by itself.
  */
 
 #include <algorithm>
@@ -2454,7 +2458,7 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsKeepsTheLastAttemptsError) 
     seen.watch(db);
     std::vector<std::string> between;
     auto                     said = std::make_shared<Said>();
-    // The run's wait between its attempts: disconnect() falls inside it, and the run answers once it is over.
+    // The run's wait between its attempts: disconnect() falls inside it and lets it go -- the run answers at the next pass.
     auto policy = two_attempts(db, between).with_initial_delay(500ms);
     qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, backend.dsn(), std::move(policy), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
@@ -2514,6 +2518,115 @@ TEST(PgsqlStartupError, ADisconnectFromTheHookAfterAFatalAnsweredItsQueryKeepsTh
     EXPECT_TRUE(o.from_server);
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+}
+
+// The wait of a run between two attempts ends when the run is superseded. disconnect() left the connection down(user)
+// at once and the run asleep: the coroutine that awaits connect_with_retry() was resumed when the back-off was over --
+// 10 s here, the policy's `max_delay` at worst. The run answers false at the caller's next loop pass.
+TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsLetsTheRunAnswerAtTheNextPass) {
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    std::vector<std::string> between;
+    auto                     said   = std::make_shared<Said>();
+    const auto               frames = qb::io::async::coro_scheduler().active_count();
+    auto                     policy = two_attempts(db, between).with_initial_delay(10s);
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, dsn_of(dead_port), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the run is not between two attempts";
+    ASSERT_GT(qb::io::async::coro_scheduler().active_count(), frames) << "no coroutine of the run waits: the case tests nothing";
+    db.disconnect();
+    EXPECT_FALSE(said->answered) << "the run answered under disconnect(), which runs no loop pass";
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "the run did not answer at the caller's next loop pass: it waits for its back-off, 10 s";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "a coroutine of the run is still parked";
+    EXPECT_EQ(std::string{db.error().what()}, "connection / TLS handshake failed") << "the last attempt's error";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+}
+
+// The same for a reconnection run, whose coroutine nobody awaits. What was true already: `is_reconnecting()` is false
+// at once, and no attempt is made once the back-off is over -- the run saw that it was superseded when it woke. What
+// was not: its coroutine stayed parked on the back-off until then.
+TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsOfAReconnectionRunLeavesNoRunBehind) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query())}, kTooManyForRole}, 5s);
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    std::vector<std::string> between;
+    db.enable_auto_reconnect(two_attempts(db, between, 3).with_initial_delay(1s));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    const auto frames = qb::io::async::coro_scheduler().active_count();
+    // The backend closes the ready link; the run's first attempt is failed by the server; the run waits.
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the run's first attempt never failed";
+    ASSERT_TRUE(db.is_reconnecting()) << "no reconnection run is in progress: the case tests nothing";
+    ASSERT_GT(qb::io::async::coro_scheduler().active_count(), frames) << "no coroutine of the run waits: the case tests nothing";
+    db.disconnect();
+    EXPECT_FALSE(db.is_reconnecting());
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "the run's coroutine is still parked on its back-off";
+    qb::pg::test::pump_for(1300ms); // past the end of the back-off, 1 s: no attempt is made then
+    const auto o = outcome_of(backend, db, false);
+    EXPECT_EQ(o.startups, 2) << "an attempt was made after the disconnect()";
+    EXPECT_EQ(between.size(), 1u);
+    EXPECT_EQ(o.code, "53300") << "error() after disconnect() between two attempts: " << o.what;
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_FALSE(db.is_reconnecting());
+}
+
+// A connection destroyed while its run waits between two attempts lets the run go as well: the coroutine that awaits
+// connect_with_retry() is answered false at the next pass, where it stayed parked for the rest of the back-off -- 10 s
+// here -- with nothing left to wait for. (Under AddressSanitizer: the frames end after the connection, touching nothing
+// of it.)
+TEST(PgsqlStartupError, AConnectionDestroyedBetweenTwoAttemptsLetsItsRunGo) {
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    auto                     db = std::make_unique<qb::pg::tcp::database>();
+    std::vector<std::string> between;
+    auto                     said   = std::make_shared<Said>();
+    const auto               frames = qb::io::async::coro_scheduler().active_count();
+    auto                     policy = two_attempts(*db, between).with_initial_delay(10s);
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(*db, dsn_of(dead_port), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_GT(qb::io::async::coro_scheduler().active_count(), frames) << "no coroutine of the run waits: the case tests nothing";
+    db.reset();
+    EXPECT_FALSE(said->answered) << "the run answered under the destructor";
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "the run did not answer at the next loop pass: it waits for its back-off, 10 s";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "a coroutine of the run is still parked";
+}
+
+// And a run whose awaiting coroutine is destroyed while it waits leaves the connection by itself: the connection keeps
+// nothing of a frame that is gone, and a disconnect() after it resumes nothing.
+TEST(PgsqlStartupError, ARunDestroyedBetweenTwoAttemptsLeavesTheConnectionByItself) {
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    qb::pg::tcp::database    db;
+    std::vector<std::string> between;
+    auto                     said      = std::make_shared<Said>();
+    auto                    &scheduler = qb::io::async::coro_scheduler();
+    const auto               frames    = scheduler.active_count();
+    auto                     policy    = two_attempts(db, between).with_initial_delay(10s);
+    const auto               run       = scheduler.spawn_tracked(run_in_a_coroutine(db, dsn_of(dead_port), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_GT(scheduler.active_count(), frames) << "no coroutine of the run waits: the case tests nothing";
+    scheduler.cancel_spawned(run); // the coroutine that awaited the run, and the run's frames with it
+    EXPECT_EQ(scheduler.active_count(), frames) << "a coroutine of the run outlived the one that awaited it";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting);
+    db.disconnect();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_FALSE(said->answered) << "a destroyed coroutine was resumed";
+    EXPECT_EQ(scheduler.active_count(), frames);
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
 }
 
 // Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
