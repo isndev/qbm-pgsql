@@ -4721,6 +4721,35 @@ TEST(PgsqlStartupError, AnAwaitUnderTheReadDispatchIsRefused) {
     backend.join();
 }
 
+// The refusal's border on the other side: on_connected is resumed through the coroutine scheduler, outside on(message)
+// -- not a handler of the read dispatch, not a completion callback. An await() there that finds work queued is NOT
+// refused: its statement leaves, is answered, and the status is a success.
+TEST(PgsqlStartupError, AnAwaitInOnConnectedThatFindsWorkQueuedIsNotRefused) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 1"), ready_for_query()})),
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    bool                  ran = false, ok = false, answered = false;
+    std::string           why = "not awaited";
+    db.on_connected([&] {
+        ran = true;
+        auto st =
+            db.execute("SELECT 1", [&answered](qb::pg::transaction &, qb::pg::results) { answered = true; }, qb::pg::discard_error).await();
+        ok  = static_cast<bool>(st);
+        why = st.error().what();
+    });
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    ASSERT_TRUE(qb::pg::test::pump_until([&ran] { return ran; }, 5s)) << "on_connected was never told";
+    EXPECT_TRUE(ok) << "the await() in on_connected was refused or failed: " << why;
+    EXPECT_TRUE(answered) << "its statement was never answered";
+    EXPECT_EQ(backend.queries(), 1) << "the backend did not read the statement";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
 // The server's ERROR for the query a disconnect() already failed, read under a drained callback that runs the loop, is
 // not the connection's word: logged, nothing written. It replaced "by client" in error(), on_disconnected and on_down.
 TEST(PgsqlStartupError, ALateErrorReadAfterTheSessionEndedIsNotTheConnectionsWord) {
