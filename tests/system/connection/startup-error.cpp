@@ -98,6 +98,14 @@
  *    disconnect() (connect_with_retry() answers at the caller's next pass; a reconnection run leaves no coroutine
  *    parked), the connection's destruction --, and a run whose awaiting coroutine is destroyed while it waits leaves
  *    the connection by itself.
+ *  - round 66, review 66-A: a disconnect() names its cause before it fails anything -- a link the peer closes under
+ *    one of its failure callbacks is the client's end, a connect() begun under one comes up when the disconnect() is
+ *    over --; a lost link has the last word after its own drain (the server's FATAL, the loss), except where a
+ *    connect() began or a reconnection run wrote error(); a connect() superseded while its transport is being made
+ *    answers at the next pass (the backend of those cases holds its end); prepare_reconnect() does nothing under a
+ *    completion callback nor while a link is installed; a refusal callback that throws leaves the queue going; a
+ *    wait that expires inside a reconnection run, an adoption begun under a callback, and the deadline's last look
+ *    for an attempt and for an adoption.
  */
 
 #include <algorithm>

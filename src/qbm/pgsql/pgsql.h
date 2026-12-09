@@ -3391,6 +3391,17 @@ public:
      *          not returned at the attempt's deadline` (or `the last link's teardown was not over ...`), no
      *          StartupMessage sent -- so such a callback gets `false` after that deadline, never a link. The
      *          attempts of a reconnection run wait the same way (Huly QB-1278, QB-1283).
+     *          That deadline is the attempt's, and an attempt has three stages each bounded by it -- the transport,
+     *          this wait, the handshake --, the wait's counted from the moment the transport is made: a callback
+     *          that waits gets `false` after the transport's time and one deadline more, not one deadline after its
+     *          call. An expired wait ends as an attempt that failed: `down` with `down_reason::peer` for a plain
+     *          `connect()` or an adoption (the peer was reached; what held the link was the client's own callback),
+     *          one more attempt for a run -- `on_retry`, the back-off, and at the end `reconnection attempts
+     *          exhausted -- the last attempt: connection timeout: ...`. An attempt that waits holds a transport
+     *          already made (TCP, and TLS for a secure database) idle for up to that deadline; a server may close
+     *          it meanwhile (PostgreSQL's `authentication_timeout`), and the attempt then fails as a lost link. A
+     *          completion callback must not destroy its Database either: the frames under it still write to it when
+     *          it returns.
      */
     struct connect_awaiter {
         Database<QB_IO_, NotifyDerived>                  &db;

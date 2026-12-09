@@ -833,12 +833,16 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   connect there (spawn it), never AWAIT it to its end (`run_sync(db.connect())`): the
   wait is bounded by the attempt's `connect_timeout`, at which it answers `false`
   (`connection timeout: a completion callback of this connection had not returned at
-  the attempt's deadline`), no StartupMessage sent. The queue does not advance under
-  a completion callback either, and `prepare_reconnect()` does nothing there, nor while
-  a link is still installed. An error callback of a lost link that calls `disconnect()`
-  or `connect()` owns the connection, as the `on_disconnected` hook does: no
-  reconnection run after its `disconnect()`, no `down` (and no `on_down`) after its
-  `connect()`.
+  the attempt's deadline`), no StartupMessage sent. That deadline bounds each stage of
+  an attempt (transport, wait, handshake), the wait's counted from the transport's end;
+  an expired wait is a failed attempt -- `down(peer)` for a `connect()` or an adoption,
+  one more attempt for a run --, and the transport it held idle may have been closed by
+  the server meanwhile. A completion callback must not destroy its `Database`. The queue
+  does not advance under a completion callback either, and `prepare_reconnect()` does
+  nothing there, nor while a link is still installed. An error callback of a lost link
+  that calls `disconnect()` or `connect()` owns the connection, as the `on_disconnected`
+  hook does: no reconnection run after its `disconnect()`, no `down` (and no `on_down`)
+  after its `connect()`.
 - On a lost connection the disconnect handler calls `fail_all_pending(...)`, so
   every queued query and sub-transaction resumes its awaiter with an error
   instead of hanging; each drained query is counted in `stats()` and reported to

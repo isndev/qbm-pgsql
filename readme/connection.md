@@ -591,7 +591,17 @@ What a completion callback may and may not do with the connection's lifecycle fo
   sent, `error()` reading `connection timeout: a completion callback of this connection had not returned at the
   attempt's deadline` (or `... the last link's teardown was not over at the attempt's deadline`). It gets `false`
   after that deadline, never a link under itself. The attempts of a reconnection run, and an adoption
-  (`connect(dsn, raw_io)`), wait the same way.
+  (`connect(dsn, raw_io)`), wait the same way. That deadline is the attempt's, and an attempt has three stages each
+  bounded by it -- the transport, this wait, the handshake --, the wait's counted from the moment the transport is made:
+  a callback that waits gets `false` after the transport's time and one deadline more, not one deadline after its call.
+  An expired wait ends as an attempt that failed: `down` with `down_reason::peer` for a plain `connect()` or an adoption
+  (the peer was reached; what held the link was the client's own callback), one more attempt for a run -- `on_retry`,
+  the back-off, and at the end `reconnection attempts exhausted -- the last attempt: connection timeout: ...`. An
+  attempt that waits holds a transport already made (TCP, and TLS for a secure database) idle for up to that deadline; a
+  server may close it meanwhile (PostgreSQL's `authentication_timeout`), and the attempt then fails as a lost link;
+- it must not DESTROY its `Database`: the frames under the callback still write to it when the callback returns;
+- the error callback the client calls from `execute()` itself -- its own refusal of a query it cannot send -- may throw:
+  the exception reaches the caller of `execute()`, and the queue goes on as if the callback had returned.
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a

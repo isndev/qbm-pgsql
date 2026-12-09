@@ -233,17 +233,24 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   an adoption that finds one waits for its end (`on(event::dispose&&)`), then looks again at who owns the
   connection. The wait ends when the callback on the stack returns, and is bounded by the attempt's own deadline,
   `connect_timeout` (Huly QB-1283, the entry below): a callback that waits synchronously for the connection it has
-  just asked for gets `false` at that deadline, and never sees it come up. `prepare_reconnect()` follows the same
-  rule: called from a query callback after its `disconnect()`, it emptied the buffer the dispatch on the stack was
-  reading, closed the descriptor under its watcher and zeroed the reason its teardown was owed for (a build with
-  assertions stopped there: `io::reset_io_state() while a disconnect() is pending`); it now does nothing while that
-  teardown is owed or running -- the teardown releases the descriptor itself. And it ran whole where no teardown was
-  owed any more: under a completion callback whose `disconnect()` had completed its teardown in the call (the client's
-  own refusal, called back from `execute()`), and under a failure callback of a `disconnect()` made outside a callback,
-  where the link is still installed -- `error()` reset under the callback, the queue's state rewritten under the frames
-  that read it, the transport of a link whose watcher is started closed. It does nothing under any completion callback
-  of the connection, nor while a link is installed (Huly QB-1283; two cases, both reading `unknown error` under the
-  callback before).
+  just asked for gets `false` at that deadline, and never sees it come up. That deadline is the attempt's, and an
+  attempt has three stages each bounded by it -- the transport, this wait, the handshake --, the wait's counted from the
+  moment the transport is made: a callback that waits gets `false` after the transport's time and one deadline more, not
+  one deadline after its call. An expired wait ends as an attempt that failed: `down` with `down_reason::peer` for a
+  plain `connect()` or an adoption (the peer was reached; what held the link was the client's own callback), one more
+  attempt for a run -- `on_retry`, the back-off, and at the end `reconnection attempts exhausted -- the last attempt:
+  connection timeout: ...`. An attempt that waits holds a transport already made (TCP, and TLS for a secure database)
+  idle for up to that deadline; a server may close it meanwhile (PostgreSQL's `authentication_timeout`), and the attempt
+  then fails as a lost link. `prepare_reconnect()` follows the same rule: called from a query callback after its
+  `disconnect()`, it emptied the buffer the dispatch on the stack was reading, closed the descriptor under its watcher
+  and zeroed the reason its teardown was owed for (a build with assertions stopped there: `io::reset_io_state() while a
+  disconnect() is pending`); it now does nothing while that teardown is owed or running -- the teardown releases the
+  descriptor itself. And it ran whole where no teardown was owed any more: under a completion callback whose
+  `disconnect()` had completed its teardown in the call (the client's own refusal, called back from `execute()`), and
+  under a failure callback of a `disconnect()` made outside a callback, where the link is still installed -- `error()`
+  reset under the callback, the queue's state rewritten under the frames that read it, the transport of a link whose
+  watcher is started closed. It does nothing under any completion callback of the connection, nor while a link is
+  installed (Huly QB-1283; two cases, both reading `unknown error` under the callback before).
 - **No link is installed, and no session started, while a completion callback of the connection runs: a `connect()`
   awaited under one freed that callback's owner under it -- a use-after-free, the same in 3.3.0 (Huly QB-1283).** The
   client's own refusal of a statement it does not know -- `execute(name, params, ...)` of a name never prepared -- is
