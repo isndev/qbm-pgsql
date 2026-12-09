@@ -133,7 +133,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   password instead, which the client answers on any link -- one row of the SCRAM table fails closed by name, an
   unverified link does not thereby resist an active party (`ssl_verify_mode::full` is what verifies the server). An
   authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
-  protocol violation (`protocol`), unanswered, as before, never a refusal written over a session that goes on; `error()`
+  protocol violation (`protocol`), unanswered, never a refusal written over a session that goes on. 3.3.0 answered it
+  whatever the state: a cleartext or MD5 request had the password, or its digest, sent on the session, a SASL one began
+  a new SCRAM exchange, an AuthenticationOk began the session again; only a code it did not know ended the link. Once
+  the link is so ended, `error()`
   reads the loss, `database disconnected`, as for bytes the protocol refuses. A ready link lost under a query callback
   that runs the loop itself (its drain waits for the callback's return) left `error()` as it was; it reads the loss. A
   `disconnect()` before AuthenticationOk reads `database disconnected by client`, as after it, where it read `unknown
@@ -195,12 +198,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `on_down` reading `unknown error`, and reset the result the drain had set, so a `.then()` queued behind a fluent
   `.error()` that awaited ran for work that never ran); in a hook of a live session (`on_connected`) it awaits as any
   caller; what the connection's own events say during its pump -- a loss, a FATAL, the statement's own ERROR -- stays in
-  `error()` after it, whoever awaits (3.3.0 reset it to `unknown error`: measured for a loss); and under a completion
-  callback of its own connection, where one that finds work queued could never return (the queue does not advance under
-  the callback, and the drain of an ended session waits for its return: 3.3.0 hung there, measured on a live session's
-  success callback), it is refused at once, its status saying why -- on a live session the statement it was given leaves
-  once the callback has returned. `detail::drained_query_observer`, the observer `fail_all_pending()` takes, gained
-  `on_drained_node()` -- virtual, with an empty default. So a spent run's
+  `error()` after it, whoever awaits -- a change: 3.3.0 reset `error()` to `unknown error` after every `await()` (see
+  the entry on `await()` below); and under a completion callback of its own connection, where one that finds work queued
+  could never return (the queue does not advance under the callback, and the drain of an ended session waits for its
+  return), it is refused at once (3.3.0 hung there), its status saying why -- on a live session the statement it was
+  given leaves once the callback has returned. `detail::drained_query_observer`, the observer `fail_all_pending()`
+  takes, gained `on_drained_node()` -- virtual, with an empty default. So a spent run's
   words and the error of a `connect()` awaited under a callback are no longer replaced by the refused push of the drain
   that callback's return runs, and what a client's end left queued is told `database disconnected by client` whatever
   was lost under the callback (it was told `database disconnected`, and the hooks of that window read a refused push).
@@ -412,6 +415,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed, every later top-level `.then()` is skipped and its `.error()` run until an `await()` resets it. Cases: a
   reconnection without a hook or with `on_connected` queueing a statement, and a `connect()` made again; with
   `on_connected` awaiting a statement (which reset the result in 3.3.0), and the live session's contract.
+- **`await()` leaves the connection's own word in `error()`, and refuses at once where it could never return (Huly
+  QB-1283).** Two changes relative to 3.3.0. First, 3.3.0 reset `error()` to `unknown error` after every `await()`;
+  now what the connection itself said while `await()` pumped -- the statement's own ERROR, a FATAL, the link's loss --
+  stays in `error()` after it, whoever awaits: `db.execute("SELECT bad", ...).await()` leaves the server's 42703 in
+  `error()` as well as in the returned `status`. The result is reset for the next fluent chain as before. Second, under
+  a completion callback of its own connection -- a query's success or error callback, a fluent `.then()` / `.error()`,
+  with no drain on the stack -- nothing is sent until the callback returns, and an ended session's drain waits for it
+  too: an `await()` there that finds work queued could never return, and 3.3.0 hung in it, measured in three orders (a
+  live session's success callback, the failure callback of the query in flight at a `disconnect()`, a success callback
+  that disconnects and then awaits). It is now refused at once: `status` false, its error saying why; on a live
+  session the statement it was given leaves once the callback has returned. One that finds nothing queued returns at
+  once, as in 3.3.0. Cases in `tests/system/connection/startup-error.cpp`: a statement's error after its `await()`; an
+  `await()` under a live and under an ended session's completion callback; one that finds nothing queued.
 - **A database destroyed with queued work runs none of its callbacks, a fluent `.then()` included (Huly QB-1283).** A
   queued `.then()` of a live session ran its success callback from the destructor of its node, during `~Database`, on a
   connection half destroyed -- nothing had failed its parent --, against the contract stated where a database destroyed

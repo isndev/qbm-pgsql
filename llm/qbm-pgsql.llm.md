@@ -807,7 +807,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   and run no loop under that callback afterwards.
   `await()` (on the connection or a block) where
   the session has ended (a drain, a hook or a callback of the ended session) leaves
-  `error()` and the result as found; in `on_connected` it awaits as any caller; under a
+  `error()` and the result as found; in `on_connected` it awaits as any caller; what the
+  connection says during its pump (the statement's ERROR, a FATAL, a loss) stays in
+  `error()` after it (3.3.0 reset `error()` after every `await()`); under a
   completion callback of its own connection, with work queued, it is refused at once (it
   would never return). A new session starts with the connection's result true (a failed statement
   skips later top-level `.then()` until an `await()`, within the session). A database

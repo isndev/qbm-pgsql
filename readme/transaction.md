@@ -101,6 +101,13 @@ entry but a failure was recorded (for example client-side validation of a prepar
 into the snapshot instead of reporting a false success. `qb::pg::await(db)` is a free-function forwarder to
 `db.await()`.
 
+What the connection itself says while `await()` pumps -- the statement's own ERROR, a FATAL, the link's loss -- stays in
+`db.error()` after it returns: `db.execute("SELECT bad", ...).await()` leaves the 42703 there as well as in the
+snapshot (3.3.0 reset `error()` to `unknown error` after every `await()`). Under a completion callback of the same
+connection -- a query's callback, a fluent `.then()` / `.error()` -- nothing is sent until the callback returns, so an
+`await()` there that finds work queued could never return: it is refused at once, `status` false with an error that
+says why (3.3.0 hung there); one that finds nothing queued returns at once (Huly QB-1283).
+
 ### `Reply<T>` (coroutine results)
 
 <!-- src: src/qbm/pgsql/pg_reply.h:29-100,196-200 -->
