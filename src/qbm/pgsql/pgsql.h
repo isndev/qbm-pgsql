@@ -1550,18 +1550,6 @@ private:
         return err.server_fields() == nullptr && err.code.empty() && std::string_view{err.what()} == no_error_yet;
     }
 
-    /// A completion callback has returned. On a session that has ENDED, what it wrote in error() by itself -- a push
-    /// refused on the handle now down, what it threw -- is undone: error() reads the connection's own word again. On
-    /// a live session what a fluent callback threw is that block's failure, the model's own report (error() and the
-    /// status of await() read it): it stays, and nothing is put back over it later.
-    void
-    settle_error_() noexcept {
-        if (_session_live)
-            _error_kept.reset();
-        else
-            restore_error_();
-    }
-
     /// The connection's word for a session the client ends: "by client" -- or the server's error, when that had ended
     /// the session first. Said BEFORE anything of the user runs: what a failure callback pushes or throws after it is
     /// put back (restore_error_()), and what its connect() or disconnect() makes the connection say stands (QB-1283).
@@ -2063,7 +2051,10 @@ private:
 
         void
         on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept override {
-            db.restore_error_(); // what the callback drained before this one pushed or threw is not the connection's word
+            // What the callback drained before this one pushed or threw is not the connection's word. A session's end is
+            // where it is put back -- here, at the drain's end, before a hook --: on a live session what a fluent callback
+            // threw is that block's failure, which error() and await() report, and stays.
+            db.restore_error_();
             const bool sent = &query == db._current_query && std::exchange(db._query_sent, false);
             db.count_query(query, sent, &err);
         }
@@ -2097,7 +2088,6 @@ private:
     /// deferred under it, then lets go what waited for it to install a link (`link_free_awaiter`).
     void
     finish_query_callback() {
-        settle_error_();
         if (--_completion_callback_depth != 0)
             return;
         if (_deferred_disconnect != DeferredDisconnect::none) {
@@ -4674,7 +4664,7 @@ public:
                     QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss");
                 }
             }
-        } else if (!superseded && no_error_of_its_own_(_error)) {
+        } else if (no_error_of_its_own_(_error)) {
             own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
                                                           : error::db_error{error::client_error("database disconnected")});
         }

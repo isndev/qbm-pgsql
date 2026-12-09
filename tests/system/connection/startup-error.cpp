@@ -2879,14 +2879,17 @@ TEST(PgsqlStartupError, ADrainedCallbackOfALostLinkThatSubmitsAgainDoesNotTakeTh
     Watched               seen;
     seen.watch(db);
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-    std::string refused;
+    std::string refused, read_by_the_next;
     db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
     db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         db.execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
     });
+    // The failure callback drained after it reads the connection's word too, not the refused push of the one before.
+    db.execute("SELECT 4", qb::pg::discard_query, [&](qb::pg::error::db_error const &) { read_by_the_next = db.error().code; });
     EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
     const auto o = outcome_of(backend, db, false);
     ASSERT_FALSE(refused.empty()) << "the drained callback's query was not refused: the case tests nothing";
+    EXPECT_EQ(read_by_the_next, "57P01") << "error() read by the failure callback drained after the one that submitted again";
     EXPECT_EQ(seen.code_at_disconnected, "57P01") << "on_disconnected read " << seen.at_disconnected;
     EXPECT_EQ(seen.at_down, kAdminText) << "on_down";
     EXPECT_EQ(o.code, "57P01") << "error() after the loss's drain: " << o.what;
@@ -2939,6 +2942,7 @@ TEST(PgsqlStartupError, ADrainedCallbackOfALostLinkThatConnectsOwnsError) {
     bool answered_under = false;
     db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
     db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        db.execute("SELECT 9", qb::pg::discard_query, qb::pg::discard_error); // refused first: not the connection's word
         qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, dsn_of(dead_port), said));
         answered_under = qb::pg::test::pump_until([&said] { return said->answered; }, 10s);
     });
