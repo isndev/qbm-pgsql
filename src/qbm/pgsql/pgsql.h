@@ -1946,8 +1946,8 @@ private:
                 return true;
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
-                _error = error::client_error{"query couldn't be processed check logs for more infos"};
-                on_error_query(error());
+                // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
+                on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
                 if (!_session_live)
                     return false;
                 const bool dispatched = process_query(_current_command);

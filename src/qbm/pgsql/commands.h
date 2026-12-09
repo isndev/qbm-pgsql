@@ -582,7 +582,7 @@ public:
             return;
 
         try {
-            _on_error((parent()->error()));
+            _on_error(error::db_error{parent()->error()}); // a copy: the callback may end the connection, whose error() it is
         } catch (...) {
             if (parent() && parent()->parent()) {
                 parent()->result(false);

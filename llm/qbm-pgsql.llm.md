@@ -760,7 +760,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   set is forgotten; a later `connect()` is a fresh session (no replay, no gap).
   Ending a ready session or a handshake (before AuthenticationOk too), it leaves
   `error()` reading `database disconnected by client` -- from a completion callback as
-  outside one, whatever error that callback was handed or an earlier query left --,
+  outside one, whatever error that callback was handed or an earlier query left (the
+  callback's own argument is a copy, never `error()` itself: it keeps what it said) --,
   unless the server's error had already ended the session (a FATAL read, a LISTEN
   replay it failed): that error stays, the server having ended the session first. With
   no session to end -- the connection already `down`, a run between two attempts --

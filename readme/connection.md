@@ -637,7 +637,8 @@ session ended with: ` and why it ended.
 `connect_timeout`, an `on_retry` hook). `connect_with_retry(policy)` makes the same attempts up front. An explicit
 `disconnect()` is terminal whatever the policy, and ends the session. Ending a ready session or a handshake, it leaves
 `error()` reading `database disconnected by client` -- from a completion callback as outside one, whatever error that
-callback was handed or an earlier query left --, unless the server's error had already ended the session (a FATAL
+callback was handed or an earlier query left; the callback's own argument is a value of its own, never `error()`
+itself, and keeps what it said --, unless the server's error had already ended the session (a FATAL
 read, a LISTEN replay it failed): that error stays, the server having ended the session first. With no session to end
 -- the connection already `down`, a run between two attempts -- `error()` keeps what it holds (Huly QB-1283). The
 hooks report the transitions once each:

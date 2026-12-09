@@ -118,7 +118,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `error()` as it was; it reads the loss. A `disconnect()` before AuthenticationOk reads `database disconnected by
   client`, as after it, where it read `database disconnected`; so does a `disconnect()` made from a completion
   callback -- the error callback of a query the server failed or the client refused, a success callback after an
-  earlier query failed --, where `error()` kept that query's error. The rule, one for every caller: ending a ready
+  earlier query failed --, where `error()` kept that query's error. The error such a callback was handed stays its
+  own through that: the client's own refusal and the fluent `.error()` of the connection handed their callback
+  `error()` itself, by reference, so the callback's argument read `database disconnected by client` after its
+  `disconnect()` -- the 42P01 it was told of had no SQLSTATE and no server fields any more --, and a `what()` taken
+  before it pointed at released storage (a heap-use-after-free under AddressSanitizer); both hand a copy. The rule,
+  one for every caller: ending a ready
   session or a handshake, `disconnect()` leaves `error()` reading `database disconnected by client`, unless the
   server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that error stays, the server
   having ended the session first; with no session to end -- the connection already `down`, a run between two attempts

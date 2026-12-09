@@ -77,6 +77,8 @@
  *    queue does not advance under a completion callback (a ReadyForQuery no query asked for, read under the refusal's
  *    callback and under a then() run from its call), and the answer of the query in flight, read under a drained
  *    callback of disconnect(), finds no command.
+ *  - round 66 (m1): the error a callback was handed is a value of its own -- the client's refusal and the fluent
+ *    `.error()` handed error() itself, which the callback's disconnect() rewrote under it.
  */
 
 #include <algorithm>
@@ -1941,6 +1943,83 @@ TEST(PgsqlStartupError, TheAnswerOfTheQueryInFlightReadUnderADrainedCallbackOfAD
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
     backend.join();
     EXPECT_TRUE(backend.scripted());
+}
+
+// Round 66, m1 (review 64-A m1, run by the pilot): the error the client's own refusal hands its callback was the
+// connection's error() itself -- a reference to it --, which a disconnect() made by that callback rewrites since round
+// 65: the callback's own argument read "database disconnected by client" after it, and a what() pointer taken before
+// it pointed at storage the assignment had released. The callback is handed a value that is not error().
+TEST(PgsqlStartupError, TheRefusalsCallbackKeepsTheErrorItWasHandedThroughItsDisconnect) {
+    Backend backend({kHeldSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string before, after, held_after;
+    bool        is_the_connections_error = true;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &e) {
+        is_the_connections_error = &e == &db.error();
+        before                   = e.what();
+        const char *held         = e.what(); // into the error the callback was handed
+        db.disconnect();
+        after      = e.what();
+        held_after = held; // released storage on the code as it was (AddressSanitizer)
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_FALSE(before.empty()) << "the client did not refuse the unknown statement from execute()";
+    EXPECT_NE(before, "database disconnected by client");
+    EXPECT_FALSE(is_the_connections_error) << "the callback was handed the connection's error() itself";
+    EXPECT_EQ(after, before) << "the callback's own argument changed under it";
+    EXPECT_EQ(held_after, before) << "what() of the callback's argument, taken before its disconnect()";
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() after the callback's disconnect()";
+}
+
+// The same for the fluent `.error()` of the connection -- the documented handler of a failed chain, called with the
+// root's error(): the 42P01 the server sent read no SQLSTATE and no server fields after the callback's disconnect().
+// And review 64-A d8: a disconnect() made from a fluent `.error()` callback follows the rule -- error() and
+// on_disconnected read the client's end.
+TEST(PgsqlStartupError, TheFluentErrorCallbackKeepsTheErrorItWasHandedThroughItsDisconnect) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),
+          say(together({error_response("ERROR", "42P01", "relation \"missing_table\" does not exist"), ready_for_query()})),
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string code_before, code_after, what_before, held_after;
+    bool        called = false, is_the_connections_error = true, fields_before = false, fields_after = false;
+    db.execute("SELECT * FROM missing_table", qb::pg::discard_query, qb::pg::discard_error).error([&](qb::pg::error::db_error const &e) {
+        called                   = true;
+        is_the_connections_error = &e == &db.error();
+        code_before              = e.code;
+        what_before              = e.what();
+        fields_before            = e.server_fields() != nullptr;
+        const char *held         = e.what();
+        db.disconnect();
+        code_after   = e.code;
+        fields_after = e.server_fields() != nullptr;
+        held_after   = held; // released storage on the code as it was (AddressSanitizer)
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen, &backend] { return !seen.downs.empty() && backend.ended(); }, 10s))
+        << "the connection never went down, or the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(called) << "the fluent error callback never ran";
+    EXPECT_EQ(code_before, "42P01");
+    EXPECT_TRUE(fields_before);
+    EXPECT_FALSE(is_the_connections_error) << "the callback was handed the connection's error() itself";
+    EXPECT_EQ(code_after, "42P01") << "the callback's own argument changed under it";
+    EXPECT_TRUE(fields_after) << "the callback's own argument lost the server's fields";
+    EXPECT_EQ(held_after, what_before) << "what() of the callback's argument, taken before its disconnect()";
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() after the fluent callback's disconnect() (" << o.code << ")";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected by client") << "on_disconnected";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
 #ifdef QB_HAS_SSL
