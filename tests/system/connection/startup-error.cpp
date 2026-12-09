@@ -2923,9 +2923,11 @@ TEST(PgsqlStartupError, ScramPlusOnTheDefaultTlsLinkWithNoEndPointHashIsARefusal
 
 // Round 66, d2 (review 64-A d2): disconnect() while the transport is being made -- here the TLS negotiation of a secure
 // database, its SSLRequest read and never answered: no session and no link yet, and error() held no error of its own,
-// so the connection went down with `user` and "unknown error". It reads the client's end.
+// so the connection went down with `user` and "unknown error". It reads the client's end. And the connect() that
+// awaits that attempt is answered at the caller's next pass: it was answered when the connector reported -- when the
+// peer answered or closed, at `connect_timeout` when it did neither -- with the connection long `down`.
 TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeIsTheClients) {
-    Backend backend({{read_until_closed()}}); // the 8-octet SSLRequest is what it reads as the startup packet
+    Backend backend({{until_released()}}); // it reads the 8-octet SSLRequest as the startup packet, and HOLDS: it never closes first
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::ssl::database       db;
     std::string                      at_down;
@@ -2939,10 +2941,16 @@ TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeIsTheClients) {
     ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "the SSLRequest never came";
     ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the transport is not being made: the case tests nothing";
     db.disconnect();
-    EXPECT_TRUE(qb::pg::test::pump_until([&said, &backend] { return said->answered && backend.ended(); }, 10s))
-        << "connect() never answered, or the backend never saw the client's close";
-    backend.join();
+    EXPECT_FALSE(said->answered) << "connect() answered under disconnect(), which runs no loop pass";
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "connect() was not answered at the caller's next loop pass: it waits for the connector's report";
     EXPECT_FALSE(said->ok);
+    // The connector still holds its socket, its SSLRequest unanswered: the backend is released and closes, and the
+    // connector's report then finds the attempt gone.
+    backend.release();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend did not end once released";
+    backend.join();
+    EXPECT_TRUE(backend.scripted()) << "the backend gave up before the case released it";
     EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
     EXPECT_EQ(at_down, "database disconnected by client") << "on_down";
     EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
@@ -2955,7 +2963,7 @@ TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeIsTheClients) {
 // another connection. The lifecycle a connect() begins has no error of its own until one of its attempts ends or
 // installs its link: the client's end, as on a first connect().
 TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeForgetsAnEarlierConnectsError) {
-    Backend backend({{read_until_closed()}}); // the 8-octet SSLRequest is what it reads as the startup packet
+    Backend backend({{until_released()}}); // it reads the 8-octet SSLRequest as the startup packet, and HOLDS: it never closes first
     ASSERT_TRUE(backend.listening());
     const auto dead_port = a_port_nobody_listens_on();
     ASSERT_NE(dead_port, 0);
@@ -2975,10 +2983,16 @@ TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeForgetsAnEarlierC
     ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the transport is not being made: the case tests nothing";
     ASSERT_EQ(std::string{db.error().what()}, earlier) << "error() no longer holds the earlier connect()'s: the case tests nothing";
     db.disconnect();
-    EXPECT_TRUE(qb::pg::test::pump_until([&said, &backend] { return said->answered && backend.ended(); }, 10s))
-        << "connect() never answered, or the backend never saw the client's close";
-    backend.join();
+    EXPECT_FALSE(said->answered) << "connect() answered under disconnect(), which runs no loop pass";
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "connect() was not answered at the caller's next loop pass: it waits for the connector's report";
     EXPECT_FALSE(said->ok);
+    // The connector still holds its socket, its SSLRequest unanswered: the backend is released and closes, and the
+    // connector's report then finds the attempt gone.
+    backend.release();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend did not end once released";
+    backend.join();
+    EXPECT_TRUE(backend.scripted()) << "the backend gave up before the case released it";
     EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
     EXPECT_EQ(at_down, "database disconnected by client") << "on_down";
     EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer, qb::io::down_reason::user}));

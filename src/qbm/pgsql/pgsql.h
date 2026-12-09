@@ -915,7 +915,7 @@ private:
      *          `connect_with_retry()` was resumed when the back-off was over -- up to the policy's `max_delay` late --,
      *          and the coroutine of a reconnection run stayed parked as long, after a `disconnect()` as after the
      *          connection's destruction (Huly QB-1283). The connection knows the one wait of its run (`_backoff`) and
-     *          lets it go (`release_backoff_()`): the run is resumed from the scheduler's next drain and reads there
+     *          lets it go (`release_waits_()`): the run is resumed from the scheduler's next drain and reads there
      *          that it was superseded. Nothing is allocated for a run that is not superseded: the timer is the
      *          sleep's own, held in the run's frame as before, and the connection holds a pointer. A frame destroyed
      *          while it waits takes that pointer back (the connection's token says whether there is still a
@@ -960,10 +960,13 @@ private:
     };
     backoff_awaiter *_backoff = nullptr; ///< the wait between two attempts the run is in, if any
 
-    /// What supersedes a run -- disconnect(), the connection's destruction -- lets go the wait it is in.
+    /// What supersedes a run or its attempt -- disconnect(), the connection's destruction -- lets go the wait it is
+    /// in: the back-off between two attempts, the transport being made (`transport_awaiter`).
     void
-    release_backoff_() noexcept {
+    release_waits_() noexcept {
         if (auto *waiting = std::exchange(_backoff, nullptr))
+            waiting->let_go();
+        if (auto *waiting = std::exchange(_transport, nullptr))
             waiting->let_go();
     }
 
@@ -1187,18 +1190,21 @@ private:
 
         Database                     &db;
         qb::duration                  timeout;
+        std::shared_ptr<bool>         alive; // the connection's token: it may be gone when this wait ends
         std::optional<transport_sock> sock{};
         std::coroutine_handle<>       handle{};
         std::shared_ptr<bool>         valid{std::make_shared<bool>(true)};
         bool                          failed_now = false; ///< nothing was started (a TLS context that cannot be built)
 
-        transport_awaiter(Database &d, qb::duration t)
+        transport_awaiter(Database &d, qb::duration t, std::shared_ptr<bool> a)
             : db(d)
-            , timeout(t) {}
+            , timeout(t)
+            , alive(std::move(a)) {}
         transport_awaiter(transport_awaiter const &)            = delete;
         transport_awaiter &operator=(transport_awaiter const &) = delete;
         ~transport_awaiter() {
             *valid = false;
+            leave_(); // destroyed while it waits: nothing of this frame stays behind
         }
 
         [[nodiscard]] bool
@@ -1260,14 +1266,34 @@ private:
             } else {
                 qb::io::async::tcp::connect<transport_sock>(connect_uri, std::move(cb), timeout);
             }
+            db._transport = this; // let go by what supersedes the attempt (release_waits_())
             return true;
         }
 
         transport_sock
         await_resume() {
+            leave_(); // the wait is over: the attempt's later waits are not this one, which lives as long as the attempt
             return sock ? std::move(*sock) : transport_sock{};
         }
+
+        /// Takes this wait back from the connection, when there is still one to take it from.
+        void
+        leave_() noexcept {
+            if (*alive && db._transport == this)
+                db._transport = nullptr;
+        }
+
+        /// Ends the wait with no transport: what superseded the attempt owns the connection, and the attempt reads
+        /// so at the scheduler's next drain -- once, a frame the connector has already queued is not queued again.
+        /// The connector goes on by itself; its report finds `valid` false, and its socket closes with it. A
+        /// disconnect() made while the transport was being made answered the awaiting connect() only then: at
+        /// `connect_timeout` when the peer says nothing (Huly QB-1283).
+        void
+        let_go() noexcept {
+            qb::io::async::schedule_via_current(handle);
+        }
     };
+    transport_awaiter *_transport = nullptr; ///< the transport wait the attempt is in, if any
 
     /**
      * @brief Install an opened socket as the connection's link and start the PostgreSQL session on it.
@@ -1553,7 +1579,7 @@ private:
     /// One attempt: the transport, then the handshake on the new link.
     qb::io::async::task<attempt_outcome>
     attempt_(qb::duration limit, std::shared_ptr<bool> alive, std::uint64_t epoch) {
-        transport_awaiter connecting{*this, limit};
+        transport_awaiter connecting{*this, limit, alive};
         auto              sock = co_await connecting;
         if (!*alive || epoch != _epoch)
             co_return attempt_outcome::cancelled; // the socket closes with this frame
@@ -3306,7 +3332,8 @@ public:
      * Marks the connection gone for every engine coroutine that is still suspended (they check the
      * liveness token before touching `*this`), and settles the protocol-handshake wait, which no message
      * can settle any more, so its attempt unwinds instead of staying suspended; a run that waits between
-     * two attempts is let go the same way, and answers `false` at the next loop pass. A session copied out of
+     * two attempts, and an attempt whose transport is being made, are let go the same way and answer `false`
+     * at the next loop pass. A session copied out of
      * a handshake hook fails from here on with "handshake over". The socket is closed by the TCP client
      * base class.
      */
@@ -3318,7 +3345,7 @@ public:
             startup->settle(startup_outcome::failed);
         if (auto replay = std::exchange(_replay, nullptr))
             replay->settle(error::connection_error{"database destroyed"});
-        release_backoff_();
+        release_waits_();
     }
 
     /**
@@ -3452,6 +3479,7 @@ public:
      * handshake or a run is already in progress. A `disconnect()` made while the run waits between two
      * attempts ends that wait, and so does the connection's destruction: the task answers `false` at the
      * caller's next loop pass, not when the back-off is over, and touches nothing of a connection that is gone.
+     * An attempt whose transport is still being made is let go the same way.
      *
      * @param policy The attempts and their backoff (defaults: unlimited attempts).
      * @return A task yielding `true` once the connection is ready, `false` otherwise.
@@ -4658,8 +4686,9 @@ public:
                 return;
             default:
                 ++_epoch; // the attempt or the run in progress steps aside at its next step
-                // For a run that waits between two attempts, that step is the scheduler's next drain, not its back-off's end.
-                release_backoff_();
+                // For a run that waits between two attempts, or an attempt whose transport is being made, that step is
+                // the scheduler's next drain -- not the back-off's end, not the connector's report.
+                release_waits_();
                 name_cause_(qb::io::down_reason::user);
                 end_session_();
                 drop_link_(qb::io::down_reason::user);

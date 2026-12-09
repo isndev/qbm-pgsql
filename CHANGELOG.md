@@ -282,21 +282,28 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `qbm-pgsql-test-system-startup-error` holds the entry with fourteen cases against scripted backends: thirteen fail
   on the code as it was -- eight on an AddressSanitizer report, five on what they expect --, and one holds where the
   rule stops.
-- **A run superseded while it waits between two attempts answers at once (Huly QB-1283).** Between two attempts a run
-  -- `connect_with_retry()`, an armed reconnection run -- sleeps the policy's back-off. A `disconnect()` made there
-  left the connection `down` with `down_reason::user` at once, and the run asleep: the coroutine that awaits
-  `connect_with_retry()` was resumed with `false` only when the back-off was over, up to the policy's `max_delay`
-  after the connection had gone down, and the coroutine of a reconnection run stayed parked as long -- after a
-  `disconnect()` as after the connection's destruction. It was late, not wrong: when it woke it made no attempt and
-  touched nothing. What supersedes the run now ends that wait, and the run answers `false` at the caller's next loop
-  pass. The delays, `on_retry` and the order of the hooks are unchanged, and a run that is not superseded allocates
-  nothing more: the wait is qb-io's `sleep()` as before, held in the run's frame, which the connection lets go.
-  `tests/system/connection/startup-error.cpp` holds it with four cases, the back-off 10 s in three of them: a
-  `disconnect()` between two attempts of `connect_with_retry()` (answered at the next pass, where it waited the 10 s)
-  and of a reconnection run (no coroutine left parked, where one stayed for the back-off; `is_reconnecting()` false
-  at once and no later attempt, which both held before), a connection destroyed there (the awaiting coroutine
-  answered at the next pass), and, a pin, a run whose awaiting coroutine is destroyed while it waits (a
-  `disconnect()` after it resumes nothing).
+- **A run superseded while it waits between two attempts, and an attempt superseded while its transport is being
+  made, answer at once (Huly QB-1283).** Between two attempts a run -- `connect_with_retry()`, an armed reconnection run
+  -- sleeps the policy's back-off. A `disconnect()` made there left the connection `down` with `down_reason::user` at
+  once, and the run asleep: the coroutine that awaits `connect_with_retry()` was resumed with `false` only when the
+  back-off was over, up to the policy's `max_delay` after the connection had gone down, and the coroutine of a
+  reconnection run stayed parked as long -- after a `disconnect()` as after the connection's destruction. It was late,
+  not wrong: when it woke it made no attempt and touched nothing. What supersedes the run now ends that wait, and the
+  run answers `false` at the caller's next loop pass. The delays, `on_retry` and the order of the hooks are unchanged,
+  and a run that is not superseded allocates nothing more: the wait is qb-io's `sleep()` as before, held in the run's
+  frame, which the connection lets go. `tests/system/connection/startup-error.cpp` holds it with four cases, the
+  back-off 10 s in three of them: a `disconnect()` between two attempts of `connect_with_retry()` (answered at the next
+  pass, where it waited the 10 s) and of a reconnection run (no coroutine left parked, where one stayed for the
+  back-off; `is_reconnecting()` false at once and no later attempt, which both held before), a connection destroyed
+  there (the awaiting coroutine answered at the next pass), and, a pin, a run whose awaiting coroutine is destroyed
+  while it waits (a `disconnect()` after it resumes nothing). The same for the transport: a `disconnect()` made while an
+  attempt's transport was being made -- TCP, and for a secure database the SSLRequest and the TLS handshake -- left the
+  connection `down` at once and the awaiting `connect()` unanswered until the connector reported: when the peer answered
+  or closed, at `connect_timeout` when it did neither. The connection's destruction there kept the attempt's coroutine
+  as long. The transport wait is let go the same way: `connect()` answers `false` at the caller's next loop pass, and
+  the connector's later report finds the attempt gone and closes its socket. The two cases of that phase held it wrongly
+  -- their backend gave up after 5 s, which is what answered the `connect()` --: their backend now holds its end until
+  the case releases it, and they assert the answer at the next pass.
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).**
   `on(disconnected)` read the lifecycle's epoch after the error callbacks of the work in flight had run, so what one
   of them had decided was not seen. With no reconnection policy, a `connect()` begun there was undone: the teardown
