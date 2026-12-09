@@ -756,17 +756,16 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   authenticated with SCRAM by this client, which has no `channel_binding=disable` --, or one whose
   signature digest cannot be computed: the peer's choice on an unverified link; never
   answered `n` or `y` there) or alone on a cleartext link, or the hook returning
-  `false` / throwing —
-  `down(handshake_refused)`, never retried. Any other startup failure, a lost link or a
-  handshake past the attempt's deadline is one more attempt, each ending with an error
-  of its own: the server's error that ended it -- a startup it failed (53300, 57P03),
-  a FATAL of the handshake (the attempt is over whatever the hook says; one read with
-  the startup's ReadyForQuery: no hook runs), a LISTEN replay it failed -- stays in
-  `error()`, SQLSTATE and message, never the loss of the link that follows; a link
-  closed before any answer reads `database disconnected`; an ERROR the hook went on
-  after ended nothing (the loss); an authentication request once the startup is
-  settled ends the link (`protocol`), `error()` reading the loss.
-  A run that spends its policy (`connect_with_retry()`, an armed run) ends
+  `false` / throwing — `down(handshake_refused)`, never retried. Any other startup
+  failure, a lost link or a handshake past the attempt's deadline is one more attempt,
+  each ending with an error of its own: the server's error that ended it -- a startup it
+  failed (53300, 57P03), a FATAL of the handshake (the attempt is over whatever the hook
+  says; one read with the startup's ReadyForQuery: no hook runs), a LISTEN replay it
+  failed -- stays in `error()`, SQLSTATE and message, never the loss of the link that
+  follows; a link closed before any answer reads `database disconnected`; an ERROR the
+  hook went on after ended nothing (the loss); an authentication request once the
+  startup is settled ends the link (`protocol`), `error()` reading the loss. A run that
+  spends its policy (`connect_with_retry()`, an armed run) ends
   `down(retries_exhausted)` with `error()` = `reconnection attempts exhausted -- the
   last attempt: <its error>` (` (SQLSTATE <code>)` for a server's), the words alone
   for `connect_with_retry()` of zero attempts; an armed run of zero attempts after a
@@ -829,11 +828,10 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   wait is bounded by the attempt's `connect_timeout`, at which it answers `false`
   (`connection timeout: a completion callback of this connection had not returned at
   the attempt's deadline`), no StartupMessage sent. The queue does not advance under
-  a completion callback either, and
-  `prepare_reconnect()` does nothing there. An error callback of a lost link that
-  calls `disconnect()` or `connect()` owns the connection, as the `on_disconnected`
-  hook does: no reconnection run after its `disconnect()`, no `down` (and no
-  `on_down`) after its `connect()`.
+  a completion callback either, and `prepare_reconnect()` does nothing there. An error
+  callback of a lost link that calls `disconnect()` or `connect()` owns the connection,
+  as the `on_disconnected` hook does: no reconnection run after its `disconnect()`, no
+  `down` (and no `on_down`) after its `connect()`.
 - On a lost connection the disconnect handler calls `fail_all_pending(...)`, so
   every queued query and sub-transaction resumes its awaiter with an error
   instead of hanging; each drained query is counted in `stats()` and reported to

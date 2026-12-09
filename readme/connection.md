@@ -274,13 +274,13 @@ link ("the server offers only SCRAM-SHA-256-PLUS, which needs channel binding th
 SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRAM-SHA-256 beside it or alone ("the
 server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server certificate, a
 certificate whose signature has no digest of its own (Ed25519), or one whose digest cannot be computed"; see channel
-binding below). A build without OpenSSL refuses SCRAM and MD5
-the same way, naming the SASL mechanisms the server offered. A malformed SCRAM server message (including a mismatched
-nonce) throws; the throw is contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`):
-the attempt fails with "the client could not answer the server's authentication: <what>" (a plain `connect()` resolves
-`false`, a run tries again) — it does **not** call `std::terminate`. An authentication request once the startup is
-settled -- under the hook, or on a ready session -- is a protocol violation: the link ends (`protocol`), unanswered,
-and `error()` reads the loss, `database disconnected`, as for bytes the protocol refuses.
+binding below). A build without OpenSSL refuses SCRAM and MD5 the same way, naming the SASL mechanisms the server
+offered. A malformed SCRAM server message (including a mismatched nonce) throws; the throw is contained at the
+`noexcept` `onMessage` boundary, which drops the connection (`protocol`): the attempt fails with "the client could not
+answer the server's authentication: <what>" (a plain `connect()` resolves `false`, a run tries again) — it does **not**
+call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a ready session --
+is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss, `database disconnected`,
+as for bytes the protocol refuses.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1199-1200,2115-2118,2072-2073 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
 
 The `AuthenticationOk` row in the table above is therefore conditional: it lets the session go on *only after* the
@@ -632,22 +632,21 @@ no other coroutine can slip a query past the gate while the hook is suspended.
 SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256: "the server asks for <it> authentication (code
 <n>), which this client does not implement"), SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash or
 alone on a cleartext link, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never
-retried, `error()` holding the
-reason. Any other startup failure (57P03, the server is starting; 53300, too many connections), a link lost during the
-handshake or a handshake past the attempt's deadline is one more attempt, and every attempt ends with an error of its
-own: the server's error that ended it -- a startup the server failed, a FATAL of the handshake (the backend exits after
-it: the attempt is over whatever the hook then says, and a FATAL read with the startup's ReadyForQuery ends it before
-any hook runs), a LISTEN replay it failed -- stays in `error()`, the message and the SQLSTATE, never the loss of the
-link that follows (a 53300 sent after AuthenticationOk used to read `database disconnected`); a link the peer closed
-before any answer, or bytes the protocol refused, reads `database disconnected`; what the client's answer to an
-authentication request threw is named; an authentication request once the startup is settled ends the link
-(`protocol`), `error()` reading the loss; an ERROR the handshake went on after (a hook's query whose failure it
-tolerated) ended nothing, and a link lost later reads as the loss; a `disconnect()` before AuthenticationOk reads
-`database disconnected by client`, as after it. A run that spends its policy ends `down(retries_exhausted)`, `error()`
-reading `reconnection attempts exhausted -- the last attempt: ` and that attempt's error, ` (SQLSTATE <code>)` when
-the server sent it -- the words alone for `connect_with_retry()` of zero attempts, which makes none; an ARMED run of
-zero attempts, after a ready link's loss, reads `reconnection attempts exhausted -- the policy allows none; the
-session ended with: ` and why it ended.
+retried, `error()` holding the reason. Any other startup failure (57P03, the server is starting; 53300, too many
+connections), a link lost during the handshake or a handshake past the attempt's deadline is one more attempt, and every
+attempt ends with an error of its own: the server's error that ended it -- a startup the server failed, a FATAL of the
+handshake (the backend exits after it: the attempt is over whatever the hook then says, and a FATAL read with the
+startup's ReadyForQuery ends it before any hook runs), a LISTEN replay it failed -- stays in `error()`, the message and
+the SQLSTATE, never the loss of the link that follows (a 53300 sent after AuthenticationOk used to read `database
+disconnected`); a link the peer closed before any answer, or bytes the protocol refused, reads `database disconnected`;
+what the client's answer to an authentication request threw is named; an authentication request once the startup is
+settled ends the link (`protocol`), `error()` reading the loss; an ERROR the handshake went on after (a hook's query
+whose failure it tolerated) ended nothing, and a link lost later reads as the loss; a `disconnect()` before
+AuthenticationOk reads `database disconnected by client`, as after it. A run that spends its policy ends
+`down(retries_exhausted)`, `error()` reading `reconnection attempts exhausted -- the last attempt: ` and that attempt's
+error, ` (SQLSTATE <code>)` when the server sent it -- the words alone for `connect_with_retry()` of zero attempts,
+which makes none; an ARMED run of zero attempts, after a ready link's loss, reads `reconnection attempts exhausted --
+the policy allows none; the session ended with: ` and why it ended.
 
 **A run recovers a lost ready connection, and only that.** `enable_auto_reconnect(policy)` arms it; the policy is
 `qb::pg::RetryPolicy`, which is qb-io's `qb::io::reconnect_policy` (attempts, exponential jittered backoff, a per-attempt
@@ -655,10 +654,9 @@ session ended with: ` and why it ended.
 waits between two attempts is let go by what supersedes it -- a `disconnect()`, the connection's destruction --:
 `connect_with_retry()` answers `false` at the caller's next loop pass, not when its back-off is over (Huly QB-1283).
 An explicit `disconnect()` is terminal whatever the policy, and ends the session. Ending a ready session or a
-handshake, it leaves
-`error()` reading `database disconnected by client` -- from a completion callback as outside one, whatever error that
-callback was handed or an earlier query left; the callback's own argument is a value of its own, never `error()`
-itself, and keeps what it said --, unless the server's error had already ended the session (a FATAL
+handshake, it leaves `error()` reading `database disconnected by client` -- from a completion callback as outside one,
+whatever error that callback was handed or an earlier query left; the callback's own argument is a value of its own,
+never `error()` itself, and keeps what it said --, unless the server's error had already ended the session (a FATAL
 read, a LISTEN replay it failed): that error stays, the server having ended the session first. That holds once its
 teardown and its drain are over, whatever a failure callback of the drained work wrote meanwhile -- a query it
 submits again is refused on the handle now down, a fluent `.then()` that disconnects and then throws has its

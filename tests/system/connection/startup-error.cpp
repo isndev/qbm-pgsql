@@ -2064,8 +2064,12 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderAQueryCallbackOfTheReadDispatchAnswe
     EXPECT_EQ(under, kTeardownHeld);
     // The old link was ended by the client, whatever the attempt that failed before its teardown ran.
     EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user})) << "on_disconnected of the old link";
-    if (!db.is_connected())
-        ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+    // The callback has returned and the old link's teardown has run: the connection is down as the attempt held under
+    // the callback left it -- its deadline, a failure of the attempt --, and a connect() goes through.
+    ASSERT_EQ(db.state(), qb::io::connection_state::down) << "the connection is not down once the callback returned";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer) << "what the attempt held under the callback ended with";
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer})) << "on_down";
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";

@@ -113,53 +113,50 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   certificate, one signed Ed25519, or one whose signature algorithm names a digest OpenSSL cannot compute (measured on
   OpenSSL 4.1.0: md2WithRSAEncryption or md4WithRSAEncryption written in the place of sha256WithRSAEncryption; a server
   presents such a certificate at its default security level, and a client that does not verify completes TLS 1.3 over
-  it) --, and the client does not verify the server's certificate by default.
-  Through 3.3.0 that row was answered with SCRAM-SHA-256 and the gs2 flag `y` -- "the client supports channel binding
-  and thinks the server does not" --, which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL answers
-  28000, "SCRAM channel binding negotiation error"): closed, but late and unnamed, and with -PLUS offered alone the
-  answer named a mechanism the server had not offered. The client now refuses by name, before any SASL answer; the flag
-  `n`, which a server accepts, would let whoever answers the TLS handshake relay the exchange unbound. libpq fails the
-  same link (18.7 and 14.25, run against the same certificate: "could not determine server certificate signature
-  algorithm"). The Ed25519 cause needs nobody in the way. An Ed25519 signature has no digest of its own: RFC 5929
-  section 4.1 defines no end-point hash for it, PostgreSQL and libpq compute none, and qb-io now gives none (qb's
-  CHANGELOG); PostgreSQL offers -PLUS on every TLS link. Over TLS, a server that presents an Ed25519 certificate can
-  therefore not be authenticated with SCRAM by this client -- and never could: through 3.3.0 the client bound there, with a
-  SHA-256 of the certificate that the server does not compute (read in 3.3.0's lines), and PostgreSQL ended that
-  authentication with a FATAL of its own, XX000 "could not find digest for NID UNDEF" (run against PostgreSQL 18.7
-  presenting an Ed25519 certificate, with the client as it was before this change, whose hash for that certificate is
-  3.3.0's). The client now refuses before any SASL answer, in the words above. libpq fails that server by default with
-  the server's own words, and connects to it over TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has no such
-  switch.
-  The bound is unchanged, and is not this entry's to move: on a link whose certificate is not verified the
-  same party can ask for a cleartext or an MD5 password instead, which the client answers on any link -- one row of the
-  SCRAM table fails closed by name, an unverified link does not thereby resist an active party
-  (`ssl_verify_mode::full` is what verifies the server). An
-  authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
-  protocol violation (`protocol`), unanswered, as before, never a refusal written over a session that goes on;
-  `error()` reads the loss, `database disconnected`, as for bytes the protocol refuses. A ready
-  link lost under a query callback that runs the loop itself (its drain waits for the callback's return) left
-  `error()` as it was; it reads the loss. A `disconnect()` before AuthenticationOk reads `database disconnected by
-  client`, as after it, where it read `database disconnected`; so does a `disconnect()` made from a completion
-  callback -- the error callback of a query the server failed or the client refused, a success callback after an
-  earlier query failed --, where `error()` kept that query's error. The error such a callback was handed stays its
-  own through that: the client's own refusal and the fluent `.error()` of the connection handed their callback
-  `error()` itself, by reference, so the callback's argument read `database disconnected by client` after its
-  `disconnect()` -- the 42P01 it was told of had no SQLSTATE and no server fields any more --, and a `what()` taken
-  before it pointed at released storage (a heap-use-after-free under AddressSanitizer); both hand a copy. The rule,
-  one for every caller: ending a ready session or a handshake, `disconnect()` leaves `error()` reading `database
-  disconnected by client` once its teardown and its drain are over -- whatever a failure callback of the work it
-  drains writes after the client's end: a query that callback submits again is refused on the handle now down, and a
-  fluent `.then()` that disconnects and then throws has what it threw written up to the connection, and `error()` and
-  `on_disconnected` read those (`connection is not established; query rejected (the handle is disconnected)`) --,
-  unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that error stays,
-  the server having ended the session first, through the drain as well; with no session to end -- the connection
-  already `down`, a run between two attempts -- `error()` keeps what it holds; and ending an attempt whose transport is
-  still being made -- TCP, and for a secure database the SSLRequest and the TLS handshake --, which holds no error of
-  its own yet, it reads `database disconnected by client` too, where the connection went `down(user)` reading `unknown
-  error` -- or, on a connection an earlier `connect()` had failed on, that earlier failure: `error()` is not reset when
-  a `connect()` begins (a failure callback of a lost link that connects runs before `on_disconnected`, which reads the
-  loss there), so the connection knows instead that the `connect()` it began has no error of its own until one of its
-  attempts ends or installs its link. And a run that spends its policy
+  it) --, and the client does not verify the server's certificate by default. Through 3.3.0 that row was answered with
+  SCRAM-SHA-256 and the gs2 flag `y` -- "the client supports channel binding and thinks the server does not" --, which a
+  server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL answers 28000, "SCRAM channel binding negotiation
+  error"): closed, but late and unnamed, and with -PLUS offered alone the answer named a mechanism the server had not
+  offered. The client now refuses by name, before any SASL answer; the flag `n`, which a server accepts, would let
+  whoever answers the TLS handshake relay the exchange unbound. libpq fails the same link (18.7 and 14.25, run against
+  the same certificate: "could not determine server certificate signature algorithm"). The Ed25519 cause needs nobody in
+  the way. An Ed25519 signature has no digest of its own: RFC 5929 section 4.1 defines no end-point hash for it,
+  PostgreSQL and libpq compute none, and qb-io now gives none (qb's CHANGELOG); PostgreSQL offers -PLUS on every TLS
+  link. Over TLS, a server that presents an Ed25519 certificate can therefore not be authenticated with SCRAM by this
+  client -- and never could: through 3.3.0 the client bound there, with a SHA-256 of the certificate that the server
+  does not compute (read in 3.3.0's lines), and PostgreSQL ended that authentication with a FATAL of its own, XX000
+  "could not find digest for NID UNDEF" (run against PostgreSQL 18.7 presenting an Ed25519 certificate, with the client
+  as it was before this change, whose hash for that certificate is 3.3.0's). The client now refuses before any SASL
+  answer, in the words above. libpq fails that server by default with the server's own words, and connects to it over
+  TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has no such switch. The bound is unchanged, and is not this
+  entry's to move: on a link whose certificate is not verified the same party can ask for a cleartext or an MD5 password
+  instead, which the client answers on any link -- one row of the SCRAM table fails closed by name, an unverified link
+  does not thereby resist an active party (`ssl_verify_mode::full` is what verifies the server). An authentication
+  request once the startup is settled -- under the hook, on a ready session -- ends the link as a protocol violation
+  (`protocol`), unanswered, as before, never a refusal written over a session that goes on; `error()` reads the loss,
+  `database disconnected`, as for bytes the protocol refuses. A ready link lost under a query callback that runs the
+  loop itself (its drain waits for the callback's return) left `error()` as it was; it reads the loss. A `disconnect()`
+  before AuthenticationOk reads `database disconnected by client`, as after it, where it read `database disconnected`;
+  so does a `disconnect()` made from a completion callback -- the error callback of a query the server failed or the
+  client refused, a success callback after an earlier query failed --, where `error()` kept that query's error. The
+  error such a callback was handed stays its own through that: the client's own refusal and the fluent `.error()` of the
+  connection handed their callback `error()` itself, by reference, so the callback's argument read `database
+  disconnected by client` after its `disconnect()` -- the 42P01 it was told of had no SQLSTATE and no server fields any
+  more --, and a `what()` taken before it pointed at released storage (a heap-use-after-free under AddressSanitizer);
+  both hand a copy. The rule, one for every caller: ending a ready session or a handshake, `disconnect()` leaves
+  `error()` reading `database disconnected by client` once its teardown and its drain are over -- whatever a failure
+  callback of the work it drains writes after the client's end: a query that callback submits again is refused on the
+  handle now down, and a fluent `.then()` that disconnects and then throws has what it threw written up to the
+  connection, and `error()` and `on_disconnected` read those (`connection is not established; query rejected (the handle
+  is disconnected)`) --, unless the server's error had already ended the session (a FATAL read, a LISTEN replay it
+  failed): that error stays, the server having ended the session first, through the drain as well; with no session to
+  end -- the connection already `down`, a run between two attempts -- `error()` keeps what it holds; and ending an
+  attempt whose transport is still being made -- TCP, and for a secure database the SSLRequest and the TLS handshake --,
+  which holds no error of its own yet, it reads `database disconnected by client` too, where the connection went
+  `down(user)` reading `unknown error` -- or, on a connection an earlier `connect()` had failed on, that earlier
+  failure: `error()` is not reset when a `connect()` begins (a failure callback of a lost link that connects runs before
+  `on_disconnected`, which reads the loss there), so the connection knows instead that the `connect()` it began has no
+  error of its own until one of its attempts ends or installs its link. And a run that spends its policy
   (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
   last attempt's error replaced, so a run against a role at its
   connection limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`,
@@ -223,11 +220,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   connection. The wait ends when the callback on the stack returns, and is bounded by the attempt's own deadline,
   `connect_timeout` (Huly QB-1283, the entry below): a callback that waits synchronously for the connection it has
   just asked for gets `false` at that deadline, and never sees it come up. `prepare_reconnect()` follows the same
-  rule: called
-  from a query callback after its `disconnect()`, it emptied the buffer the dispatch on the stack was reading,
-  closed the descriptor under its watcher and zeroed the reason its teardown was owed for (a build with assertions
-  stopped there: `io::reset_io_state() while a disconnect() is pending`); it now does nothing while that teardown
-  is owed or running -- the teardown releases the descriptor itself.
+  rule: called from a query callback after its `disconnect()`, it emptied the buffer the dispatch on the stack was
+  reading, closed the descriptor under its watcher and zeroed the reason its teardown was owed for (a build with
+  assertions stopped there: `io::reset_io_state() while a disconnect() is pending`); it now does nothing while that
+  teardown is owed or running -- the teardown releases the descriptor itself.
 - **No link is installed, and no session started, while a completion callback of the connection runs: a `connect()`
   awaited under one freed that callback's owner under it -- a use-after-free, the same in 3.3.0 (Huly QB-1283).** The
   client's own refusal of a statement it does not know -- `execute(name, params, ...)` of a name never prepared -- is
