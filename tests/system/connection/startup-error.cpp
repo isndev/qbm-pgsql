@@ -3269,6 +3269,40 @@ TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeForgetsAnEarlierC
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
 }
 
+/// connect_with_retry() of a secure database in a coroutine: the run's frames belong to the coroutine that awaits it.
+qb::io::async::task<void>
+secure_run_in_a_coroutine(qb::pg::tcp::ssl::database &db, std::string dsn, qb::pg::RetryPolicy policy, std::shared_ptr<Said> said) {
+    const bool ok  = co_await db.connect_with_retry(dsn, std::move(policy));
+    said->ok       = ok;
+    said->answered = true;
+}
+
+// And an attempt whose awaiting coroutine is destroyed while its transport is being made leaves the connection by
+// itself: the connection keeps nothing of a frame that is gone, and a disconnect() after it resumes nothing.
+TEST(PgsqlStartupError, ARunDestroyedWhileItsTransportIsBeingMadeLeavesTheConnectionByItself) {
+    Backend backend({{until_released()}}); // it reads the 8-octet SSLRequest as the startup packet, and holds
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::ssl::database db;
+    auto                       said      = std::make_shared<Said>();
+    auto                      &scheduler = qb::io::async::coro_scheduler();
+    const auto                 frames    = scheduler.active_count();
+    auto                       policy    = qb::pg::RetryPolicy{}.with_max_attempts(1).with_jitter(false).with_connect_timeout(5s);
+    const auto                 run       = scheduler.spawn_tracked(secure_run_in_a_coroutine(db, backend.dsn(), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "the SSLRequest never came";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the transport is not being made: the case tests nothing";
+    scheduler.cancel_spawned(run); // the coroutine that awaited the run, and the attempt's frames with it
+    EXPECT_EQ(scheduler.active_count(), frames) << "a coroutine of the run outlived the one that awaited it";
+    db.disconnect();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_FALSE(said->answered) << "a destroyed coroutine was resumed";
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+    backend.release();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend did not end once released";
+    backend.join();
+    EXPECT_TRUE(backend.scripted()) << "the backend gave up before the case released it";
+}
+
 // The rows around it, on the wire. A TLS link that gives the hash, -PLUS offered: the client binds -- SCRAM-SHA-256-PLUS,
 // "p=tls-server-end-point".
 TEST(PgsqlStartupError, ScramPlusOnATlsLinkThatGivesTheEndPointHashBinds) {
