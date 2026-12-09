@@ -601,11 +601,14 @@ What a completion callback may and may not do with the connection's lifecycle fo
   server may close it meanwhile (PostgreSQL's `authentication_timeout`), and the attempt then fails as a lost link;
 - it must not DESTROY its `Database`: the frames under the callback still write to it when the callback returns;
 - the error callback the client calls from `execute()` itself -- its own refusal of a query it cannot send -- may throw:
-  the exception reaches the caller of `execute()`, and the queue goes on as if the callback had returned.
-  Under the read dispatch of the connection -- the refusal reached when an earlier query's answer is read -- the
-  exception ends the link instead, and nothing more is sent. The error callback of the query in flight that throws at a
-  `disconnect()` or at a link's loss stops neither: the `disconnect()` completes and throws it last, the loss contains
-  it.
+  the exception reaches the caller of `execute()`, and the queue goes on as if the callback had returned (a second
+  refusal reached as it goes on, whose callback throws too: the caller gets that later exception).
+  Under a handler of the connection's read dispatch -- the refusal reached when an earlier query's answer is read, or
+  from an `execute()` made in `on_notify` or `on_notice` -- nothing more is sent from there: the exception leaves at
+  once. Where it reaches qb-io it ends the link; a handler that contains it (`on_notify`, `on_notice`) returns to a
+  session that goes on, and what was queued behind the refusal leaves then. The error callback of the query in flight
+  that throws at a `disconnect()` or at a link's loss stops neither: the `disconnect()` completes and throws it last,
+  the loss contains it.
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
@@ -640,10 +643,15 @@ The connection refuses work submitted outside `ready` (`connection is not establ
 it instead — so the hook writes through the `qb::pg::handshake_session` it is handed, never through the connection. The
 session queues only while its own handshake runs: a copy kept past it fails every query with `"handshake over"`, and
 no other coroutine can slip a query past the gate while the hook is suspended. The attempt's deadline covers the hook,
-and so do a `disconnect()` and the connection's destruction: a hook that has not returned when one of them ends its
-attempt is cancelled -- its coroutine destroyed where it waits, on its own session's query, a timer or anything else --,
-and `connect()` answers `false`. What a cancelled hook had begun elsewhere is its own to undo: keep it in objects whose
-destructors do (Huly QB-1283).
+and so do the loss of its link, a `disconnect()` and the connection's destruction: a hook that has not returned when
+one of them ends its attempt is cancelled -- its coroutine destroyed where it waits --, and `connect()` answers `false`
+at the caller's next loop pass. A hook that awaits a query of its own session is resumed by that query's failure first,
+and goes on to where it next waits, or to its end: the same at a loss, at the deadline and at a `disconnect()`. The
+destruction is made from the loop, once no coroutine of the thread is executing -- a millisecond after its handshake
+went on, at the earliest --, so a hook that something else had made ready by then runs until it next waits, and a hook
+that runs the loop from its own body is never destroyed under it. A hook that had not begun is not started, and the hook
+of a run whose awaiting coroutine is destroyed goes with that run. What a cancelled hook had begun elsewhere is its own
+to undo: keep it in objects whose destructors do (Huly QB-1283).
 
 **A refusal is terminal; anything else is one more attempt.** SQLSTATE class 28 (credentials, authorization) and
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
@@ -674,7 +682,8 @@ waits between two attempts is let go by what supersedes it -- a `disconnect()`, 
 `connect_with_retry()` answers `false` at the caller's next loop pass, not when its back-off is over (Huly QB-1283).
 So is an attempt whose transport is still being made (TCP, the SSLRequest, the TLS handshake): the awaiting `connect()`
 answers `false` at the next pass, not when the connector reports. A run whose awaiting coroutine is DESTROYED while it
-runs leaves the connection `connecting`: every `connect()` answers `false` at once until a `disconnect()`, which whoever
+runs leaves the connection as it was -- `connecting`, or `handshaking` during its handshake: its hook goes with it, its
+link stays until its deadline --: every `connect()` answers `false` at once until a `disconnect()`, which whoever
 destroyed that coroutine must call. An explicit `disconnect()` is terminal whatever the policy, and ends the session.
 Ending a ready session or a handshake, it leaves `error()` reading `database disconnected by client` -- from a
 completion callback as outside one, whatever error that callback was handed or an earlier query left; the callback's own
@@ -684,7 +693,8 @@ first. That holds once its teardown and its drain are over, whatever a failure c
 meanwhile -- a query it submits again is refused on the handle now down, a fluent `.then()` that disconnects and then
 throws has its exception written up to the connection: `error()` and `on_disconnected` read the client's end (or the
 server's FATAL) all the same. With no session to end -- the connection already `down`, a run between two attempts --
-`error()` keeps what it holds; an attempt ended while its transport is still being made (TCP, and for a secure database
+`error()` keeps what it holds, the refusal of a statement submitted there included, whose error callback may call
+`disconnect()`; an attempt ended while its transport is still being made (TCP, and for a secure database
 the SSLRequest and the TLS handshake), which holds no error of its own yet -- `error()` reading nothing, or what an
 earlier `connect()` left there: a `connect()` does not reset it --, reads `database disconnected by client` too (Huly
 QB-1283). `disconnect()` names its cause before it fails anything: a link the peer closes under one of its failure
@@ -694,8 +704,11 @@ is over: `error()`, `on_disconnected` and `on_down` read the loss -- the server'
 ended since -- of a `connect()` such a callback began, of the reconnection run --, whose error `error()` then reads
 (Huly QB-1283). The rule behind both: `error()` is written by the connection's own events -- a query's failure the
 server or the client reported, a loss, a `disconnect()`, an attempt's end, a run's end --, and of what a callback does
-only its `connect()` and `disconnect()` count; what its own pushes or throws wrote is undone when it returns on a
-session that has ended, and a teardown that runs after a `connect()` began writes nothing. On a live session what a
+only its `connect()` and `disconnect()` count; what its own pushes or throws wrote is undone at a session's end --
+before each callback of the drain, a drained query's or a fluent node's (a fluent `.error()` is handed `error()`), when
+the drain is over, before a hook is told and when it has returned (a hook is such a callback), and where the connection
+reads `error()` to decide: its link's teardown, a `disconnect()` that ends an attempt, the end of a run --, and a
+teardown that runs after a `connect()` began writes nothing, whatever ended the old link. On a live session what a
 fluent callback threw stays: it is that block's failure. The hooks report the transitions once each:
 
 ```cpp

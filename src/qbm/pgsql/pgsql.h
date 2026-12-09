@@ -793,6 +793,10 @@ private:
         }
     };
 
+    /// The read dispatch of this connection: `on` while one of its handlers is on the stack; `refused` when the
+    /// exception of a refusal's callback left process_query() under it -- the handler's return, if it contains that
+    /// exception, owes the queue its next step. on(message) puts back what it found, however it is left.
+    enum class dispatch_state : std::uint8_t { off, on, refused };
     std::optional<RetryPolicy> _reconnect_policy{};
     qb::io::connection_state   _state         = qb::io::connection_state::idle;
     qb::io::down_reason        _down_reason   = qb::io::down_reason::user;
@@ -807,7 +811,7 @@ private:
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
-    bool                       _dispatching   = false;                     ///< the read dispatch of this connection is on the stack
+    dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -970,10 +974,11 @@ private:
             waiting->let_go();
         if (auto *waiting = std::exchange(_transport, nullptr))
             waiting->let_go();
-        release_hook_();
     }
 
-    /// What ends the attempt lets go the handshake that waits for its hook: it cancels the hook and goes on.
+    /// What ends the attempt lets go the handshake that waits for its hook: it goes on, and ends the hook. Called
+    /// where the attempt's link goes -- its teardown, whatever dropped it: the peer, the deadline, a disconnect() --,
+    /// AFTER that link's work was failed, and by the connection's destruction.
     void
     release_hook_() noexcept {
         if (auto *waiting = std::exchange(_hook, nullptr))
@@ -1021,12 +1026,14 @@ private:
         }
     }
 
-    /// A hook that reads error() reads the connection's own word, never what a callback's push or throw wrote over it.
+    /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
+    /// hook is a callback the connection calls: what its own push wrote is undone when it has returned.
     template <typename Fn, typename... Args>
     void
     tell_(Fn &hook, char const *what, Args... args) noexcept {
         restore_error_();
         notify_(hook, what, args...);
+        restore_error_();
     }
 
     /// The notify consumer's part of a transition, when the derived class is one.
@@ -1319,6 +1326,7 @@ private:
         bool                    verdict = false;
         std::string             why; ///< what the hook threw
         std::coroutine_handle<> waiter{};
+        std::coroutine_handle<> runner{}; ///< the runner's frame while there is one: emptied by that frame as it goes
     };
 
     /**
@@ -1328,15 +1336,23 @@ private:
      *          attempt's deadline (which drops the link and resumes nobody), a `disconnect()` and the connection's
      *          destruction; `connect()` was unanswered and `state()` read `handshaking` on a link long gone until it
      *          returned. The hook runs here, spawned; the handshake waits in `hook_awaiter`, which the hook's end or
-     *          what ends the attempt lets go; and a hook that has not ended when the handshake goes on is cancelled
-     *          -- this frame destroyed where it waits, with qb-io's `cancel_spawned()`. Whatever it had begun elsewhere
-     *          is its own to undo, by the destructors of what its frame holds. Not `make_cancellable()`: its cancel
-     *          destroys the frame inline, and a hook may call `disconnect()` itself (Huly QB-1283).
+     *          what ends the attempt lets go; and the hook BELONGS to that wait: one that has not ended when the
+     *          handshake's frame goes on, or is destroyed, is cancelled -- this frame destroyed where it waits
+     *          (`end_hook_()`). Whatever it had begun elsewhere is its own to undo, by the destructors of what its
+     *          frame holds. A runner that first runs after its handshake was let go, or destroyed, never starts the
+     *          hook. The state is held as qb-io's helpers hold theirs (`spawned_state`): this frame empties its slot
+     *          as it goes, whoever destroys it, so nobody keeps the handle of a frame that is gone. Not
+     *          `make_cancellable()`, `when_any()` nor `with_deadline()`: each destroys the losing frame from the
+     *          scheduler's drain, at once -- before a hook that awaits a query of its own session has read that
+     *          query's failure, and under the body of a hook that is executing (Huly QB-1283).
      */
     static qb::io::async::task<void>
-    run_hook_(handshake_hook hook, handshake_session session, std::shared_ptr<hook_state> state) {
+    run_hook_(handshake_hook hook, handshake_session session, qb::io::async::detail::spawned_state<hook_state> state) {
+        if (!state->waiter)
+            co_return; // what ended the attempt came first, or the handshake's frame is gone: the hook never starts
         try {
-            state->verdict = co_await hook(session);
+            const bool verdict = co_await hook(session); // into a local: g++ 14 does not type it inside another expression here
+            state->verdict     = verdict;
         } catch (std::exception const &ex) {
             state->why = ex.what();
         } catch (...) {
@@ -1347,8 +1363,33 @@ private:
             qb::io::async::schedule_via_current(waiter);
     }
 
+    /**
+     * @brief Ends a hook that has not ended: its runner -- and the hook's frame with it, where it waits -- is destroyed
+     *        once no coroutine of this thread is executing.
+     * @details Called when the handshake's wait ends: its frame goes on, or is destroyed. Destroying a frame that is
+     *          EXECUTING is undefined, and the hook may be: qb-core resumes a coroutine inline where its `ask` reply is
+     *          routed, and a hook resumed so that runs the loop from its body has its handshake resumed under it.
+     *          qb-io's own test says whether a coroutine of the thread is executing -- a drain on the stack, or such
+     *          an inline resume. While one is, the cancel waits: it is tried again from the loop, a millisecond
+     *          later. So a hook let go by what ended its attempt is destroyed from the loop, after what was already
+     *          queued has run -- one that was already made ready runs to where it next waits --, and a hook whose
+     *          run is destroyed from outside any coroutine goes at once (Huly QB-1283).
+     */
+    static void
+    end_hook_(std::shared_ptr<hook_state> state) noexcept {
+        if (state->done || !state->runner)
+            return;
+        auto *const scheduler = qb::io::async::detail::cleanup_scheduler();
+        if (scheduler != nullptr && qb::io::async::detail::resuming_one_of_its_own(*scheduler)) {
+            qb::io::async::callback([state = std::move(state)]() mutable { end_hook_(std::move(state)); }, std::chrono::milliseconds{1});
+            return;
+        }
+        qb::io::async::detail::cleanup_cancel_spawned(std::exchange(state->runner, {}));
+    }
+
     /// The handshake's wait for its hook: let go by the hook's end (run_hook_()) or by what ends the attempt -- the
-    /// loss of its link (the deadline drops it), `release_waits_()` --, once: whoever comes first takes the waiter.
+    /// loss of its link (the deadline and a disconnect() drop it), the connection's destruction --, once: whoever
+    /// comes first takes the waiter. The hook is this wait's: when it ends, a hook that has not is ended with it.
     struct hook_awaiter {
         Database                   &db;
         std::shared_ptr<bool>       alive;
@@ -1363,6 +1404,7 @@ private:
         ~hook_awaiter() {
             state->waiter = {}; // a frame destroyed while it waits is never resumed
             leave_();
+            end_hook_(state);
         }
 
         [[nodiscard]] bool
@@ -1728,14 +1770,13 @@ private:
             co_return finish_attempt_(attempt_outcome::transport_failed);
         if (_hs_hook) {
             // The hook runs in a frame of its own, with a copy of the closure (it may be replaced while it runs): the
-            // handshake waits here, and what ends the attempt -- its link dropped, at the deadline too; a disconnect();
-            // the destruction -- ends this wait. A hook that has not ended by then is cancelled where it waits.
-            auto       state = std::make_shared<hook_state>();
-            const auto runner =
-                qb::io::async::coro_scheduler().spawn_tracked(run_hook_(_hs_hook, handshake_session{*root_transaction(), _gate, id}, state));
+            // handshake waits here, and what ends the attempt -- its link dropped, at the deadline and at a
+            // disconnect() too; the destruction -- ends this wait. A hook that has not ended by then is cancelled
+            // where it waits, and so is the hook of a handshake whose frame is destroyed while it waits.
+            auto state    = std::make_shared<hook_state>();
+            state->runner = qb::io::async::coro_scheduler().spawn_tracked(
+                run_hook_(_hs_hook, handshake_session{*root_transaction(), _gate, id}, {state, state->runner}));
             co_await hook_awaiter{*this, alive, state};
-            if (!state->done)
-                qb::io::async::coro_scheduler().cancel_spawned(runner);
             if (!*alive || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
             if (!handshake_live_(id) || _server_failed) // the link went away under the hook, or a FATAL ended the session
@@ -2052,11 +2093,16 @@ private:
         void
         on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept override {
             // What the callback drained before this one pushed or threw is not the connection's word. A session's end is
-            // where it is put back -- here, at the drain's end, before a hook --: on a live session what a fluent callback
-            // threw is that block's failure, which error() and await() report, and stays.
+            // where it is put back -- before each callback of the drain, at the drain's end, around a hook --: on a live
+            // session what a fluent callback threw is that block's failure, which error() and await() report, and stays.
             db.restore_error_();
             const bool sent = &query == db._current_query && std::exchange(db._query_sent, false);
             db.count_query(query, sent, &err);
+        }
+
+        void
+        on_drained_node() noexcept override {
+            db.restore_error_(); // a fluent `.error()` READS error() as its node goes
         }
     };
 
@@ -2175,16 +2221,22 @@ private:
                 // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
                 // A callback that THROWS, called from execute(): the queue goes on as if it had returned, then the
                 // exception reaches the caller -- it left `_ready_for_query` false on a live session, and every later
-                // query waited for a ReadyForQuery no query had asked for. Under the read dispatch of this connection
-                // -- whoever called execute() under it -- the caller is qb-io, which ends the link: the exception
-                // leaves at once and nothing more is sent (the queue went on first, and the next query was sent on
-                // the link the exception was ending) (QB-1283).
+                // query waited for a ReadyForQuery no query had asked for. A second refusal reached as the queue goes
+                // on, whose callback throws too: that later exception is the one the caller gets. Under a handler of
+                // the read dispatch of this connection -- whoever called execute() under it -- nothing more is SENT
+                // from here: the exception leaves at once, the session left ready to send (nothing was dispatched).
+                // Where it reaches qb-io it ends the link, whose loss fails the queue; a handler that contains it
+                // (on_notify, on_notice) returns to a session that goes on, and on(message) then gives the queue its
+                // next step (QB-1283).
                 std::exception_ptr thrown;
                 try {
                     on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
                 } catch (...) {
-                    if (_dispatching)
+                    if (_dispatching != dispatch_state::off) {
+                        _ready_for_query = _session_live;
+                        _dispatching     = dispatch_state::refused;
                         throw;
+                    }
                     thrown = std::current_exception();
                 }
                 bool dispatched = false;
@@ -3460,6 +3512,7 @@ public:
         if (auto replay = std::exchange(_replay, nullptr))
             replay->settle(error::connection_error{"database destroyed"});
         release_waits_();
+        release_hook_();
     }
 
     /**
@@ -3605,8 +3658,9 @@ public:
      * attempts ends that wait, and so does the connection's destruction: the task answers `false` at the
      * caller's next loop pass, not when the back-off is over, and touches nothing of a connection that is gone.
      * An attempt whose transport is still being made is let go the same way. A run whose awaiting coroutine
-     * is DESTROYED leaves the connection `connecting` -- every `connect()` answers `false` at once -- until a
-     * `disconnect()`, which whoever destroyed it must call.
+     * is DESTROYED leaves the connection as it was -- `connecting`, or `handshaking` when its handshake was running:
+     * its hook is destroyed with it, its link stays installed until the attempt's deadline drops it -- and every
+     * `connect()` answers `false` at once, until a `disconnect()`, which whoever destroyed it must call.
      *
      * @param policy The attempts and their backoff (defaults: unlimited attempts).
      * @return A task yielding `true` once the connection is ready, `false` otherwise.
@@ -3691,9 +3745,14 @@ public:
      *          more attempt. Its typical work is what a new session needs before the program's own
      *          queries: `SET` a session parameter, prepare the statements the program executes by name.
      *          Set it before `connect()`; an empty function removes it. The hook is ended by what ends its
-     *          attempt: at the attempt's deadline, at a `disconnect()` and at the connection's destruction a hook
-     *          that has not returned is cancelled -- its coroutine destroyed where it waits. What it had begun
-     *          elsewhere is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
+     *          attempt: at the loss of its link, at the attempt's deadline, at a `disconnect()` and at the
+     *          connection's destruction a hook that has not returned is cancelled -- its coroutine destroyed where
+     *          it waits. One that awaits a query of its own session is resumed by that query's failure first, and
+     *          goes on to where it next waits, or to its end. The destruction is made from the loop, once no
+     *          coroutine of the thread is executing -- a millisecond after its handshake went on, at the earliest:
+     *          a hook that something else had made ready by then runs until it next waits. A hook that had not
+     *          begun is never started; the hook of a run whose awaiting coroutine is destroyed goes with it. What
+     *          it had begun elsewhere is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
      * @return *this
      */
     Database<QB_IO_, NotifyDerived> &
@@ -4579,9 +4638,10 @@ public:
      */
     void
     on(typename pg_protocol::message msg) {
-        // The read dispatch of this connection is on the stack from here: what a callback throws under it ends the
-        // link -- qb-io ends a connection whose handler throws --, and nothing more is sent (process_query()).
-        const bool outer    = std::exchange(_dispatching, true);
+        // The read dispatch of this connection is on the stack from here: a refusal whose callback throws under it
+        // sends nothing more (process_query()). An exception that leaves through here ends the link -- qb-io ends a
+        // connection whose handler throws.
+        const auto outer    = std::exchange(_dispatching, dispatch_state::on);
         auto       dispatch = qb::scope_guard([this, outer] { _dispatching = outer; });
         _stats.bytes_received += static_cast<std::uint64_t>(msg->buffer_size());
         const auto it = routes_.find(msg->tag());
@@ -4589,6 +4649,10 @@ public:
             (this->*(it->second))(*msg);
         else
             on_unhandled_message(*msg);
+        // The handler returned, so it contained that exception (on_notify, on_notice): the session goes on, and what
+        // was queued behind the refusal leaves now -- nothing of the refusal is on the stack any more.
+        if (_dispatching == dispatch_state::refused) [[unlikely]]
+            process_if_query_ready();
     }
 
     /**
@@ -4641,15 +4705,21 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
-        // A teardown that runs after a connect() began another lifecycle writes nothing in error(): that lifecycle owns
-        // it -- the server's FATAL of the old session was written over the error of a connect() that had failed since.
-        const bool superseded = _lifecycle != _link_lifecycle;
-        restore_error_();
-        if (_server_failed) {
-            if (!superseded)
+        // A teardown that runs after a connect() began another lifecycle writes nothing in error(), whatever ended the
+        // old link -- the server's error, the loss of a live session, a link lost before its session was live --: that
+        // lifecycle owns it. The server's FATAL of the old session was written over the error of a connect() that had
+        // failed since.
+        if (_lifecycle == _link_lifecycle) {
+            restore_error_();
+            if (_server_failed)
                 own_error_(_server_error);
-        } else if (was_live) {
-            own_error_(error::client_error("database disconnected"));
+            else if (was_live)
+                own_error_(error::client_error("database disconnected"));
+            else if (no_error_of_its_own_(_error))
+                own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
+                                                              : error::db_error{error::client_error("database disconnected")});
+        }
+        if (was_live && !_server_failed) {
             if (_completion_callback_depth != 0) {
                 _deferred_disconnect = DeferredDisconnect::transport;
             } else {
@@ -4664,9 +4734,6 @@ public:
                     QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss");
                 }
             }
-        } else if (no_error_of_its_own_(_error)) {
-            own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
-                                                          : error::db_error{error::client_error("database disconnected")});
         }
         // A link whose session the server's error ended (_server_failed: the startup's FATAL after AuthenticationOk, a
         // FATAL of a live session -- a handshake's or a ready one's --, the LISTEN replay's error): error() is that error,
@@ -4689,9 +4756,10 @@ public:
             _replan          = replan_phase::none;
             _ready_for_query = false;
         }
-        // The hook of this link's handshake: its link is gone. Let go AFTER the work above was failed -- a hook that
-        // waited on a query of its own session is resumed by that failure first, and goes on; one that still waits
-        // elsewhere when the handshake runs again is cancelled there.
+        // The hook of this link's handshake: its link is gone -- lost, dropped at the deadline or by a disconnect().
+        // Let go AFTER the work above was failed: a hook that waited on a query of its own session is resumed by
+        // that failure first, and goes on; one that still waits elsewhere once the handshake has run again is
+        // cancelled there.
         release_hook_();
         if (!was_ready)
             return;
@@ -4812,10 +4880,15 @@ public:
      * coroutines awaiting a failed query resume at the caller's next pass (Huly QB-253). From
      * inside one of this client's own protocol handlers the teardown runs right after that
      * dispatch returns, in the same pass -- qb-io's `disconnect_now()`, as qbm-redis uses it.
+     *
+     * @throws Whatever the error callback of the query IN FLIGHT threw, when `disconnect()` is called outside any
+     *         callback of this connection on a ready one: thrown again LAST, once every step is done -- the session
+     *         ended, the query in flight and the queued work failed, the link dropped and its teardown run, the hooks
+     *         told. What a callback of the queued work throws is contained, as at a link's loss. So it is not for a
+     *         destructor, nor for any `noexcept` function, while such a callback may throw (Huly QB-1283).
      */
     void
     disconnect() {
-        restore_error_(); // disconnect() reads and writes the connection's own word
         switch (_state) {
             case qb::io::connection_state::idle:
                 return;
@@ -4857,7 +4930,9 @@ public:
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
                 // its own ends by the client, error() reading nothing yet or what an earlier lifecycle left there
-                // (`_error_stale`); a run between two attempts keeps its last attempt's (QB-1283).
+                // (`_error_stale`); a run between two attempts keeps its last attempt's (QB-1283). Read on the
+                // connection's own word: this is where disconnect() reads error() to decide.
+                restore_error_();
                 if (_error_stale || no_error_of_its_own_(_error))
                     own_error_(error::connection_error("database disconnected by client"));
                 enter_down_(qb::io::down_reason::user);

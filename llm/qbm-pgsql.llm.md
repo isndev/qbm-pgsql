@@ -782,13 +782,20 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   attempt that ended since (a `connect()` begun there, the reconnection run) keeps its
   error. One rule: `error()` is the connection's own events' (a query failure reported
   by server or client, a loss, a `disconnect()`, an attempt's or a run's end); a
-  callback's pushes or throws are undone at its return on an ended session, its
+  callback's pushes or throws are undone at a session's end (before each drained
+  callback, a fluent `.error()` included, and around each hook; by `disconnect()` only
+  where it ends something: idle or `down`, a refused statement keeps its refusal), its
   `connect()` / `disconnect()` count. An error callback that throws never leaves a
-  session half ended: `disconnect()` completes then rethrows, a loss contains it; under
-  the read dispatch the exception ends the link and nothing more is sent. The handshake
-  hook is cancelled (its coroutine destroyed where it waits) by its attempt's deadline,
-  a `disconnect()` or the destruction. A run whose awaiting coroutine is destroyed
-  leaves `connecting` until a `disconnect()`.
+  session half ended: `disconnect()` completes then rethrows, a loss contains it; a
+  refusal's callback that throws under a handler of the read dispatch sends nothing
+  more: the link ends where the exception reaches qb-io, and under `on_notify` /
+  `on_notice`, which contain it, the session goes on and its queue leaves when the
+  handler returns. The handshake hook is cancelled (its coroutine destroyed where it
+  waits, from the loop, never while it executes; resumed first by its own query's
+  failure) by its link's loss, its attempt's deadline, a `disconnect()` or the
+  destruction; it goes with a destroyed run and is never started once its attempt ended.
+  A run whose awaiting coroutine is destroyed leaves `connecting` (or `handshaking`)
+  until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

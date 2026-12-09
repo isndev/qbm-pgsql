@@ -74,6 +74,10 @@ public:
      */
     virtual void on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept = 0;
 
+    /// One drained sub-command is about to go, its own queue failed: a fluent node's callback runs in its destructor,
+    /// and a fluent `.error()` READS error() there (Huly QB-1283).
+    virtual void on_drained_node() noexcept = 0;
+
 protected:
     ~drained_query_observer() = default;
 };
@@ -108,11 +112,17 @@ protected:
      * @brief Who owns the connection's error(): its own events, and of a callback only its connect*() and disconnect().
      * @details error() of a connection is written by the connection's own events -- a query's failure the server or
      *          the client reported, a loss, a disconnect(), an attempt's end, a run's end --, through own_error_().
-     *          What a callback the connection calls writes there by itself -- its pushes, refused once the handle is
-     *          down; what it throws, written up the chain while its statement runs -- goes through keep_error_()
-     *          first, which keeps the owner's word once, and restore_error_() puts it back when that callback has
-     *          returned and before a hook reads error(). A callback that calls connect*() or disconnect() makes the
-     *          connection speak: that is the owner's word from there (Huly QB-1283).
+     *          What anything else writes there -- a push refused once the handle is down, whoever made it; what a
+     *          callback throws, written up the chain while its statement runs -- goes through keep_error_() first,
+     *          which keeps the owner's word once. restore_error_() puts it back, at a session's END and nowhere
+     *          else -- on a live session what a fluent callback threw is that block's failure, and stays --: before
+     *          each callback of the drain, a drained query's or a fluent node's, and when the drain is over; before a
+     *          hook is told and when it has returned; and where the connection reads error() to decide -- the link's
+     *          teardown, a disconnect() that ends an attempt, the end of a run. So no callback the connection calls
+     *          on an ended session is handed, or leaves behind, what another one wrote. A statement refused with no
+     *          session to end keeps its refusal until then: disconnect() on a connection that is idle or down puts
+     *          nothing back. A callback that calls connect*() or disconnect() makes the connection speak: that is the
+     *          owner's word from there (Huly QB-1283).
      */
     void
     keep_error_() {

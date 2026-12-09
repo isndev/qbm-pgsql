@@ -71,7 +71,7 @@ void
 Transaction::fail(error::db_error const &err) {
     _result = false;
     for (auto *node = this; node; node = node->_parent) {
-        node->keep_error_(); // on the connection's root: the owner's word is put back when the callback has returned
+        node->keep_error_(); // on the connection's root: the owner's word, put back at the session's end (keep_error_())
         node->_error = err;
     }
 }
@@ -175,8 +175,11 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
     while (!subs.empty()) {
         auto sub = std::move(subs.front());
         subs.pop();
-        if (sub)
+        if (sub) {
             sub->fail_all_pending(err, observer);
+            if (observer)
+                observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
+        }
     }
 }
 
