@@ -808,6 +808,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
+    bool                       _dispatching   = false;                     ///< the read dispatch of this connection is on the stack
     bool                       _lost_session  = false;                     ///< a loss ended a session, and nothing wrote error() since
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -2090,13 +2091,18 @@ private:
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
                 // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
-                // A callback that THROWS: the queue goes on as if it had returned, then the exception reaches the caller
-                // -- it left `_ready_for_query` false on a live session, and every later query waited for a
-                // ReadyForQuery no query had asked for (QB-1283).
+                // A callback that THROWS, called from execute(): the queue goes on as if it had returned, then the
+                // exception reaches the caller -- it left `_ready_for_query` false on a live session, and every later
+                // query waited for a ReadyForQuery no query had asked for. Under the read dispatch of this connection
+                // -- whoever called execute() under it -- the caller is qb-io, which ends the link: the exception
+                // leaves at once and nothing more is sent (the queue went on first, and the next query was sent on
+                // the link the exception was ending) (QB-1283).
                 std::exception_ptr thrown;
                 try {
                     on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
                 } catch (...) {
+                    if (_dispatching)
+                        throw;
                     thrown = std::current_exception();
                 }
                 bool dispatched = false;
@@ -2155,10 +2161,12 @@ private:
             _query_sent    = false;
             return;
         }
-        auto query     = _current_command->pop_query();
-        _current_query = nullptr; // a callback may disconnect and re-enter error handling
+        // The guard first: the query -- the user's closures and what they captured -- is destroyed under the counter,
+        // before the guard lets go what waited.
         ++_completion_callback_depth;
         auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+        auto query          = _current_command->pop_query();
+        _current_query      = nullptr; // a callback may disconnect and re-enter error handling
         count_query(*query, std::exchange(_query_sent, false), nullptr);
         query->on_success();
     }
@@ -2180,10 +2188,10 @@ private:
             return;
         }
         _current_command->result(false);
-        auto query     = _current_command->pop_query();
-        _current_query = nullptr;
-        ++_completion_callback_depth;
+        ++_completion_callback_depth; // the guard first, as in on_success_query()
         auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+        auto query          = _current_command->pop_query();
+        _current_query      = nullptr;
         count_query(*query, std::exchange(_query_sent, false), &err);
         query->on_error(err);
     }
@@ -4477,6 +4485,10 @@ public:
      */
     void
     on(typename pg_protocol::message msg) {
+        // The read dispatch of this connection is on the stack from here: what a callback throws under it ends the
+        // link -- qb-io ends a connection whose handler throws --, and nothing more is sent (process_query()).
+        const bool outer    = std::exchange(_dispatching, true);
+        auto       dispatch = qb::scope_guard([this, outer] { _dispatching = outer; });
         _stats.bytes_received += static_cast<std::uint64_t>(msg->buffer_size());
         const auto it = routes_.find(msg->tag());
         if (qb::likely(it != routes_.end()))
@@ -4544,7 +4556,16 @@ public:
                 _deferred_disconnect = DeferredDisconnect::transport;
                 _error               = error::client_error("database disconnected");
             } else {
-                on_error_query(error::client_error("database disconnected"));
+                // An error callback that THROWS: the loss goes on -- the drain, the hooks, the decision --, and the
+                // exception is contained here, as the drain's are. Left through here, it skipped all three: no hook,
+                // no run, `reconnecting` for ever with a policy armed (QB-1283).
+                try {
+                    on_error_query(error::client_error("database disconnected"));
+                } catch (std::exception const &thrown) {
+                    QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss: " << thrown.what());
+                } catch (...) {
+                    QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss");
+                }
             }
         } else if (no_error_of_its_own_(_error)) {
             _error = cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
@@ -4701,15 +4722,16 @@ public:
                 // callback arms from starting a run: an explicit disconnect starts none, whatever the policy.
                 // And the session ends, as from every other state: the listened set is forgotten.
                 _stay_down = true;
-                end_session_();
+                if (const auto thrown = end_session_())
+                    std::rethrow_exception(thrown);
                 return;
-            case qb::io::connection_state::ready:
+            case qb::io::connection_state::ready: {
                 // Leave `ready` before teardown so a new query is refused immediately.
                 _state           = qb::io::connection_state::down;
                 _down_reason     = qb::io::down_reason::user;
                 _user_down_epoch = ++_epoch;
                 name_cause_(qb::io::down_reason::user); // before end_session_() runs anything of the user
-                end_session_();
+                const auto thrown = end_session_();
                 // The teardown, in the call (drop_link_ -> disconnect_now()): on(disconnected) says so and
                 // settles down. It used to be a deferred disconnect() followed by a nested listener pass,
                 // which re-entered the coroutine scheduler from a coroutine body (Huly QB-253).
@@ -4717,14 +4739,17 @@ public:
                 // A link lost under a failure callback of end_session_() left nothing to drop, and no teardown follows
                 // here: what waited to install a link under that callback is let go by this call.
                 release_link_waiters_();
+                if (thrown) [[unlikely]]
+                    std::rethrow_exception(thrown); // what the error callback of the query in flight threw: last
                 return;
-            default:
+            }
+            default: {
                 ++_epoch; // the attempt or the run in progress steps aside at its next step
                 // For a run that waits between two attempts, or an attempt whose transport is being made, that step is
                 // the scheduler's next drain -- not the back-off's end, not the connector's report.
                 release_waits_();
                 name_cause_(qb::io::down_reason::user);
-                end_session_();
+                const auto thrown = end_session_();
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
                 // its own ends by the client, error() reading nothing yet or what an earlier lifecycle left there
@@ -4732,7 +4757,10 @@ public:
                 if (_error_stale || no_error_of_its_own_(_error))
                     _error = error::connection_error("database disconnected by client");
                 enter_down_(qb::io::down_reason::user);
+                if (thrown) [[unlikely]]
+                    std::rethrow_exception(thrown);
                 return;
+            }
         }
     }
 
@@ -4750,26 +4778,35 @@ private:
      *          --, unless the server's error ended the session first (`_server_failed`): the loss keeps that one,
      *          and so does the drain (Huly QB-1283).
      */
-    void
+    [[nodiscard]] std::exception_ptr
     end_session_() {
         _listened.clear();
         _ever_ready = false;
         if (!_session_live)
-            return;
+            return {};
         _session_live = false;
         _client_ended = true;
+        std::exception_ptr thrown;
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
             if (!_server_failed)
                 _error = error::connection_error("database disconnected by client");
         } else {
-            on_error_query(error::connection_error("database disconnected by client"));
+            // An error callback that THROWS: the session's end goes on as if it had returned -- the drain, the last
+            // word, and in disconnect() the drop --, and disconnect() throws it again last. Left through here, it
+            // skipped all three: the link stayed installed, and the next session sent this one's queue (QB-1283).
+            try {
+                on_error_query(error::connection_error("database disconnected by client"));
+            } catch (...) {
+                thrown = std::current_exception();
+            }
             // Before the drain, which destroys the Transaction of the query just failed while the link is still open:
             // that query's answer, read under a drained callback that runs the loop, finds no command (QB-1283).
             _current_command = root_transaction();
             fail_all_pending_counted(error::connection_error("database disconnected by client"));
             leave_client_end_(); // before the link is dropped: on_disconnected reads it
         }
+        return thrown;
     }
 };
 
