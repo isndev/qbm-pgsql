@@ -4655,6 +4655,31 @@ TEST(PgsqlStartupError, AnAwaitUnderACompletionCallbackOfAnEndedSessionIsRefused
     watchdog.join();
 }
 
+// The refusal's border: under a completion callback an await() that finds nothing queued on its node -- a fluent
+// `.then()` at the end of the queue, the node already popped -- has nothing to wait for and returns at once, as in 3.3.0;
+// only one that finds work queued is refused.
+TEST(PgsqlStartupError, AnAwaitThatFindsNothingQueuedUnderACompletionCallbackReturnsAtOnce) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 0"), ready_for_query()})),
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        returned = false, ok = false;
+    std::string why;
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).then([&](qb::pg::transaction &) {
+        auto st  = db.await();
+        returned = true;
+        ok       = static_cast<bool>(st);
+        why      = st.error().what();
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&returned] { return returned; }, 5s)) << "the .then() never ran";
+    EXPECT_TRUE(ok) << why;
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+}
+
 // The way the texts give to destroy the connection from a callback that must not: defer the destruction, run no loop
 // under the callback afterwards -- it runs from the loop once the callback, and the disconnect() under which the drain
 // called it, have returned.
