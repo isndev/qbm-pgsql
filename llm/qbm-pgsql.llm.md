@@ -800,7 +800,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   and coroutine calls return failed replies meanwhile. A `connect()` begun in a
   completion callback of the connection -- a query's, a fluent `.then` / `.error`, the
   failure callback of drained work, an error callback of a lost link, whoever called
-  it -- installs its link only once the callback has returned and the old link's
+  it (not the error callback of a query refused at once on a connection that is not
+  ready: nothing of the connection runs under it, a connect awaited there goes
+  through) -- installs its link only once the callback has returned and the old link's
   teardown is over (3.4): no link and no session under such a callback. BEGIN the
   connect there (spawn it), never AWAIT it to its end (`run_sync(db.connect())`): the
   wait is bounded by the attempt's `connect_timeout`, at which it answers `false`

@@ -796,6 +796,7 @@ private:
     qb::io::connection_state   _state         = qb::io::connection_state::idle;
     qb::io::down_reason        _down_reason   = qb::io::down_reason::user;
     qb::io::down_reason        _loss_cause    = qb::io::down_reason::peer; ///< why the last link went away
+    qb::io::down_reason        _drop_cause    = qb::io::down_reason::peer; ///< what drop_link_() named, until that link's on(disconnected)
     bool                       _session_live  = false;                     ///< an authenticated protocol session runs on the installed link
     bool                       _link_open     = false;                     ///< a link is installed and its teardown has not begun
     bool                       _link_ending   = false;                     ///< the last link's teardown is owed or running: no install yet
@@ -875,10 +876,8 @@ private:
         }
 
         bool
-        await_ready() noexcept {
-            if (_db.link_installable_())
-                return true;
-            return _expired = qb::mono_now() >= _until;
+        await_ready() const noexcept {
+            return _db.link_installable_();
         }
 
         void
@@ -888,7 +887,8 @@ private:
             _self    = h;
             _waiting->waiters.push_back(h);
             // Owned: a frame destroyed while it waits cancels it. Still in the list when it falls, this frame was
-            // neither released nor destroyed; out of it, its resumption is queued already -- never twice.
+            // neither released nor destroyed; out of it, its resumption is queued already -- never twice. A deadline
+            // already past falls at once, here: the frame is in the list, and resumes from the scheduler all the same.
             _deadline = qb::io::async::scoped_callback(std::function<void()>([this] {
                                                            if (std::erase(_waiting->waiters, _self) == 0)
                                                                return;
@@ -998,6 +998,7 @@ private:
         if (!_link_open)
             return;
         _loss_cause  = cause;
+        _drop_cause  = cause;
         _cause_set   = true;
         _link_open   = false;
         _link_ending = true; // owed from here when the link's own dispatch is on the stack; over at on(event::dispose&&)
@@ -3231,8 +3232,10 @@ public:
      *          An awaiter made by `connect(dsn, raw_io)` carries that transport and adopts it when awaited
      *          (Huly QB-1096); destroyed unawaited, it closes it.
      *
-     *          From a completion callback of this connection -- a query's success or error callback, a fluent
-     *          `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost link drained --, a
+     *          From a completion callback of this connection -- the success or error callback of a query it ran or
+     *          had queued, a fluent `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost
+     *          link drained; not the error callback of a query refused at once on a connection that is not ready,
+     *          under which nothing of the connection runs --, a
      *          connect() may be BEGUN (spawned, after a `disconnect()` or on a connection the callback finds `down`):
      *          no link is installed and no session started while such a callback runs, whoever called it, nor while
      *          the last link's teardown is owed or running; the attempt waits, and goes on once the callback has
@@ -4351,8 +4354,10 @@ public:
         _session_live        = false;
         _link_open           = false;
         _gate->live          = 0; // no session of this link may queue any more
-        if (!_cause_set)
-            _loss_cause = cause_of_(ev.reason);
+        // What drop_link_() named for THIS link, never what an attempt that failed since wrote in _loss_cause: an attempt
+        // made from a callback of the read dispatch fails -- its transport, its deadline -- before this teardown runs, and
+        // the client's end then read as the peer's: on_disconnected(peer), and a run started after a disconnect() (QB-1283).
+        _loss_cause      = _cause_set ? _drop_cause : cause_of_(ev.reason);
         _cause_set       = false;
         const auto cause = _loss_cause;
         // The backend cancel key is per-connection; drop it so a post-disconnect

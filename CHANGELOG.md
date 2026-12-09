@@ -244,9 +244,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   outside any callback reset its current command only after its drain, the link still open: the answer the server
   had already sent to the query in flight, read while a drained callback ran the loop, was handed to that query's
   destroyed Transaction (a heap-use-after-free in the CommandComplete handler); it is reset before the drain. The
-  second and third are read the same in 3.3.0's lines, not run there. `qbm-pgsql-test-system-startup-error` holds the
-  entry with twelve cases against scripted backends, every one failing on the code as it was -- eight on an
-  AddressSanitizer report, four on what they expect.
+  second and third are read the same in 3.3.0's lines, not run there. A fourth thing the bound brings to light, and
+  that the transport's failure already reached: an attempt that fails before the teardown of the link its callback
+  ended -- a `connect()` begun in a query callback of the read dispatch after its `disconnect()`, to a port nobody
+  listens on, or one waited out at its deadline -- named its own cause where that teardown reads the link's, so the
+  client's end was told as the peer's: `on_disconnected(peer)`, and with a reconnection policy armed a run started
+  after a `disconnect()`. The teardown reads the cause its link was dropped with. Where the rule stops: the error
+  callback of a query refused at once because the connection is not ready runs from the call that submitted it, with
+  nothing of the connection under it, and a `connect()` awaited there goes through, as before.
+  `qbm-pgsql-test-system-startup-error` holds the entry with fourteen cases against scripted backends: thirteen fail
+  on the code as it was -- eight on an AddressSanitizer report, five on what they expect --, and one holds where the
+  rule stops.
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).**
   `on(disconnected)` read the lifecycle's epoch after the error callbacks of the work in flight had run, so what one
   of them had decided was not seen. With no reconnection policy, a `connect()` begun there was undone: the teardown
