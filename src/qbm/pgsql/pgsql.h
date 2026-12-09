@@ -1770,8 +1770,8 @@ private:
         };
     }
 
-    /// What waited to install a link goes on, from the scheduler's next drain: called where something that held the
-    /// link ends -- the teardown (`on(event::dispose&&)`), a completion callback's return, a drain.
+    /// What waited to install a link goes on, from the scheduler's next drain: called where what held the link ends --
+    /// the teardown (`on(event::dispose&&)`), and the outermost completion callback's return, its deferred drain done.
     void
     release_link_waiters_() {
         if (!link_installable_())
@@ -1848,15 +1848,13 @@ private:
     };
 
     /// Fail every queued query of the connection, each one counted and reported (Huly QB-115). The failure callbacks
-    /// it runs are completion callbacks: no link is installed under one (`link_installable_()`).
+    /// it runs are completion callbacks: no link is installed under one (`link_installable_()`). What waited for its
+    /// end is let go by what follows every drain: the end of finish_query_callback(), or the link's teardown.
     void
     fail_all_pending_counted(error::db_error const &err) {
         drain_counter counter{*this};
         ++_drain_depth;
-        auto drained = qb::scope_guard([this] {
-            if (--_drain_depth == 0 && !_link_gate->waiters.empty())
-                release_link_waiters_();
-        });
+        auto drained = qb::scope_guard([this] { --_drain_depth; });
         root_transaction()->fail_all_pending(err, &counter);
         _query_sent = false;
     }

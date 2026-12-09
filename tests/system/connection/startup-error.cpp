@@ -71,7 +71,8 @@
  *    disconnect() (false at the attempt's deadline, no StartupMessage sent; begun and not awaited, it completes once
  *    the callback returned), an adoption, the attempt of a run whose link was lost under the callback, a connect()
  *    under the error callback and under a drained callback of a disconnect() made outside any callback, under a
- *    drained callback of the refusal's disconnect(); the wait is bounded for a callback of the read dispatch too. The
+ *    drained callback of the refusal's disconnect(); an attempt let go by one callback's return waits for the next
+ *    callback it finds on the stack; the wait is bounded for a callback of the read dispatch too. The
  *    queue does not advance under a completion callback (a ReadyForQuery no query asked for, read under the refusal's
  *    callback and under a then() run from its call), and the answer of the query in flight, read under a drained
  *    callback of disconnect(), finds no command.
@@ -1668,7 +1669,7 @@ TEST(PgsqlStartupError, ADisconnectWithNoSessionToEndKeepsTheError) {
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
 }
 
-// Round 66, P1 (review 64-A o1, run by the pilot under AddressSanitizer; the same in 3.3.0): the client's own refusal of
+// Round 66, P1 (review 64-A o1, run by the pilot under AddressSanitizer; the last release has it too): the client's refusal of
 // an unknown statement is called back from execute() itself, outside the read dispatch, so its disconnect() completes
 // the teardown inside the call and nothing was owed any more: a connect() awaited under that callback installed its
 // link at once, and the new session's first ReadyForQuery popped the Transaction that owns the callback -- its closure
@@ -1703,6 +1704,8 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderTheRefusalsCallbackAfterItsDisconnec
     EXPECT_LT(waited, 5s) << "connect() answered long after the attempt's deadline";
     EXPECT_EQ(under, kCallbackHeld);
     EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer) << "the attempt the callback awaited is the last thing that ended";
+    EXPECT_EQ(std::string{db.error().what()}, kCallbackHeld) << "error() once the callback returned and its disconnect() drained";
     // The callback has returned: nothing holds a link any more.
     ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
@@ -1881,6 +1884,46 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderADrainedCallbackOfADisconnectInstall
     next.join();
     EXPECT_TRUE(backend.scripted() && next.scripted());
     EXPECT_EQ(next.unstarted(), 1) << "the connection made under the callback was not closed unstarted";
+}
+
+// An attempt let go by one callback's return looks again when it runs: here the error callback of the query in flight
+// begins a connect() and returns, and the failure callback of the query queued behind it -- the drain, the old link
+// still installed -- runs the loop. The attempt runs there, finds a callback on the stack again, and waits on; it goes
+// on once disconnect() is over.
+TEST(PgsqlStartupError, AnAttemptLetGoByOneCallbackWaitsForTheNext) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
+    Backend next({kAnsweringSession});
+    ASSERT_TRUE(backend.listening() && next.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool answered = false, ok = false, answered_under_first = true, answered_under_second = true;
+    int  startups_under_second = -1;
+    db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, next.dsn(), &answered, &ok));
+        (void) qb::pg::test::pump_until([&answered] { return answered; }, kShortDeadline);
+        answered_under_first = answered;
+    });
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        (void) qb::pg::test::pump_until([&answered] { return answered; }, kShortDeadline);
+        answered_under_second = answered;
+        startups_under_second = next.startups();
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the first query never reached the backend";
+    db.disconnect();
+    EXPECT_FALSE(answered_under_first) << "connect() answered under the error callback of the query in flight: " << ok;
+    EXPECT_FALSE(answered_under_second) << "connect() answered under the drained callback: " << ok;
+    EXPECT_EQ(startups_under_second, 0) << "a StartupMessage left under the drained callback";
+    ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 10s)) << "the connect() begun under the callback never answered";
+    EXPECT_TRUE(ok) << db.error().what();
+    EXPECT_EQ(db.state(), qb::io::connection_state::ready);
+    EXPECT_EQ(answer_of(db), 1) << "the session that came up after disconnect() answers nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend, &next] { return backend.ended() && next.ended(); }, 10s))
+        << "a backend never saw the client's close";
+    backend.join();
+    next.join();
+    EXPECT_TRUE(backend.scripted() && next.scripted());
+    EXPECT_EQ(next.startups(), 1);
 }
 
 // And from the drain a callback's disconnect() defers to that callback's return: the failure callback of a query the
@@ -2332,8 +2375,9 @@ TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {
 // SCRAM-SHA-256 offered on a TLS link that gives the client no end-point hash. Who decides that the hash is empty is the
 // peer -- here a certificate whose signature digest cannot be computed, which anyone who answers the TLS handshake of a
 // client that does not verify can present, relaying a real server's list as it is. Round 65 answered SCRAM-SHA-256 with
-// the gs2 flag "n", which a server accepts: the relayed exchange completed unbound, where 3.3.0's "y" was refused by
-// PostgreSQL (28000). The client refuses: it answers no mechanism, and the connection is down with handshake_refused.
+// the gs2 flag "n", which a server accepts: the relayed exchange completed unbound, where the "y" of the last release
+// was refused by PostgreSQL (28000). The client refuses: it answers no mechanism, and the connection is down with
+// handshake_refused.
 TEST(PgsqlStartupError, ScramPlusOnATlsLinkWithNoEndPointHashIsARefusal) {
     TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::not_computable));
     ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";

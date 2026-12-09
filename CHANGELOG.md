@@ -245,7 +245,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   had already sent to the query in flight, read while a drained callback ran the loop, was handed to that query's
   destroyed Transaction (a heap-use-after-free in the CommandComplete handler); it is reset before the drain. The
   second and third are read the same in 3.3.0's lines, not run there. `qbm-pgsql-test-system-startup-error` holds the
-  entry with eleven cases against scripted backends, every one failing on the code as it was -- seven on an
+  entry with twelve cases against scripted backends, every one failing on the code as it was -- eight on an
   AddressSanitizer report, four on what they expect.
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).**
   `on(disconnected)` read the lifecycle's epoch after the error callbacks of the work in flight had run, so what one
