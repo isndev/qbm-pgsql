@@ -1461,10 +1461,10 @@ private:
     /// reads the loss -- the server's error that had ended the session, else `database disconnected` --, whatever a
     /// failure callback of that drain wrote after it (a query submitted again, refused on the handle now down).
     /// on(disconnected) wrote the loss BEFORE it failed the work, so the refused push was what on_disconnected,
-    /// on_down, error() and a spent run's "the session ended with:" read. Not once something else owns error(): a
-    /// connect() a callback began, an attempt of the reconnection run that ended, that run's last words. (A
-    /// disconnect() made by such a callback ends no session and leaves the loss in error(): the same word.) (Huly
-    /// QB-1283)
+    /// on_down, error() and a spent run's "the session ended with:" read. Not once something else has written
+    /// error(): an attempt that ended -- of a connect() such a callback began, of the reconnection run --, that
+    /// run's last words. (A connect() that has only begun has written nothing, and a disconnect() made by such a
+    /// callback ends no session: error() still holds the loss, the same word.) (Huly QB-1283)
     void
     leave_loss_() {
         if (_lost_session)
@@ -1556,8 +1556,9 @@ private:
             const auto outcome = co_await attempt_(limit, alive, epoch);
             if (!*alive || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
-            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not. And an attempt
-            // of a reconnection run: the loss it follows no longer has the last word (leave_loss_()).
+            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not. Whatever its
+            // flow -- a connect() begun under a callback of a lost link, the reconnection run --, the loss before it
+            // no longer has the last word (leave_loss_()).
             _error_stale  = false;
             _lost_session = false;
             if (outcome == attempt_outcome::ready)
@@ -1706,7 +1707,6 @@ private:
         ++_epoch;
         _stay_down    = false;
         _client_ended = false;
-        _lost_session = false;
         _error_stale  = true;
         _state        = qb::io::connection_state::connecting;
         consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });

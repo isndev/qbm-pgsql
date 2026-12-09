@@ -2095,6 +2095,39 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderAQueryCallbackOfTheReadDispatchAnswe
     EXPECT_TRUE(backend.scripted());
 }
 
+// What waited for a link's teardown is let go where that teardown ends. A query callback of the read dispatch
+// disconnects -- the teardown is owed to the dispatch's return --, begins a connect() and runs the loop a moment: the
+// attempt waits. When the callback returns the teardown is still owed; the attempt goes on when it is over, not at its
+// deadline (10 s here).
+TEST(PgsqlStartupError, AConnectBegunUnderAQueryCallbackOfTheReadDispatchCompletesOnceItsTeardownIsOver) {
+    Backend backend({kAnsweringSession, kAnsweringSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto said   = std::make_shared<Said>();
+    bool called = false, answered_under = true;
+    db.execute(
+        "SELECT 0",
+        [&](qb::pg::transaction &, qb::pg::results) {
+            called = true;
+            db.disconnect();
+            qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
+            qb::pg::test::pump_for(50ms); // the transport is made: the attempt waits for the teardown of the old link
+            answered_under = said->answered;
+        },
+        qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&called] { return called; }, 10s)) << "the query was never answered";
+    EXPECT_FALSE(answered_under) << "connect() answered under the callback";
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 2s))
+        << "the attempt was not let go when the old link's teardown ended: it waits for its deadline";
+    EXPECT_TRUE(said->ok) << "the connect() begun under the callback did not come up: " << db.error().what();
+    EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
 // The cause of a link's end is the one it was dropped with, whatever fails before its teardown runs. A query callback
 // of the read dispatch disconnects -- the teardown runs after it returns --, then begins a connect() to a port nobody
 // listens on and runs the loop: that attempt fails under the callback and named its own cause where the teardown reads
