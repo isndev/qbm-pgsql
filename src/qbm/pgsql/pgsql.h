@@ -808,7 +808,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
-    bool                       _lost_session  = false;                     ///< a loss ended a session, and no connect() began since
+    bool                       _lost_session  = false;                     ///< a loss ended a session, and nothing wrote error() since
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -1461,9 +1461,10 @@ private:
     /// reads the loss -- the server's error that had ended the session, else `database disconnected` --, whatever a
     /// failure callback of that drain wrote after it (a query submitted again, refused on the handle now down).
     /// on(disconnected) wrote the loss BEFORE it failed the work, so the refused push was what on_disconnected,
-    /// on_down, error() and a spent run's "the session ended with:" read. Not once a callback began another
-    /// connection: its attempt owns error() from there. (A disconnect() made by such a callback ends no session and
-    /// leaves the loss in error(): the same word.) (Huly QB-1283)
+    /// on_down, error() and a spent run's "the session ended with:" read. Not once something else owns error(): a
+    /// connect() a callback began, an attempt of the reconnection run that ended, that run's last words. (A
+    /// disconnect() made by such a callback ends no session and leaves the loss in error(): the same word.) (Huly
+    /// QB-1283)
     void
     leave_loss_() {
         if (_lost_session)
@@ -1501,8 +1502,10 @@ private:
         _held_notifications.clear();
         if (reason == qb::io::down_reason::handshake_refused)
             _error = _refusal;
-        else if (reason == qb::io::down_reason::retries_exhausted)
-            _error = exhausted_(_error, attempts, after_loss);
+        else if (reason == qb::io::down_reason::retries_exhausted) {
+            _error        = exhausted_(_error, attempts, after_loss);
+            _lost_session = false; // the run's words are the last: a drain still owed to a callback's return keeps them
+        }
         const auto epoch = ++_epoch;
         settle_down_(reason, epoch);
     }
@@ -1553,8 +1556,10 @@ private:
             const auto outcome = co_await attempt_(limit, alive, epoch);
             if (!*alive || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
-            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not.
-            _error_stale = false;
+            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not. And an attempt
+            // of a reconnection run: the loss it follows no longer has the last word (leave_loss_()).
+            _error_stale  = false;
+            _lost_session = false;
             if (outcome == attempt_outcome::ready)
                 co_return true;
             if (outcome == attempt_outcome::refused) {

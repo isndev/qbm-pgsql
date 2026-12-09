@@ -166,58 +166,58 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   callback's return runs --, `error()`, `on_disconnected` and `on_down` read the loss, the server's error that had ended
   the session or else `database disconnected`, where a failure callback that submits again left them reading its refused
   push (`connection is not established; query rejected (the handle is disconnected)`), and a spent run of zero attempts
-  said `the session ended with:` that; not once such a callback began another connection, whose attempt owns `error()`.
-  And a run that spends its policy (`connect_with_retry()`, an armed reconnection run) ended with the bare words
-  `reconnection attempts exhausted`, the last attempt's error replaced, so a run against a role at its connection limit
-  could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`, with ` (SQLSTATE
-  <code>)` when the server sent it -- the words first, an error the client raised (no SQLSTATE of its own, no server
-  fields) and `down_reason()` `retries_exhausted` as before; the words alone for `connect_with_retry()` of zero
-  attempts, which makes none; an ARMED run of zero attempts after a ready link's loss says why the session ended,
-  `reconnection attempts exhausted -- the policy allows none; the session ended with: <that error>`. 53300 and 57P03
-  stay one more attempt. Red first against a cluster of the job's own (role `test`, `CONNECTION LIMIT 1`): a second
-  connection read `peer: database disconnected`, it reads `too many connections for role "test"`, SQLSTATE 53300.
-  `qbm-pgsql-test-system-startup-error` holds it with a fake backend that plays the server one scripted connection after
-  another: AuthenticationOk then the FATAL 53300; the FATAL 57P03 alone (before authentication: the control); the FATAL
-  28P01 (down with `handshake_refused`); a hook that goes on after its query's 42P01, its next query in flight when the
-  link is lost (`database disconnected`); a hook's query answered by a FATAL (57P01, kept); a hook whose only query is
-  answered FATAL and which returns true -- the backend closing the link or holding it -- (one more attempt, never
-  ready), the same returning its reply's verdict (never a refusal), a run of two such attempts (the FATAL carried); a
-  replay answered by a FATAL (kept, and carried), a replay answered then a FATAL in the same read (the attempt over);
-  `connect_with_retry()` of two attempts each failed by the 53300 (the run's error names it), of two closed before any
-  answer (the loss), of the 53300 then a link lost under the hook (the loss, never the first attempt's FATAL), of zero
-  attempts after an earlier 53300 (the words alone); a link closed before any answer, bytes the protocol refuses, a
-  GSSAPI request (one startup, a refusal), a SASL mechanism it does not implement, a SCRAM nonce that does not extend
-  its own; a run whose LISTEN replay the server fails (25006) in each attempt (each attempt's error is the replay's, and
-  the run's carries it); a ready link lost with a query in flight after a query the server failed (`database
-  disconnected`); a ready session the server ends with 57P05 unprompted, and with 57P01 answering the query in flight
-  (kept in `on_disconnected` and once down); a FATAL a peer went on after (the loss); the startup's ReadyForQuery and a
-  FATAL in one read, the link closed or held (never ready), a hook never run over it, a run of two such attempts (the
-  FATAL carried); a ready session's 57P05 then a root `await()` before the loss (the FATAL kept, in the status too); a
-  ready link lost under a query callback that runs the loop (the loss); SCRAM-SHA-256-PLUS alone on a cleartext link (a
-  refusal); a build without OpenSSL naming the SASL list; an authentication request on a ready session and under the
-  hook (`protocol`); an armed run of zero attempts (why the session ended); a `disconnect()` before AuthenticationOk
-  ("by client"); a `disconnect()` from the error callback of a query the server failed (42P01) and of the client's own
-  refusal, and from a success callback after a failed query ("by client", where `error()` kept the query's error); a
-  `disconnect()` after a ready session's 57P05 was read, and from the error callback of the query a 57P01 answered (the
-  FATAL kept, `down_reason()` `user`), and on a connection already down (the loss kept); on a TLS link whose server
-  certificate gives no end-point hash -- made in the test, its signature algorithm rewritten to one whose digest cannot
-  be computed, the premise asserted: a peer certificate, an empty hash --, -PLUS offered with SCRAM-SHA-256 and alone,
-  on a transport the test negotiated and on the client's own default link (the refusal, where it sent `y`), and behind
-  an Ed25519 certificate made in the test (the refusal, where it bound with a hash no server shares); and the rows
-  around it on the wire: `p=tls-server-end-point` on a link that gives the hash, `y` where the server offers no -PLUS,
-  `n` on a cleartext link; a `disconnect()` whose drained failure callback submits again -- made from an error callback
-  of the read dispatch, and outside any callback -- and one made from a fluent `.then()` that then throws ("by client",
-  where `error()` read the refused push or what was thrown); the same drain after the server's FATAL was read under a
-  callback (the FATAL kept); a `disconnect()` while a secure database's TLS negotiation is pending ("by client", where
-  it read `unknown error`, and where it read the failure of an earlier `connect()` to a port nobody listens on), between
-  two attempts of a run (the last attempt's error kept, that of an attempt the server failed and that of one that never
-  had a link), from a fluent `.then()` and `.error()` callback and from the handshake hook once its query was answered
-  ("by client"), and from the hook after a FATAL answered its query (the FATAL kept). A link the peer closes under a
-  failure callback of a `disconnect()` made outside a callback (`user`, no run, where it read `peer` and a run started),
-  a `connect()` begun under that callback and one begun under a drained callback of it (each comes up when the
-  `disconnect()` is over); a lost link whose drained failure callback submits again, after the server's FATAL and under
-  a callback that runs the loop (the FATAL, the loss, where `error()` read the refused push), and one whose drained
-  callback connects (that `connect()`'s error: a pin).
+  said `the session ended with:` that; not once something else owns `error()`: a `connect()` such a callback began, an
+  attempt of the reconnection run that ended, that run's last words. And a run that spends its policy
+  (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
+  last attempt's error replaced, so a run against a role at its connection limit could not say why: it now ends
+  `reconnection attempts exhausted -- the last attempt: <that error>`, with ` (SQLSTATE <code>)` when the server sent it
+  -- the words first, an error the client raised (no SQLSTATE of its own, no server fields) and `down_reason()`
+  `retries_exhausted` as before; the words alone for `connect_with_retry()` of zero attempts, which makes none; an ARMED
+  run of zero attempts after a ready link's loss says why the session ended, `reconnection attempts exhausted -- the
+  policy allows none; the session ended with: <that error>`. 53300 and 57P03 stay one more attempt. Red first against a
+  cluster of the job's own (role `test`, `CONNECTION LIMIT 1`): a second connection read `peer: database disconnected`,
+  it reads `too many connections for role "test"`, SQLSTATE 53300. `qbm-pgsql-test-system-startup-error` holds it with a
+  fake backend that plays the server one scripted connection after another: AuthenticationOk then the FATAL 53300; the
+  FATAL 57P03 alone (before authentication: the control); the FATAL 28P01 (down with `handshake_refused`); a hook that
+  goes on after its query's 42P01, its next query in flight when the link is lost (`database disconnected`); a hook's
+  query answered by a FATAL (57P01, kept); a hook whose only query is answered FATAL and which returns true -- the
+  backend closing the link or holding it -- (one more attempt, never ready), the same returning its reply's verdict
+  (never a refusal), a run of two such attempts (the FATAL carried); a replay answered by a FATAL (kept, and carried), a
+  replay answered then a FATAL in the same read (the attempt over); `connect_with_retry()` of two attempts each failed
+  by the 53300 (the run's error names it), of two closed before any answer (the loss), of the 53300 then a link lost
+  under the hook (the loss, never the first attempt's FATAL), of zero attempts after an earlier 53300 (the words alone);
+  a link closed before any answer, bytes the protocol refuses, a GSSAPI request (one startup, a refusal), a SASL
+  mechanism it does not implement, a SCRAM nonce that does not extend its own; a run whose LISTEN replay the server
+  fails (25006) in each attempt (each attempt's error is the replay's, and the run's carries it); a ready link lost with
+  a query in flight after a query the server failed (`database disconnected`); a ready session the server ends with
+  57P05 unprompted, and with 57P01 answering the query in flight (kept in `on_disconnected` and once down); a FATAL a
+  peer went on after (the loss); the startup's ReadyForQuery and a FATAL in one read, the link closed or held (never
+  ready), a hook never run over it, a run of two such attempts (the FATAL carried); a ready session's 57P05 then a root
+  `await()` before the loss (the FATAL kept, in the status too); a ready link lost under a query callback that runs the
+  loop (the loss); SCRAM-SHA-256-PLUS alone on a cleartext link (a refusal); a build without OpenSSL naming the SASL
+  list; an authentication request on a ready session and under the hook (`protocol`); an armed run of zero attempts (why
+  the session ended); a `disconnect()` before AuthenticationOk ("by client"); a `disconnect()` from the error callback
+  of a query the server failed (42P01) and of the client's own refusal, and from a success callback after a failed query
+  ("by client", where `error()` kept the query's error); a `disconnect()` after a ready session's 57P05 was read, and
+  from the error callback of the query a 57P01 answered (the FATAL kept, `down_reason()` `user`), and on a connection
+  already down (the loss kept); on a TLS link whose server certificate gives no end-point hash -- made in the test, its
+  signature algorithm rewritten to one whose digest cannot be computed, the premise asserted: a peer certificate, an
+  empty hash --, -PLUS offered with SCRAM-SHA-256 and alone, on a transport the test negotiated and on the client's own
+  default link (the refusal, where it sent `y`), and behind an Ed25519 certificate made in the test (the refusal, where
+  it bound with a hash no server shares); and the rows around it on the wire: `p=tls-server-end-point` on a link that
+  gives the hash, `y` where the server offers no -PLUS, `n` on a cleartext link; a `disconnect()` whose drained failure
+  callback submits again -- made from an error callback of the read dispatch, and outside any callback -- and one made
+  from a fluent `.then()` that then throws ("by client", where `error()` read the refused push or what was thrown); the
+  same drain after the server's FATAL was read under a callback (the FATAL kept); a `disconnect()` while a secure
+  database's TLS negotiation is pending ("by client", where it read `unknown error`, and where it read the failure of an
+  earlier `connect()` to a port nobody listens on), between two attempts of a run (the last attempt's error kept, that
+  of an attempt the server failed and that of one that never had a link), from a fluent `.then()` and `.error()`
+  callback and from the handshake hook once its query was answered ("by client"), and from the hook after a FATAL
+  answered its query (the FATAL kept). A link the peer closes under a failure callback of a `disconnect()` made outside
+  a callback (`user`, no run, where it read `peer` and a run started), a `connect()` begun under that callback and one
+  begun under a drained callback of it (each comes up when the `disconnect()` is over); a lost link whose drained
+  failure callback submits again, after the server's FATAL and under a callback that runs the loop (the FATAL, the loss,
+  where `error()` read the refused push), and one whose drained callback connects (that `connect()`'s error: a pin).
 
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
