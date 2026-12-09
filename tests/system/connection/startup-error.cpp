@@ -2633,6 +2633,186 @@ TEST(PgsqlStartupError, ARunDestroyedBetweenTwoAttemptsLeavesTheConnectionByItse
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
 }
 
+// A disconnect() names its cause before anything of the user runs. Made outside a callback with a query in flight, it
+// fails that query -- the error callback runs with the link still open -- and dropped the link after, naming the cause
+// there: a link the peer closed under that callback was read as the PEER's. on_disconnected(peer), and, a policy
+// being armed, a reconnection run after a disconnect(); `down_reason()` `peer` without one.
+TEST(PgsqlStartupError, ALinkLostUnderAFailureCallbackOfADisconnectIsTheClients) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), until_released()}}, 300ms);
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(1s));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool lost_under = false;
+    db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        backend.release(); // the backend closes the link now: the loss falls under this callback
+        lost_under = qb::pg::test::pump_until([&seen] { return !seen.disconnects.empty(); }, 10s);
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the query never left";
+    db.disconnect();
+    ASSERT_TRUE(lost_under) << "the link was not lost under the failure callback: the case tests nothing";
+    qb::pg::test::pump_for(100ms); // a run, if one started, makes its attempt 10 ms later
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user})) << "on_disconnected";
+    EXPECT_FALSE(db.is_reconnecting()) << "a reconnection run started after a disconnect()";
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user})) << "on_down";
+    EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+    EXPECT_EQ(backend.startups(), 1) << "an attempt was made after the disconnect()";
+}
+
+// The same window, a connect() begun in it -- which disconnect() allows -- and whose transport is made under the
+// callback: the loss of the OLD link, read as the peer's, wrote `down` over that connect()'s state and moved the epoch
+// under it. The connect() begun there comes up once the disconnect() is over.
+TEST(PgsqlStartupError, AConnectBegunUnderAFailureCallbackOfADisconnectOutlivesTheLossOfTheOldLink) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), until_released()}});
+    Backend next({kAnsweringSession});
+    ASSERT_TRUE(backend.listening() && next.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto said       = std::make_shared<Said>();
+    bool lost_under = false;
+    db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, next.dsn(), said));
+        backend.release();
+        lost_under = qb::pg::test::pump_until([&seen] { return !seen.disconnects.empty(); }, 10s);
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the query never left";
+    db.disconnect();
+    ASSERT_TRUE(lost_under) << "the link was not lost under the failure callback: the case tests nothing";
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "the connect() begun under the callback never answered";
+    EXPECT_TRUE(said->ok) << "the connect() begun under the callback did not come up: " << db.error().what();
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user})) << "on_disconnected of the old link";
+    EXPECT_EQ(answer_of(db), 1) << "the session that connect() brought up answers nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&next] { return next.ended(); }, 10s)) << "the second backend never saw the client's close";
+    backend.join();
+    next.join();
+    EXPECT_TRUE(backend.scripted() && next.scripted());
+}
+
+// And what waited to install a link is let go when the disconnect() is over, whether or not it found a link to drop.
+// The connect() is begun under a DRAINED callback -- the failure callback of a query queued behind the one in flight --
+// and the old link is lost under it: the drain ends, nothing is left to drop, no teardown follows -- the attempt was
+// let go by its own deadline alone, 10 s with nothing set.
+TEST(PgsqlStartupError, AConnectBegunUnderADrainedCallbackOfADisconnectIsLetGoWhenTheDisconnectIsOver) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), until_released()}});
+    Backend next({kAnsweringSession});
+    ASSERT_TRUE(backend.listening() && next.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto said       = std::make_shared<Said>();
+    bool lost_under = false;
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, next.dsn(), said));
+        backend.release();
+        lost_under = qb::pg::test::pump_until([&seen] { return !seen.disconnects.empty(); }, 10s);
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the query never left";
+    db.disconnect();
+    ASSERT_TRUE(lost_under) << "the link was not lost under the drained callback: the case tests nothing";
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 2s))
+        << "the connect() begun under the drained callback was not let go when the disconnect() ended: it waits for its deadline";
+    EXPECT_TRUE(said->ok) << "the connect() begun under the drained callback did not come up: " << db.error().what();
+    EXPECT_EQ(answer_of(db), 1) << "the session that connect() brought up answers nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&next] { return next.ended(); }, 10s)) << "the second backend never saw the client's close";
+    backend.join();
+    next.join();
+    EXPECT_TRUE(backend.scripted() && next.scripted());
+}
+
+// The loss path's twin of that rule. A lost link's on(disconnected) wrote the loss in error() -- the server's FATAL that
+// had ended the session, else `database disconnected` -- BEFORE it failed the work in flight and drained what was
+// queued: a failure callback that submits again (refused: the handle is down) was the last writer, and on_disconnected,
+// on_down and error() read the refused push. Here the server's FATAL, a query queued behind the one it answered.
+TEST(PgsqlStartupError, ADrainedCallbackOfALostLinkThatSubmitsAgainDoesNotTakeTheServersFatalFromError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string refused;
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        db.execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s)) << "the connection never went down";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_FALSE(refused.empty()) << "the drained callback's query was not refused: the case tests nothing";
+    EXPECT_EQ(seen.code_at_disconnected, "57P01") << "on_disconnected read " << seen.at_disconnected;
+    EXPECT_EQ(seen.at_down, kAdminText) << "on_down";
+    EXPECT_EQ(o.code, "57P01") << "error() after the loss's drain: " << o.what;
+    EXPECT_TRUE(o.from_server);
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// The same for the drain a callback's return runs: the link is lost under a completion callback that runs the loop --
+// the client's own refusal, called back from execute(); the hooks read the loss there --, and the work queued under it
+// is failed when that callback returns. A failure callback of it that submits again left error() reading the refused
+// push.
+TEST(PgsqlStartupError, AWorkDrainedAfterACallbackOfALostLinkDoesNotTakeTheLossFromError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), until_released()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        lost_under = false;
+    std::string refused, under;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            db.execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
+        });
+        backend.release(); // the backend closes the link now: lost under this callback, the drain owed to its return
+        lost_under = qb::pg::test::pump_until([&seen] { return !seen.downs.empty(); }, 10s);
+        under      = db.error().what();
+    });
+    ASSERT_FALSE(refused.empty()) << "the drained callback's query was not refused: the case tests nothing";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(lost_under) << "the link was not lost under the callback: the case tests nothing";
+    EXPECT_EQ(under, "database disconnected") << "error() under the callback, once the link was lost";
+    EXPECT_EQ(seen.at_disconnected, "database disconnected") << "on_disconnected";
+    EXPECT_EQ(o.what, "database disconnected") << "error() after the drain the callback's return ran";
+    EXPECT_EQ(o.reason, qb::io::down_reason::peer);
+}
+
+// Where that last word stops: a failure callback of the loss's drain that begins another connection owns error() from
+// there -- here a connect() to a port nobody listens on, failed under the callback: error() reads that failure.
+TEST(PgsqlStartupError, ADrainedCallbackOfALostLinkThatConnectsOwnsError) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText))}});
+    ASSERT_TRUE(backend.listening());
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto said           = std::make_shared<Said>();
+    bool answered_under = false;
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, dsn_of(dead_port), said));
+        answered_under = qb::pg::test::pump_until([&said] { return said->answered; }, 10s);
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the connect() never answered";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(answered_under) << "the connect() did not fail under the drained callback: the case tests nothing";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(o.what, "connection / TLS handshake failed") << "error() is not the connect()'s that the callback began";
+    EXPECT_EQ(seen.at_disconnected, "connection / TLS handshake failed") << "on_disconnected, which runs after the drain";
+}
+
 // Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
 // the hook resumed from the scheduler: outside any callback) -- the client's end, connect() false, never ready.
 TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {

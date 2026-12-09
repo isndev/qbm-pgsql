@@ -665,7 +665,11 @@ all the same. With no session to end -- the connection already `down`, a run bet
 what it holds; an attempt ended while its transport is still being made (TCP, and for a secure database the
 SSLRequest and the TLS handshake), which holds no error of its own yet -- `error()` reading nothing, or what an earlier
 `connect()` left there: a `connect()` does not reset it --, reads `database disconnected by client` too (Huly QB-1283).
-The hooks report the transitions once each:
+`disconnect()` names its cause before it fails anything: a link the peer closes under one of its failure callbacks is
+still the client's end (`user`, no reconnection run). A lost link has the same last word once its own drain is over:
+`error()`, `on_disconnected` and `on_down` read the loss -- the server's FATAL that had ended the session, else
+`database disconnected` --, whatever a failure callback of the drained work wrote meanwhile; a callback that begins
+another connection owns `error()` from there (Huly QB-1283). The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

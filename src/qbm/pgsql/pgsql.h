@@ -807,6 +807,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
+    bool                       _lost_session  = false;                     ///< a loss ended a session, and no connect() began since
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -1048,6 +1049,20 @@ private:
     [[nodiscard]] bool
     handshake_live_(std::uint64_t id) const noexcept {
         return id != 0 && _gate->live == id && _link_open;
+    }
+
+    /// Names why the open link is about to end, before anything of the user runs. disconnect() fails the query in
+    /// flight and what was queued while the link is still open, and drops it after: a loss that falls under one of
+    /// those failure callbacks -- it runs the loop, the peer closes -- is the client's end too. Named at the drop
+    /// alone, it was read as the peer's: on_disconnected(peer), `down_reason()` `peer`, and, a policy being armed, a
+    /// reconnection run after a disconnect() (Huly QB-1283).
+    void
+    name_cause_(qb::io::down_reason cause) noexcept {
+        if (!_link_open)
+            return;
+        _loss_cause = cause;
+        _drop_cause = cause;
+        _cause_set  = true;
     }
 
     /// Tear the link down now, naming the cause; on(disconnected) runs before this returns, or right after
@@ -1415,6 +1430,19 @@ private:
             _error = _server_failed ? _server_error : error::db_error{error::connection_error("database disconnected by client")};
     }
 
+    /// The last word of a lost link once its own drain is over, as leave_client_end_() is a disconnect()'s: error()
+    /// reads the loss -- the server's error that had ended the session, else `database disconnected` --, whatever a
+    /// failure callback of that drain wrote after it (a query submitted again, refused on the handle now down).
+    /// on(disconnected) wrote the loss BEFORE it failed the work, so the refused push was what on_disconnected,
+    /// on_down, error() and a spent run's "the session ended with:" read. Not once a callback began another
+    /// connection: its attempt owns error() from there. (A disconnect() made by such a callback ends no session and
+    /// leaves the loss in error(): the same word.) (Huly QB-1283)
+    void
+    leave_loss_() {
+        if (_lost_session)
+            _error = _server_failed ? _server_error : error::db_error{error::client_error("database disconnected")};
+    }
+
     /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
     /// when the server sent it. Every attempt that ends leaves an error of its own (a link it never had, a loss, the
     /// server's, the deadline's), so the words stand alone only for a run that made none: a policy of zero attempts.
@@ -1646,6 +1674,7 @@ private:
         ++_epoch;
         _stay_down    = false;
         _client_ended = false;
+        _lost_session = false;
         _error_stale  = true;
         _state        = qb::io::connection_state::connecting;
         consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
@@ -1917,7 +1946,8 @@ private:
 
     /// Fail every queued query of the connection, each one counted and reported (Huly QB-115). The failure callbacks
     /// it runs are completion callbacks: no link is installed under one (`link_installable_()`). What waited for its
-    /// end is let go by what follows every drain: the end of finish_query_callback(), or the link's teardown.
+    /// end is let go by what follows every drain: the end of finish_query_callback(), the link's teardown, or, where
+    /// a disconnect() finds its link already lost under one of those callbacks, that disconnect() itself.
     void
     fail_all_pending_counted(error::db_error const &err) {
         drain_counter counter{*this};
@@ -1951,6 +1981,7 @@ private:
                 leave_client_end_();
             } else {
                 fail_all_pending_counted(error::client_error("database disconnected"));
+                leave_loss_();
             }
             _current_command = root_transaction();
             _current_query   = nullptr;
@@ -4448,6 +4479,8 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
+        // This loss ended a session -- a live one, or one the server's error had ended --: leave_loss_() has its last word.
+        _lost_session = _server_failed || was_live;
         if (_server_failed) {
             _error = _server_error;
         } else if (was_live) {
@@ -4474,8 +4507,10 @@ public:
             if (_deferred_disconnect == DeferredDisconnect::none)
                 _deferred_disconnect = DeferredDisconnect::transport;
         } else {
-            fail_all_pending_counted(error::client_error("database disconnected"));
+            // The current command first, as in end_session_(): the drain destroys the Transaction it may point to.
             _current_command = root_transaction();
+            fail_all_pending_counted(error::client_error("database disconnected"));
+            leave_loss_(); // before the hooks below: they read the loss, whatever a drained callback wrote
             _current_query   = nullptr;
             _replan          = replan_phase::none;
             _ready_for_query = false;
@@ -4611,16 +4646,21 @@ public:
                 _state           = qb::io::connection_state::down;
                 _down_reason     = qb::io::down_reason::user;
                 _user_down_epoch = ++_epoch;
+                name_cause_(qb::io::down_reason::user); // before end_session_() runs anything of the user
                 end_session_();
                 // The teardown, in the call (drop_link_ -> disconnect_now()): on(disconnected) says so and
                 // settles down. It used to be a deferred disconnect() followed by a nested listener pass,
                 // which re-entered the coroutine scheduler from a coroutine body (Huly QB-253).
                 drop_link_(qb::io::down_reason::user);
+                // A link lost under a failure callback of end_session_() left nothing to drop, and no teardown follows
+                // here: what waited to install a link under that callback is let go by this call.
+                release_link_waiters_();
                 return;
             default:
                 ++_epoch; // the attempt or the run in progress steps aside at its next step
                 // For a run that waits between two attempts, that step is the scheduler's next drain, not its back-off's end.
                 release_backoff_();
+                name_cause_(qb::io::down_reason::user);
                 end_session_();
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
