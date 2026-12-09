@@ -3614,7 +3614,9 @@ public:
      * handshake or a run is already in progress. A `disconnect()` made while the run waits between two
      * attempts ends that wait, and so does the connection's destruction: the task answers `false` at the
      * caller's next loop pass, not when the back-off is over, and touches nothing of a connection that is gone.
-     * An attempt whose transport is still being made is let go the same way.
+     * An attempt whose transport is still being made is let go the same way. A run whose awaiting coroutine
+     * is DESTROYED leaves the connection `connecting` -- every `connect()` answers `false` at once -- until a
+     * `disconnect()`, which whoever destroyed it must call.
      *
      * @param policy The attempts and their backoff (defaults: unlimited attempts).
      * @return A task yielding `true` once the connection is ready, `false` otherwise.
@@ -3698,7 +3700,10 @@ public:
      *          it. A query of the hook that fails is the hook's to judge; a link lost under the hook is one
      *          more attempt. Its typical work is what a new session needs before the program's own
      *          queries: `SET` a session parameter, prepare the statements the program executes by name.
-     *          Set it before `connect()`; an empty function removes it.
+     *          Set it before `connect()`; an empty function removes it. The hook is ended by what ends its
+     *          attempt: at the attempt's deadline, at a `disconnect()` and at the connection's destruction a hook
+     *          that has not returned is cancelled -- its coroutine destroyed where it waits. What it had begun
+     *          elsewhere is its own to undo, by the destructors of what its frame holds (Huly QB-1283).
      * @return *this
      */
     Database<QB_IO_, NotifyDerived> &

@@ -780,7 +780,15 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   last word after its own drain: `error()` and the hooks read the loss (the server's
   FATAL, else `database disconnected`), not a drained callback's refused push; an
   attempt that ended since (a `connect()` begun there, the reconnection run) keeps its
-  error.
+  error. One rule: `error()` is the connection's own events' (a query failure reported
+  by server or client, a loss, a `disconnect()`, an attempt's or a run's end); a
+  callback's pushes or throws are undone at its return on an ended session, its
+  `connect()` / `disconnect()` count. An error callback that throws never leaves a
+  session half ended: `disconnect()` completes then rethrows, a loss contains it; under
+  the read dispatch the exception ends the link and nothing more is sent. The handshake
+  hook is cancelled (its coroutine destroyed where it waits) by its attempt's deadline,
+  a `disconnect()` or the destruction. A run whose awaiting coroutine is destroyed
+  leaves `connecting` until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

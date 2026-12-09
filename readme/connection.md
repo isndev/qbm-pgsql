@@ -273,14 +273,14 @@ than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is 
 link ("the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give") and
 SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRAM-SHA-256 beside it or alone ("the
 server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server certificate, a
-certificate whose signature has no digest of its own (Ed25519), or one whose digest cannot be computed"; see channel
-binding below). A build without OpenSSL refuses SCRAM and MD5 the same way, naming the SASL mechanisms the server
-offered. A malformed SCRAM server message (including a mismatched nonce) throws; the throw is contained at the
-`noexcept` `onMessage` boundary, which drops the connection (`protocol`): the attempt fails with "the client could not
-answer the server's authentication: <what>" (a plain `connect()` resolves `false`, a run tries again) — it does **not**
-call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a ready session --
-is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss, `database disconnected`,
-as for bytes the protocol refuses.
+certificate whose signature has no digest of its own (Ed25519 is the common case), or one whose digest cannot be
+computed"; see channel binding below). A build without OpenSSL refuses SCRAM and MD5 the same way, naming the SASL
+mechanisms the server offered. A malformed SCRAM server message (including a mismatched nonce) throws; the throw is
+contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`): the attempt fails with "the
+client could not answer the server's authentication: <what>" (a plain `connect()` resolves `false`, a run tries again) —
+it does **not** call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a
+ready session -- is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss,
+`database disconnected`, as for bytes the protocol refuses.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1199-1200,2115-2118,2072-2073 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
 
 The `AuthenticationOk` row in the table above is therefore conditional: it lets the session go on *only after* the
@@ -602,6 +602,10 @@ What a completion callback may and may not do with the connection's lifecycle fo
 - it must not DESTROY its `Database`: the frames under the callback still write to it when the callback returns;
 - the error callback the client calls from `execute()` itself -- its own refusal of a query it cannot send -- may throw:
   the exception reaches the caller of `execute()`, and the queue goes on as if the callback had returned.
+  Under the read dispatch of the connection -- the refusal reached when an earlier query's answer is read -- the
+  exception ends the link instead, and nothing more is sent. The error callback of the query in flight that throws at a
+  `disconnect()` or at a link's loss stops neither: the `disconnect()` completes and throws it last, the loss contains
+  it.
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
@@ -635,7 +639,11 @@ db.set_handshake([](qb::pg::handshake_session &hs) -> qb::io::async::task<bool> 
 The connection refuses work submitted outside `ready` (`connection is not established`, Huly QB-917) — qbm-redis holds
 it instead — so the hook writes through the `qb::pg::handshake_session` it is handed, never through the connection. The
 session queues only while its own handshake runs: a copy kept past it fails every query with `"handshake over"`, and
-no other coroutine can slip a query past the gate while the hook is suspended.
+no other coroutine can slip a query past the gate while the hook is suspended. The attempt's deadline covers the hook,
+and so do a `disconnect()` and the connection's destruction: a hook that has not returned when one of them ends its
+attempt is cancelled -- its coroutine destroyed where it waits, on its own session's query, a timer or anything else --,
+and `connect()` answers `false`. What a cancelled hook had begun elsewhere is its own to undo: keep it in objects whose
+destructors do (Huly QB-1283).
 
 **A refusal is terminal; anything else is one more attempt.** SQLSTATE class 28 (credentials, authorization) and
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
@@ -665,24 +673,30 @@ the policy allows none; the session ended with: ` and why it ended.
 waits between two attempts is let go by what supersedes it -- a `disconnect()`, the connection's destruction --:
 `connect_with_retry()` answers `false` at the caller's next loop pass, not when its back-off is over (Huly QB-1283).
 So is an attempt whose transport is still being made (TCP, the SSLRequest, the TLS handshake): the awaiting `connect()`
-answers `false` at the next pass, not when the connector reports. An explicit `disconnect()` is terminal whatever the
-policy, and ends the session. Ending a ready session or a handshake, it leaves `error()` reading `database disconnected
-by client` -- from a completion callback as outside one, whatever error that callback was handed or an earlier query
-left; the callback's own argument is a value of its own, never `error()` itself, and keeps what it said --, unless the
-server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that error stays, the server
-having ended the session first. That holds once its teardown and its drain are over, whatever a failure callback of the
-drained work wrote meanwhile -- a query it submits again is refused on the handle now down, a fluent `.then()` that
-disconnects and then throws has its exception written up to the connection: `error()` and `on_disconnected` read the
-client's end (or the server's FATAL) all the same. With no session to end -- the connection already `down`, a run
-between two attempts -- `error()` keeps what it holds; an attempt ended while its transport is still being made (TCP,
-and for a secure database the SSLRequest and the TLS handshake), which holds no error of its own yet -- `error()`
-reading nothing, or what an earlier `connect()` left there: a `connect()` does not reset it --, reads `database
-disconnected by client` too (Huly QB-1283). `disconnect()` names its cause before it fails anything: a link the peer
-closes under one of its failure callbacks is still the client's end (`user`, no reconnection run). A lost link has the
-same last word once its own drain is over: `error()`, `on_disconnected` and `on_down` read the loss -- the server's
-FATAL that had ended the session, else `database disconnected` --, whatever a failure callback of the drained work wrote
-meanwhile; not once an attempt has ended since -- of a `connect()` such a callback began, of the reconnection run --,
-whose error `error()` then reads (Huly QB-1283). The hooks report the transitions once each:
+answers `false` at the next pass, not when the connector reports. A run whose awaiting coroutine is DESTROYED while it
+runs leaves the connection `connecting`: every `connect()` answers `false` at once until a `disconnect()`, which whoever
+destroyed that coroutine must call. An explicit `disconnect()` is terminal whatever the policy, and ends the session.
+Ending a ready session or a handshake, it leaves `error()` reading `database disconnected by client` -- from a
+completion callback as outside one, whatever error that callback was handed or an earlier query left; the callback's own
+argument is a value of its own, never `error()` itself, and keeps what it said --, unless the server's error had already
+ended the session (a FATAL read, a LISTEN replay it failed): that error stays, the server having ended the session
+first. That holds once its teardown and its drain are over, whatever a failure callback of the drained work wrote
+meanwhile -- a query it submits again is refused on the handle now down, a fluent `.then()` that disconnects and then
+throws has its exception written up to the connection: `error()` and `on_disconnected` read the client's end (or the
+server's FATAL) all the same. With no session to end -- the connection already `down`, a run between two attempts --
+`error()` keeps what it holds; an attempt ended while its transport is still being made (TCP, and for a secure database
+the SSLRequest and the TLS handshake), which holds no error of its own yet -- `error()` reading nothing, or what an
+earlier `connect()` left there: a `connect()` does not reset it --, reads `database disconnected by client` too (Huly
+QB-1283). `disconnect()` names its cause before it fails anything: a link the peer closes under one of its failure
+callbacks is still the client's end (`user`, no reconnection run). A lost link has the same last word once its own drain
+is over: `error()`, `on_disconnected` and `on_down` read the loss -- the server's FATAL that had ended the session, else
+`database disconnected` --, whatever a failure callback of the drained work wrote meanwhile; not once an attempt has
+ended since -- of a `connect()` such a callback began, of the reconnection run --, whose error `error()` then reads
+(Huly QB-1283). The rule behind both: `error()` is written by the connection's own events -- a query's failure the
+server or the client reported, a loss, a `disconnect()`, an attempt's end, a run's end --, and of what a callback does
+only its `connect()` and `disconnect()` count; what its own pushes or throws wrote is undone when it returns on a
+session that has ended, and a teardown that runs after a `connect()` began writes nothing. On a live session what a
+fluent callback threw stays: it is that block's failure. The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));
