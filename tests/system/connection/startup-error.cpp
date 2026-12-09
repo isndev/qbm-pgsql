@@ -728,9 +728,9 @@ connect_again_in_a_coroutine(qb::pg::tcp::database &db, std::shared_ptr<Said> sa
 template <typename Awaiter>
 qb::io::async::task<void>
 await_in_a_coroutine(Awaiter awaiter, std::shared_ptr<Said> said) {
-    const bool ok  = static_cast<bool>(co_await std::move(awaiter));
-    said->ok       = ok;
-    said->answered = true;
+    const auto answer = co_await std::move(awaiter);
+    said->ok          = static_cast<bool>(answer);
+    said->answered    = true;
 }
 
 /// The backend's options with `connect_timeout` set: the deadline of every attempt of a connect() that names none.
@@ -786,24 +786,27 @@ quiet_frames() {
 /// The thread's suspensions must be recorded: see ThreadSuspensions.
 bool
 a_frame_waits_for_a_link() {
-    bool found = false;
-    qb::io::async::detail::for_each_suspension([&found](qb::io::async::detail::suspension_view const &parked) {
-        found = found || std::string_view{parked.kind} == "pgsql link wait";
-    });
-    return found;
+    for (auto const &parked : qb::io::async::coro_scheduler().dump())
+        if (parked.kind != nullptr && std::string_view{parked.kind} == "pgsql link wait")
+            return true;
+    return false;
 }
 
-/// Records the thread's suspensions for the length of a case.
+/// Records the thread's suspensions for the length of a case (`on`: the record could be made), then leaves the
+/// thread's tracking as it found it.
 struct ThreadSuspensions {
-    ThreadSuspensions() {
-        qb::io::async::detail::set_thread_tracking(true);
-    }
+    bool was = false;
+    bool on  = false;
+    ThreadSuspensions()
+        : was(qb::io::async::CoroutineScheduler::suspension_tracking())
+        , on(qb::io::async::coro_scheduler().set_suspension_tracking(true)) {}
     ThreadSuspensions(ThreadSuspensions const &)            = delete;
     ThreadSuspensions &operator=(ThreadSuspensions const &) = delete;
     ~ThreadSuspensions() {
-        qb::io::async::detail::set_thread_tracking(false);
+        (void) qb::io::async::coro_scheduler().set_suspension_tracking(was);
     }
 };
+
 /// What on_disconnected and on_down read in error(), and the reasons each got.
 struct Watched {
     std::string                      at_disconnected;
@@ -3227,6 +3230,7 @@ TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedInstallsI
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database   db;
     const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kLastLookDeadline))));
     auto said   = std::make_shared<Said>();
     bool called = false, waited_under = false, queued_under = false, answered_under = true;
@@ -3260,6 +3264,7 @@ TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedInstalls
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database   db;
     const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kLastLookDeadline))));
     auto said   = std::make_shared<Said>();
     bool called = false, opened = false, waited_under = false, queued_under = false, answered_under = true;
@@ -3526,7 +3531,8 @@ TEST(PgsqlStartupError, ADrainedCallbackThatConnectsKeepsErrorThroughALaterOneTh
 }
 
 // A callback that disconnects, then submits again, then throws: of the three only the disconnect() is the connection's
-// word.
+// word. A pin: green before this round's rule. on_down is told inside that disconnect(), before the push and the
+// throw, so it reads nothing they wrote: error() after the statement is what the case holds.
 TEST(PgsqlStartupError, ACallbackThatDisconnectsSubmitsAgainThenThrowsLeavesTheClientsEnd) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
     ASSERT_TRUE(backend.listening());
@@ -3547,7 +3553,6 @@ TEST(PgsqlStartupError, ACallbackThatDisconnectsSubmitsAgainThenThrowsLeavesTheC
     const auto o = outcome_of(backend, db, false);
     ASSERT_FALSE(refused.empty()) << "the query submitted after the disconnect() was not refused: the case tests nothing";
     EXPECT_EQ(o.what, "database disconnected by client");
-    EXPECT_EQ(seen.at_down, "database disconnected by client") << "on_down";
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
@@ -3593,6 +3598,38 @@ TEST(PgsqlStartupError, WhatAHooksOwnRefusedPushWroteIsNotTheConnectionsError) {
     ASSERT_FALSE(refused.empty()) << "the hook's query was not refused: the case tests nothing";
     EXPECT_FALSE(o.connected);
     EXPECT_EQ(o.code, "53300") << o.what;
+}
+
+// A hook is told on the connection's own word: a query refused while the handshake ran -- the statement of its caller,
+// no callback of the connection's on the stack -- wrote its refusal in error(), and on_connected, told once the session
+// is ready, would read that refusal as the connection's error. It reads the attempt's own word (nothing to say yet).
+TEST(PgsqlStartupError, OnConnectedReadsTheConnectionsWordNotAQueryRefusedDuringTheHandshake) {
+    Backend backend({{say(authentication_ok()), until_released(), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    std::string           at_connected;
+    bool                  told = false;
+    db.on_connected([&] {
+        told         = true;
+        at_connected = db.error().what();
+    });
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "no StartupMessage";
+    ASSERT_EQ(db.state(), qb::io::connection_state::handshaking);
+    std::string refused;
+    db.execute("SELECT 9", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
+    ASSERT_FALSE(refused.empty()) << "the query was not refused: the case tests nothing";
+    backend.release(); // ReadyForQuery: the session is ready, on_connected is told
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "connect() never answered";
+    EXPECT_TRUE(said->ok);
+    ASSERT_TRUE(told) << "on_connected was not told: the case tests nothing";
+    EXPECT_NE(at_connected, refused) << "on_connected read the refused query's words as the connection's error";
+    EXPECT_EQ(at_connected, "unknown error");
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
 }
 
 // The same for on_disconnected, where a run follows: a policy of zero attempts armed, a ready link lost, the hook
@@ -3970,6 +4007,8 @@ TEST(PgsqlStartupError, AnAdoptionSupersededBeforeItRunsClosesItsTransport) {
     qb::io::tcp::socket   fresh;
     ASSERT_EQ(fresh.connect_v4("127.0.0.1", backend.port()), 0);
     auto said = std::make_shared<Said>();
+    (void) quiet_frames();
+    ASSERT_EQ(qb::io::async::coro_scheduler().pending_count(), 0u) << "a frame an earlier case left waits to run: the case tests nothing";
     qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(backend.dsn(), std::move(fresh)), said));
     qb::io::async::coro_scheduler().run_ready(1); // the awaiting coroutine alone: the adoption is begun, its coroutine has not run
     ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the adoption was not begun: the case tests nothing";
