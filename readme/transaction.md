@@ -106,16 +106,19 @@ QB-1283): the first failure written on the awaiting node while it waits -- a sta
 loss, a FATAL, the client's end, recorded as the connection says it, before any callback of the user runs), a refusal --
 is recorded at that moment, the cause, and nothing written later in the same loop turn (a callback's refused push, a new
 attempt's install, the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing
-recorded and nothing queued at entry, a failure found there that no `await()` reported yet (with work queued, it stays
-`error()`'s word); else success -- never a success for a failure recorded on the awaiting node (a statement a savepoint
-recovered is none). The record is per node: an `await()` reports its node's outcome. What it waits on may be destroyed
-while it waits -- the connection by a hook allowed to destroy it, a block's node by its own completion when the block is
-awaited outside its callbacks --: it then returns at once and reads nothing of it again, false with `the connection was
-destroyed while this await() waited`, or the block's outcome. It then leaves `error()` and the result: made from the
-connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session that ended, or one not
-begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost or ended by the client -- ended
-while it waited, `error()` is the connection's word at return (the loss, the FATAL, the client's end -- or, once a new
-attempt's link is installed, that attempt's: nothing yet, `unknown error`); if a session began while it waited,
+recorded and nothing queued at entry, a failure found there that no `await()` reported yet, its text the connection's
+word at that time (with work queued, it stays `error()`'s word); else success -- never a success for a failure recorded
+on the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()` reports its
+node's outcome. What it waits on may be destroyed while it waits -- the connection by a hook allowed to destroy it, a
+block's node by its own completion when the block is awaited outside its callbacks --: it then returns at once and reads
+nothing of it again, false with `the connection was destroyed while this await() waited`, or the block's outcome: the
+first failure of its subtree -- the failing statement's error, which the block records when its child fails --, else
+success. Such a block's `await()` returns when the block's node completes, its COMMIT or ROLLBACK still queued; an
+`await()` on the connection waits for those too (`db.begin(...).then()`). It then leaves `error()` and the result: made
+from the connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session that ended, or
+one not begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost or ended by the client --
+ended while it waited, `error()` is the connection's word at return (the loss, the FATAL, the client's end -- or, once a
+new attempt's link is installed, that attempt's: nothing yet, `unknown error`); if a session began while it waited,
 `error()` as the connection left it, neutral at `ready`; made while the connection is not `ready`, `error()` and the
 word kept beside it as found -- the connection's last word, which `disconnect()` and every "once down" reading read;
 otherwise both reset, as 3.3.0 did. Outside the first case the result is reset: a failure is reported once -- the

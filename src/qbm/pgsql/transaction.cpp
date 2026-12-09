@@ -68,6 +68,11 @@ Transaction::result(bool value) {
 
 void
 Transaction::note_failure_() {
+    note_failure_(_error);
+}
+
+void
+Transaction::note_failure_(error::db_error const &why) {
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
@@ -77,7 +82,7 @@ Transaction::note_failure_() {
     for (auto *frame = *head; frame != nullptr; frame = frame->prev)
         if (frame->node == this && !frame->failed) { // the first failure of the window, its cause, is kept
             frame->failed = true;
-            frame->error  = _error;
+            frame->error  = why;
         }
 }
 
@@ -232,6 +237,13 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
                 observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
         }
     }
+}
+
+void
+Transaction::on_sub_command_failed(error::db_error const &why) {
+    if (_parent != nullptr) // a block: the failing statement's error, never its own neutral one (QB-1283)
+        note_failure_(why);
+    on_sub_command_status(false);
 }
 
 void

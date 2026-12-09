@@ -1408,7 +1408,7 @@ await_while_a_hook_destroys(DestroyIn where, bool destroy) {
 /// destroyed by its own completion inside that await()'s pump. `fail`: the block's second statement fails (42703).
 struct BlockSeen {
     bool        ok = false;
-    std::string what;
+    std::string what, code;
     int         queries = 0;
 };
 
@@ -1438,6 +1438,7 @@ await_a_block_outside_its_callbacks(bool through_block, bool fail) {
     auto st   = through_block ? block->await() : db.await(); // from main, outside every callback of the connection
     seen.ok   = static_cast<bool>(st);
     seen.what = st.error().what();
+    seen.code = st.error().code;
     (void) db.await(); // the COMMIT or the ROLLBACK
     seen.queries = backend.queries();
     db.disconnect();
@@ -5142,7 +5143,9 @@ TEST(PgsqlStartupError, AnAwaitSurvivesOnDownDestroyingTheConnection) {
 // A block's await() made from main, outside the block's callbacks, pumps until the block's queue is empty -- and the
 // block's node is popped and destroyed by its completion inside that pump: the await() read the freed node
 // (heap-use-after-free, v3.3.0 the same). The node's destruction tells the frame: the await() returns the block's outcome
-// -- its failure, or success -- and reads nothing of it again. Twin: the same awaited on the connection (review 66-I m5).
+// -- the first failure of its subtree, the failing statement's error, which the block records when its child fails; or
+// success -- and reads nothing of it again. Twin: the same awaited on the connection (review 66-I m5; the pilot's
+// decision (2) on the eleventh pass: never the block node's own neutral text).
 TEST(PgsqlStartupError, AnAwaitThroughABlockOutsideItsCallbacksReturnsTheBlocksOutcome) {
     {
         SCOPED_TRACE("through the block");
@@ -5154,6 +5157,8 @@ TEST(PgsqlStartupError, AnAwaitThroughABlockOutsideItsCallbacksReturnsTheBlocksO
         SCOPED_TRACE("through the block, its second statement failing");
         const auto seen = await_a_block_outside_its_callbacks(true, true);
         EXPECT_FALSE(seen.ok) << "the block's failure was reported as a success";
+        EXPECT_EQ(seen.code, "42703") << "the block's status does not say why it failed: " << seen.what;
+        EXPECT_EQ(seen.what, "column \"bad\" does not exist");
         EXPECT_EQ(seen.queries, 4);
     }
     {

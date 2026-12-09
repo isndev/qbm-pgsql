@@ -133,8 +133,8 @@ public:
     /**
      * @brief Handles sub-command status updates
      *
-     * Updates this block's result, recording nothing in an await() frame: the block's failure reaches a frame of this
-     * node when it goes (end_frames_()), the root's through the pop -- as a statement node's own result writes (QB-1283).
+     * Updates this block's result. Why a child failed is recorded in this node's await() frames by the child itself
+     * (on_sub_command_failed(): the first failure of the subtree); the root's frames, through the pop (QB-1283).
      *
      * @param status Result status of the sub-command
      */
@@ -237,6 +237,7 @@ public:
                                         [this](auto const &err) {
                                             _result = false;
                                             report_error(err);
+                                            _parent->on_sub_command_failed(err); // the enclosing block: why
                                         }))
                                   : std::unique_ptr<ISqlQuery>(new RollbackSavePointQuery(
                                         _name,
@@ -257,11 +258,13 @@ public:
                                                 [this](auto const &err) {
                                                     _result = false;
                                                     report_error(err);
+                                                    _parent->on_sub_command_failed(err); // the enclosing block: why
                                                 })));
                                         },
                                         [this](auto const &err) {
                                             _result = false;
                                             report_error(err);
+                                            _parent->on_sub_command_failed(err); // the enclosing block: why
                                         })));
     }
 };
@@ -309,6 +312,7 @@ public:
             [this](auto const &err) {
                 _result = false; // Mark explicitly as failed on error
                 _end->report_error(err);
+                _parent->on_sub_command_failed(err); // the enclosing block: why (QB-1283)
             })));
     }
 
@@ -329,8 +333,8 @@ public:
     /**
      * @brief Handles sub-command status updates
      *
-     * Updates this savepoint's result, recording nothing in an await() frame (QB-1283): the parent sees the outcome
-     * of the queued rollback/release cleanup instead of the handled child error -- a recovery, never a recorded one.
+     * Updates this savepoint's result; why a child failed is recorded in its frames by the child (on_sub_command_failed()).
+     * The parent sees the outcome of the queued rollback/release cleanup instead of the handled child error (QB-1283).
      *
      * @param status Result status of the sub-command
      */
@@ -378,14 +382,14 @@ public:
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 };
@@ -434,12 +438,12 @@ public:
             [this]() {
                 if (_mixed_shapes) { // reported once the server is done with the whole query string
                     _result = false;
-                    _on_error((error::db_error) error::client_error{
-                        "pgsql: the statements of this simple query returned rows of different shapes into one "
-                        "result -- run them as separate queries"
-                    });
+                    error::db_error const why =
+                        error::client_error{"pgsql: the statements of this simple query returned rows of different shapes into one "
+                                            "result -- run them as separate queries"};
+                    _on_error(error::db_error{why});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(why);
                     return;
                 }
                 try {
@@ -449,14 +453,14 @@ public:
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 
@@ -629,14 +633,14 @@ public:
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 
@@ -692,14 +696,14 @@ public:
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 };
@@ -747,14 +751,14 @@ public:
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 
@@ -1510,27 +1514,27 @@ public:
                                 _result = false;
                                 _on_error((error::db_error) error::client_error{e.what()});
                                 if (_parent)
-                                    _parent->on_sub_command_status(false);
+                                    _parent->on_sub_command_failed(error::client_error{e.what()});
                             }
                         },
                         [this](auto const &err) {
                             _result = false;
                             _on_error(err);
                             if (_parent)
-                                _parent->on_sub_command_status(false);
+                                _parent->on_sub_command_failed(err);
                         })));
                 } catch (std::exception const &e) {
                     _result = false;
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
-                        _parent->on_sub_command_status(false);
+                        _parent->on_sub_command_failed(error::client_error{e.what()});
                 }
             },
             [this](auto const &err) {
                 _result = false;
                 _on_error(err);
                 if (_parent)
-                    _parent->on_sub_command_status(false);
+                    _parent->on_sub_command_failed(err);
             })));
     }
 

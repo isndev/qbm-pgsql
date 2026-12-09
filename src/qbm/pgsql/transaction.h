@@ -174,8 +174,10 @@ protected:
         _error_kept.reset();
         _reported = false;
     }
-    /// Records this node's failure -- its error() now -- in every await() open on it (await_frame).
+    /// Records this node's failure -- its error() now, or `why` -- in every await() open on it that holds none
+    /// (await_frame).
     void note_failure_();
+    void note_failure_(error::db_error const &why);
     /// On the ROOT, the Database overrides it: the head of the await() frames open on the connection's nodes.
     [[nodiscard]] virtual await_frame **
     await_frames_() noexcept {
@@ -423,6 +425,13 @@ public:
      * @param status Result status of the sub-command
      */
     virtual void on_sub_command_status(bool status);
+
+    /**
+     * @brief A sub-command failed with `why`: a node under the root -- a block, a savepoint -- records `why` in the
+     *        await() frames open on it, the first failure of its subtree (Huly QB-1283); then on_sub_command_status(false).
+     *        The root records the connection's word instead (on_sub_command_status()).
+     */
+    void on_sub_command_failed(error::db_error const &why);
 
     /**
      * @brief Called when a new command is started
