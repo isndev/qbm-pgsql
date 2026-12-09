@@ -4875,12 +4875,13 @@ private:
      *        -- is forgotten.
      * @details Keep the active callback's Transaction owner queued until it returns; its scope guard
      *          drains pending work at that point. Outside a callback, fail synchronously. Either way error()
-     *          reads `database disconnected by client` -- under a callback written here, never left to the query's
-     *          error the callback was handed or an earlier query's, which the link's loss then keeps as the
-     *          attempt's own, and written again once the drain is over (`leave_client_end_()`): a failure callback
-     *          of the drain that submits again, or a fluent one that throws, writes error() after the client's end
-     *          --, unless the server's error ended the session first (`_server_failed`): the loss keeps that one,
-     *          and so does the drain (Huly QB-1283).
+     *          reads `database disconnected by client` -- said here BEFORE anything of the user runs
+     *          (`say_client_end_()`), never left to the query's error a callback was handed or an earlier
+     *          query's; what a failure callback pushes or throws after it is put back at the drain and before a
+     *          hook, and what its connect() makes the connection say stands --, unless the server's error ended
+     *          the session first (`_server_failed`): the connection's word is that one (Huly QB-1283).
+     * @return What the error callback of the query in flight threw, if it did: the session's end goes on, and
+     *         disconnect() throws it again last.
      */
     [[nodiscard]] std::exception_ptr
     end_session_() {
