@@ -953,11 +953,11 @@ private:
             _sleep.await_resume();
         }
 
-        /// Ends the wait as its timer would: the frame is resumed from the scheduler's next drain -- once, a frame
-        /// its timer has already queued is not queued again.
+        /// Ends the wait before its time: qb-io's own way for the owner of a sleep (`timer_awaiter::wake()`) -- the
+        /// timer is stopped, the frame resumed once from the scheduler's next drain.
         void
         let_go() noexcept {
-            _sleep.on_event_ready();
+            _sleep.wake();
         }
     };
     backoff_awaiter *_backoff = nullptr; ///< the wait between two attempts the run is in, if any
@@ -2539,8 +2539,8 @@ public:
                 //                                   detects a MITM that stripped -PLUS)
                 //   - TLS + -PLUS, no end-point  -> a refusal, SCRAM-SHA-256 offered beside it or not. Who
                 //     hash                          decides that the hash is empty is the PEER -- no certificate,
-                //                                   one signed Ed25519 (no digest of its own: PostgreSQL computes
-                //                                   no hash for it either), one whose signature digest cannot be
+                //                                   one whose signature has no digest of its own (Ed25519 mostly:
+                //                                   PostgreSQL computes no hash either), one whose digest cannot be
                 //                                   computed -- and by default the client does not verify that
                 //                                   certificate: "n,," there let whoever answers the TLS handshake
                 //                                   relay the exchange unbound (a server accepts "n"), and "y,," is
@@ -2557,8 +2557,8 @@ public:
                             QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS, and this TLS link gives no end-point hash to bind with");
                             refuse_startup_(error::connection_error{
                                 "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no "
-                                "server certificate, a certificate whose signature has no digest of its own (Ed25519), or one whose "
-                                "digest cannot be computed"
+                                "server certificate, a certificate whose signature has no digest of its own (Ed25519 is the common "
+                                "case), or one whose digest cannot be computed"
                             });
                             break;
                         }

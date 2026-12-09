@@ -287,6 +287,8 @@ const std::string kTeardownHeld = "connection timeout: the last link's teardown 
 
 /// The deadline the cases that wait one out give their attempts (`connect_timeout`).
 constexpr auto kShortDeadline = 300ms;
+/// The deadline of the two "last look" cases: far above any stall of the loop they run before the thread sleeps past it.
+constexpr auto kLastLookDeadline = 2s;
 
 /// How long the backend waits for the client's FIRST connection: as long as the longest deadline a case gives its client
 /// (a plain connect()'s 10 s), so a client thread that starts late never ends the play before it began.
@@ -704,6 +706,37 @@ dsn_of(std::uint16_t port) {
     return "tcp://test:test@127.0.0.1:" + std::to_string(port) + "[test]";
 }
 
+/// The frames the thread's scheduler holds once what an earlier case left queued has run -- a connection destroyed at a
+/// case's end queues the frames it lets go, and that case runs no pass after it --: a baseline to compare with.
+std::size_t
+quiet_frames() {
+    qb::io::async::run(EVRUN_NOWAIT);
+    return qb::io::async::coro_scheduler().active_count();
+}
+
+/// Whether a coroutine of this thread is parked in a connection's wait for a link it may install (`link_free_awaiter`).
+/// The thread's suspensions must be recorded: see ThreadSuspensions.
+bool
+a_frame_waits_for_a_link() {
+    bool found = false;
+    qb::io::async::detail::for_each_suspension([&found](qb::io::async::detail::suspension_view const &parked) {
+        found = found || std::string_view{parked.kind} == "pgsql link wait";
+    });
+    return found;
+}
+
+/// Records the thread's suspensions for the length of a case.
+struct ThreadSuspensions {
+    ThreadSuspensions() {
+        qb::io::async::detail::set_thread_tracking(true);
+    }
+    ThreadSuspensions(ThreadSuspensions const &)            = delete;
+    ThreadSuspensions &operator=(ThreadSuspensions const &) = delete;
+    ~ThreadSuspensions() {
+        qb::io::async::detail::set_thread_tracking(false);
+    }
+};
+
 /// What on_disconnected and on_down read in error(), and the reasons each got.
 struct Watched {
     std::string                      at_disconnected;
@@ -967,7 +1000,8 @@ connect_over_tls(TlsSaslBackend &backend, qb::pg::tcp::ssl::database &db) {
 /// The refusal of SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash (qbm-pgsql's words).
 const std::string kNoEndPointHash =
     "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server "
-    "certificate, a certificate whose signature has no digest of its own (Ed25519), or one whose digest cannot be computed";
+    "certificate, a certificate whose signature has no digest of its own (Ed25519 is the common case), or one whose digest "
+    "cannot be computed";
 #endif // QB_HAS_SSL
 
 } // namespace startup_error_test
@@ -2630,7 +2664,7 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsLetsTheRunAnswerAtTheNextPa
     seen.watch(db);
     std::vector<std::string> between;
     auto                     said   = std::make_shared<Said>();
-    const auto               frames = qb::io::async::coro_scheduler().active_count();
+    const auto               frames = quiet_frames();
     auto                     policy = two_attempts(db, between).with_initial_delay(10s);
     qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, dsn_of(dead_port), std::move(policy), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
@@ -2659,7 +2693,7 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsOfAReconnectionRunLeavesNoR
     std::vector<std::string> between;
     db.enable_auto_reconnect(two_attempts(db, between, 3).with_initial_delay(1s));
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-    const auto frames = qb::io::async::coro_scheduler().active_count();
+    const auto frames = quiet_frames();
     // The backend closes the ready link; the run's first attempt is failed by the server; the run waits.
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the run's first attempt never failed";
     ASSERT_TRUE(db.is_reconnecting()) << "no reconnection run is in progress: the case tests nothing";
@@ -2690,7 +2724,7 @@ TEST(PgsqlStartupError, AConnectionDestroyedBetweenTwoAttemptsLetsItsRunGo) {
     auto                     db = std::make_unique<qb::pg::tcp::database>();
     std::vector<std::string> between;
     auto                     said   = std::make_shared<Said>();
-    const auto               frames = qb::io::async::coro_scheduler().active_count();
+    const auto               frames = quiet_frames();
     auto                     policy = two_attempts(*db, between).with_initial_delay(10s);
     qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(*db, dsn_of(dead_port), std::move(policy), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
@@ -2712,7 +2746,7 @@ TEST(PgsqlStartupError, ARunDestroyedBetweenTwoAttemptsLeavesTheConnectionByItse
     std::vector<std::string> between;
     auto                     said      = std::make_shared<Said>();
     auto                    &scheduler = qb::io::async::coro_scheduler();
-    const auto               frames    = scheduler.active_count();
+    const auto               frames    = quiet_frames();
     auto                     policy    = two_attempts(db, between).with_initial_delay(10s);
     const auto               run       = scheduler.spawn_tracked(run_in_a_coroutine(db, dsn_of(dead_port), std::move(policy), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
@@ -3113,25 +3147,33 @@ TEST(PgsqlStartupError, AnAdoptionBegunUnderTheRefusalsCallbackAfterItsDisconnec
 // The deadline's last look. A wait whose deadline falls reads once more whether a link may be installed, and installs
 // when it may: the callback returned between the timer and the frame. The deadline is made to fall with the loop's
 // timers ALONE under the callback (the thread sleeps past it, then libev runs once: no coroutine is resumed), so the
-// attempt is queued by its deadline and runs after the callback's return.
+// attempt is queued by its deadline and runs after the callback's return. The premise is asserted: the attempt WAS
+// parked in the link wait before the thread slept, and its deadline DID fall under the callback with nothing run (the
+// scheduler holds a frame to run, and connect() has not answered). The deadline is 2 s: no stall of the loop that
+// runs before the sleep can reach it.
 TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedInstallsItsLink) {
     Backend backend({kHeldSession, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
-    qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    qb::pg::tcp::database   db;
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kLastLookDeadline))));
     auto said   = std::make_shared<Said>();
-    bool called = false, answered_under = true;
+    bool called = false, waited_under = false, queued_under = false, answered_under = true;
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         called = true;
         db.disconnect();
         qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
-        qb::pg::test::pump_for(50ms);                        // the transport is made: the attempt waits for this callback
-        std::this_thread::sleep_for(kShortDeadline + 100ms); // its deadline passes with nothing run
+        // The transport is made, and the attempt waits for this callback.
+        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
+        std::this_thread::sleep_for(kLastLookDeadline + 100ms);                                       // its deadline passes with nothing run
         ev_run(static_cast<struct ev_loop *>(qb::io::async::listener::current.loop()), EVRUN_NOWAIT); // the timers alone
+        queued_under   = qb::io::async::coro_scheduler().pending_count() > 0;
         answered_under = said->answered;
     });
     ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
-    EXPECT_FALSE(answered_under) << "the attempt ran under the callback";
+    ASSERT_TRUE(waited_under) << "the attempt was not parked in the link wait under the callback: the case tests nothing";
+    ASSERT_TRUE(queued_under) << "the wait's deadline did not fall under the callback: the case tests nothing";
+    ASSERT_FALSE(answered_under) << "the attempt ran under the callback: the case tests nothing";
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "connect() never answered";
     EXPECT_TRUE(said->ok) << "the callback had returned when the attempt ran again, and no link was installed: " << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
@@ -3145,26 +3187,31 @@ TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedInstallsI
 TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedInstallsItsLink) {
     Backend backend({kHeldSession, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
-    qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    qb::pg::tcp::database   db;
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kLastLookDeadline))));
     auto said   = std::make_shared<Said>();
-    bool called = false, opened = false, answered_under = true;
+    bool called = false, opened = false, waited_under = false, queued_under = false, answered_under = true;
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         called = true;
         qb::io::tcp::socket fresh;
         opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
-        // Made while the connection is ready: it keeps its options -- the short deadline.
+        // Made while the connection is ready: it keeps its options -- that deadline.
         auto adoption = db.connect(backend.dsn(), std::move(fresh));
         db.disconnect();
         qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(std::move(adoption), said));
-        qb::pg::test::pump_for(50ms);                        // the adoption begins: it waits for this callback
-        std::this_thread::sleep_for(kShortDeadline + 100ms); // its deadline passes with nothing run
+        // The adoption begins, and waits for this callback.
+        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
+        std::this_thread::sleep_for(kLastLookDeadline + 100ms);                                       // its deadline passes with nothing run
         ev_run(static_cast<struct ev_loop *>(qb::io::async::listener::current.loop()), EVRUN_NOWAIT); // the timers alone
+        queued_under   = qb::io::async::coro_scheduler().pending_count() > 0;
         answered_under = said->answered;
     });
     ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
     ASSERT_TRUE(opened) << "no transport to the backend: the case tests nothing";
-    EXPECT_FALSE(answered_under) << "the adoption ran under the callback";
+    ASSERT_TRUE(waited_under) << "the adoption was not parked in the link wait under the callback: the case tests nothing";
+    ASSERT_TRUE(queued_under) << "the wait's deadline did not fall under the callback: the case tests nothing";
+    ASSERT_FALSE(answered_under) << "the adoption ran under the callback: the case tests nothing";
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "the adoption never answered";
     EXPECT_TRUE(said->ok) << "the callback had returned when the adoption ran again, and no link was installed: " << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the adopted session answers nothing";
@@ -3555,6 +3602,10 @@ TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkWithNoEndPointHashIsARefusal) {
 // SHA-256 of the certificate that no server shares --, which PostgreSQL ends with an error of its own (measured on
 // 18.7: FATAL XX000 "could not find digest for NID UNDEF"). It refuses, in words that name the cause.
 TEST(PgsqlStartupError, ScramPlusBehindAnEd25519CertificateIsARefusal) {
+    if (EVP_PKEY *probe = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"))
+        EVP_PKEY_free(probe);
+    else
+        GTEST_SKIP() << "this OpenSSL makes no Ed25519 key: there is no such certificate to present";
     TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::no_digest));
     ASSERT_TRUE(backend.listening()) << "this OpenSSL did not make the Ed25519 certificate";
     qb::pg::tcp::ssl::database db;
@@ -3682,7 +3733,7 @@ TEST(PgsqlStartupError, ARunDestroyedWhileItsTransportIsBeingMadeLeavesTheConnec
     qb::pg::tcp::ssl::database db;
     auto                       said      = std::make_shared<Said>();
     auto                      &scheduler = qb::io::async::coro_scheduler();
-    const auto                 frames    = scheduler.active_count();
+    const auto                 frames    = quiet_frames();
     auto                       policy    = qb::pg::RetryPolicy{}.with_max_attempts(1).with_jitter(false).with_connect_timeout(5s);
     const auto                 run       = scheduler.spawn_tracked(secure_run_in_a_coroutine(db, backend.dsn(), std::move(policy), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "the SSLRequest never came";
