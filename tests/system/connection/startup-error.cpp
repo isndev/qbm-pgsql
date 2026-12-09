@@ -1340,6 +1340,18 @@ coroutine_then_flush(qb::pg::tcp::database &db, std::shared_ptr<Inner> in, bool 
     }
 }
 
+/// A coroutine of the same program on a live session: a statement through the coroutine API, then a statement of its own
+/// awaited through the fluent await() -- which pumps while the outer await()'s statement fails.
+qb::io::async::task<void>
+coroutine_then_await(qb::pg::tcp::database &db, std::shared_ptr<Inner> in) {
+    in->pushed   = true;
+    auto reply   = co_await db.execute("SELECT 2");
+    in->resumed  = true;
+    in->reply_ok = reply.ok();
+    auto own     = db.execute("SELECT 3", qb::pg::discard_query, qb::pg::discard_error).await();
+    in->inner_ok = static_cast<bool>(own);
+}
+
 } // namespace startup_error_test
 
 using namespace startup_error_test;
@@ -4960,6 +4972,34 @@ TEST(PgsqlStartupError, AStatementTheLossFailedIsNeverReportedAsSuccess) {
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
         backend.join();
     }
+}
+
+// The same on a live session, with no loss: a nested await() that pumps while the outer one's statement fails, then
+// resets the shared state on its exit, made the outer one report SUCCESS for its failed statement (3.3.0 the same, read).
+// The outer await()'s record keeps the failure.
+TEST(PgsqlStartupError, ANestedAwaitOnALiveSessionLeavesTheOuterAwaitItsFailure) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(),                 // SELECT 2, the coroutine's
+          say(together({command_complete("SELECT 0"), ready_for_query()})), read_query(), // SELECT bad, the outer
+          say(together({error_response("ERROR", "42703", "column \"bad\" does not exist"), ready_for_query()})), read_query(),
+          say(together({command_complete("SELECT 0"), ready_for_query()})), // SELECT 3, the nested
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto in = std::make_shared<Inner>();
+    qb::io::async::coro_scheduler().spawn(coroutine_then_await(db, in));
+    ASSERT_TRUE(qb::pg::test::pump_until([&in] { return in->pushed; }, 5s));
+    bool failed = false;
+    auto st     = db.execute("SELECT bad", qb::pg::discard_query, [&failed](qb::pg::error::db_error const &) { failed = true; }).await();
+    ASSERT_TRUE(failed) << "the outer statement did not fail: the case tests nothing";
+    ASSERT_TRUE(in->resumed) << "the coroutine did not run inside the outer await(): the case tests nothing";
+    EXPECT_FALSE(st) << "the outer await() reported success for its failed statement";
+    EXPECT_EQ(std::string{st.error().code}, "42703");
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    backend.join();
+    EXPECT_EQ(backend.queries(), 3) << "the three statements did not all reach the backend";
 }
 
 // The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,
