@@ -1029,9 +1029,9 @@ private:
     }
 
     /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
-    /// hook is a callback the connection calls: what its own push wrote is undone when it has returned. A hook may
-    /// destroy the connection -- the code after each one reads the alive token first --: nothing of it is read again
-    /// then, the token copied before the hook says so (Huly QB-1283).
+    /// hook is a callback the connection calls: what its own push wrote is undone when it has returned. If the hook
+    /// destroyed the connection, nothing of it is read here after the hook (the token copied first says so); whether
+    /// the CALLER of tell_() survives that is the caller's -- the three hooks `on_connected()` names do (Huly QB-1283).
     template <typename Fn, typename... Args>
     void
     tell_(Fn &hook, char const *what, Args... args) noexcept {
@@ -1049,8 +1049,11 @@ private:
     template <typename Fn>
     void
     consumer_(Fn &&fn) {
-        if constexpr (!std::is_same_v<NotifyDerived, void>)
+        if constexpr (!std::is_same_v<NotifyDerived, void>) {
+            ++_hooks_told; // a consumer's hook is a hook: calling_back() counts it, as tell_() counts the others
+            const auto told = qb::scope_guard([this] { --_hooks_told; });
             std::forward<Fn>(fn)(*static_cast<NotifyDerived *>(this));
+        }
     }
 
     /// The cause a transport loss the client did not ask for maps to.
@@ -1485,6 +1488,7 @@ private:
         _password_salt.clear();
         _auth_message.clear();
         _error                 = error::db_error{no_error_yet};
+        _result                = true;  // a drain's failure is the session's that ended, never the next one's (QB-1283)
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
@@ -3786,13 +3790,17 @@ public:
      *        reconnection (Huly QB-111).
      * @details Three hooks may DESTROY the connection: this one, the policy's `on_retry`, and `on_down` when it
      *          ends a `connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` --
-     *          nothing of the connection is read after them (Huly QB-1283). Every other callback and hook must
+     *          nothing of the connection is read after them (Huly QB-1283) --, and only with no callback of this
+     *          connection on the stack under them: a drained or completion callback that runs the loop resumes the
+     *          coroutine that tells them, and the connection would be freed under it. The hook's own closure goes
+     *          with the connection: touch nothing it captured afterwards. Every other callback and hook must
      *          not, as a completion callback must not: `on_disconnected`, `on_down` told at a link's loss or by a
      *          `disconnect()`, `on_notice`, `on_query_complete`, the handshake hook, a notify consumer's
      *          `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the
-     *          connection itself, reads the object after them (since 3.3.0). Defer the destruction past the
-     *          callback: `qb::io::async::defer([&db] { db.reset(); })` runs it from the loop once the callback has
-     *          returned (`async::callback(fn)` without a delay would run it inline).
+     *          connection itself, reads the object after them (as in 3.3.0). Defer the destruction past the
+     *          callback -- `qb::io::async::defer([&db] { db.reset(); })` -- and run no loop under that callback
+     *          afterwards: the deferred destruction runs at the tail of the next loop pass, which a loop run under
+     *          the callback would be (`async::callback(fn)` without a delay would run it inline).
      */
     Database<QB_IO_, NotifyDerived> &
     on_connected(std::function<void()> hook) {
@@ -4107,11 +4115,23 @@ public:
         return _txn_status == 'T' || _txn_status == 'E';
     }
 
-    /// Whether this connection is calling back -- a drain, a completion callback or a hook of it on the stack:
-    /// `await()` then leaves the connection's error() and result as it found them (Huly QB-1283).
+    /// Whether this connection is calling back on a session that has ENDED -- a drain on the stack, or a hook or a
+    /// completion callback told once the session is no longer `ready`: `await()` then leaves error() and the result
+    /// as it found them. A hook of a live session (`on_connected`) is not: it awaits as any caller (Huly QB-1283).
     [[nodiscard]] bool
     calling_back() const noexcept override {
-        return (_completion_callback_depth | _drain_depth | _hooks_told) != 0;
+        return _drain_depth != 0 || ((_completion_callback_depth | _hooks_told) != 0 && _state != qb::io::connection_state::ready);
+    }
+
+    /// Why an `await()` made now on this connection, that finds work queued, could never return, or null: under a
+    /// completion callback of it, no drain on the stack, the queue does not advance -- nothing is sent, and the drain
+    /// of an ended session waits for the callback's return (Huly QB-1283).
+    [[nodiscard]] char const *
+    refuses_await() const noexcept override {
+        if (_completion_callback_depth != 0 && _drain_depth == 0)
+            return "await() under a completion callback of its own connection would never return: the queue does not "
+                   "advance under the callback -- refused";
+        return nullptr;
     }
 
     /**
@@ -4694,15 +4714,20 @@ public:
             on_unhandled_message(*msg);
         // The handler returned, so it contained that exception (on_notify, on_notice): the session goes on, and what
         // was queued behind the refusal leaves now -- nothing of the refusal is on the stack any more. This step is the
-        // library's, no handler's: what a refusal reached in it throws is contained and logged here, and the queue goes
-        // on -- the same outcome whichever callback of the chain threw first.
+        // library's, no handler's: what a refusal reached in it throws -- the refusal marks the dispatch -- is contained
+        // and logged here, and the queue goes on, the same outcome whichever callback of the chain threw first. Any
+        // other exception leaves on(message), as from a handler (QB-1283).
         while (_dispatching == dispatch_state::refused) [[unlikely]] {
             _dispatching = dispatch_state::on;
             try {
                 process_if_query_ready();
             } catch (std::exception const &ex) {
+                if (_dispatching != dispatch_state::refused)
+                    throw;
                 QB_LOG_WARN("[pgsql] the error callback of a refused query threw: " << ex.what());
             } catch (...) {
+                if (_dispatching != dispatch_state::refused)
+                    throw;
                 QB_LOG_WARN("[pgsql] the error callback of a refused query threw a non-std exception");
             }
         }

@@ -136,72 +136,80 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   protocol violation (`protocol`), unanswered, as before, never a refusal written over a session that goes on; `error()`
   reads the loss, `database disconnected`, as for bytes the protocol refuses. A ready link lost under a query callback
   that runs the loop itself (its drain waits for the callback's return) left `error()` as it was; it reads the loss. A
-  `disconnect()` before AuthenticationOk reads `database disconnected by client`, as after it, where it read `database
-  disconnected`; so does a `disconnect()` made from a completion callback -- the error callback of a query the server
+  `disconnect()` before AuthenticationOk reads `database disconnected by client`, as after it, where it read `unknown
+  error`; so does a `disconnect()` made from a completion callback -- the error callback of a query the server
   failed or the client refused, a success callback after an earlier query failed --, where `error()` kept that query's
   error. The error such a callback was handed stays its own through that: the client's own refusal and the fluent
-  `.error()` of the connection handed their callback `error()` itself, by reference, so the callback's argument read
-  `database disconnected by client` after its `disconnect()` -- the 42P01 it was told of had no SQLSTATE and no server
-  fields any more --, and a `what()` taken before it pointed at released storage (a heap-use-after-free under
-  AddressSanitizer); both hand a copy. The rule, one for every caller: ending a ready session or a handshake,
-  `disconnect()` leaves `error()` reading `database disconnected by client` once its teardown and its drain are over --
-  whatever a failure callback of the work it drains writes after the client's end: a query that callback submits again
-  is refused on the handle now down, and a fluent `.then()` that disconnects and then throws has what it threw written
-  up to the connection, and `error()` and `on_disconnected` read those (`connection is not established; query rejected
-  (the handle is disconnected)`) --, unless the server's error had already ended the session (a FATAL read, a LISTEN
-  replay it failed): that error stays, the server having ended the session first, through the drain as well; with no
-  session to end -- the connection already `down`, a run between two attempts -- `error()` keeps what it holds; and
-  ending an attempt whose transport is still being made -- TCP, and for a secure database the SSLRequest and the TLS
-  handshake --, which holds no error of its own yet, it reads `database disconnected by client` too, where the
-  connection went `down(user)` reading `unknown error` -- or, on a connection an earlier `connect()` had failed on, that
-  earlier failure: `error()` is not reset when a `connect()` begins (a failure callback of a lost link that connects
-  runs before `on_disconnected`, which reads the loss there), so the connection knows instead that the `connect()` it
-  began has no error of its own until one of its attempts ends or installs its link. A `disconnect()` also names its
-  cause before it fails anything. Made outside a callback, it fails the query in flight and the queued work with the
-  link still open, and drops the link after: a link the peer closed under one of those failure callbacks was read as the
-  peer's -- `on_disconnected(peer)`, `down_reason()` `peer`, and, a policy being armed, a reconnection run after a
-  `disconnect()`; a `connect()` begun in such a callback was undone by that loss, and one begun under a drained callback
-  waited for its own deadline, nothing being left to let it go (it is let go when the `disconnect()` is over). And the
+  `.error()` of the connection handed their callback `error()` itself, by reference: whatever wrote `error()` under the
+  callback (a statement it submitted again after its `disconnect()`, refused) changed the callback's own argument, and a
+  `what()` taken before pointed at released storage; both hand a copy. The rule, one for every caller: ending a ready
+  session or a handshake, `disconnect()` leaves `error()` reading `database disconnected by client` once its teardown
+  and its drain are over -- whatever a failure callback of the work it drains writes after the client's end: a query
+  that callback submits again is refused on the handle now down, and a fluent `.then()` that disconnects and then throws
+  has what it threw written up to the connection, and `error()` and `on_disconnected` read those (`connection is not
+  established; query rejected (the handle is disconnected)`) --, unless the server's error had already ended the session
+  (a FATAL read, a LISTEN replay it failed): that error stays, the server having ended the session first, through the
+  drain as well; with no session to end -- the connection already `down`, a run between two attempts -- `error()` keeps
+  what it holds; and ending an attempt whose transport is still being made -- TCP, and for a secure database the
+  SSLRequest and the TLS handshake --, which holds no error of its own yet, it reads `database disconnected by client`
+  too, where the connection went `down(user)` reading `unknown error` -- or, on a connection an earlier `connect()` had
+  failed on, that earlier failure: `error()` is not reset when a `connect()` begins (a failure callback of a lost link
+  that connects runs before `on_disconnected`, which reads the loss there), so the connection knows instead that the
+  `connect()` it began has no error of its own until one of its attempts ends or installs its link. A `disconnect()`
+  also names its cause before it fails anything. Made outside a callback, it fails the query in flight and the queued
+  work with the link still open, and drops the link after: a link the peer closed under one of those failure callbacks
+  was read as the peer's -- `on_disconnected(peer)`, `down_reason()` `peer`, and, a policy being armed, a reconnection
+  run after a `disconnect()`; a `connect()` begun in such a callback was undone by that loss. And the
   loss path has the last word the client's end has: once a lost link's own drain is over -- the one its teardown runs,
   or the one a callback's return runs --, `error()`, `on_disconnected` and `on_down` read the loss, the server's error
   that had ended the session or else `database disconnected`, where a failure callback that submits again left them
-  reading its refused push (`connection is not established; query rejected (the handle is disconnected)`), and a spent
-  run of zero attempts said `the session ended with:` that; not once something else has written `error()`: an attempt
-  that ended -- of a `connect()` such a callback began, of the reconnection run --, that run's last words. One rule now
-  stands in the place of those last words, which each closed one order: `error()` of a connection is written by the
+  reading its refused push (`connection is not established; query rejected (the handle is disconnected)`); not once
+  something else has written `error()`: an attempt that ended -- of a `connect()` such a callback began, of the
+  reconnection run --, that run's last words. One rule underlies both: `error()` of a connection is written by the
   connection's own events -- a query's failure the server or the client reported, a loss, a `disconnect()`, an attempt's
   end, a run's end --, and of what a callback does only its `connect()` and `disconnect()` count. What a callback's own
   pushes (refused once the handle is down) or throws wrote there is undone at a session's end: before each callback of
   its drain -- a drained query's, and a fluent node's, whose `.error()` chained on the connection is handed `error()`
-  (one chained inside a block is handed the drain's error, which the node the drain fails now carries: it was handed
-  `unknown error`) --, when the drain is over, before a hook is told and when it has returned (a hook is a callback
-  too, and `on_down` the last one told) -- unless the hook destroyed the connection, which three hooks may do,
-  `on_retry`, `on_connected` and `on_down` ending a `connect()`, a `connect_with_retry()` or a run that did not reach
-  `ready`: nothing of it is read again then (the restore after the hook read the freed connection: a
-  heap-use-after-free under AddressSanitizer, through each of the three) --, and where the connection reads
-  `error()` to decide; a teardown that runs after a `connect()` began writes nothing, whatever ended the old link.
-  Every other callback and hook must not destroy the connection, as a completion callback must not --
-  `on_disconnected`, `on_down` told at a link's loss or by a `disconnect()`, `on_notice`, `on_query_complete`, the
-  handshake hook, a notify consumer's `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*`: qb-io's
-  dispatch, or the connection, reads the object after them (since 3.3.0); the way through is to defer the
-  destruction past the callback (`qb::io::async::defer()`). `disconnect()` puts the word back only where it ends
-  something: on a connection that is idle or `down`, a refused query whose error callback calls it still reports its
-  refusal to its statement. An `await()` made while the connection calls back -- a
-  drain, a completion callback or a hook of it on the stack -- reports its own statement and leaves `error()` and the
-  root's result as it found them: it dropped the owner's word for good (the later callbacks and `on_down` read
-  `unknown error`), and reset the result the drain had set, so a `.then()` queued behind a fluent `.error()` that
-  awaited ran for work that never ran. `detail::drained_query_observer`, the observer `fail_all_pending()` takes,
-  gained `on_drained_node()` -- virtual, with an empty default. So a spent run's
+  (one chained inside a block is handed the block's last error -- the drain's, which the node the drain fails now
+  carries, unless a callback of that block wrote over it since: 3.3.0 handed it `unknown error`) --, when the drain is
+  over, before a hook is told and when it has returned (a hook is a callback too, and `on_down` the last one told) --
+  unless the hook destroyed the connection: nothing of it is read again then --, and where the connection reads
+  `error()` to decide; a teardown that runs after a `connect()` began writes nothing, whatever ended the old link. Which
+  hooks may destroy their connection is now stated (3.3.0 said nothing): `on_retry`, `on_connected`, and `on_down`
+  ending a `connect()`, a `connect_with_retry()` or a run that did not reach `ready` -- and only when no callback of
+  this connection is on the stack under them (a drained or completion callback that runs the loop resumes the coroutine
+  that tells them: destroyed there, the connection is freed under that callback). A hook that destroys its connection
+  destroys its own closure (`on_connected`, `on_down` are the connection's; `on_retry`'s is the run's copy): nothing it
+  captured may be touched after. Every other callback and hook must not destroy the connection, as a completion callback
+  must not -- `on_disconnected`, `on_down` told at a link's loss or by a `disconnect()`, `on_notice`,
+  `on_query_complete`, the handshake hook, a notify consumer's `on_notify`, `on_gap`, `on_notify_dropped` and
+  `on_pg_notify_*`: qb-io's dispatch, or the connection, reads the object after them
+  (as in 3.3.0). The way through: defer the destruction past the callback (`qb::io::async::defer()`), and run no loop
+  under that callback afterwards -- a loop run there runs the deferred destruction under it. `disconnect()` puts the
+  word back only where it ends something: on a connection that is idle or `down`, a refused query whose error callback
+  calls it still reports its refusal to its statement. An `await()` -- on the connection or through a block's node --
+  decides on the CONNECTION where it is made (`detail::Transaction::calling_back()` and `refuses_await()`, virtual, the
+  `Database` overriding them): where the session has ENDED -- a drain on the stack, or a hook or a failure callback of
+  the ended session, a notify consumer's hooks counted as the others -- it reports its own statement and leaves that
+  node's `error()` and result as it found them (3.3.0 dropped the owner's word there for good, the later callbacks and
+  `on_down` reading `unknown error`, and reset the result the drain had set, so a `.then()` queued behind a fluent
+  `.error()` that awaited ran for work that never ran); in a hook of a live session (`on_connected`) it awaits as any
+  caller; what the connection's own events say during its pump -- a loss, a FATAL, the statement's own ERROR -- stays in
+  `error()` after it, whoever awaits (3.3.0 reset it to `unknown error`: measured for a loss); and under a completion
+  callback of its own connection, where one that finds work queued could never return (the queue does not advance under
+  the callback, and the drain of an ended session waits for its return: 3.3.0 hung there, measured on a live session's
+  success callback), it is refused at once, its status saying why -- on a live session the statement it was given leaves
+  once the callback has returned. `detail::drained_query_observer`, the observer `fail_all_pending()` takes, gained
+  `on_drained_node()` -- virtual, with an empty default. So a spent run's
   words and the error of a `connect()` awaited under a callback are no longer replaced by the refused push of the drain
-  that callback's return runs, the old session's FATAL is no longer written over the error of a `connect()` that failed
-  before its teardown ran, and what a client's end left queued is told `database disconnected by client` whatever was
-  lost under the callback (it was told `database disconnected`, and the hooks of that window read a refused push). On a
-  live session what a fluent callback threw stays in `error()`: it is that block's failure, which `await()` reports. And
-  a run that spends its policy (`connect_with_retry()`, an armed reconnection run) ended with the bare words
-  `reconnection attempts exhausted`, the last attempt's error replaced, so a run against a role at its connection limit
-  could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`, with ` (SQLSTATE
-  <code>)` when the server sent it -- the words first, an error the client raised (no SQLSTATE of its own, no server
-  fields) and `down_reason()` `retries_exhausted` as before; the words alone for `connect_with_retry()` of zero
+  that callback's return runs, and what a client's end left queued is told `database disconnected by client` whatever
+  was lost under the callback (it was told `database disconnected`, and the hooks of that window read a refused push).
+  On a live session what a fluent callback threw stays in `error()`: it is that block's failure, which `await()`
+  reports. And a run that spends its policy (`connect_with_retry()`, an armed reconnection run) ended with the bare
+  words `reconnection attempts exhausted`, the last attempt's error replaced, so a run against a role at its connection
+  limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`, with `
+  (SQLSTATE <code>)` when the server sent it -- the words first, an error the client raised (no SQLSTATE of its own, no
+  server fields) and `down_reason()` `retries_exhausted` as before; the words alone for `connect_with_retry()` of zero
   attempts, which makes none; an ARMED run of zero attempts after a ready link's loss says why the session ended,
   `reconnection attempts exhausted -- the policy allows none; the session ended with: <that error>`. 53300 and 57P03
   stay one more attempt. Red first against a cluster of the job's own (role `test`, `CONNECTION LIMIT 1`): a second
@@ -300,8 +308,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   link while a completion callback of the connection is on the stack -- a query's success or error callback, a fluent
   `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost link drains --, nor while the last
   link's teardown is owed or running. It waits, is resumed by the callback's return once the drain that return runs is
-  done, and looks again at who owns the connection. The wait -- QB-1278's too, which had none: a query callback of the
-  read dispatch that disconnected and then awaited its own `connect()` never returned -- is bounded by the attempt's
+  done, and looks again at who owns the connection. The wait is bounded by the attempt's
   own deadline (`connect_timeout`): past it the attempt fails, no StartupMessage sent, `error()` reading `connection
   timeout: a completion callback of this connection had not returned at the attempt's deadline`, or `connection
   timeout: the last link's teardown was not over at the attempt's deadline`. So a callback may BEGIN a `connect()`
@@ -317,14 +324,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   second and third are read the same in 3.3.0's lines, not run there. A fourth thing the bound brings to light, and
   that the transport's failure already reached: an attempt that fails before the teardown of the link its callback
   ended -- a `connect()` begun in a query callback of the read dispatch after its `disconnect()`, to a port nobody
-  listens on, or one waited out at its deadline -- named its own cause where that teardown reads the link's, so the
+  listens on -- named its own cause where that teardown reads the link's, so the
   client's end was told as the peer's: `on_disconnected(peer)`, and with a reconnection policy armed a run started
   after a `disconnect()`. The teardown reads the cause its link was dropped with. Where the rule stops: the error
   callback of a query refused at once because the connection is not ready runs from the call that submitted it, with
   nothing of the connection under it, and a `connect()` awaited there goes through, as before.
-  `qbm-pgsql-test-system-startup-error` holds the entry with fourteen cases against scripted backends: thirteen fail
-  on the code as it was -- eight on an AddressSanitizer report, five on what they expect --, and one holds where the
-  rule stops.
+  `qbm-pgsql-test-system-startup-error` holds the entry with fourteen cases against scripted backends: eight hold it
+  through an AddressSanitizer report, five through what they expect, and one holds where the rule stops.
 - **A run superseded while it waits between two attempts, and an attempt superseded while its transport is being
   made, answer at once (Huly QB-1283).** Between two attempts a run -- `connect_with_retry()`, an armed reconnection run
   -- sleeps the policy's back-off. A `disconnect()` made there left the connection `down` with `down_reason::user` at
@@ -345,9 +351,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   awaiting `connect()` unanswered until the connector reported: when the peer answered or closed, at `connect_timeout`
   when it did neither. The connection's destruction there kept the attempt's coroutine as long. The transport wait is
   let go the same way: `connect()` answers `false` at the caller's next loop pass, and the connector's later report
-  finds the attempt gone and closes its socket. The two cases of that phase held it wrongly -- their backend gave up
-  after 5 s, which is what answered the `connect()` --: their backend now holds its end until the case releases it, and
-  they assert the answer at the next pass.
+  finds the attempt gone and closes its socket. Two cases hold it: their backend holds its end until the case releases
+  it, and they assert the answer at the next pass.
 - **An error callback that throws no longer stops the queue, nor leaves a session half ended (Huly QB-1283).** The
   client refuses a query it cannot send -- an unknown prepared statement -- from `execute()` itself, by calling its
   error callback. A callback that threw left the queue stopped on a live session: every later query waited for a
@@ -356,21 +361,20 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   refusal whose callback throws, then a query, answered (it was not sent: its backend gave up waiting for it). That
   holds for a caller that is not a handler of the connection's read dispatch. Under one -- the unknown statement queued
   behind a query in flight and refused when that query's answer is read, or an `execute()` made in `on_notify` or
-  `on_notice` -- nothing more is sent from there: the exception leaves at once, the session left ready to send (with the
-  queue going on first, the next query was written, sent on the link the exception was ending, executed by the server
-  and reported failed). Where the exception reaches qb-io, which ends a connection whose handler throws, the link's loss
+  `on_notice` -- nothing more is sent from there: the exception leaves at once, the session left ready to send. Where
+  the exception reaches qb-io, which ends a connection whose handler throws, the link's loss
   fails the queue; a handler that contains it (`on_notify`, `on_notice`) returns to a session that goes on, and what
-  was queued behind the refusal leaves then, in order -- leaving at once there left that session unable to send, for
-  good. That step is the library's: a refusal reached in it whose callback throws too is contained and logged, and the
-  queue goes on -- its exception left `on(message)` and ended the link, the outcome hanging on which callback of the
-  chain threw first. And the error callback of the query IN FLIGHT that throws no longer leaves the connection
-  half ended. `disconnect()` made outside a callback fails that query first: its exception left through `disconnect()`
-  before the drain, the last word and the drop -- the link stayed installed, the queued work was neither failed nor
-  sent, no hook was told, and the next `connect()` sent the old queue on the new session; a link's loss does the same,
-  and the exception left before the drain, the hooks and the decision -- no hook, no run, `reconnecting` for ever with a
-  policy armed. Both go on as if the callback had returned: `disconnect()` completes and throws the exception again
-  last, the loss contains it and logs it. These two are read the same in 3.3.0's lines (not run there). Six cases,
-  each red before.
+  was queued behind the refusal leaves then, in order -- in 3.3.0 a refusal whose callback threw left the session unable
+  to send, for good, there as from `execute()`. That step is the library's: a refusal reached in it whose callback
+  throws too is contained and logged, and the queue goes on, whichever callback of the chain threw first; any other
+  exception leaves `on(message)` as from a handler. And the error callback of the query IN FLIGHT that throws no longer
+  leaves the connection half ended. `disconnect()` made outside a callback fails that query first: its exception left
+  through `disconnect()` before the drain, the last word and the drop -- the link stayed installed, the queued work was
+  neither failed nor sent, no hook was told, and the next `connect()` sent the old queue on the new session; a link's
+  loss does the same, and the exception left before the drain, the hooks and the decision -- no hook, no run,
+  `reconnecting` for ever with a policy armed. Both go on as if the callback had returned: `disconnect()` completes and
+  throws the exception again last, the loss contains it and logs it. These two are read the same in 3.3.0's lines (not
+  run there). Six cases hold the entry.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
   connection, an actor's answer -- outlived the attempt's deadline (which drops the link), a `disconnect()` and the
@@ -394,11 +398,20 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   handshake without a hook pays nothing; with one, one allocation and one coroutine frame.
   And an adoption (`connect(dsn, raw_io)`) superseded before its coroutine first ran closes the transport it was given,
   which stayed open in the connection until the next adoption or the destructor. Two hooks alive at once is held by a
-  case (a pin: the window as stated). Eight cases, each red before: a
+  case (a pin: the window as stated). Eight cases hold the entry: a
   sleeping hook ended by its attempt's deadline, by a `disconnect()`, by the destruction wherever it waits (a timer, a
   query of its own session, another connection); a superseded adoption; a run destroyed while its hook waits; a hook not
   yet begun when a `disconnect()` ends its attempt; a hook that awaits its own query at a `disconnect()`; a hook resumed
   inline that runs the loop from its body.
+- **A new session starts with the connection's result true: the drain's failure belongs to the session that ended
+  (Huly QB-1283).** A fluent `.then()` / `.error()` chained on the connection reads the connection's result (the
+  parent's), which a failed statement sets false and only an `await()` set true again. Since 3.3.0 the drain of a
+  lost session left it false: after a reconnection, or a `connect()` made again, every top-level `.then()` of the
+  NEXT session was skipped and its `.error()` run, for queries that succeeded, until an `await()`. Each session now
+  starts with it true. Within one live session nothing changes, as measured and documented now: once a statement
+  failed, every later top-level `.then()` is skipped and its `.error()` run until an `await()` resets it. Cases: a
+  reconnection without a hook or with `on_connected` queueing a statement, and a `connect()` made again; with
+  `on_connected` awaiting a statement (which reset the result in 3.3.0), and the live session's contract.
 - **A database destroyed with queued work runs none of its callbacks, a fluent `.then()` included (Huly QB-1283).** A
   queued `.then()` of a live session ran its success callback from the destructor of its node, during `~Database`, on a
   connection half destroyed -- nothing had failed its parent --, against the contract stated where a database destroyed

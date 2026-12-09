@@ -188,7 +188,10 @@ sub-commands — not inline after the C++ statement. Where you chain matters:
 | `db.begin(...).then(f).error(g)`     | the root `database`           | `Then`/`Error` are enqueued *after* the `Begin`/`End` pair, so they run after the whole block has committed or rolled back. Use for follow-up work that depends on the block finishing. |
 | `tr.then(f)` inside the `begin` body | the `Begin` sub-transaction   | Chains within the block's own subtree — use for intra-block sequencing before `End` runs.                                                                                               |
 
-There is no separate "next" type: `then` passes `*parent()`, the parent transaction reference.
+There is no separate "next" type: `then` passes `*parent()`, the parent transaction reference. Chained on the
+connection itself, the parent is the connection: once a statement of the session failed, every later top-level
+`.then()` is skipped and its `.error()` runs until an `await()` resets the connection's result -- as in 3.3.0 --, and a
+new session (a reconnection, a `connect()` made again) starts with it true (Huly QB-1283).
 
 ---
 

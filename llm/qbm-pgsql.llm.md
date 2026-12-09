@@ -797,14 +797,21 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   destruction; it goes with a destroyed run and is never started once its attempt ended;
   a hook let go may still be alive while the next attempt's hook runs. Only
   `on_connected`, the policy's `on_retry` and `on_down` ending a `connect()` /
-  `connect_with_retry()` / run that did not reach `ready` may destroy the connection;
+  `connect_with_retry()` / run that did not reach `ready` may destroy the connection,
+  and only with no callback of it on the stack under them (touch nothing the hook
+  captured afterwards: its closure goes with it);
   every other callback and hook must not (completion callbacks, `on_disconnected`,
   `on_down` at a loss or a `disconnect()`, `on_notice`, `on_query_complete`, the
   handshake hook, a notify consumer's callbacks and hooks): qb-io's dispatch or the
-  connection reads it after them -- defer it past the callback (qb-io's `async::defer`).
-  `await()` made while the
-  connection calls back (a drain, a callback, a hook) leaves `error()` and the drain's
-  result as found; a database destroyed runs no callback of its queued work.
+  connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
+  and run no loop under that callback afterwards.
+  `await()` (on the connection or a block) where
+  the session has ended (a drain, a hook or a callback of the ended session) leaves
+  `error()` and the result as found; in `on_connected` it awaits as any caller; under a
+  completion callback of its own connection, with work queued, it is refused at once (it
+  would never return). A new session starts with the connection's result true (a failed statement
+  skips later top-level `.then()` until an `await()`, within the session). A database
+  destroyed runs no callback of its queued work.
   A run whose awaiting coroutine is destroyed leaves `connecting` (or `handshaking`)
   until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp

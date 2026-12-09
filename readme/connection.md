@@ -613,12 +613,17 @@ What a completion callback may and may not do with the connection's lifecycle fo
 
 Three hooks may destroy their `Database`: `on_connected`, the policy's `on_retry`, and `on_down` when it ends a
 `connect()`, a `connect_with_retry()` or a reconnection run that did not reach `ready` -- the connection reads nothing
-of itself after them (Huly QB-1283). No other may, as no completion callback may: `on_disconnected`, `on_down` told at
-a link's loss or by a `disconnect()` (inside the teardown, or the call that ended the link), `on_notice`,
-`on_query_complete`, the handshake hook, and a notify consumer's `on_notify`, `on_gap`, `on_notify_dropped` and
-`on_pg_notify_*` -- qb-io's dispatch, or the connection itself, reads the object after them (since 3.3.0). Defer the
-destruction past the callback: `qb::io::async::defer([&db] { db.reset(); })` runs it from the loop once the callback
-has returned (`async::callback(fn)` without a delay would run it inline).
+of itself after them (Huly QB-1283) --, and only when no callback of this connection is on the stack under them: a
+drained or completion callback that runs the loop (`run_sync`, `pump`, an `await()` on another connection) resumes
+the coroutine that tells them, and a destruction there frees the connection under that callback. A hook that destroys
+its connection destroys its own closure (`on_connected`, `on_down` are the connection's members; `on_retry`'s is the
+run's copy): touch nothing it captured afterwards. No other hook or callback may, as no completion callback may:
+`on_disconnected`, `on_down` told at a link's loss or by a `disconnect()` (inside the teardown, or the call that ended
+the link), `on_notice`, `on_query_complete`, the handshake hook, and a notify consumer's `on_notify`, `on_gap`,
+`on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the connection itself, reads the object after them (as
+in 3.3.0). Defer the destruction past the callback -- `qb::io::async::defer([&db] { db.reset(); })` -- and run no loop
+under that callback afterwards: the deferred destruction runs at the tail of the next loop pass, which a loop run
+under the callback would be (`async::callback(fn)` without a delay would run it inline).
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
@@ -724,14 +729,19 @@ ended since -- of a `connect()` such a callback began, of the reconnection run -
 server or the client reported, a loss, a `disconnect()`, an attempt's end, a run's end --, and of what a callback does
 only its `connect()` and `disconnect()` count; what its own pushes or throws wrote is undone at a session's end --
 before each callback of the drain, a drained query's or a fluent node's (a fluent `.error()` chained on the connection
-is handed `error()`; one chained inside a block, the drain's error, which the node the drain fails carries), when the
+is handed `error()`; one chained inside a block, the block's last error -- the drain's, which the node the drain
+fails carries, unless a callback of that block wrote over it since), when the
 drain is over, before a hook is told and when it has returned (a hook is such a callback; one that destroyed the
 connection leaves nothing to put back), and where the connection reads `error()` to decide: its link's teardown, a
 `disconnect()` that ends an attempt, the end of a run --, and a teardown that runs after a `connect()` began writes
-nothing, whatever ended the old link. An `await()` made while the connection calls back -- a drain, a completion
-callback or a hook of it on the stack -- reports its own statement and leaves `error()` and the drain's result as it
-found them. On a live session what a fluent callback threw stays: it is that block's failure. The hooks report the
-transitions once each:
+nothing, whatever ended the old link. An `await()` -- on the connection or through a block -- reports its own
+statement and, where the session has ended (a drain, a hook or a failure callback of the ended session on the stack),
+leaves that node's `error()` and result as it found them; in a hook of a live session (`on_connected`) it awaits as
+any caller does; what the connection's own events say during its pump -- a loss, a FATAL, the statement's own ERROR --
+stays in `error()` after it; and under a completion callback of its own connection, where one that finds work queued
+could never return (the queue does not advance there, and an ended session's drain waits for the callback), it is
+refused at once, its status saying why. On a live session what a fluent callback threw stays: it is that block's
+failure. A new session starts with the connection's result true. The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

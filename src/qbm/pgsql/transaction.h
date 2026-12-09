@@ -35,6 +35,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <queue>
@@ -121,8 +122,9 @@ protected:
      *          hook is told and when it has returned; and where the connection reads error() to decide -- the link's
      *          teardown, a disconnect() that ends an attempt, the end of a run. So no callback the connection calls
      *          on an ended session is handed, or leaves behind, what another one wrote -- but a hook that destroyed
-     *          the connection leaves nothing to put back, and nothing of it is read. An await() made while the
-     *          connection calls back (calling_back()) leaves error() and the result as it found them. A statement
+     *          the connection leaves nothing to put back, and nothing of it is read. An await() made where the
+     *          session has ended (calling_back(), read on the connection) leaves error() and the result as it found
+     *          them; what the connection says during an await()'s pump stands. A statement
      *          refused with no session to end keeps its refusal until then: disconnect() on a connection that is idle
      *          or down puts nothing back. A callback that calls connect*() or disconnect() makes the connection speak:
      *          that is the owner's word from there (Huly QB-1283).
@@ -143,7 +145,11 @@ protected:
     own_error_(error::db_error err) {
         _error = std::move(err);
         _error_kept.reset();
+        ++_own_events;
     }
+    /// On the ROOT: how many times the connection has said its word (own_error_()); an `await()` that sees it move during
+    /// its pump leaves what the connection said.
+    std::uint64_t _own_events{0};
 
     /// On the ROOT of a connection that is being destroyed: what it queued goes with it, and none of its callbacks
     /// runs -- a fluent node's, which runs in its destructor, included (Huly QB-1283). See discard_().
@@ -268,14 +274,28 @@ public:
     }
 
     /**
-     * @brief Whether the connection is calling back: a drain, a completion callback or a hook of it on the stack.
-     * @details The root `Database` overrides it. `await()` made there reports its own statement and leaves the
-     *          connection's error() and result as it found them: they are the connection's word and the drain's
-     *          failure, not the awaiting caller's to reset (Huly QB-1283).
+     * @brief Whether the connection is calling back on a session that has ENDED: a drain on the stack, or a hook or a
+     *        callback told once the session is no longer ready.
+     * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits. Made
+     *          there, `await()` reports its own statement and leaves that node's error() and result as it found
+     *          them: they are the connection's word and the drain's failure, not the awaiting caller's to reset. A
+     *          hook of a live session is not this: it awaits as any caller (Huly QB-1283).
      */
     [[nodiscard]] virtual bool
     calling_back() const noexcept {
         return false;
+    }
+
+    /**
+     * @brief Why an `await()` made now, that finds work queued, could never return, or null; the root `Database`
+     *        overrides it.
+     * @details Under a completion callback of its own connection the queue does not advance -- nothing is sent, and the
+     *          drain of an ended session waits for the callback's return --: an `await()` that finds work queued on
+     *          its node is refused at once with this reason; one that finds none returns as before (Huly QB-1283).
+     */
+    [[nodiscard]] virtual char const *
+    refuses_await() const noexcept {
+        return nullptr;
     }
 
     /**

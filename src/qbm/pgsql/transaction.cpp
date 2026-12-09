@@ -237,11 +237,20 @@ Transaction::await() {
     // client validation, etc.). When the queue is already empty at entry, snapshot outcome
     // before resetting if that snapshot is not a clean success.
     results() = {};
-    // Made while the connection is calling back (a drain, a completion callback, a hook): its error() and result are
-    // the connection's word and the drain's failure -- kept as found, the word kept beside them included. Otherwise
-    // the caller's own reading: nothing is put back over what await() leaves (Huly QB-1283).
-    const bool                     owned        = _parent == nullptr && calling_back();
+    // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback of its own connection
+    // the queue does not advance: work found queued here could never leave -- refused at once. Where the session has
+    // ENDED (a drain, a hook or a callback of the ended session, calling_back()), this node's error() and result are
+    // the connection's word and the drain's failure: kept as found, the word kept beside them included. Otherwise the
+    // caller's own reading: nothing is put back over what await() leaves -- but what the connection said during the
+    // pump stands.
+    Transaction *root = this;
+    while (root->_parent != nullptr)
+        root = root->_parent;
+    if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
+        return status{result_impl{}, error::db_error{error::client_error{why}}, false};
+    const bool                     owned        = root->calling_back();
     const bool                     found_result = _result;
+    const std::uint64_t            said_before  = root->_own_events;
     std::optional<error::db_error> found_error;
     if (owned)
         found_error = _error;
@@ -268,11 +277,15 @@ Transaction::await() {
         _error  = std::move(*pre_failure_error);
     }
 
+    // What the connection said during the pump -- a loss, a FATAL, a disconnect() -- is its word: it stays.
+    std::optional<error::db_error> said;
+    if (this == root && root->_own_events != said_before)
+        said = _error;
     status out{std::move(results()), std::move(_error), _result};
 
-    // Neutral baseline for the next fluent chain; `status` owns the moved error/results. Under the connection's
-    // callbacks, what was found.
-    _error  = owned ? std::move(*found_error) : error::db_error{no_error_yet};
+    // Neutral baseline for the next fluent chain; `status` owns the moved error/results. Where the session has ended,
+    // what was found; what the connection said meanwhile, whatever else.
+    _error  = said ? std::move(*said) : owned ? std::move(*found_error) : error::db_error{no_error_yet};
     _result = owned ? found_result : true;
 
     return out;
