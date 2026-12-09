@@ -778,8 +778,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `database disconnected by client` too. A link the peer closes under a failure callback
   of `disconnect()` is still the client's end (`user`, no run). A lost link has the same
   last word after its own drain: `error()` and the hooks read the loss (the server's
-  FATAL, else `database disconnected`), not a drained callback's refused push; a
-  callback that begins a `connect()` owns `error()`.
+  FATAL, else `database disconnected`), not a drained callback's refused push; an
+  attempt that ended since (a `connect()` begun there, the reconnection run) keeps its
+  error.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;

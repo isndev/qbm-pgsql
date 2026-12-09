@@ -681,8 +681,8 @@ disconnected by client` too (Huly QB-1283). `disconnect()` names its cause befor
 closes under one of its failure callbacks is still the client's end (`user`, no reconnection run). A lost link has the
 same last word once its own drain is over: `error()`, `on_disconnected` and `on_down` read the loss -- the server's
 FATAL that had ended the session, else `database disconnected` --, whatever a failure callback of the drained work wrote
-meanwhile; a callback that begins another connection owns `error()` from there (Huly QB-1283). The hooks report the
-transitions once each:
+meanwhile; not once an attempt has ended since -- of a `connect()` such a callback began, of the reconnection run --,
+whose error `error()` then reads (Huly QB-1283). The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

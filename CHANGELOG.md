@@ -166,8 +166,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   callback's return runs --, `error()`, `on_disconnected` and `on_down` read the loss, the server's error that had ended
   the session or else `database disconnected`, where a failure callback that submits again left them reading its refused
   push (`connection is not established; query rejected (the handle is disconnected)`), and a spent run of zero attempts
-  said `the session ended with:` that; not once something else owns `error()`: a `connect()` such a callback began, an
-  attempt of the reconnection run that ended, that run's last words. And a run that spends its policy
+  said `the session ended with:` that; not once something else has written `error()`: an attempt that ended -- of a
+  `connect()` such a callback began, of the reconnection run --, that run's last words. And a run that spends its policy
   (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
   last attempt's error replaced, so a run against a role at its connection limit could not say why: it now ends
   `reconnection attempts exhausted -- the last attempt: <that error>`, with ` (SQLSTATE <code>)` when the server sent it
