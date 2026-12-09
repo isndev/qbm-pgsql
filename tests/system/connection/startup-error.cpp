@@ -561,11 +561,13 @@ struct Said {
     bool ok       = false;
 };
 
-/// connect(dsn) in a coroutine.
+/// connect(dsn) in a coroutine. A template -- a plain and a secure database --, so it awaits into a local: g++ 14 does
+/// not type an awaited expression used inside another one there.
 template <typename Database>
 qb::io::async::task<void>
 connect_in_a_coroutine(Database &db, std::string dsn, std::shared_ptr<Said> said) {
-    said->ok       = co_await db.connect(dsn);
+    const bool ok  = co_await db.connect(dsn);
+    said->ok       = ok;
     said->answered = true;
 }
 
