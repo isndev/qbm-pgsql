@@ -555,17 +555,34 @@ ASSERT_TRUE(qb::io::async::run_sync(db.connect(dsn)));
 
 The helper is optional for a reused client and unnecessary for a newly constructed client.
 
-**A link is installed only once the previous one's teardown is over (3.4, Huly QB-1278).** A query callback runs
-inside the read dispatch of its connection's link, and an error callback of a lost link inside that link's teardown.
-A `connect()` begun there -- after the callback's own `disconnect()`, or because the link is gone -- opens its
-transport from the loop, as always; when the callback then runs the loop itself, the new link waits: it is installed
-after the callback has returned and the old link's teardown has ended, never under them (until 3.4 it was, and the
-buffers and the io state were reset under the dispatch that was still reading them). That wait is not part of
-`connect_timeout`, which bounds the transport and the handshake: it ends when the callback returns, so a callback
-does not wait synchronously for the connection it has just asked for. `prepare_reconnect()` does nothing there
-either: the teardown that is owed releases the descriptor.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:843-877 (link_ended_awaiter) -->
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4150-4155 (on dispose: _link_ending lowered, the waiters resumed) -->
+**A link is installed only once the previous one's teardown is over, and never under a completion callback (3.4,
+Huly QB-1278, QB-1283).** A query callback runs inside the read dispatch of its connection's link, an error callback
+of a lost link inside that link's teardown, and some callbacks outside both: the client's own refusal of a statement
+it does not know is called back from `execute()` itself, a fluent `.then()` on an idle connection from its own call,
+the failure callbacks of the work a `disconnect()` drains from that `disconnect()`. A `connect()` begun in any of
+them -- after the callback's own `disconnect()`, or because the link is gone -- opens its transport from the loop, as
+always; when the callback then runs the loop itself, the new link waits: no link is installed, and no session
+started, while a completion callback of the connection is on the stack, whoever called it, nor while the old link's
+teardown is owed or running. Until 3.4 one was: under the read dispatch, the buffers and the io state were reset
+under the dispatch that was still reading them; under a callback called outside it, the new session's first
+ReadyForQuery destroyed the Transaction that owns the callback -- a use-after-free, in 3.3.0 too.
+
+What a completion callback may and may not do with the connection's lifecycle follows from it:
+
+- it may `disconnect()`: the work queued fails when the callback returns, the teardown runs in the call or right
+  after the dispatch;
+- it may BEGIN a `connect()` -- spawn the coroutine that awaits it, after its `disconnect()` or on a connection it
+  finds `down`: the attempt goes on once the callback has returned, and the connection comes up then;
+- it must not AWAIT that `connect()` to its end (`run_sync(db.connect())`, a loop run until it answers): the wait is
+  bounded by the attempt's own deadline, `connect_timeout`, at which the attempt fails -- `false`, no StartupMessage
+  sent, `error()` reading `connection timeout: a completion callback of this connection had not returned at the
+  attempt's deadline` (or `... the last link's teardown was not over at the attempt's deadline`). It gets `false`
+  after that deadline, never a link under itself. The attempts of a reconnection run, and an adoption
+  (`connect(dsn, raw_io)`), wait the same way.
+
+The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
+`prepare_reconnect()` does nothing there: the teardown that is owed releases the descriptor.
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (link_free_awaiter, link_installable_, release_link_waiters_, attempt_, process_query) -->
 
 ### Reconnection: the contract
 
@@ -643,7 +660,8 @@ keeps that FATAL, its SQLSTATE and its fields, in `on_disconnected` and once `do
 disconnected`) -- an ERROR the session went on after ends nothing. `stats().reconnects` counts the ready connections reached after a lost one.
 
 An error callback of that work, like the hook, may itself call `disconnect()` or `connect()`: it owns the connection
-from then on, and the loss decides nothing after it (since 3.4 for the error callbacks, Huly QB-1278). A `disconnect()`
+from then on, and the loss decides nothing after it (since 3.4 for the error callbacks, Huly QB-1278); the `connect()`
+is begun there, never awaited to its end -- see "A link is installed only once..." above. A `disconnect()`
 made there starts no run, whatever the policy: armed when the link was lost, the connection is `down` with
 `down_reason::user` at once; armed by that same callback, it stays `down` as the loss left it. A `connect()` made there
 (accepted when no policy is armed: the connection reads `down`; refused while it reads `reconnecting`) is not undone

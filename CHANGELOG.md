@@ -171,13 +171,50 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   callback or the `on_disconnected` hook connected again and ran the loop: the new link was installed inside the
   teardown of the old one. Now no link is installed while the last link's teardown is owed or running: an attempt or
   an adoption that finds one waits for its end (`on(event::dispose&&)`), then looks again at who owns the
-  connection. The wait has no deadline of its own -- `connect_timeout` bounds the transport and the handshake, not
-  this -- because it ends when the callback on the stack returns: a callback that waits synchronously for the
-  connection it has just asked for does not see it come up. `prepare_reconnect()` follows the same rule: called
+  connection. The wait ends when the callback on the stack returns, and is bounded by the attempt's own deadline,
+  `connect_timeout` (Huly QB-1283, the entry below): a callback that waits synchronously for the connection it has
+  just asked for gets `false` at that deadline, and never sees it come up. `prepare_reconnect()` follows the same
+  rule: called
   from a query callback after its `disconnect()`, it emptied the buffer the dispatch on the stack was reading,
   closed the descriptor under its watcher and zeroed the reason its teardown was owed for (a build with assertions
   stopped there: `io::reset_io_state() while a disconnect() is pending`); it now does nothing while that teardown
   is owed or running -- the teardown releases the descriptor itself.
+- **No link is installed, and no session started, while a completion callback of the connection runs: a `connect()`
+  awaited under one freed that callback's owner under it -- a use-after-free, the same in 3.3.0 (Huly QB-1283).** The
+  client's own refusal of a statement it does not know -- `execute(name, params, ...)` of a name never prepared -- is
+  called back from `execute()` itself, outside the read dispatch, so a `disconnect()` made there completes the
+  teardown inside the call and nothing was owed any more: a `connect()` awaited under that callback
+  (`run_sync(db.connect(dsn))`, or a spawn and a loop run) installed its link at once, the new session's first
+  ReadyForQuery advanced the queue, and the Transaction that owns the callback -- still the front of the queue until
+  the callback returns -- was popped and destroyed. AddressSanitizer reports a heap-use-after-free, read in the
+  callback's own closure; the same report on the released 3.3.0, run against its sources. Three more shapes reach
+  the same gate, each run on the code as it was: with no `disconnect()` at all, the callback runs the loop, the link
+  is lost under it and a reconnection policy is armed -- the run's first attempt installed its link under the callback
+  (the same report); `disconnect()` outside any callback with a query in flight fails that query before it drops the
+  link, so the query's error callback ran with the old link still installed, and a `connect()` awaited there installed
+  a link over it (the same report); and awaited under the failure callback of a query queued behind it, the link it
+  installed was the one `disconnect()` then dropped -- `state()` reading `ready` with no link. The rule of QB-1278 is
+  extended to every such callback, whoever called it: an attempt or an adoption (`connect(dsn, raw_io)`) installs no
+  link while a completion callback of the connection is on the stack -- a query's success or error callback, a fluent
+  `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost link drains --, nor while the last
+  link's teardown is owed or running. It waits, is resumed by the callback's return once the drain that return runs is
+  done, and looks again at who owns the connection. The wait -- QB-1278's too, which had none: a query callback of the
+  read dispatch that disconnected and then awaited its own `connect()` never returned -- is bounded by the attempt's
+  own deadline (`connect_timeout`): past it the attempt fails, no StartupMessage sent, `error()` reading `connection
+  timeout: a completion callback of this connection had not returned at the attempt's deadline`, or `connection
+  timeout: the last link's teardown was not over at the attempt's deadline`. So a callback may BEGIN a `connect()`
+  (spawn it: it completes once the callback has returned), and one that AWAITS it to its end gets `false` at that
+  deadline -- never a link under itself, never a hang. Two more barriers, for what that wait cannot hold. The queue
+  does not advance under a completion callback: a ReadyForQuery no query asked for (not PostgreSQL), read while such
+  a callback runs the loop, popped the callback's owner with no new link at all (the same heap-use-after-free), sent
+  the query queued behind it under the callback, and under a `.then()` run from its own call dropped that query unsent
+  and uncalled -- the front of an empty queue when there was none (a container-overflow report). And `disconnect()`
+  outside any callback reset its current command only after its drain, the link still open: the answer the server
+  had already sent to the query in flight, read while a drained callback ran the loop, was handed to that query's
+  destroyed Transaction (a heap-use-after-free in the CommandComplete handler); it is reset before the drain. The
+  second and third are read the same in 3.3.0's lines, not run there. `qbm-pgsql-test-system-startup-error` holds the
+  entry with eleven cases against scripted backends, every one failing on the code as it was -- seven on an
+  AddressSanitizer report, four on what they expect.
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).**
   `on(disconnected)` read the lifecycle's epoch after the error callbacks of the work in flight had run, so what one
   of them had decided was not seen. With no reconnection policy, a `connect()` begun there was undone: the teardown

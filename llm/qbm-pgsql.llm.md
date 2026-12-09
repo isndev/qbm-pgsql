@@ -789,10 +789,16 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   If `disconnect()` runs inside one of that connection's
   query or fluent `.then` / `.error` callbacks, queued failures run just after
   the callback returns; new callback commands fail once with a connection error
-  and coroutine calls return failed replies meanwhile. A `connect()` begun in that
-  callback -- or in an error callback of a lost link -- installs its link only once
-  the callback has returned and the old link's teardown is over (3.4): never wait
-  synchronously for it there (`connect_timeout` does not bound that wait), and
+  and coroutine calls return failed replies meanwhile. A `connect()` begun in a
+  completion callback of the connection -- a query's, a fluent `.then` / `.error`, the
+  failure callback of drained work, an error callback of a lost link, whoever called
+  it -- installs its link only once the callback has returned and the old link's
+  teardown is over (3.4): no link and no session under such a callback. BEGIN the
+  connect there (spawn it), never AWAIT it to its end (`run_sync(db.connect())`): the
+  wait is bounded by the attempt's `connect_timeout`, at which it answers `false`
+  (`connection timeout: a completion callback of this connection had not returned at
+  the attempt's deadline`), no StartupMessage sent. The queue does not advance under
+  a completion callback either, and
   `prepare_reconnect()` does nothing there. An error callback of a lost link that
   calls `disconnect()` or `connect()` owns the connection, as the `on_disconnected`
   hook does: no reconnection run after its `disconnect()`, no `down` (and no

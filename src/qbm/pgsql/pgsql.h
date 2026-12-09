@@ -830,7 +830,7 @@ private:
     std::function<void(qb::io::down_reason)> _on_disconnected{};
     std::function<void(qb::io::down_reason)> _on_down{};
     std::shared_ptr<bool>                    _alive{std::make_shared<bool>(true)};
-    /// The attempts and adoptions that wait for the last link's teardown to be over. Shared: an awaiter whose frame
+    /// The attempts and adoptions that wait to install their link. Shared: an awaiter whose frame
     /// is destroyed after the database leaves the list by it, not by the database.
     struct link_gate {
         std::vector<std::coroutine_handle<>> waiters;
@@ -838,45 +838,71 @@ private:
     std::shared_ptr<link_gate> _link_gate{std::make_shared<link_gate>()};
 
     /**
-     * @brief Suspends an attempt or an adoption while the last link's teardown is owed or running.
-     * @details Resumed by `on(event::dispose&&)`, from the scheduler's next drain. A link installed before that
-     *          was installed over the link being torn down: `install_link_()` resets the buffers, the protocol
-     *          and the io state that the dispatch or the teardown on the stack still reads. Neither copyable nor
-     *          movable: its place in the list is its own.
+     * @brief Suspends an attempt or an adoption while no link may be installed (`link_installable_()`): the last
+     *        link's teardown is owed or running, or a completion callback of this connection is on the stack.
+     * @details A link installed before that was installed over the link being torn down -- `install_link_()` resets
+     *          the buffers, the protocol and the io state that the dispatch or the teardown on the stack still reads
+     *          (Huly QB-1278) -- or under the callback: the new session's first ReadyForQuery then advanced the queue
+     *          and destroyed the Transaction that owns the callback, and the drain the callback's return runs failed
+     *          the new session's work and reset its state (Huly QB-1283). Resumed from the scheduler's next drain, by
+     *          `release_link_waiters_()` once nothing holds the link, or by its own deadline -- the attempt's --,
+     *          without which a callback that awaits its own connect() never returned: `await_resume()` is false for
+     *          the deadline. Another callback may be on the stack when it runs again, so its user awaits it in a
+     *          loop. Neither copyable nor movable: its place in the list is its own.
      */
-    struct link_ended_awaiter {
+    struct link_free_awaiter {
+        using timer = qb::io::async::ScopedTimeout<std::function<void()>>;
+
         Database                  &_db;
+        qb::mono_time              _until; ///< where the attempt's deadline falls for this wait
         std::shared_ptr<link_gate> _waiting;
         std::coroutine_handle<>    _self;
+        std::unique_ptr<timer>     _deadline;
+        bool                       _expired = false;
 
-        explicit link_ended_awaiter(Database &db) noexcept
-            : _db(db) {}
-        link_ended_awaiter(link_ended_awaiter const &)            = delete;
-        link_ended_awaiter(link_ended_awaiter &&)                 = delete;
-        link_ended_awaiter &operator=(link_ended_awaiter const &) = delete;
-        link_ended_awaiter &operator=(link_ended_awaiter &&)      = delete;
+        link_free_awaiter(Database &db, qb::duration limit) noexcept
+            : _db(db)
+            , _until(qb::mono_now() + limit) {}
+        link_free_awaiter(link_free_awaiter const &)            = delete;
+        link_free_awaiter(link_free_awaiter &&)                 = delete;
+        link_free_awaiter &operator=(link_free_awaiter const &) = delete;
+        link_free_awaiter &operator=(link_free_awaiter &&)      = delete;
 
-        ~link_ended_awaiter() {
+        ~link_free_awaiter() {
             if (_waiting && _self)
                 std::erase(_waiting->waiters, _self); // a frame destroyed while it waits is never resumed
         }
 
         bool
-        await_ready() const noexcept {
-            return !_db._link_ending;
+        await_ready() noexcept {
+            if (_db.link_installable_())
+                return true;
+            return _expired = qb::mono_now() >= _until;
         }
 
         void
         await_suspend(std::coroutine_handle<> h) {
-            qb::io::async::track_suspension(h, "pgsql link teardown");
+            qb::io::async::track_suspension(h, "pgsql link wait");
             _waiting = _db._link_gate;
             _self    = h;
             _waiting->waiters.push_back(h);
+            // Owned: a frame destroyed while it waits cancels it. Still in the list when it falls, this frame was
+            // neither released nor destroyed; out of it, its resumption is queued already -- never twice.
+            _deadline = qb::io::async::scoped_callback(std::function<void()>([this] {
+                                                           if (std::erase(_waiting->waiters, _self) == 0)
+                                                               return;
+                                                           _expired = true;
+                                                           qb::io::async::resume_via_current(_self);
+                                                       }),
+                                                       _until - qb::mono_now());
         }
 
-        void
+        /// false: the deadline fell first.
+        bool
         await_resume() noexcept {
-            _self = {}; // resumed: on(event::dispose&&) took the list
+            _self = {}; // resumed: its place in the list was taken
+            _deadline.reset();
+            return !std::exchange(_expired, false);
         }
     };
 
@@ -1434,11 +1460,20 @@ private:
             _loss_cause = qb::io::down_reason::peer;
             co_return attempt_outcome::transport_failed;
         }
-        // Never over a link whose teardown is owed or running: a caller that ended its link from that link's own
-        // query callback and then ran the loop is still on the stack, and `on(disconnected)` has not run.
-        co_await link_ended_awaiter{*this};
-        if (!*alive || epoch != _epoch)
-            co_return attempt_outcome::cancelled; // the socket closes with this frame
+        // Never over a link whose teardown is owed or running, nor under a completion callback of this connection: a
+        // caller that ended its link from a query callback and then ran the loop is still on the stack. What this
+        // attempt finds when it runs again decides; its deadline bounds the wait (QB-1278, QB-1283).
+        link_free_awaiter link_free{*this, limit};
+        while (!link_installable_()) {
+            const bool in_time = co_await link_free;
+            if (!*alive || epoch != _epoch)
+                co_return attempt_outcome::cancelled; // the socket closes with this frame
+            if (!in_time && !link_installable_()) {
+                _error      = link_held_();
+                _loss_cause = qb::io::down_reason::peer;
+                co_return attempt_outcome::transport_failed; // the socket closes with this frame: no session began on it
+            }
+        }
         install_link_(std::move(sock), limit);
         co_return co_await handshake_(alive, epoch);
     }
@@ -1572,13 +1607,22 @@ private:
         }
         auto sock = std::move(*_adopted);
         _adopted.reset();
-        co_await link_ended_awaiter{*this}; // the caller ran the loop under the dispatch it called from
-        if (!*alive || epoch != _epoch) {
-            done->settle(false); // superseded while it waited: the call that did it owns the state
-            co_return;
+        // The caller ran the loop under the dispatch or the callback it called from: as an attempt waits (attempt_()).
+        bool              held = false;
+        link_free_awaiter link_free{*this, limit};
+        while (!held && !link_installable_()) {
+            const bool in_time = co_await link_free;
+            if (!*alive || epoch != _epoch) {
+                done->settle(false); // superseded while it waited: the call that did it owns the state
+                co_return;
+            }
+            held = !in_time && !link_installable_();
         }
         attempt_outcome outcome = attempt_outcome::transport_failed;
-        if (sock.is_open()) {
+        if (held) {
+            _loss_cause = qb::io::down_reason::peer; // the transport closes with this frame: no session began on it
+            _error      = link_held_();
+        } else if (sock.is_open()) {
             install_link_(std::move(sock), limit);
             outcome = co_await handshake_(alive, epoch);
         } else {
@@ -1692,8 +1736,38 @@ private:
     ISqlQuery   *_current_query             = nullptr; ///< Current query being executed
     bool         _ready_for_query           = false;   ///< Flag indicating if ready for next query
     unsigned     _completion_callback_depth = 0;       ///< Keep a callback's Transaction owner alive until it returns
+    unsigned     _drain_depth               = 0;       ///< fail_all_pending_counted() on the stack: it runs failure callbacks
     enum class DeferredDisconnect { none, client, transport };
     DeferredDisconnect _deferred_disconnect = DeferredDisconnect::none;
+
+    /// Whether a link may be installed now: the last link's teardown is over, and no completion callback of this
+    /// connection is on the stack -- a query's or a fluent one, whoever called it, nor a failure callback of a drain
+    /// (Huly QB-1278, QB-1283). What `link_free_awaiter` waits for.
+    [[nodiscard]] bool
+    link_installable_() const noexcept {
+        return !_link_ending && (_completion_callback_depth | _drain_depth) == 0;
+    }
+
+    /// The error of an attempt whose link could not be installed within its deadline: what held it then.
+    [[nodiscard]] error::connection_error
+    link_held_() const {
+        return error::connection_error{
+            _link_ending ? "connection timeout: the last link's teardown was not over at the attempt's deadline"
+                         : "connection timeout: a completion callback of this connection had not returned at "
+                           "the attempt's deadline"
+        };
+    }
+
+    /// What waited to install a link goes on, from the scheduler's next drain: called where something that held the
+    /// link ends -- the teardown (`on(event::dispose&&)`), a completion callback's return, a drain.
+    void
+    release_link_waiters_() {
+        if (!link_installable_())
+            return;
+        auto waiters = std::exchange(_link_gate->waiters, {});
+        for (const auto waiter : waiters)
+            qb::io::async::resume_via_current(waiter);
+    }
 
     // --- Observability (Huly QB-115) -----------------------------------------------------------
     ::qb::pg::stats                                   _stats{};                 ///< The counts kept here; prepared_* are storage_'s
@@ -1761,10 +1835,16 @@ private:
         }
     };
 
-    /// Fail every queued query of the connection, each one counted and reported (Huly QB-115).
+    /// Fail every queued query of the connection, each one counted and reported (Huly QB-115). The failure callbacks
+    /// it runs are completion callbacks: no link is installed under one (`link_installable_()`).
     void
     fail_all_pending_counted(error::db_error const &err) {
         drain_counter counter{*this};
+        ++_drain_depth;
+        auto drained = qb::scope_guard([this] {
+            if (--_drain_depth == 0 && !_link_gate->waiters.empty())
+                release_link_waiters_();
+        });
         root_transaction()->fail_all_pending(err, &counter);
         _query_sent = false;
     }
@@ -1779,21 +1859,26 @@ private:
             _stats.bytes_sent += static_cast<std::uint64_t>(after - before);
     }
 
+    /// A completion callback returned. The outermost one's return runs the drain a disconnect() or a link's loss
+    /// deferred under it, then lets go what waited for it to install a link (`link_free_awaiter`).
     void
     finish_query_callback() {
-        if (--_completion_callback_depth != 0 || _deferred_disconnect == DeferredDisconnect::none)
+        if (--_completion_callback_depth != 0)
             return;
-
-        const auto reason    = _deferred_disconnect;
-        _deferred_disconnect = DeferredDisconnect::none;
-        if (reason == DeferredDisconnect::client)
-            fail_all_pending_counted(error::connection_error("database disconnected by client"));
-        else
-            fail_all_pending_counted(error::client_error("database disconnected"));
-        _current_command = root_transaction();
-        _current_query   = nullptr;
-        _replan          = replan_phase::none;
-        _ready_for_query = false;
+        if (_deferred_disconnect != DeferredDisconnect::none) {
+            const auto reason    = _deferred_disconnect;
+            _deferred_disconnect = DeferredDisconnect::none;
+            if (reason == DeferredDisconnect::client)
+                fail_all_pending_counted(error::connection_error("database disconnected by client"));
+            else
+                fail_all_pending_counted(error::client_error("database disconnected"));
+            _current_command = root_transaction();
+            _current_query   = nullptr;
+            _replan          = replan_phase::none;
+            _ready_for_query = false;
+        }
+        if (!_link_gate->waiters.empty()) [[unlikely]]
+            release_link_waiters_();
     }
 
     /**
@@ -1830,6 +1915,12 @@ private:
     process_query(Transaction *cmd) {
         _ready_for_query = false;
         if (!_session_live)
+            return false;
+        // Never under a completion callback of this connection: the Transaction that owns it is the front of the queue
+        // until it returns, and advancing popped it -- destroyed under its own callback. Only a callback called outside
+        // the read dispatch (the client's own refusal, a fluent one run from its call) that runs the loop gets here, on
+        // a ReadyForQuery no query asked for; the frame that called it goes on with the queue when it returns (QB-1283).
+        if (_completion_callback_depth != 0) [[unlikely]]
             return false;
         if (!cmd)
             cmd = root_transaction();
@@ -3119,6 +3210,18 @@ public:
      *          run is already in progress. Resolves `true` at once on a connection that is already ready.
      *          An awaiter made by `connect(dsn, raw_io)` carries that transport and adopts it when awaited
      *          (Huly QB-1096); destroyed unawaited, it closes it.
+     *
+     *          From a completion callback of this connection -- a query's success or error callback, a fluent
+     *          `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost link drained --, a
+     *          connect() may be BEGUN (spawned, after a `disconnect()` or on a connection the callback finds `down`):
+     *          no link is installed and no session started while such a callback runs, whoever called it, nor while
+     *          the last link's teardown is owed or running; the attempt waits, and goes on once the callback has
+     *          returned. It must not be AWAITED there to its end (`run_sync(db.connect())`, a loop run until it
+     *          answers): the wait is bounded by the attempt's own deadline (`connect_timeout`), at which the attempt
+     *          fails -- `false`, `error()` reading `connection timeout: a completion callback of this connection had
+     *          not returned at the attempt's deadline` (or `the last link's teardown was not over ...`), no
+     *          StartupMessage sent -- so such a callback gets `false` after that deadline, never a link. The
+     *          attempts of a reconnection run wait the same way (Huly QB-1278, QB-1283).
      */
     struct connect_awaiter {
         Database<QB_IO_, NotifyDerived>                  &db;
@@ -3364,8 +3467,9 @@ public:
      * For a transport a program already holds -- one from a pool, one a supervisor handed over: the
      * first connection of the new lifecycle uses it, with the whole handshake (authentication, the hook
      * installed with `set_handshake()`, the LISTEN replay) under the connection's `connect_timeout`. Awaited
-     * from a callback of a link whose teardown is owed or running, the adoption first waits for that
-     * teardown, outside that bound: it ends when the callback returns.
+     * from a callback of a link whose teardown is owed or running, or from any completion callback of this
+     * connection, the adoption first waits for that teardown and for the callback's return, `connect_timeout`
+     * at most: past it the adoption fails and the transport is closed, no StartupMessage sent (see `connect_awaiter`).
      * `conn_opts` is the session's DSN all the same: it names the user and the database the
      * StartupMessage carries, and the address a reconnection run (`enable_auto_reconnect`) or a later
      * `connect()` dials -- only the first connection adopts.
@@ -4210,7 +4314,8 @@ public:
      *          fires with the cause, BEFORE the reconnection decision (a hook that disarms the policy
      *          prevents the run); then a run starts when the cause is not `user` and a policy is armed,
      *          else the connection is down. An error callback or the hook that calls `connect()` owns the
-     *          connection from then on: this loss decides nothing after it. One that calls `disconnect()` ends
+     *          connection from then on: this loss decides nothing after it (its link is installed once the teardown
+     *          is over and the callback has returned, see `connect_awaiter`). One that calls `disconnect()` ends
      *          the matter: no run starts, whatever policy was armed when the link was lost (`down` with
      *          `down_reason::user`, at once) or is armed by that callback (the connection stays `down` as the
      *          loss left it).
@@ -4308,14 +4413,13 @@ public:
      * @brief The link's teardown is over: what waited to install the next link goes on.
      * @details The last thing a standalone io's `dispose()` does, after `on(disconnected)` and the end of the
      *          transport. An attempt or an adoption that found the teardown owed or running is resumed from the
-     *          scheduler's next drain.
+     *          scheduler's next drain -- unless a completion callback is on the stack (a disconnect() it made from
+     *          outside the read dispatch ended the link in the call): its return resumes it (Huly QB-1283).
      */
     void
     on(qb::io::async::event::dispose &&) {
         _link_ending = false;
-        auto waiters = std::exchange(_link_gate->waiters, {});
-        for (const auto waiter : waiters)
-            qb::io::async::resume_via_current(waiter);
+        release_link_waiters_();
     }
 
     /**
@@ -4373,7 +4477,9 @@ public:
      *
      * Fails every in-flight and queued query, then completes the io teardown before it returns.
      * From inside a query or fluent transaction callback, queued failures run after it returns:
-     * draining sooner would destroy the Transaction that owns the executing callback.
+     * draining sooner would destroy the Transaction that owns the executing callback. Such a callback, and
+     * the failure callbacks this call runs, may begin a `connect()` but not await it to its end: no link is
+     * installed under them (see `connect_awaiter`).
      * Ending a ready session or a handshake, it leaves error() reading `database disconnected by client` -- from a
      * completion callback as outside one, whatever error the callback was handed or an earlier query left --,
      * unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that
@@ -4443,8 +4549,10 @@ private:
                 _error = error::connection_error("database disconnected by client");
         } else {
             on_error_query(error::connection_error("database disconnected by client"));
-            fail_all_pending_counted(error::connection_error("database disconnected by client"));
+            // Before the drain, which destroys the Transaction of the query just failed while the link is still open:
+            // that query's answer, read under a drained callback that runs the loop, finds no command (QB-1283).
             _current_command = root_transaction();
+            fail_all_pending_counted(error::connection_error("database disconnected by client"));
         }
     }
 };
