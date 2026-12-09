@@ -156,7 +156,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   already `down`, a run between two attempts -- `error()` keeps what it holds; and ending an attempt whose transport is
   still being made -- TCP, and for a secure database the SSLRequest and the TLS handshake --, which holds no error of
   its own yet, it reads `database disconnected by client` too, where the connection went `down(user)` reading `unknown
-  error`. And a run that spends its policy
+  error` -- or, on a connection an earlier `connect()` had failed on, that earlier failure: `error()` is not reset when
+  a `connect()` begins (a failure callback of a lost link that connects runs before `on_disconnected`, which reads the
+  loss there), so the connection knows instead that the `connect()` it began has no error of its own until one of its
+  attempts ends or installs its link. And a run that spends its policy
   (`connect_with_retry()`, an armed reconnection run) ended with the bare words `reconnection attempts exhausted`, the
   last attempt's error replaced, so a run against a role at its
   connection limit could not say why: it now ends `reconnection attempts exhausted -- the last attempt: <that error>`,
@@ -199,9 +202,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failure callback submits again -- made from an error callback of the read dispatch, and outside any callback -- and
   one made from a fluent `.then()` that then throws ("by client", where `error()` read the refused push or what was
   thrown); the same drain after the server's FATAL was read under a callback (the FATAL kept); a `disconnect()` while a
-  secure database's TLS negotiation is pending ("by client", where it read `unknown error`), between two attempts of
-  a run (the last attempt's error kept), from a fluent `.then()` and `.error()` callback and from the handshake hook
-  once its query was answered ("by client").
+  secure database's TLS negotiation is pending ("by client", where it read `unknown error`, and where it read the
+  failure of an earlier `connect()` to a port nobody listens on), between two attempts of a run (the last attempt's
+  error kept, that of an attempt the server failed and that of one that never had a link), from a fluent `.then()` and
+  `.error()` callback and from the handshake hook once its query was answered ("by client"), and from the hook after a
+  FATAL answered its query (the FATAL kept).
 
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under

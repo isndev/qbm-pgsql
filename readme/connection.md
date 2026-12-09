@@ -662,8 +662,9 @@ submits again is refused on the handle now down, a fluent `.then()` that disconn
 exception written up to the connection: `error()` and `on_disconnected` read the client's end (or the server's FATAL)
 all the same. With no session to end -- the connection already `down`, a run between two attempts -- `error()` keeps
 what it holds; an attempt ended while its transport is still being made (TCP, and for a secure database the
-SSLRequest and the TLS handshake), which holds no error of its own yet, reads `database disconnected by client` too
-(Huly QB-1283). The hooks report the transitions once each:
+SSLRequest and the TLS handshake), which holds no error of its own yet -- `error()` reading nothing, or what an earlier
+`connect()` left there: a `connect()` does not reset it --, reads `database disconnected by client` too (Huly QB-1283).
+The hooks report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

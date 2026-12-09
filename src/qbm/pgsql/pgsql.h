@@ -806,6 +806,7 @@ private:
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
+    bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
@@ -1229,6 +1230,7 @@ private:
         _password_salt.clear();
         _auth_message.clear();
         _error                 = error::db_error{no_error_yet};
+        _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
         _replan                = replan_phase::none;
@@ -1438,6 +1440,8 @@ private:
             const auto outcome = co_await attempt_(limit, alive, epoch);
             if (!*alive || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
+            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not.
+            _error_stale = false;
             if (outcome == attempt_outcome::ready)
                 co_return true;
             if (outcome == attempt_outcome::refused) {
@@ -1572,7 +1576,10 @@ private:
         return outcome;
     }
 
-    /// Start a lifecycle from idle or down, or say why not.
+    /// Start a lifecycle from idle or down, or say why not. error() is NOT reset here -- a failure callback of a lost
+    /// link that connects runs before the on_disconnected hook, which reads the loss there --: `_error_stale` says that
+    /// what it holds is an earlier lifecycle's, until an attempt of this one ends with its error or installs its link.
+    /// Read by disconnect() alone, while such an attempt is being made (Huly QB-1283).
     [[nodiscard]] bool
     begin_lifecycle_() {
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
@@ -1580,6 +1587,7 @@ private:
         ++_epoch;
         _stay_down    = false;
         _client_ended = false;
+        _error_stale  = true;
         _state        = qb::io::connection_state::connecting;
         consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
         return true;
@@ -4514,8 +4522,9 @@ public:
      * unless the server's error had already ended the session (a FATAL read, a LISTEN replay it failed): that
      * error stays, the server having ended the session first. With no session to end -- the connection already
      * `down`, a run between two attempts -- error() keeps what it holds; ending an attempt whose transport is still
-     * being made (TCP, the SSLRequest, the TLS handshake), which holds no error of its own yet, it reads
-     * `database disconnected by client` too (Huly QB-1283).
+     * being made (TCP, the SSLRequest, the TLS handshake), which holds no error of its own yet -- error() reading
+     * nothing, or the error an earlier `connect()` left --, it reads `database disconnected by client` too (Huly
+     * QB-1283).
      * Outside message dispatch, `on(disconnected)` has run and the watcher is stopped. It runs no loop pass, so no other
      * watcher and no coroutine is resumed under the caller -- safe from a coroutine body; the
      * coroutines awaiting a failed query resume at the caller's next pass (Huly QB-253). From
@@ -4551,8 +4560,9 @@ public:
                 end_session_();
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
-                // its own ends by the client; a run between two attempts keeps its last attempt's (QB-1283).
-                if (no_error_of_its_own_(_error))
+                // its own ends by the client, error() reading nothing yet or what an earlier lifecycle left there
+                // (`_error_stale`); a run between two attempts keeps its last attempt's (QB-1283).
+                if (_error_stale || no_error_of_its_own_(_error))
                     _error = error::connection_error("database disconnected by client");
                 enter_down_(qb::io::down_reason::user);
                 return;

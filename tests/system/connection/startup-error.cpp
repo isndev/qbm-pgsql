@@ -89,9 +89,11 @@
  *  - round 66 (d1, d2, review 64-A d8): "by client" is the last word of a disconnect() once its drain is over -- a
  *    drained failure callback that submits again (from an error callback of the read dispatch, outside any callback),
  *    a fluent `.then()` that disconnects then throws --, and the server's FATAL read under a callback stays through
- *    that drain; a disconnect() while a secure database's transport is being made reads "by client", between two
- *    attempts of a run it keeps the last attempt's error; a disconnect() from a fluent `.then()` / `.error()` callback
- *    and from the handshake hook follows the rule.
+ *    that drain; a disconnect() while a secure database's transport is being made reads "by client" -- on a first
+ *    connect() and on one that follows a failed connect(), whose error it does not keep --, between two attempts of a
+ *    run it keeps the last attempt's error (an attempt the server failed, an attempt that never had a link); a
+ *    disconnect() from a fluent `.then()` / `.error()` callback and from the handshake hook follows the rule, and from
+ *    the hook after a FATAL answered its query it keeps the FATAL.
  */
 
 #include <algorithm>
@@ -618,6 +620,22 @@ answer_of(qb::pg::tcp::database &db, std::string *why = nullptr) {
     if (why)
         *why = *error;
     return *outcome;
+}
+
+/// A port nobody listens on -- one that was free a moment ago --, 0 when none could be had; and its DSN.
+std::uint16_t
+a_port_nobody_listens_on() {
+    qb::io::tcp::listener gone;
+    if (gone.listen_v4(0, "127.0.0.1") != qb::io::SocketStatus::Done)
+        return 0;
+    const std::uint16_t port = gone.local_endpoint().port();
+    gone.disconnect();
+    return port;
+}
+
+std::string
+dsn_of(std::uint16_t port) {
+    return "tcp://test:test@127.0.0.1:" + std::to_string(port) + "[test]";
 }
 
 /// What on_disconnected and on_down read in error(), and the reasons each got.
@@ -2451,6 +2469,53 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsKeepsTheLastAttemptsError) 
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
 }
 
+// The same for attempts that never had a link: the first attempt of a run fails on its transport -- nobody listens
+// there --, which is an error of that run, and a disconnect() in the wait before the second attempt keeps it. (What
+// tells it from a connect() that has no error of its own YET is that an attempt of it has ended.)
+TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsThatHadNoLinkKeepsTheLastAttemptsError) {
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    std::vector<std::string> between;
+    auto                     said   = std::make_shared<Said>();
+    auto                     policy = two_attempts(db, between).with_initial_delay(500ms);
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, dsn_of(dead_port), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the run is not between two attempts";
+    ASSERT_EQ(between.front(), "connection / TLS handshake failed") << "the first attempt did not fail on its transport";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the run never answered";
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(std::string{db.error().what()}, "connection / TLS handshake failed") << "error() after disconnect() between two attempts";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+}
+
+// And once an attempt has installed its link, error() is that attempt's own, on a first connect() as on any: a hook
+// whose query the server answers with a FATAL, and which then disconnects -- the session the server's error ended
+// keeps that error through the client's disconnect().
+TEST(PgsqlStartupError, ADisconnectFromTheHookAfterAFatalAnsweredItsQueryKeepsTheFatal) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText)), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    std::string reply;
+    db.set_handshake([&db, &reply](qb::pg::handshake_session &hs) { return disconnecting_hook(hs, &db, &reply); });
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, connected);
+    ASSERT_EQ(reply, kAdminText) << "the hook's query was not failed by the server's FATAL: the case tests nothing";
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.code, "57P01") << "error() is not the server's FATAL: " << o.what;
+    EXPECT_TRUE(o.from_server);
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+}
+
 // Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
 // the hook resumed from the scheduler: outside any callback) -- the client's end, connect() false, never ready.
 TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {
@@ -2584,6 +2649,42 @@ TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeIsTheClients) {
     EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
     EXPECT_EQ(at_down, "database disconnected by client") << "on_down";
     EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
+}
+
+// d2's letter: "no error of its own" was read on error() alone, which a connect() does not reset. A connect() begun on a
+// connection whose error() still held an EARLIER connect()'s error -- here one to a port nobody listens on, failed --
+// kept that error through a disconnect() made while its transport was being made: down, `user`, and the failure of
+// another connection. The lifecycle a connect() begins has no error of its own until one of its attempts ends or
+// installs its link: the client's end, as on a first connect().
+TEST(PgsqlStartupError, ADisconnectWhileTheTransportIsBeingMadeForgetsAnEarlierConnectsError) {
+    Backend backend({{read_until_closed()}}); // the 8-octet SSLRequest is what it reads as the startup packet
+    ASSERT_TRUE(backend.listening());
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    qb::pg::tcp::ssl::database       db;
+    std::string                      at_down;
+    std::vector<qb::io::down_reason> downs;
+    db.on_down([&](qb::io::down_reason r) {
+        at_down = db.error().what();
+        downs.push_back(r);
+    });
+    ASSERT_FALSE(qb::io::async::run_sync(db.connect(dsn_of(dead_port)))) << "somebody listens on the port that was free";
+    const std::string earlier = db.error().what();
+    ASSERT_EQ(earlier, "connection / TLS handshake failed") << "the earlier connect() did not fail on its transport";
+    auto said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 10s)) << "the SSLRequest never came";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the transport is not being made: the case tests nothing";
+    ASSERT_EQ(std::string{db.error().what()}, earlier) << "error() no longer holds the earlier connect()'s: the case tests nothing";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&said, &backend] { return said->answered && backend.ended(); }, 10s))
+        << "connect() never answered, or the backend never saw the client's close";
+    backend.join();
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
+    EXPECT_EQ(at_down, "database disconnected by client") << "on_down";
+    EXPECT_EQ(downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer, qb::io::down_reason::user}));
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
 }
 

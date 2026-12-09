@@ -774,8 +774,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   disconnects then throws does not replace it. With no session to end -- the
   connection already `down`, a run between two attempts -- `error()` keeps what it
   holds; an attempt ended while its transport is still being made (TCP, SSLRequest,
-  TLS handshake), with no error of its own yet, reads `database disconnected by
-  client` too.
+  TLS handshake), with no error of its own yet -- `error()` reading nothing, or what
+  an earlier `connect()` left: `connect()` does not reset `error()` --, reads
+  `database disconnected by client` too.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
 - `connect_with_retry(policy)` makes the policy's attempts up front;
