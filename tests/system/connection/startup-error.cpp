@@ -2813,6 +2813,86 @@ TEST(PgsqlStartupError, ADrainedCallbackOfALostLinkThatConnectsOwnsError) {
     EXPECT_EQ(seen.at_disconnected, "connection / TLS handshake failed") << "on_disconnected, which runs after the drain";
 }
 
+// prepare_reconnect() does nothing under a completion callback of the connection: the frames under the callback still
+// read what it resets. Under the refusal's callback after its disconnect() -- the teardown over, which is all it
+// looked at -- it ran whole: error() reset under the callback, the current command and the queue's state rewritten.
+TEST(PgsqlStartupError, PrepareReconnectUnderTheRefusalsCallbackAfterItsDisconnectDoesNothing) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        called = false;
+    std::string before, after;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        called = true;
+        db.disconnect();
+        before = db.error().what();
+        db.prepare_reconnect();
+        after = db.error().what();
+    });
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
+    EXPECT_EQ(before, "database disconnected by client");
+    EXPECT_EQ(after, before) << "prepare_reconnect() reset error() under the callback";
+    EXPECT_EQ(o.what, "database disconnected by client") << "error() once the callback returned";
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// Nor while a link is installed: a disconnect() made outside a callback fails the query in flight with the link still
+// open, and prepare_reconnect() called from that failure callback closed the transport of a link whose watcher is
+// started, and reset error() under the callback.
+TEST(PgsqlStartupError, PrepareReconnectUnderAFailureCallbackOfADisconnectDoesNothing) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    Watched               seen;
+    seen.watch(db);
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool        called = false;
+    std::string before, after;
+    db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        called = true;
+        before = db.error().what();
+        db.prepare_reconnect();
+        after = db.error().what();
+    });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the query never left";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(called) << "the query in flight was not failed by disconnect()";
+    EXPECT_EQ(before, "database disconnected by client");
+    EXPECT_EQ(after, before) << "prepare_reconnect() reset error() under the callback";
+    EXPECT_TRUE(o.scripted) << "the client did not close the link";
+    EXPECT_EQ(o.what, "database disconnected by client");
+    EXPECT_EQ(seen.at_disconnected, "database disconnected by client") << "on_disconnected";
+    EXPECT_EQ(seen.disconnects, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
+    EXPECT_EQ(o.reason, qb::io::down_reason::user);
+}
+
+// A refusal callback that THROWS out of execute() -- the client's own refusal of an unknown statement, called back from
+// the call -- left the session unable to send: the queue stayed stopped on a live session, and every later query
+// waited for a ReadyForQuery no query had asked for. The queue goes on as if the callback had returned; the exception
+// reaches the caller of execute() all the same.
+TEST(PgsqlStartupError, ARefusalsCallbackThatThrowsLeavesTheQueueGoing) {
+    Backend backend({kAnsweringSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    EXPECT_THROW(db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
+                            [](qb::pg::error::db_error const &) { throw std::runtime_error("thrown by the refusal's callback"); }),
+                 std::runtime_error);
+    ASSERT_EQ(db.state(), qb::io::connection_state::ready) << "the session did not survive the throw: the case tests nothing";
+    std::string why;
+    EXPECT_EQ(answer_of(db, &why), 1) << "a query submitted after the throw was never answered (" << why << ")";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
 // Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
 // the hook resumed from the scheduler: outside any callback) -- the client's end, connect() false, never ready.
 TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {

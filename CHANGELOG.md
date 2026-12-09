@@ -237,7 +237,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   rule: called from a query callback after its `disconnect()`, it emptied the buffer the dispatch on the stack was
   reading, closed the descriptor under its watcher and zeroed the reason its teardown was owed for (a build with
   assertions stopped there: `io::reset_io_state() while a disconnect() is pending`); it now does nothing while that
-  teardown is owed or running -- the teardown releases the descriptor itself.
+  teardown is owed or running -- the teardown releases the descriptor itself. And it ran whole where no teardown was
+  owed any more: under a completion callback whose `disconnect()` had completed its teardown in the call (the client's
+  own refusal, called back from `execute()`), and under a failure callback of a `disconnect()` made outside a callback,
+  where the link is still installed -- `error()` reset under the callback, the queue's state rewritten under the frames
+  that read it, the transport of a link whose watcher is started closed. It does nothing under any completion callback
+  of the connection, nor while a link is installed (Huly QB-1283; two cases, both reading `unknown error` under the
+  callback before).
 - **No link is installed, and no session started, while a completion callback of the connection runs: a `connect()`
   awaited under one freed that callback's owner under it -- a use-after-free, the same in 3.3.0 (Huly QB-1283).** The
   client's own refusal of a statement it does not know -- `execute(name, params, ...)` of a name never prepared -- is
@@ -304,6 +310,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the connector's later report finds the attempt gone and closes its socket. The two cases of that phase held it wrongly
   -- their backend gave up after 5 s, which is what answered the `connect()` --: their backend now holds its end until
   the case releases it, and they assert the answer at the next pass.
+- **An error callback that throws out of `execute()` no longer stops the queue (Huly QB-1283).** The client refuses a
+  query it cannot send -- an unknown prepared statement -- from `execute()` itself, by calling its error callback. A
+  callback that threw left the queue stopped on a live session: every later query waited for a ReadyForQuery that no
+  query had asked for, and was never sent. The queue now goes on as if the callback had returned, and the exception
+  reaches the caller of `execute()` as before. `tests/system/connection/startup-error.cpp` holds it: a refusal whose
+  callback throws, then a query, answered (it was not sent: its backend gave up waiting for it).
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).**
   `on(disconnected)` read the lifecycle's epoch after the error callbacks of the work in flight had run, so what one
   of them had decided was not seen. With no reconnection policy, a `connect()` begun there was undone: the teardown

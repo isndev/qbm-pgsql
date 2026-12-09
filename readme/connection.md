@@ -594,10 +594,11 @@ What a completion callback may and may not do with the connection's lifecycle fo
   (`connect(dsn, raw_io)`), wait the same way.
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
-`prepare_reconnect()` does nothing there: the teardown that is owed releases the descriptor. One callback is not of
-that kind: the error callback of a query refused at once because the connection is not ready
-(`connection is not established`) runs from the call that submitted it, with nothing of the connection under it -- a
-`connect()` awaited there goes through.
+`prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a
+`disconnect()` made outside a callback): what it would reset is still read by the frames under the callback, and the
+teardown that is owed releases the descriptor. One callback is not of that kind: the error callback of a query refused
+at once because the connection is not ready (`connection is not established`) runs from the call that submitted it, with
+nothing of the connection under it -- a `connect()` awaited there goes through.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (link_free_awaiter, link_installable_, release_link_waiters_, attempt_, process_query) -->
 
 ### Reconnection: the contract

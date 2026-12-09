@@ -819,10 +819,11 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   wait is bounded by the attempt's `connect_timeout`, at which it answers `false`
   (`connection timeout: a completion callback of this connection had not returned at
   the attempt's deadline`), no StartupMessage sent. The queue does not advance under
-  a completion callback either, and `prepare_reconnect()` does nothing there. An error
-  callback of a lost link that calls `disconnect()` or `connect()` owns the connection,
-  as the `on_disconnected` hook does: no reconnection run after its `disconnect()`, no
-  `down` (and no `on_down`) after its `connect()`.
+  a completion callback either, and `prepare_reconnect()` does nothing there, nor while
+  a link is still installed. An error callback of a lost link that calls `disconnect()`
+  or `connect()` owns the connection, as the `on_disconnected` hook does: no
+  reconnection run after its `disconnect()`, no `down` (and no `on_down`) after its
+  `connect()`.
 - On a lost connection the disconnect handler calls `fail_all_pending(...)`, so
   every queued query and sub-transaction resumes its awaiter with an error
   instead of hanging; each drained query is counted in `stats()` and reported to

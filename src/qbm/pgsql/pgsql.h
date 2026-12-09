@@ -90,6 +90,7 @@
 #include <coroutine>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -2084,12 +2085,23 @@ private:
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
                 // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
-                on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
-                if (!_session_live)
-                    return false;
-                const bool dispatched = process_query(_current_command);
-                if (!dispatched && _session_live)
-                    _ready_for_query = true;
+                // A callback that THROWS: the queue goes on as if it had returned, then the exception reaches the caller
+                // -- it left `_ready_for_query` false on a live session, and every later query waited for a
+                // ReadyForQuery no query had asked for (QB-1283).
+                std::exception_ptr thrown;
+                try {
+                    on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
+                } catch (...) {
+                    thrown = std::current_exception();
+                }
+                bool dispatched = false;
+                if (_session_live) {
+                    dispatched = process_query(_current_command);
+                    if (!dispatched && _session_live)
+                        _ready_for_query = true;
+                }
+                if (thrown) [[unlikely]]
+                    std::rethrow_exception(thrown);
                 return dispatched;
             }
         } else if (_current_command->parent()) {
@@ -4591,7 +4603,9 @@ public:
      * old descriptor before the next `connect()`. Does nothing while a connection, a handshake or a
      * reconnection run owns the link, nor while the previous link's teardown is still owed or running -- a query
      * callback that has just called `disconnect()` is inside the read dispatch of that link, and an error
-     * callback of a lost link inside its teardown: the teardown releases the descriptor itself.
+     * callback of a lost link inside its teardown: the teardown releases the descriptor itself --, nor under any
+     * completion callback of this connection, where no link may be installed either (Huly QB-1283): call it
+     * once the callback has returned.
      *
      * @pre No pending queries on this connection (finish or drain the transaction queue first).
      */
@@ -4599,8 +4613,12 @@ public:
     prepare_reconnect() noexcept {
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
             return;
-        if (_link_ending)
-            return; // under the dispatch or the teardown of the link it would reset: that teardown does it
+        // Nor while a link is installed -- a disconnect() made outside a callback fails its work with the link still
+        // open --, nor while none may be installed: under a completion callback of this connection, a drain, the
+        // dispatch or the teardown of the link it would reset. The frames on the stack still read what this resets,
+        // and the teardown releases the descriptor itself (Huly QB-1278, QB-1283).
+        if (_link_open || !link_installable_())
+            return;
         // Transport is a private base of `tcp::client`; use public `in`/`out`/`transport`.
         this->in().reset();
         this->out().reset();
