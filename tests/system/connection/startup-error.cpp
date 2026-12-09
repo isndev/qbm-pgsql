@@ -65,9 +65,7 @@
  *    callback after an earlier query failed --, unless the server's FATAL had already ended the session: a ready
  *    session's 57P05 read, then disconnect() outside any callback, and disconnect() from the error callback of the query
  *    a 57P01 answered, keep the FATAL (down_reason `user`); on a connection already down (a ready link the peer
- *    closed), disconnect() ends no session: error() keeps the loss. On a TLS link whose handshake sent no certificate (the
- *    anonymous suites: an empty end-point hash), -PLUS and SCRAM-SHA-256 offered: the client answers SCRAM-SHA-256 with
- *    "n,,", never "y,,", which a server that offered -PLUS must fail; -PLUS offered alone there: the refusal.
+ *    closed), disconnect() ends no session: error() keeps the loss.
  *  - review 64-A, round 66 (P1): no link is installed and no session started while a completion callback of the
  *    connection runs, whoever called it -- a connect() awaited under the client's own refusal callback after its
  *    disconnect() (false at the attempt's deadline, no StartupMessage sent; begun and not awaited, it completes once
@@ -79,6 +77,11 @@
  *    callback of disconnect(), finds no command.
  *  - round 66 (m1): the error a callback was handed is a value of its own -- the client's refusal and the fluent
  *    `.error()` handed error() itself, which the callback's disconnect() rewrote under it.
+ *  - round 66 (P2): SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash -- a server certificate
+ *    whose signature digest cannot be computed, made here; the premise asserted: a peer certificate, an empty hash --
+ *    is a refusal, with SCRAM-SHA-256 beside it or alone, on a transport the test negotiated and on the client's own
+ *    default link; the rows around it: "p=tls-server-end-point" on a link that gives the hash, "y" where the server
+ *    offers no -PLUS, "n" on a cleartext link.
  */
 
 #include <algorithm>
@@ -91,6 +94,14 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef QB_HAS_SSL
+#include <cstring>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#endif
 
 #include <gtest/gtest.h>
 #include <qb/io/async.h>
@@ -318,6 +329,11 @@ public:
     queries() const noexcept {
         return _queries.load();
     }
+    /// The body of the last message those steps read; read it after join().
+    [[nodiscard]] std::string const &
+    last_message() const noexcept {
+        return _last;
+    }
     /// Ends an `until_released()` step.
     void
     release() noexcept {
@@ -370,8 +386,10 @@ private:
                     case Step::Kind::query: {
                         std::vector<std::uint8_t> body;
                         done = read_typed(peer, step.tag, body);
-                        if (done)
+                        if (done) {
+                            _last.assign(body.begin(), body.end());
                             ++_queries;
+                        }
                         break;
                     }
                     case Step::Kind::until_closed: {
@@ -412,6 +430,7 @@ private:
     std::atomic<bool>     _scripted{true};
     std::atomic<bool>     _released{false};
     std::atomic<bool>     _ended{false};
+    std::string           _last;
     std::thread           _thread;
 };
 
@@ -582,22 +601,78 @@ struct Watched {
 };
 
 #ifdef QB_HAS_SSL
-/// A raw TLS context that offers the anonymous suites alone -- TLS 1.2 at most, security level 0, no certificate --:
-/// the handshake sends no certificate, so qb-io's tls_server_end_point() finds no peer certificate and the client's
-/// end-point hash is empty. Falsy when this OpenSSL refuses the settings.
+/// A self-signed RSA certificate and its key, made once: the server's on the TLS links of this suite.
+struct TestIdentity {
+    X509     *certificate = nullptr;
+    EVP_PKEY *key         = nullptr;
+
+    TestIdentity() {
+        key             = EVP_RSA_gen(2048);
+        certificate     = X509_new();
+        X509_NAME *name = X509_NAME_new();
+        const bool made =
+            key && certificate && name && ASN1_INTEGER_set(X509_get_serialNumber(certificate), 1) == 1
+            && X509_gmtime_adj(X509_getm_notBefore(certificate), -3600) != nullptr
+            && X509_gmtime_adj(X509_getm_notAfter(certificate), 3600) != nullptr && X509_set_pubkey(certificate, key) == 1
+            && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("localhost"), -1, -1, 0) == 1
+            && X509_set_subject_name(certificate, name) == 1 && X509_set_issuer_name(certificate, name) == 1
+            && X509_sign(certificate, key, EVP_sha256()) > 0;
+        X509_NAME_free(name);
+        if (!made) {
+            X509_free(certificate);
+            certificate = nullptr;
+        }
+    }
+    TestIdentity(TestIdentity const &)            = delete;
+    TestIdentity &operator=(TestIdentity const &) = delete;
+    ~TestIdentity() {
+        X509_free(certificate);
+        EVP_PKEY_free(key);
+    }
+};
+
+/// Whether the server's certificate lets qb-io compute the TLS end-point hash.
+enum class EndPointHash { computable, not_computable };
+
+/// A server TLS context presenting the suite's certificate. `not_computable`: the same certificate with its two
+/// signatureAlgorithm OIDs -- the certificate's and its TBS's, sha256WithRSAEncryption (1.2.840.113549.1.1.11) --
+/// rewritten in the DER to md2WithRSAEncryption (1.2.840.113549.1.1.2). It still parses and its signature no longer
+/// verifies; the digest its signature names is one OpenSSL has no method for, so qb-io's tls_server_end_point() is
+/// empty WITH a peer certificate -- what anyone who answers the TLS handshake can present to a client that does not
+/// verify the certificate, the client's default. No cipher-suite family is needed: an OpenSSL server presents it at
+/// its default security level and an unverifying client completes the handshake over it (measured: OpenSSL 4.1.0, TLS
+/// 1.3). Falsy when this OpenSSL does not take it.
 qb::io::ssl::Context
-anonymous_tls(bool server) {
-    SSL_CTX *ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
-    if (ctx == nullptr)
+server_tls(EndPointHash hash) {
+    static const TestIdentity identity;
+    if (identity.certificate == nullptr)
         return {};
-    if (SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION) != 1 || SSL_CTX_set_cipher_list(ctx, "aNULL:@SECLEVEL=0") != 1) {
+    X509 *presented = nullptr;
+    if (hash == EndPointHash::computable) {
+        presented = X509_dup(identity.certificate);
+    } else {
+        static const unsigned char sha256_with_rsa[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
+        unsigned char             *der               = nullptr;
+        const int                  size              = i2d_X509(identity.certificate, &der);
+        int                        rewritten         = 0;
+        for (int i = 0; size > 0 && i + static_cast<int>(sizeof sha256_with_rsa) <= size; ++i) {
+            if (std::memcmp(der + i, sha256_with_rsa, sizeof sha256_with_rsa) == 0) {
+                der[i + static_cast<int>(sizeof sha256_with_rsa) - 1] = 0x02; // ...1.1.2: md2WithRSAEncryption
+                ++rewritten;
+            }
+        }
+        const unsigned char *from = der;
+        if (rewritten == 2)
+            presented = d2i_X509(nullptr, &from, size);
+        OPENSSL_free(der);
+    }
+    SSL_CTX   *ctx   = presented ? SSL_CTX_new(TLS_server_method()) : nullptr;
+    const bool taken = ctx && SSL_CTX_use_certificate(ctx, presented) == 1 && SSL_CTX_use_PrivateKey(ctx, identity.key) == 1;
+    X509_free(presented);
+    if (!taken) {
         SSL_CTX_free(ctx);
         return {};
     }
-    SSL_CTX_set_security_level(ctx, 0);
-    if (server)
-        SSL_CTX_set_dh_auto(ctx, 1);
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
     return qb::io::ssl::Context::adopt(ctx);
 }
 
@@ -615,14 +690,14 @@ tls_read_until_closed(qb::io::tcp::ssl::socket &session) {
     }
 }
 
-/// A backend on one TLS link of the anonymous suites: it negotiates PostgreSQL's TLS, reads the StartupMessage, offers
+/// A backend on one TLS link, its certificate `tls`'s: it negotiates PostgreSQL's TLS, reads the StartupMessage, offers
 /// `mechanisms` (AuthenticationSASL), then reads the client's SASLInitialResponse -- its mechanism and its first
 /// message kept -- and closes the link; or, when the client sends none, sees it close the link.
 class TlsSaslBackend {
 public:
-    explicit TlsSaslBackend(std::vector<std::string> mechanisms)
+    TlsSaslBackend(std::vector<std::string> mechanisms, qb::io::ssl::Context tls)
         : _mechanisms(std::move(mechanisms))
-        , _tls(anonymous_tls(true)) {
+        , _tls(std::move(tls)) {
         _listening = _tls.ok() && _listener.listen_v4(0, "127.0.0.1") == qb::io::SocketStatus::Done;
         if (!_listening)
             return;
@@ -722,34 +797,42 @@ private:
     std::thread              _thread;
 };
 
-/// What connect() over such a link gave: whether the test's TLS negotiation ran, whether the link gave no end-point
-/// hash (the case's premise), whether the connection became ready.
-struct AnonymousTlsConnect {
-    bool negotiated        = false;
-    bool no_end_point_hash = false;
-    bool connected         = false;
-    bool backend_ended     = false;
+/// What connect() over such a link gave: whether the test's TLS negotiation ran, what the link gives the client -- a
+/// peer certificate, an end-point hash (the cases' premises) --, whether the connection became ready.
+struct TlsConnect {
+    bool negotiated       = false;
+    bool peer_certificate = false;
+    bool end_point_hash   = false;
+    bool connected        = false;
+    bool backend_ended    = false;
 };
 
-/// connect() of a secure database through a transport whose TLS negotiation -- the anonymous suites -- the test ran,
-/// against `backend`.
-AnonymousTlsConnect
-connect_over_anonymous_tls(TlsSaslBackend &backend, qb::pg::tcp::ssl::database &db) {
-    AnonymousTlsConnect out;
-    auto                client_tls = anonymous_tls(false);
+/// connect() of a secure database through a transport whose TLS negotiation the test ran against `backend`, with the
+/// TLS context the database makes from its default options: the client's, verification off.
+TlsConnect
+connect_over_tls(TlsSaslBackend &backend, qb::pg::tcp::ssl::database &db) {
+    TlsConnect          out;
+    auto                client_tls = qb::io::ssl::Context::client();
     qb::io::tcp::socket plain;
+    client_tls.verify(qb::io::ssl::VerifyMode::none);
     if (!client_tls.ok() || plain.connect_v4("127.0.0.1", backend.port()) != 0)
         return out;
     qb::io::tcp::ssl::socket negotiated;
     if (!negotiate_postgres_tls(plain, client_tls, negotiated))
         return out;
     out.negotiated        = true;
-    out.no_end_point_hash = negotiated.tls_server_end_point().empty();
+    out.peer_certificate  = SSL_get0_peer_certificate(negotiated.ssl_handle()) != nullptr;
+    out.end_point_hash    = !negotiated.tls_server_end_point().empty();
     const std::string dsn = "tcp://test:test@127.0.0.1:" + std::to_string(backend.port()) + "[test]";
     out.connected         = static_cast<bool>(qb::io::async::run_sync(db.connect(dsn, std::move(negotiated))));
     out.backend_ended     = qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
     return out;
 }
+
+/// The refusal of SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash (qbm-pgsql's words).
+const std::string kNoEndPointHash =
+    "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no server "
+    "certificate, or one whose signature digest cannot be computed)";
 #endif // QB_HAS_SSL
 
 } // namespace startup_error_test
@@ -2023,41 +2106,108 @@ TEST(PgsqlStartupError, TheFluentErrorCallbackKeepsTheErrorItWasHandedThroughIts
 }
 
 #ifdef QB_HAS_SSL
-// Review 63 d1: a TLS link whose handshake sent no certificate (the anonymous suites) gives no end-point hash, so the
-// client cannot bind on it. SCRAM-SHA-256-PLUS and SCRAM-SHA-256 offered: the client answers SCRAM-SHA-256 with the
-// gs2 flag "n" (it does not bind here), never "y" -- "the client supports binding and thinks the server does not",
-// which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL: 28000 "SCRAM channel binding negotiation
-// error"). The backend reads the answer, then closes the link.
-TEST(PgsqlStartupError, ScramOnATlsLinkThatCannotBindAnswersWithoutBinding) {
-    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"});
-    ASSERT_TRUE(backend.listening()) << "this OpenSSL gives no server context of the anonymous suites";
+// Round 66, P2 (the pilot's decision, review 64-A m2; it reverses round 65's answer): SCRAM-SHA-256-PLUS and
+// SCRAM-SHA-256 offered on a TLS link that gives the client no end-point hash. Who decides that the hash is empty is the
+// peer -- here a certificate whose signature digest cannot be computed, which anyone who answers the TLS handshake of a
+// client that does not verify can present, relaying a real server's list as it is. Round 65 answered SCRAM-SHA-256 with
+// the gs2 flag "n", which a server accepts: the relayed exchange completed unbound, where 3.3.0's "y" was refused by
+// PostgreSQL (28000). The client refuses: it answers no mechanism, and the connection is down with handshake_refused.
+TEST(PgsqlStartupError, ScramPlusOnATlsLinkWithNoEndPointHashIsARefusal) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::not_computable));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
     qb::pg::tcp::ssl::database db;
-    const auto                 c = connect_over_anonymous_tls(backend, db);
+    const auto                 c = connect_over_tls(backend, db);
     backend.join();
-    ASSERT_TRUE(c.negotiated) << "the TLS negotiation of the anonymous suites failed";
-    ASSERT_TRUE(c.no_end_point_hash) << "the link gives an end-point hash: the case tests nothing";
-    EXPECT_TRUE(c.backend_ended);
-    ASSERT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse";
-    EXPECT_FALSE(c.connected);
-    EXPECT_EQ(backend.mechanism(), "SCRAM-SHA-256");
-    EXPECT_EQ(backend.first_message().substr(0, 3), "n,,") << "the client's first message: " << backend.first_message();
-}
-
-// Review 62 d2 (a), its TLS branch: SCRAM-SHA-256-PLUS offered ALONE on that link -- the refusal, as on a cleartext link.
-TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkThatCannotBindIsARefusal) {
-    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS"});
-    ASSERT_TRUE(backend.listening()) << "this OpenSSL gives no server context of the anonymous suites";
-    qb::pg::tcp::ssl::database db;
-    const auto                 c = connect_over_anonymous_tls(backend, db);
-    backend.join();
-    ASSERT_TRUE(c.negotiated) << "the TLS negotiation of the anonymous suites failed";
-    ASSERT_TRUE(c.no_end_point_hash) << "the link gives an end-point hash: the case tests nothing";
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the test's certificate failed";
+    ASSERT_TRUE(c.peer_certificate) << "the link has no peer certificate: the case tests another cause of an empty hash";
+    ASSERT_FALSE(c.end_point_hash) << "the link gives an end-point hash: the case tests nothing";
     EXPECT_TRUE(c.backend_ended) << "the backend never saw the client's close";
-    EXPECT_FALSE(backend.answered()) << "the client answered a mechanism with " << backend.first_message();
+    EXPECT_FALSE(backend.answered()) << "the client answered " << backend.mechanism() << " with " << backend.first_message();
     EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link";
     EXPECT_FALSE(c.connected);
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
-    EXPECT_EQ(std::string{db.error().what()}, "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give");
+    EXPECT_EQ(std::string{db.error().what()}, kNoEndPointHash);
+}
+
+// -PLUS offered ALONE on that link: the same refusal, the same words (it was a refusal already, in the cleartext
+// link's words).
+TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkWithNoEndPointHashIsARefusal) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS"}, server_tls(EndPointHash::not_computable));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the test's certificate failed";
+    ASSERT_TRUE(c.peer_certificate) << "the link has no peer certificate: the case tests another cause of an empty hash";
+    ASSERT_FALSE(c.end_point_hash) << "the link gives an end-point hash: the case tests nothing";
+    EXPECT_TRUE(c.backend_ended) << "the backend never saw the client's close";
+    EXPECT_FALSE(backend.answered()) << "the client answered " << backend.mechanism() << " with " << backend.first_message();
+    EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link";
+    EXPECT_FALSE(c.connected);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(std::string{db.error().what()}, kNoEndPointHash);
+}
+
+// The same server on the client's own default link -- connect(dsn), nothing set: the SSLRequest, a TLS handshake that
+// verifies no certificate, the suites OpenSSL offers by default. The refusal is reached there: the link the two cases
+// above negotiated by hand, with its premise read on the socket, is the one the client makes by itself.
+TEST(PgsqlStartupError, ScramPlusOnTheDefaultTlsLinkWithNoEndPointHashIsARefusal) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::not_computable));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
+    qb::pg::tcp::ssl::database db;
+    const bool connected = qb::io::async::run_sync(db.connect("tcp://test:test@127.0.0.1:" + std::to_string(backend.port()) + "[test]"));
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_FALSE(backend.answered()) << "the client answered " << backend.mechanism() << " with " << backend.first_message();
+    EXPECT_TRUE(backend.closed_by_client()) << "the client did not close the link, or never reached the SASL request";
+    EXPECT_FALSE(connected);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(std::string{db.error().what()}, kNoEndPointHash);
+}
+
+// The rows around it, on the wire. A TLS link that gives the hash, -PLUS offered: the client binds -- SCRAM-SHA-256-PLUS,
+// "p=tls-server-end-point".
+TEST(PgsqlStartupError, ScramPlusOnATlsLinkThatGivesTheEndPointHashBinds) {
+    TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::computable));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the test's certificate failed";
+    ASSERT_TRUE(c.end_point_hash) << "the link gives no end-point hash: the case tests nothing";
+    ASSERT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse: " << db.error().what();
+    EXPECT_EQ(backend.mechanism(), "SCRAM-SHA-256-PLUS");
+    EXPECT_EQ(backend.first_message().substr(0, 24), "p=tls-server-end-point,,") << "the client's first message: " << backend.first_message();
+}
+
+// A TLS link, -PLUS not offered: "y" -- the client could bind and thinks the server cannot, which a server whose
+// -PLUS was stripped on the way refuses. The hash is not asked for.
+TEST(PgsqlStartupError, ScramOnATlsLinkWhoseServerOffersNoPlusSaysItCouldBind) {
+    TlsSaslBackend backend({"SCRAM-SHA-256"}, server_tls(EndPointHash::not_computable));
+    ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
+    qb::pg::tcp::ssl::database db;
+    const auto                 c = connect_over_tls(backend, db);
+    backend.join();
+    ASSERT_TRUE(c.negotiated) << "the TLS negotiation over the test's certificate failed";
+    ASSERT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse: " << db.error().what();
+    EXPECT_EQ(backend.mechanism(), "SCRAM-SHA-256");
+    EXPECT_EQ(backend.first_message().substr(0, 3), "y,,") << "the client's first message: " << backend.first_message();
+}
+
+// A cleartext link, -PLUS and SCRAM-SHA-256 offered: "n" -- no binding applies there; the one link that says it.
+TEST(PgsqlStartupError, ScramOnACleartextLinkSaysItDoesNotBind) {
+    Backend backend({{say(authentication_sasl({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"})), read_message('p')}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    const bool            connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    const auto            o         = outcome_of(backend, db, connected);
+    ASSERT_TRUE(o.scripted) << "the client sent no SASLInitialResponse: " << o.what;
+    // SASLInitialResponse: the mechanism, NUL-terminated; the first message's length (int32); the first message.
+    const auto &body = backend.last_message();
+    const auto  nul  = body.find('\0');
+    ASSERT_TRUE(nul != std::string::npos && body.size() >= nul + 8) << "the SASLInitialResponse is malformed";
+    EXPECT_EQ(body.substr(0, nul), "SCRAM-SHA-256");
+    EXPECT_EQ(body.substr(nul + 5, 3), "n,,") << "the client's first message";
 }
 #endif // QB_HAS_SSL
 

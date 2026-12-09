@@ -269,9 +269,12 @@ it — a refusal: `down(handshake_refused)`, never retried. The gate is re-armed
 the connection installs a new link, the single choke point all connect paths funnel through), so a bare reconnect
 cannot carry a stale "verified" flag across connections. GSS/SSPI/Kerberos, an SCM credential, a SASL mechanism other
 than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is a refusal that names it --
-`down(handshake_refused)`, never retried (Huly QB-1283) --, and so is SCRAM-SHA-256-PLUS offered alone on a link that
-gives no channel binding (a cleartext link, a TLS end-point hash that is empty): "the server offers only
-SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give". A build without OpenSSL refuses SCRAM and MD5
+`down(handshake_refused)`, never retried (Huly QB-1283) --, and so are SCRAM-SHA-256-PLUS offered alone on a cleartext
+link ("the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give") and
+SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRAM-SHA-256 beside it or alone ("the
+server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no server certificate, or
+one whose signature digest cannot be computed)"; see channel binding below). A build without OpenSSL refuses SCRAM and
+MD5
 the same way, naming the SASL mechanisms the server offered. A malformed SCRAM server message (including a mismatched
 nonce) throws; the throw is contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`):
 the attempt fails with "the client could not answer the server's authentication: <what>" (a plain `connect()` resolves
@@ -288,13 +291,18 @@ mutual-auth gate is satisfied for a SCRAM handshake.
 is mixed into the SCRAM proof, binding the authentication to this exact TLS channel. An active man-in-the-middle holding
 valid credentials cannot relay it onto another channel — the bound proof would not verify. The gs2 cbind-flag follows
 RFC 5802: `p=tls-server-end-point` when bound; `y` over TLS when the server did *not* advertise `-PLUS` (so the server
-can detect a downgrade that stripped it); `n` on a cleartext link, and over TLS when the server advertised `-PLUS` and
-`SCRAM-SHA-256` but the link gives no end-point hash (a handshake that sent no certificate): the client cannot bind
-there, and a `y` is what a server that advertised `-PLUS` must fail (RFC 5802 §6 -- PostgreSQL answers 28000, "SCRAM
-channel binding negotiation error"), since 3.4 (Huly QB-1283). Negotiation is automatic; check the result with
-`db.used_channel_binding()`.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (on_authentication, used_channel_binding); qb/src/qb/io/tcp/ssl/socket.cpp (tls_server_end_point) -->
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2183-2226,2280-2285 (in that order: gs2 cbind-flag negotiation; cbind_input) -->
+can detect a downgrade that stripped it); `n` on a cleartext link, and there alone. Over TLS, `-PLUS` advertised and
+no end-point hash to bind with is a **refusal** since 3.4 (Huly QB-1283), `SCRAM-SHA-256` advertised beside it or
+not: `down(handshake_refused)`, no SASL answer sent. The link gives no hash when the server sent no certificate, or
+one whose signature algorithm names a digest OpenSSL cannot compute -- the peer's choice, on a link whose certificate
+the client does not verify by default; a `y` there is what a server that advertised `-PLUS` must fail (RFC 5802 §6 --
+PostgreSQL answers 28000, "SCRAM channel binding negotiation error"; what the client sent through 3.3), and an `n`,
+which a server accepts, would let whoever answers the TLS handshake relay the exchange unbound. libpq fails that link
+too. This closes one row of the SCRAM table by name, nothing more: on an unverified link the same party can ask for a
+cleartext or an MD5 password instead, which the client answers on any link -- the TLS channel itself and any non-SCRAM
+auth stay unprotected until `ssl_verify_mode::full` verifies the server. Negotiation is automatic; check the result
+with `db.used_channel_binding()`.
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (on_authentication, answer_authentication_: the gs2 cbind-flag negotiation and cbind_input; used_channel_binding); qb/src/qb/io/tcp/ssl/socket.cpp (tls_server_end_point) -->
 
 ---
 
@@ -614,8 +622,9 @@ no other coroutine can slip a query past the gate while the hook is suspended.
 3D000 (the database does not exist), a SCRAM server proof that does not verify, a build without OpenSSL asked for SCRAM
 (the SASL mechanisms offered named) or MD5, an authentication request the client does not implement (Kerberos V5, an
 SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256: "the server asks for <it> authentication (code
-<n>), which this client does not implement"), SCRAM-SHA-256-PLUS offered alone on a link that gives no channel binding,
-and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never retried, `error()` holding the
+<n>), which this client does not implement"), SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash or
+alone on a cleartext link, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never
+retried, `error()` holding the
 reason. Any other startup failure (57P03, the server is starting; 53300, too many connections), a link lost during the
 handshake or a handshake past the attempt's deadline is one more attempt, and every attempt ends with an error of its
 own: the server's error that ended it -- a startup the server failed, a FATAL of the handshake (the backend exits after

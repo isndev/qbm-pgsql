@@ -2184,9 +2184,9 @@ public:
      * For each authentication type, this method constructs and sends the
      * appropriate response message according to the PostgreSQL protocol and
      * authentication specifications. A method it does not implement -- Kerberos V5,
-     * an SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256 --
-     * or SCRAM-SHA-256-PLUS offered alone on a link that gives no channel binding
-     * refuses the session: retrying cannot make it succeed (Huly QB-1283).
+     * an SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256 --,
+     * SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, or offered
+     * alone on a cleartext link, refuses the session: retrying cannot make it succeed (Huly QB-1283).
      *
      * @param msg Authentication message from the server
      */
@@ -2272,24 +2272,34 @@ public:
                 refuse_auth_without_ssl(("SASL mechanism " + offered).c_str());
 #else
                 // Negotiate channel binding (RFC 5802 §6 gs2-cbind-flag / RFC 5929):
-                //   - cleartext link             -> "n,," (binding not applicable)
+                //   - cleartext link             -> "n,," (binding not applicable): the one link that says it
                 //   - TLS + server offers -PLUS  -> "p=tls-server-end-point,," + bind data
                 //   - TLS + server lacks -PLUS   -> "y,," (we support it; the server then
                 //                                   detects a MITM that stripped -PLUS)
-                //   - TLS + -PLUS and the plain  -> "n,," with SCRAM-SHA-256: this link gives
-                //     mechanism, no end-point       no end-point hash (no peer certificate), so
-                //     hash                          the client cannot bind on it. Never "y,,":
-                //                                   a server that offered -PLUS MUST fail it
-                //                                   (§6), and PostgreSQL does, on a TLS link:
-                //                                   28000 "SCRAM channel binding negotiation
-                //                                   error" (Huly QB-1283)
-                //   - -PLUS alone, no binding    -> a refusal: the only mechanism offered
+                //   - TLS + -PLUS, no end-point  -> a refusal, SCRAM-SHA-256 offered beside it or not. Who
+                //     hash                          decides that the hash is empty is the PEER -- no certificate,
+                //                                   or one whose signature digest cannot be computed -- and by
+                //                                   default the client does not verify that certificate: "n,,"
+                //                                   there let whoever answers the TLS handshake relay the exchange
+                //                                   unbound (a server accepts "n"), and "y,," is what a server that
+                //                                   offered -PLUS must fail (PostgreSQL: 28000). The client fails
+                //                                   closed (Huly QB-1283)
+                //   - cleartext + -PLUS alone    -> a refusal: the only mechanism offered
                 //                                   cannot run on this link (Huly QB-1283)
                 using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
                 _channel_binding.clear();
                 if constexpr (transport_sock::is_secure()) {
-                    if (offers_plus)
+                    if (offers_plus) {
                         _channel_binding = this->transport().tls_server_end_point();
+                        if (_channel_binding.empty()) {
+                            QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS, and this TLS link gives no end-point hash to bind with");
+                            refuse_startup_(error::connection_error{
+                                "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash this link does not give (no "
+                                "server certificate, or one whose signature digest cannot be computed)"
+                            });
+                            break;
+                        }
+                    }
                 }
                 if (!offers && _channel_binding.empty()) {
                     QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS alone, and this link gives no channel binding");
@@ -2307,10 +2317,8 @@ public:
                     if (!_channel_binding.empty()) {
                         selected_mechanism = "SCRAM-SHA-256-PLUS";
                         _gs2_header        = "p=tls-server-end-point,,";
-                    } else if (offers_plus) {
-                        _gs2_header = "n,,"; // this link cannot bind: "y" only when the server offered no -PLUS
                     } else {
-                        _gs2_header = "y,,";
+                        _gs2_header = "y,,"; // the server offered no -PLUS: offered and unbindable, it was refused above
                     }
                 } else {
                     _gs2_header = "n,,";

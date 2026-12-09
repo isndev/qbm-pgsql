@@ -104,13 +104,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `handshake_refused`, "the server asks for <it> authentication (code <n>), which this client does not implement",
   never one more attempt (it threw, and a run tried again what can never succeed), as a build without OpenSSL asked
   for SCRAM is -- that build now naming the SASL mechanisms the server offered, an OAUTHBEARER list refused in the
-  same words as with OpenSSL --; so is SCRAM-SHA-256-PLUS offered alone on a link that gives no channel binding (a
-  cleartext link, an empty TLS end-point hash), which the client answered with SCRAM-SHA-256, a mechanism the server had
-  not offered: "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give". Offered
-  beside SCRAM-SHA-256 on a TLS link that gives no end-point hash (a handshake that sent no certificate), -PLUS was
-  answered with SCRAM-SHA-256 and the gs2 flag `y` -- "the client supports channel binding and thinks the server does
-  not" --, which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL answers 28000, "SCRAM channel binding
-  negotiation error", a refusal): the client answers `n`, it cannot bind on that link. An
+  same words as with OpenSSL --; so is SCRAM-SHA-256-PLUS offered alone on a cleartext link, which the client answered
+  with SCRAM-SHA-256, a mechanism the server had not offered: "the server offers only SCRAM-SHA-256-PLUS, which needs
+  channel binding this link cannot give"; and so is SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point
+  hash, with SCRAM-SHA-256 beside it or alone: "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point
+  hash this link does not give (no server certificate, or one whose signature digest cannot be computed)". Whether
+  that hash is empty is the peer's to decide -- it sends no certificate, or one whose signature algorithm names a digest
+  OpenSSL cannot compute (measured on OpenSSL 4.1.0: md2WithRSAEncryption or md4WithRSAEncryption written in the place
+  of sha256WithRSAEncryption; a server presents such a certificate at its default security level, and a client that
+  does not verify completes TLS 1.3 over it) --, and the client does not verify the server's certificate by default.
+  Through 3.3.0 that row was answered with SCRAM-SHA-256 and the gs2 flag `y` -- "the client supports channel binding
+  and thinks the server does not" --, which a server that offered -PLUS must fail (RFC 5802 §6; PostgreSQL answers
+  28000, "SCRAM channel binding negotiation error"): closed, but late and unnamed, and with -PLUS offered alone the
+  answer named a mechanism the server had not offered. The client now refuses by name, before any SASL answer; the flag
+  `n`, which a server accepts, would let whoever answers the TLS handshake relay the exchange unbound. libpq fails the
+  same link (18.7 and 14.25, run against the same certificate: "could not determine server certificate signature
+  algorithm"). The bound is unchanged, and is not this entry's to move: on a link whose certificate is not verified the
+  same party can ask for a cleartext or an MD5 password instead, which the client answers on any link -- one row of the
+  SCRAM table fails closed by name, an unverified link does not thereby resist an active party
+  (`ssl_verify_mode::full` is what verifies the server). An
   authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
   protocol violation (`protocol`), unanswered, as before, never a refusal written over a session that goes on;
   `error()` reads the loss, `database disconnected`, as for bytes the protocol refuses. A ready
@@ -161,8 +173,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   query the server failed (42P01) and of the client's own refusal, and from a success callback after a failed query
   ("by client", where `error()` kept the query's error); a `disconnect()` after a ready session's 57P05 was read, and
   from the error callback of the query a 57P01 answered (the FATAL kept, `down_reason()` `user`), and on a connection
-  already down (the loss kept); on a TLS link of the anonymous suites -- no certificate, no end-point hash --, -PLUS
-  and SCRAM-SHA-256 offered (`n`, where it sent `y`), -PLUS alone (the refusal).
+  already down (the loss kept); on a TLS link whose server certificate gives no end-point hash -- made in the test, its
+  signature algorithm rewritten to one whose digest cannot be computed, the premise asserted: a peer certificate, an
+  empty hash --, -PLUS offered with SCRAM-SHA-256 and alone, on a transport the test negotiated and on the client's own
+  default link (the refusal, where it sent `y`); and the rows around it on the wire: `p=tls-server-end-point` on a link
+  that gives the hash, `y` where the server offers no -PLUS, `n` on a cleartext link.
 
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A query's callback runs
   inside the read dispatch of the connection's own link. `disconnect()` called there cannot tear that link down under
