@@ -3583,6 +3583,51 @@ TEST(PgsqlStartupError, AFluentErrorOfADrainIsHandedTheConnectionsWordNotAnEarli
     }
 }
 
+// A fluent `.error()` runs in its node's destructor, after the drain told its observer: what it writes -- here a query
+// submitted again, refused -- is put back before the next drained query's callback, which reads error(), by the
+// restore that precedes each drained query alone.
+TEST(PgsqlStartupError, WhatAFluentErrorOfADrainWritesIsPutBackBeforeTheNextDrainedCallback) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string refused, read_after;
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).error([&](qb::pg::error::db_error const &) {
+        db.execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
+    });
+    db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) { read_after = db.error().what(); });
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "no query left";
+    db.disconnect();
+    ASSERT_FALSE(refused.empty()) << "the fluent callback's query was not refused: the case tests nothing";
+    EXPECT_EQ(read_after, "database disconnected by client") << "the next drained callback read the fluent callback's refused push";
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
+// And where nothing follows the drain -- deferred to the return of the refusal's callback that disconnected, called
+// from execute(), its teardown already run in that call --, what the drain's last fluent `.error()` writes is put back
+// by the drain's last restore alone: error() reads the client's end once execute() has returned.
+TEST(PgsqlStartupError, WhatTheLastFluentErrorOfADeferredDrainWritesIsPutBackAtItsEnd) {
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    std::string refused;
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        db.execute("SELECT 3", qb::pg::discard_query, qb::pg::discard_error).error([&](qb::pg::error::db_error const &) {
+            db.execute("SELECT 5", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
+        });
+        db.disconnect();
+    });
+    ASSERT_FALSE(refused.empty()) << "the fluent callback's query was not refused: the case tests nothing";
+    EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client") << "the drain's last callback's refused push stayed";
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+    EXPECT_EQ(backend.queries(), 0);
+}
+
 // A hook is a callback the connection calls: what its own push wrote is not the connection's error either. on_down is
 // the last one told -- nothing follows it that would put the word back.
 TEST(PgsqlStartupError, WhatAHooksOwnRefusedPushWroteIsNotTheConnectionsError) {
