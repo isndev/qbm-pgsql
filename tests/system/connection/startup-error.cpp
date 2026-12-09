@@ -115,6 +115,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <stdexcept>
@@ -1187,6 +1188,156 @@ failing_query_hook(qb::pg::handshake_session &hs) {
     auto r = co_await hs.execute("SELECT bad");
     (void) r;
     co_return true;
+}
+
+#ifndef _WIN32
+/// A Unix-domain listener that plays the server, as `Backend` does on loopback TCP: one connection per script (review
+/// 66-H's witness helper). The socket lives in the temporary directory and is removed with the backend.
+class UdsBackend {
+public:
+    explicit UdsBackend(std::vector<Script> scripts)
+        : _scripts(std::move(scripts)) {
+        static std::atomic<int> sequence{0};
+        _path = std::filesystem::temp_directory_path()
+                / ("qbpg-uds-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 100000000) + "-"
+                   + std::to_string(sequence++) + ".sock");
+        std::error_code ignored;
+        std::filesystem::remove(_path, ignored);
+        _listening = _listener.listen_un(_path) == 0;
+        if (_listening)
+            _thread = std::thread([this] {
+                serve();
+                _ended = true;
+            });
+    }
+    ~UdsBackend() {
+        join();
+    }
+    void
+    join() {
+        if (_thread.joinable())
+            _thread.join();
+        if (std::exchange(_listening, false))
+            _listener.disconnect();
+        std::error_code ignored;
+        std::filesystem::remove(_path, ignored);
+    }
+    [[nodiscard]] bool
+    listening() const noexcept {
+        return _listening;
+    }
+    [[nodiscard]] std::string
+    dsn() const {
+        return "unix://test:test@" + _path.string() + "[test]";
+    }
+    [[nodiscard]] int
+    startups() const noexcept {
+        return _startups.load();
+    }
+    [[nodiscard]] bool
+    ended() const noexcept {
+        return _ended.load();
+    }
+
+private:
+    void
+    serve() {
+        for (auto const &script : _scripts) {
+            if (qb::io::socket::handle_read_ready(_listener.native_handle(), 10s) <= 0)
+                return;
+            qb::io::tcp::socket peer;
+            if (_listener.accept(peer) != qb::io::SocketStatus::Done)
+                return;
+            std::vector<std::uint8_t> startup;
+            if (!qb::pg::test::fake::read_startup(peer, startup))
+                return;
+            ++_startups;
+            for (auto const &step : script) {
+                bool done = true;
+                switch (step.kind) {
+                    case Step::Kind::send:
+                        done = qb::pg::test::fake::send_all(peer, step.bytes);
+                        break;
+                    case Step::Kind::query: {
+                        std::vector<std::uint8_t> body;
+                        done = qb::pg::test::fake::read_typed(peer, step.tag, body);
+                        break;
+                    }
+                    case Step::Kind::until_closed: {
+                        auto outcome = qb::pg::test::fake::read_one(peer, 5s);
+                        while (outcome == qb::pg::test::fake::peer_read_outcome::data)
+                            outcome = qb::pg::test::fake::read_one(peer, 5s);
+                        break;
+                    }
+                    default:
+                        break;
+                }
+                if (!done)
+                    break;
+            }
+            peer.disconnect();
+        }
+    }
+
+    std::filesystem::path _path;
+    std::vector<Script>   _scripts;
+    qb::io::tcp::listener _listener;
+    bool                  _listening = false;
+    std::atomic<int>      _startups{0};
+    std::atomic<bool>     _ended{false};
+    std::thread           _thread;
+};
+#endif // !_WIN32
+
+/// What one top-level await() of a statement the link's loss fails reports, and what it leaves.
+struct AwaitSeen {
+    bool                     status_ok = true;
+    std::string              status_what;
+    std::string              error_after;
+    qb::io::connection_state state_after        = qb::io::connection_state::idle;
+    bool                     failed_by_callback = false;
+    std::string              handed;
+};
+
+AwaitSeen
+await_one_statement_through_the_loss(qb::pg::tcp::database &db) {
+    AwaitSeen seen;
+    auto      st     = db.execute("SELECT 1", qb::pg::discard_query, [&seen](qb::pg::error::db_error const &e) {
+                    seen.failed_by_callback = true;
+                    seen.handed             = e.what();
+                         }).await();
+    seen.status_ok   = static_cast<bool>(st);
+    seen.status_what = st.error().what();
+    seen.error_after = db.error().what();
+    seen.state_after = db.state();
+    return seen;
+}
+
+/// A handshake hook that flushes the connection with an empty await() and records what it reported.
+qb::io::async::task<bool>
+flushing_hook(qb::pg::tcp::database *db, std::vector<bool> *reported) {
+    reported->push_back(static_cast<bool>(db->await()));
+    co_return true;
+}
+
+/// A coroutine of the same program: a statement through the coroutine API, then -- if `flush` -- a flush through the
+/// fluent await(), resumed by the drain in the loss's turn.
+struct Inner {
+    bool        pushed = false, resumed = false, reply_ok = true, inner_ok = true;
+    std::string inner_what;
+};
+
+qb::io::async::task<void>
+coroutine_then_flush(qb::pg::tcp::database &db, std::shared_ptr<Inner> in, bool flush) {
+    in->pushed   = true;
+    auto reply   = co_await db.execute("SELECT 2");
+    in->resumed  = true;
+    in->reply_ok = reply.ok();
+    if (flush) {
+        auto flushed   = db.await(); // nothing queued
+        in->inner_ok   = static_cast<bool>(flushed);
+        in->inner_what = flushed.error().what();
+    }
 }
 
 } // namespace startup_error_test
@@ -4748,6 +4899,145 @@ TEST(PgsqlStartupError, AnAwaitInOnConnectedThatFindsWorkQueuedIsNotRefused) {
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
     backend.join();
     EXPECT_TRUE(backend.scripted());
+}
+
+// An await()'s status is a record of its own window: a failure written on the awaiting node while it pumps is recorded
+// then, and nothing that resets the shared state later in the same loop turn turns it into a success. Over a Unix-domain
+// socket with a reconnection policy armed, the run's first attempt connects in the loss's own turn and its install
+// reset the result and error() before the await() read them: the statement the loss failed was reported as a SUCCESS.
+// Twins: the same over TCP (the connect completes on a later turn) and over the Unix socket with no policy. error()
+// after the await() is the connection's word at return: the loss -- or, a new attempt installed meanwhile, that
+// attempt's (review 66-H M1).
+TEST(PgsqlStartupError, AStatementTheLossFailedIsNeverReportedAsSuccess) {
+#ifndef _WIN32
+    {
+        SCOPED_TRACE("a Unix-domain socket, a reconnection policy armed");
+        UdsBackend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}, {read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        db.enable_auto_reconnect(
+            qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(2s));
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+        const auto seen = await_one_statement_through_the_loss(db);
+        ASSERT_TRUE(seen.failed_by_callback) << "the statement was not failed: the scope tests nothing";
+        EXPECT_EQ(seen.handed, "database disconnected");
+        EXPECT_FALSE(seen.status_ok) << "await() reported success for a statement the loss failed";
+        EXPECT_EQ(seen.status_what, "database disconnected");
+        if (seen.state_after == qb::io::connection_state::handshaking)
+            EXPECT_EQ(seen.error_after, "unknown error") << "a new attempt was installed: error() is its";
+        else
+            EXPECT_EQ(seen.error_after, "database disconnected");
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a Unix-domain socket, no policy");
+        UdsBackend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+        const auto seen = await_one_statement_through_the_loss(db);
+        ASSERT_TRUE(seen.failed_by_callback);
+        EXPECT_FALSE(seen.status_ok) << seen.status_what;
+        EXPECT_EQ(seen.error_after, "database disconnected");
+        backend.join();
+    }
+#endif
+    {
+        SCOPED_TRACE("loopback TCP, a reconnection policy armed");
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}, {read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        db.enable_auto_reconnect(
+            qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(2s));
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        const auto seen = await_one_statement_through_the_loss(db);
+        ASSERT_TRUE(seen.failed_by_callback);
+        EXPECT_FALSE(seen.status_ok) << seen.status_what;
+        EXPECT_EQ(seen.status_what, "database disconnected");
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+        backend.join();
+    }
+}
+
+// The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,
+// and an empty await() made during the next handshake (here from the handshake hook) reports that failure; on the first
+// connect, nothing failed, it succeeds. Setting the result at the install made the second one a success.
+TEST(PgsqlStartupError, AnEmptyAwaitDuringALaterHandshakeReportsTheEarlierDrainsFailure) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query()}, // the link goes under SELECT 1
+         {say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    std::vector<bool>     reported;
+    db.set_handshake([dbp = &db, &reported](qb::pg::handshake_session &) { return flushing_hook(dbp, &reported); });
+    db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error); // no await(): the drain's failure stays unreported
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return reported.size() == 2 && db.state() == qb::io::connection_state::ready; }, 10s))
+        << "the reconnection's handshake never ran its hook";
+    EXPECT_TRUE(reported[0]) << "on the first connect nothing had failed";
+    EXPECT_FALSE(reported[1]) << "the earlier drain's failure, never reported, was not reported during the next handshake";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    backend.join();
+}
+
+// An await() made while the connection is not ready leaves error() and the word kept beside it as found: the caller's
+// own flush between two attempts reset it, and the disconnect() that ended the run then found no error of its own and
+// read "by client" instead of the last attempt's error. Its status reports the attempt's failure once: a second empty
+// await() reports success, error() still holding the word (review 66-H m2).
+TEST(PgsqlStartupError, AnAwaitBetweenTwoAttemptsLeavesTheLastAttemptsError) {
+    Backend backend({kTooManyForRole}, 100ms);
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database    db;
+    std::vector<std::string> between;
+    auto                     said   = std::make_shared<Said>();
+    auto                     policy = two_attempts(db, between).with_initial_delay(500ms);
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, backend.dsn(), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the run is not between two attempts";
+    ASSERT_EQ(std::string{db.error().code}, "53300") << "the attempt's error was not there: the case tests nothing";
+    auto first = db.await(); // nothing queued: the caller's flush, outside every callback of the connection
+    EXPECT_FALSE(first) << "the attempt's failure, not reported yet, was not reported";
+    EXPECT_EQ(std::string{first.error().code}, "53300");
+    EXPECT_EQ(std::string{db.error().code}, "53300") << "the await() reset the connection's word";
+    auto second = db.await();
+    EXPECT_TRUE(second) << "a failure already reported was reported again: " << second.error().what();
+    EXPECT_EQ(std::string{db.error().code}, "53300");
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the run never answered";
+    const auto o = outcome_of(backend, db, said->ok);
+    EXPECT_EQ(o.code, "53300") << "error() after disconnect() between two attempts: " << o.what;
+}
+
+// A nested await() in the loss's turn -- a coroutine of the same program, resumed by the drain, flushing with an empty
+// await() -- reset the root's result and error() before the outer await() read them: the outer one reported SUCCESS for
+// the statement the loss failed (3.3.0 the same). Its record keeps the failure. Twin: the coroutine without its flush
+// (review 66-H m3).
+TEST(PgsqlStartupError, ANestedAwaitInTheLossTurnLeavesTheOuterAwaitItsFailure) {
+    for (const bool flush : {true, false}) {
+        SCOPED_TRACE(flush ? "the coroutine flushes with an empty await()" : "the coroutine does not flush");
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}}); // closes after the first statement
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        auto in = std::make_shared<Inner>();
+        qb::io::async::coro_scheduler().spawn(coroutine_then_flush(db, in, flush));
+        ASSERT_TRUE(qb::pg::test::pump_until([&in] { return in->pushed; }, 5s));
+        const auto seen = await_one_statement_through_the_loss(db);
+        ASSERT_TRUE(seen.failed_by_callback) << "the outer statement was not failed: the scope tests nothing";
+        ASSERT_TRUE(in->resumed) << "the coroutine did not run inside the outer await(): the scope tests nothing";
+        EXPECT_FALSE(seen.status_ok) << "the outer await() reported success for the statement the loss failed";
+        EXPECT_EQ(seen.status_what, "database disconnected");
+        EXPECT_EQ(seen.error_after, "database disconnected");
+        if (flush) {
+            EXPECT_FALSE(in->inner_ok) << "the nested empty await() did not report the loss";
+        }
+        backend.join();
+    }
 }
 
 // The server's ERROR for the query a disconnect() already failed, read under a drained callback that runs the loop, is

@@ -813,6 +813,7 @@ private:
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
+    await_frame               *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
     std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
@@ -1034,6 +1035,16 @@ private:
     [[nodiscard]] std::uint64_t
     sessions_ended_() const noexcept override {
         return _session_ends;
+    }
+
+    [[nodiscard]] await_frame **
+    await_frames_() noexcept override {
+        return &_await_frames;
+    }
+
+    [[nodiscard]] bool
+    connection_ready_() const noexcept override {
+        return _state == qb::io::connection_state::ready;
     }
 
     /// A hook that reads error() reads the connection's own word, never what a push or a throw wrote over it; and a
@@ -1496,7 +1507,6 @@ private:
         _password_salt.clear();
         _auth_message.clear();
         _error                 = error::db_error{no_error_yet};
-        _result                = true;  // the drain's false is the session's that ended; the handshake starts neutral
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
@@ -4137,8 +4147,8 @@ public:
 
     /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a
     /// completion callback of it made while its state is not `ready` (a session that ended, or one not begun yet):
-    /// `await()` then leaves error() and the result as it found them, unless a session ended while it waited. A hook of
-    /// a live session (`on_connected`) is not (Huly QB-1283).
+    /// `await()` then leaves error() and the result as it found them; its status is still its own record (await_frame).
+    /// A hook of a live session (`on_connected`) is not (Huly QB-1283).
     [[nodiscard]] bool
     calling_back() const noexcept override {
         return _drain_depth != 0 || ((_completion_callback_depth | _hooks_told) != 0 && _state != qb::io::connection_state::ready);

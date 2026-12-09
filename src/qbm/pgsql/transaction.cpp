@@ -60,6 +60,23 @@ Transaction::on_before_pop() {}
 void
 Transaction::result(bool value) {
     _result = value;
+    if (!value)
+        note_failure_();
+}
+
+void
+Transaction::note_failure_() {
+    Transaction *root = this;
+    while (root->_parent != nullptr)
+        root = root->_parent;
+    auto **const head = root->await_frames_();
+    if (head == nullptr)
+        return;
+    for (auto *frame = *head; frame != nullptr; frame = frame->prev)
+        if (frame->node == this) {
+            frame->failed = true;
+            frame->error  = _error;
+        }
 }
 
 bool
@@ -74,6 +91,7 @@ Transaction::fail(error::db_error const &err) {
         node->keep_error_(); // on the connection's root: the owner's word, put back at the session's end (keep_error_())
         node->_error = err;
     }
+    note_failure_();
 }
 
 Transaction::error_snapshot
@@ -109,6 +127,7 @@ Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
             node->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
             node->_result = false;
             node->_error  = err;
+            node->note_failure_();
         }
         cmd->fail_all_pending(err);
         return;
@@ -153,6 +172,7 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
     _result = false;
     if (_parent != nullptr)
         _error = err; // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
+    note_failure_();  // on the root, the connection's word -- the loss, the FATAL, the client's end -- written before
     // Swap the queues out before draining so an on_error callback that enqueues
     // new work (or otherwise mutates this node) cannot make the loops re-enter
     // or invalidate their own iteration.
@@ -188,6 +208,8 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
 void
 Transaction::on_sub_command_status(bool status) {
     _result &= status;
+    if (!status)
+        note_failure_();
     if (_parent) {
         _parent->on_sub_command_status(status);
     }
@@ -239,25 +261,29 @@ Transaction::await() {
     results() = {};
     // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback or a read-dispatch
     // handler of its own connection nothing is sent or read: work found queued here could never leave -- refused at
-    // once. Then one rule: a session of the connection ended while it waited -- error() and the result as the
-    // connection left them; made where the connection calls back while not ready (calling_back(): a drain, a hook or a
-    // callback of it) -- as found, the word kept beside them included; otherwise the neutral baseline, as in 3.3.0.
+    // once, cancelling nothing.
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
     if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
         return status{result_impl{}, error::db_error{error::client_error{why}}, false};
+    // What it leaves in error() and the result: owned (calling_back(): a drain, a hook or a callback while the connection
+    // is not ready) -- as found; made while the connection is not ready -- error() and the word kept beside it as found
+    // (the connection's word, which disconnect() and every "once down" reading read), the result reset; a session
+    // ended under it -- the connection's word at return; otherwise the neutral baseline, as in 3.3.0.
     const bool                     owned          = root->calling_back();
+    const bool                     not_ready      = !owned && !root->connection_ready_();
     const bool                     found_result   = _result;
     const std::uint64_t            sessions_ended = root->sessions_ended_();
     std::optional<error::db_error> found_error;
-    if (owned)
+    if (owned || not_ready)
         found_error = _error;
     else
         _error_kept.reset();
 
+    // Found at entry (3.3.0's snapshot): a failure no await() has reported yet.
     const bool                     empty_at_entry = _sub_commands.empty() && _queries.empty();
-    const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code);
+    const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code || _reported);
     std::optional<error::db_error> pre_failure_error;
     if (empty_at_entry && !pre_success)
         pre_failure_error = _error;
@@ -265,33 +291,56 @@ Transaction::await() {
     _error  = error::db_error{no_error_yet};
     _result = true;
 
+    // The record of its own window: linked on the root while it pumps, a failure written on this node meanwhile is
+    // recorded in it at that moment (note_failure_()); what resets the shared state afterwards in the same loop turn -- a
+    // link's install, the session's start, a nested await()'s exit -- does not touch it. No allocation (QB-1283).
+    await_frame   frame;
+    await_frame **head = root->await_frames_();
+    frame.node         = this;
+    if (head != nullptr) {
+        frame.prev = *head;
+        *head      = &frame;
+    }
+    struct unlink {
+        await_frame **head;
+        await_frame  *frame;
+        ~unlink() {
+            if (head != nullptr)
+                *head = frame->prev;
+        }
+    } const unlink_frame{head, &frame};
+
     // Drive libev with `listener::current.run(EVRUN_ONCE)` — not `async::run_once()`:
     // fluent `.await()` may run from inside a coroutine body (under `run_ready()`);
     // `async::*` entry points reject that nesting to prevent re-entrant blocking pumps.
     while (!_sub_commands.empty() || !_queries.empty())
         qb::io::async::listener::current.run(EVRUN_ONCE);
 
-    if (empty_at_entry && pre_failure_error.has_value()) {
-        _result = false;
-        _error  = std::move(*pre_failure_error);
+    // The status: the failure recorded in its window, else a failure found at entry, else what the node holds -- never
+    // a success for a statement whose failure callback ran.
+    status out = frame.failed        ? status{std::move(results()), std::move(*frame.error), false}
+                 : pre_failure_error ? status{std::move(results()), std::move(*pre_failure_error), false}
+                                     : status{std::move(results()), _error, _result};
+
+    const bool ended_under = root->sessions_ended_() != sessions_ended;
+    if (owned) {
+        _error  = std::move(*found_error);
+        _result = found_result;
+    } else if (ended_under) {
+        // The connection's word at return: the loss, the FATAL, the client's end -- or, a new attempt begun meanwhile,
+        // that attempt's (install_link_(): from this link on, error() is its). Reported: the next empty await() succeeds.
+        restore_error_();
+        _result   = true;
+        _reported = true;
+    } else if (not_ready) {
+        _error    = std::move(*found_error);
+        _result   = true;
+        _reported = true;
+    } else {
+        _error    = error::db_error{no_error_yet};
+        _result   = true;
+        _reported = false;
     }
-
-    // A session of the connection ended under it -- the loss, a FATAL's, a disconnect() --: error() and the result keep
-    // the connection's word as the pump left them, whoever awaits. Otherwise the neutral baseline, as in 3.3.0 -- unless
-    // owned (above), what was found (QB-1283).
-    const bool                     ended_under = root->sessions_ended_() != sessions_ended;
-    std::optional<error::db_error> word;
-    if (ended_under)
-        word = _error_kept ? *_error_kept : _error;
-    const bool result_at_exit = _result;
-    status     out{std::move(results()), std::move(_error), _result};
-
-    _error  = ended_under ? std::move(*word) : owned ? std::move(*found_error) : error::db_error{no_error_yet};
-    _result = ended_under ? result_at_exit : owned ? found_result : true;
-    if (ended_under)
-        _error_kept.reset();
-
     return out;
 }
-
 } // namespace qb::pg::detail

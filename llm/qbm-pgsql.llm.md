@@ -806,14 +806,17 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
   and let nothing run the loop until every callback and hook of the connection on the
   stack has returned (the drain, the teardown, its hooks).
-  `await()` (on the connection or a block) keeps `error()` and the result as the
-  connection left them if a session ended while it waited (loss, FATAL, `disconnect()`),
-  as it found them if made from the connection's drain or a hook/callback while not
-  `ready`, and otherwise resets both, as 3.3.0 did; under a completion callback or a
-  read-dispatch handler (`on_notify`, `on_notice`) with work queued it is refused at
-  once (it would never return). A session begins at `ready`: result true, `error()`
-  neutral (a failed statement skips later top-level `.then()` until an `await()`, within
-  the session). A database destroyed runs no callback of its queued
+  `await()` (on the connection or a block): its `status` is what failed in its own
+  window, recorded when written (a later install, session start or nested `await()` in
+  the same turn never turns it into success), else a failure found at entry not reported
+  yet. It leaves `error()`/result as found from the connection's drain or a
+  hook/callback while not `ready`; the connection's word at return if a session (a live
+  link) ended while it waited; `error()` as found if made while not `ready`; else resets
+  both, as 3.3.0. A refused `await()` (under a completion callback or a read-dispatch
+  handler, work queued) cancels nothing: the work runs; do not resubmit. A session
+  begins at `ready`: result true, `error()` neutral (a failed statement skips later
+  top-level `.then()` until an `await()`, within the session). A database destroyed runs
+  no callback of its queued
   work. A run whose awaiting coroutine is destroyed leaves `connecting` (or
   `handshaking`) until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
