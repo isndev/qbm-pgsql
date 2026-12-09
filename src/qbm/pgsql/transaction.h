@@ -100,6 +100,37 @@ protected:
     bool                                     _result{true};    ///< Result status of the transaction
     error::db_error                          _error;           ///< Error message of the transaction
     result_impl                              _results;         ///< Last results of the transaction
+    /// On the ROOT of a connection: what error() held when something a callback did -- a push refused on a handle that
+    /// is down, a failure written up the chain -- first wrote over it; null when nothing did. See keep_error_().
+    std::unique_ptr<error::db_error> _error_kept;
+
+    /**
+     * @brief Who owns the connection's error(): its own events, and of a callback only its connect*() and disconnect().
+     * @details error() of a connection is written by the connection's own events -- a query's failure the server or
+     *          the client reported, a loss, a disconnect(), an attempt's end, a run's end --, through own_error_().
+     *          What a callback the connection calls writes there by itself -- its pushes, refused once the handle is
+     *          down; what it throws, written up the chain while its statement runs -- goes through keep_error_()
+     *          first, which keeps the owner's word once, and restore_error_() puts it back when that callback has
+     *          returned and before a hook reads error(). A callback that calls connect*() or disconnect() makes the
+     *          connection speak: that is the owner's word from there (Huly QB-1283).
+     */
+    void
+    keep_error_() {
+        if (_parent == nullptr && !_error_kept)
+            _error_kept = std::make_unique<error::db_error>(_error);
+    }
+    void
+    restore_error_() noexcept {
+        if (_error_kept) [[unlikely]] {
+            _error = std::move(*_error_kept);
+            _error_kept.reset();
+        }
+    }
+    void
+    own_error_(error::db_error err) {
+        _error = std::move(err);
+        _error_kept.reset();
+    }
 
     // Statement timeout: applied on the server in the same simple-query batch as `BEGIN`
     // (`SET LOCAL statement_timeout`, transaction-scoped). Not socket idle time — see set_timeout().

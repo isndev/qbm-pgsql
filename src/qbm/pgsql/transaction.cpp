@@ -70,8 +70,10 @@ Transaction::result() const {
 void
 Transaction::fail(error::db_error const &err) {
     _result = false;
-    for (auto *node = this; node; node = node->_parent)
+    for (auto *node = this; node; node = node->_parent) {
+        node->keep_error_(); // on the connection's root: the owner's word is put back when the callback has returned
         node->_error = err;
+    }
 }
 
 Transaction::error_snapshot
@@ -104,6 +106,7 @@ Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
         // queue or leave bytes in an output buffer that reconnect will clear.
         const error::connection_error err{"connection is not established; query rejected (the handle is disconnected)"};
         for (auto *node = this; node; node = node->_parent) {
+            node->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
             node->_result = false;
             node->_error  = err;
         }
@@ -229,6 +232,7 @@ Transaction::await() {
     // client validation, etc.). When the queue is already empty at entry, snapshot outcome
     // before resetting if that snapshot is not a clean success.
     results() = {};
+    _error_kept.reset(); // the caller's own reading of error(): nothing is put back over what await() leaves
 
     const bool                     empty_at_entry = _sub_commands.empty() && _queries.empty();
     const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code);

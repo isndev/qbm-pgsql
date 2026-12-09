@@ -806,15 +806,15 @@ private:
     bool                       _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
     bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
     bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
-    bool                       _client_ended  = false;                     ///< disconnect() ended a session, and no connect() began since
     bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
     bool                       _dispatching   = false;                     ///< the read dispatch of this connection is on the stack
-    bool                       _lost_session  = false;                     ///< a loss ended a session, and nothing wrote error() since
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
     std::uint64_t                   _epoch           = 0;
     std::uint64_t                   _user_down_epoch = 0; ///< the epoch disconnect() left a ready link in
+    std::uint64_t                   _lifecycle       = 0; ///< how many lifecycles connect() began (begin_lifecycle_())
+    std::uint64_t                   _link_lifecycle  = 0; ///< the lifecycle the installed link belongs to
     std::uint64_t                   _handshake_seq   = 0;
     std::shared_ptr<handshake_gate> _gate            = std::make_shared<handshake_gate>();
     std::shared_ptr<startup_slot>   _startup{};
@@ -1013,6 +1013,14 @@ private:
         }
     }
 
+    /// A hook that reads error() reads the connection's own word, never what a callback's push or throw wrote over it.
+    template <typename Fn, typename... Args>
+    void
+    tell_(Fn &hook, char const *what, Args... args) noexcept {
+        restore_error_();
+        notify_(hook, what, args...);
+    }
+
     /// The notify consumer's part of a transition, when the derived class is one.
     template <typename Fn>
     void
@@ -1045,7 +1053,7 @@ private:
     void
     refuse_startup_(error::db_error const &why) {
         _refusal = why;
-        _error   = why;
+        own_error_(why);
         if (_startup)
             _startup->settle(startup_outcome::refused);
     }
@@ -1253,7 +1261,7 @@ private:
                 auto tls = db.make_client_tls_context();
                 if (!tls.ok()) {
                     // Fail CLOSED on a bad CA/cert/key path rather than silently connecting without it.
-                    db._error  = error::connection_error{"pgsql: TLS context configuration failed: " + tls.error()};
+                    db.own_error_(error::connection_error{"pgsql: TLS context configuration failed: " + tls.error()});
                     failed_now = true;
                     return false;
                 }
@@ -1261,7 +1269,7 @@ private:
                 qb::io::async::tcp::starttls_connect<transport_sock, postgres_ssl_negotiator>(std::move(s), connect_uri, std::move(cb),
                                                                                               timeout);
 #else
-                db._error  = error::connection_error{"ssl transport requires QB_HAS_SSL"};
+                db.own_error_(error::connection_error{"ssl transport requires QB_HAS_SSL"});
                 failed_now = true;
                 return false;
 #endif
@@ -1350,6 +1358,9 @@ private:
         _startup               = std::make_shared<startup_slot>();
         _replay.reset();
         _held_notifications.clear(); // a session that never became ready has no notifications to give
+        // error() was reset above: the connection's own word. And this link belongs to the lifecycle that installs it.
+        _error_kept.reset();
+        _link_lifecycle = _lifecycle;
         this->template switch_protocol<pg_protocol>(*this);
         this->start();
         send_startup_message();
@@ -1362,7 +1373,7 @@ private:
                                                                      QB_LOG_WARN("[pgsql] handshake did not complete within "
                                                                                  << qb::detail::to_ev_seconds(limit) << "s; dropping the link");
                                                                      drop_link_(qb::io::down_reason::peer);
-                                                                     _error = error::db_error{"connection timeout"};
+                                                                     own_error_(error::db_error{"connection timeout"});
                                                                  }),
                                                                  limit);
     }
@@ -1439,7 +1450,7 @@ private:
             if (epoch != _epoch || _state != qb::io::connection_state::ready)
                 return;
         }
-        notify_(_on_connected, "on_connected");
+        tell_(_on_connected, "on_connected");
     }
 
     /// Whether `err` is what install_link_() reset error() to: the attempt has no error of its own yet (Huly QB-1283).
@@ -1448,28 +1459,24 @@ private:
         return err.server_fields() == nullptr && err.code.empty() && std::string_view{err.what()} == no_error_yet;
     }
 
-    /// The last word of a disconnect() that ended a session, once its drain is over: error() reads the client's end --
-    /// or the server's error that had ended the session first --, whatever a failure callback of the drain wrote after
-    /// it (a push refused on the handle now down, what a fluent callback threw). Not once a callback began another
-    /// connection: its attempt owns error() from there (Huly QB-1283).
+    /// A completion callback has returned. On a session that has ENDED, what it wrote in error() by itself -- a push
+    /// refused on the handle now down, what it threw -- is undone: error() reads the connection's own word again. On
+    /// a live session what a fluent callback threw is that block's failure, the model's own report (error() and the
+    /// status of await() read it): it stays, and nothing is put back over it later.
     void
-    leave_client_end_() {
-        if (_client_ended)
-            _error = _server_failed ? _server_error : error::db_error{error::connection_error("database disconnected by client")};
+    settle_error_() noexcept {
+        if (_session_live)
+            _error_kept.reset();
+        else
+            restore_error_();
     }
 
-    /// The last word of a lost link once its own drain is over, as leave_client_end_() is a disconnect()'s: error()
-    /// reads the loss -- the server's error that had ended the session, else `database disconnected` --, whatever a
-    /// failure callback of that drain wrote after it (a query submitted again, refused on the handle now down).
-    /// on(disconnected) wrote the loss BEFORE it failed the work, so the refused push was what on_disconnected,
-    /// on_down, error() and a spent run's "the session ended with:" read. Not once something else has written
-    /// error(): an attempt that ended -- of a connect() such a callback began, of the reconnection run --, that
-    /// run's last words. (A connect() that has only begun has written nothing, and a disconnect() made by such a
-    /// callback ends no session: error() still holds the loss, the same word.) (Huly QB-1283)
+    /// The connection's word for a session the client ends: "by client" -- or the server's error, when that had ended
+    /// the session first. Said BEFORE anything of the user runs: what a failure callback pushes or throws after it is
+    /// put back (restore_error_()), and what its connect() or disconnect() makes the connection say stands (QB-1283).
     void
-    leave_loss_() {
-        if (_lost_session)
-            _error = _server_failed ? _server_error : error::db_error{error::client_error("database disconnected")};
+    say_client_end_() {
+        own_error_(_server_failed ? _server_error : error::db_error{error::connection_error("database disconnected by client")});
     }
 
     /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
@@ -1497,16 +1504,15 @@ private:
     /// ready session.
     void
     enter_down_(qb::io::down_reason reason, int attempts = 0, bool after_loss = false) {
+        restore_error_(); // the run's words are made of the owner's last word
         _state       = qb::io::connection_state::down;
         _down_reason = reason;
         _recovering  = false;
         _held_notifications.clear();
         if (reason == qb::io::down_reason::handshake_refused)
-            _error = _refusal;
-        else if (reason == qb::io::down_reason::retries_exhausted) {
-            _error        = exhausted_(_error, attempts, after_loss);
-            _lost_session = false; // the run's words are the last: a drain still owed to a callback's return keeps them
-        }
+            own_error_(_refusal);
+        else if (reason == qb::io::down_reason::retries_exhausted)
+            own_error_(exhausted_(_error, attempts, after_loss));
         const auto epoch = ++_epoch;
         settle_down_(reason, epoch);
     }
@@ -1516,7 +1522,7 @@ private:
         consumer_([](auto &consumer) { consumer.on_pg_notify_down(); });
         if (epoch != _epoch)
             return; // a callback connected again: the client did not stay down
-        notify_(_on_down, "on_down", reason);
+        tell_(_on_down, "on_down", reason);
     }
 
     /// The reconnection run: the policy's attempts, until ready, refused, spent or superseded.
@@ -1557,11 +1563,8 @@ private:
             const auto outcome = co_await attempt_(limit, alive, epoch);
             if (!*alive || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
-            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not. Whatever its
-            // flow -- a connect() begun under a callback of a lost link, the reconnection run --, the loss before it
-            // no longer has the last word (leave_loss_()).
-            _error_stale  = false;
-            _lost_session = false;
+            // An attempt of this lifecycle ended: error() is its own from here, a link installed or not.
+            _error_stale = false;
             if (outcome == attempt_outcome::ready)
                 co_return true;
             if (outcome == attempt_outcome::refused) {
@@ -1572,7 +1575,7 @@ private:
             if (!policy.allows_attempt(attempt))
                 break;
             const qb::duration wait = policy.next_delay(attempt, &rng);
-            notify_(policy.on_retry, "on_retry", attempt, wait);
+            tell_(policy.on_retry, "on_retry", attempt, wait);
             if (!*alive || epoch != _epoch)
                 co_return false; // on_retry disconnected
             // The back-off: let go by what supersedes the run -- disconnect(), the connection's destruction.
@@ -1593,7 +1596,7 @@ private:
             co_return attempt_outcome::cancelled; // the socket closes with this frame
         if (!sock.is_open()) {
             if (!connecting.failed_now)
-                _error = error::connection_error{"connection / TLS handshake failed"};
+                own_error_(error::connection_error{"connection / TLS handshake failed"});
             _loss_cause = qb::io::down_reason::peer;
             co_return attempt_outcome::transport_failed;
         }
@@ -1606,7 +1609,7 @@ private:
             if (!*alive || epoch != _epoch)
                 co_return attempt_outcome::cancelled; // the socket closes with this frame
             if (!in_time && !link_installable_()) {
-                _error      = link_held_();
+                own_error_(link_held_());
                 _loss_cause = qb::io::down_reason::peer;
                 co_return attempt_outcome::transport_failed; // the socket closes with this frame: no session began on it
             }
@@ -1676,7 +1679,7 @@ private:
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             if (replay->error) {
                 QB_LOG_WARN("[pgsql] LISTEN replay failed: " << replay->error->what());
-                _error         = *replay->error;
+                own_error_(*replay->error);
                 _server_failed = true; // the link's loss that finish_attempt_() causes keeps it (QB-1283)
                 _server_error  = _error;
                 co_return finish_attempt_(attempt_outcome::transport_failed);
@@ -1706,10 +1709,10 @@ private:
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
             return false; // a connection, a handshake or a run is in progress: it owns the state
         ++_epoch;
-        _stay_down    = false;
-        _client_ended = false;
-        _error_stale  = true;
-        _state        = qb::io::connection_state::connecting;
+        ++_lifecycle; // a teardown of an earlier link that runs from here on writes nothing in error()
+        _stay_down   = false;
+        _error_stale = true;
+        _state       = qb::io::connection_state::connecting;
         consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
         return true;
     }
@@ -1763,13 +1766,13 @@ private:
         attempt_outcome outcome = attempt_outcome::transport_failed;
         if (held) {
             _loss_cause = qb::io::down_reason::peer; // the transport closes with this frame: no session began on it
-            _error      = link_held_();
+            own_error_(link_held_());
         } else if (sock.is_open()) {
             install_link_(std::move(sock), limit);
             outcome = co_await handshake_(alive, epoch);
         } else {
             _loss_cause = qb::io::down_reason::peer;
-            _error      = error::connection_error{"the transport given to connect(dsn, raw_io) is not open"};
+            own_error_(error::connection_error{"the transport given to connect(dsn, raw_io) is not open"});
         }
         if (!*alive) {
             done->settle(false);
@@ -1972,6 +1975,7 @@ private:
 
         void
         on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept override {
+            db.restore_error_(); // what the callback drained before this one pushed or threw is not the connection's word
             const bool sent = &query == db._current_query && std::exchange(db._query_sent, false);
             db.count_query(query, sent, &err);
         }
@@ -1987,6 +1991,7 @@ private:
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
         root_transaction()->fail_all_pending(err, &counter);
+        restore_error_(); // nor what the last one did
         _query_sent = false;
     }
 
@@ -2004,6 +2009,7 @@ private:
     /// deferred under it, then lets go what waited for it to install a link (`link_free_awaiter`).
     void
     finish_query_callback() {
+        settle_error_();
         if (--_completion_callback_depth != 0)
             return;
         if (_deferred_disconnect != DeferredDisconnect::none) {
@@ -2011,10 +2017,8 @@ private:
             _deferred_disconnect = DeferredDisconnect::none;
             if (reason == DeferredDisconnect::client) {
                 fail_all_pending_counted(error::connection_error("database disconnected by client"));
-                leave_client_end_();
             } else {
                 fail_all_pending_counted(error::client_error("database disconnected"));
-                leave_loss_();
             }
             _current_command = root_transaction();
             _current_query   = nullptr;
@@ -2178,7 +2182,14 @@ private:
      */
     void
     on_error_query(error::db_error const &err) {
-        _error = err;
+        own_error_(err);
+        fail_current_query_(err);
+    }
+
+    /// Fails the query in flight with `err`, error() left as it is: for a caller that has said the connection's word
+    /// itself -- a client's end, a loss -- and hands the query another error (QB-1283).
+    void
+    fail_current_query_(error::db_error const &err) {
         if (!_current_query)
             return;
         _replan = replan_phase::none;
@@ -2327,7 +2338,7 @@ public:
         try {
             answer_authentication_(msg);
         } catch (std::exception const &e) {
-            _error = error::connection_error{std::string{"the client could not answer the server's authentication: "} + e.what()};
+            own_error_(error::connection_error{std::string{"the client could not answer the server's authentication: "} + e.what()});
             throw;
         }
     }
@@ -2828,7 +2839,7 @@ public:
      */
     QB_NOINLINE QB_COLD void
     on_startup_error_(error::db_error const &err) {
-        _error         = err;
+        own_error_(err);
         _server_failed = true; // the server closes the link after it: its loss keeps this error (QB-1283)
         _server_error  = err;
         if (err.code.size() == 5 && (err.code.starts_with("28") || err.code == "3D000")) {
@@ -4547,29 +4558,32 @@ public:
         // connection from then on, and this loss decides nothing after it. (A disconnect() on a connection it
         // left down: _stay_down.)
         const auto epoch = _epoch;
-        // This loss ended a session -- a live one, or one the server's error had ended --: leave_loss_() has its last word.
-        _lost_session = _server_failed || was_live;
+        // A teardown that runs after a connect() began another lifecycle writes nothing in error(): that lifecycle owns
+        // it -- the server's FATAL of the old session was written over the error of a connect() that had failed since.
+        const bool superseded = _lifecycle != _link_lifecycle;
+        restore_error_();
         if (_server_failed) {
-            _error = _server_error;
+            if (!superseded)
+                own_error_(_server_error);
         } else if (was_live) {
+            own_error_(error::client_error("database disconnected"));
             if (_completion_callback_depth != 0) {
                 _deferred_disconnect = DeferredDisconnect::transport;
-                _error               = error::client_error("database disconnected");
             } else {
                 // An error callback that THROWS: the loss goes on -- the drain, the hooks, the decision --, and the
                 // exception is contained here, as the drain's are. Left through here, it skipped all three: no hook,
                 // no run, `reconnecting` for ever with a policy armed (QB-1283).
                 try {
-                    on_error_query(error::client_error("database disconnected"));
+                    fail_current_query_(error::client_error("database disconnected"));
                 } catch (std::exception const &thrown) {
                     QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss: " << thrown.what());
                 } catch (...) {
                     QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss");
                 }
             }
-        } else if (no_error_of_its_own_(_error)) {
-            _error = cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
-                                                        : error::db_error{error::client_error("database disconnected")};
+        } else if (!superseded && no_error_of_its_own_(_error)) {
+            own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
+                                                          : error::db_error{error::client_error("database disconnected")});
         }
         // A link whose session the server's error ended (_server_failed: the startup's FATAL after AuthenticationOk, a
         // FATAL of a live session -- a handshake's or a ready one's --, the LISTEN replay's error): error() is that error,
@@ -4581,13 +4595,13 @@ public:
         // ("by client", as after AuthenticationOk) -- reads as the loss too when the attempt holds no error of its own
         // (QB-1283); a refusal, a deadline, a startup error or what the authentication's answer threw keeps its own.
         if (_completion_callback_depth != 0) {
+            // What a client's end left queued is told "by client", whatever was lost under the callback.
             if (_deferred_disconnect == DeferredDisconnect::none)
-                _deferred_disconnect = DeferredDisconnect::transport;
+                _deferred_disconnect = cause == qb::io::down_reason::user ? DeferredDisconnect::client : DeferredDisconnect::transport;
         } else {
             // The current command first, as in end_session_(): the drain destroys the Transaction it may point to.
             _current_command = root_transaction();
             fail_all_pending_counted(error::client_error("database disconnected"));
-            leave_loss_(); // before the hooks below: they read the loss, whatever a drained callback wrote
             _current_query   = nullptr;
             _replan          = replan_phase::none;
             _ready_for_query = false;
@@ -4598,14 +4612,14 @@ public:
             // disconnect() is already down: what remains is to say so, in order -- unless a connect() since
             // then started another lifecycle, which this down must not end.
             const bool current = _epoch == _user_down_epoch;
-            notify_(_on_disconnected, "on_disconnected", cause);
+            tell_(_on_disconnected, "on_disconnected", cause);
             if (current && _epoch == _user_down_epoch)
                 settle_down_(cause, _epoch);
             return;
         }
         // The state the connection is heading for -- set above, readable from the hook; the hook may still
         // change the policy, and a callback may have connected or disconnected meanwhile (the epoch says so).
-        notify_(_on_disconnected, "on_disconnected", cause);
+        tell_(_on_disconnected, "on_disconnected", cause);
         if (epoch != _epoch)
             return; // a failure callback or the hook disconnected or connected: that call owns the state now
         if (!_reconnect_policy || _stay_down) {
@@ -4679,6 +4693,7 @@ public:
         _replan                = replan_phase::none;
         _query_sent            = false;
         _ready_for_query       = false;
+        _error_kept.reset(); // error() was reset above: the connection's own word
     }
 
     /**
@@ -4713,6 +4728,7 @@ public:
      */
     void
     disconnect() {
+        restore_error_(); // disconnect() reads and writes the connection's own word
         switch (_state) {
             case qb::io::connection_state::idle:
                 return;
@@ -4755,7 +4771,7 @@ public:
                 // its own ends by the client, error() reading nothing yet or what an earlier lifecycle left there
                 // (`_error_stale`); a run between two attempts keeps its last attempt's (QB-1283).
                 if (_error_stale || no_error_of_its_own_(_error))
-                    _error = error::connection_error("database disconnected by client");
+                    own_error_(error::connection_error("database disconnected by client"));
                 enter_down_(qb::io::down_reason::user);
                 if (thrown) [[unlikely]]
                     std::rethrow_exception(thrown);
@@ -4785,18 +4801,16 @@ private:
         if (!_session_live)
             return {};
         _session_live = false;
-        _client_ended = true;
         std::exception_ptr thrown;
+        say_client_end_();
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
-            if (!_server_failed)
-                _error = error::connection_error("database disconnected by client");
         } else {
             // An error callback that THROWS: the session's end goes on as if it had returned -- the drain, the last
             // word, and in disconnect() the drop --, and disconnect() throws it again last. Left through here, it
             // skipped all three: the link stayed installed, and the next session sent this one's queue (QB-1283).
             try {
-                on_error_query(error::connection_error("database disconnected by client"));
+                fail_current_query_(error::connection_error("database disconnected by client"));
             } catch (...) {
                 thrown = std::current_exception();
             }
@@ -4804,7 +4818,6 @@ private:
             // that query's answer, read under a drained callback that runs the loop, finds no command (QB-1283).
             _current_command = root_transaction();
             fail_all_pending_counted(error::connection_error("database disconnected by client"));
-            leave_client_end_(); // before the link is dropped: on_disconnected reads it
         }
         return thrown;
     }
