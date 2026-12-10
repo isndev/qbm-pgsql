@@ -1808,6 +1808,12 @@ private:
             _binding = binding_mode::require;
         else
             return error::connection_error{"invalid channel_binding value: \"" + cb + "\" (disable, prefer or require)"};
+#ifndef QB_HAS_SSL
+        if (_binding == binding_mode::require)
+            return error::connection_error{
+                "channel_binding=require, and this build has no TLS (qb built without OpenSSL): channel binding cannot be met"
+            };
+#endif
         using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
         if constexpr (!transport_sock::is_secure()) {
             if (_binding == binding_mode::require)
@@ -1836,6 +1842,7 @@ private:
                                         : entry == "gss"           ? method_gss
                                         : entry == "sspi"          ? method_sspi
                                         : entry == "none"          ? method_none
+                                        : entry == "oauth"         ? method_oauth
                                                                    : 0;
             if (method == 0)
                 return error::connection_error{"invalid require_auth method: \"" + std::string{entry} + "\" in require_auth=" + list};
@@ -1867,9 +1874,20 @@ private:
                 return "gss";
             case method_sspi:
                 return "sspi";
+            case method_oauth:
+                return "oauth (SASL OAUTHBEARER)";
             default:
                 return "none (no authentication)";
         }
+    }
+
+    /// require_auth's refusal of a request it does not allow: the option, its value and what the server asked.
+    [[nodiscard]] error::db_error
+    not_allowed_(std::uint8_t asked) const {
+        return error::connection_error{
+            "require_auth=" + conn_opts_.require_auth + ": the server asked for " + auth_request_name_(asked)
+            + " authentication, which it does not allow"
+        };
     }
 
     /// The request `auth_state` against channel_binding=require and require_auth, BEFORE it is answered: a refusal that
@@ -1880,7 +1898,7 @@ private:
             return std::nullopt; // the continuation of an exchange already let through
         if (auth_state == OK) {
             // require: the session goes on only over a SCRAM-SHA-256-PLUS exchange this link verified -- not over a
-            // server that asked for nothing (libpq checks at the same message).
+            // server that asked for nothing (this client's check, at this message).
             if (_binding == binding_mode::require && (_gs2_header.rfind("p=", 0) != 0 || !_scram_server_verified))
                 return error::connection_error{"channel_binding=require: the server authenticated the client without channel binding"};
             if (!_auth_requested && !(_auth_accepted & method_none))
@@ -1891,20 +1909,18 @@ private:
                 };
             return std::nullopt;
         }
-        _auth_requested          = true;
-        const std::uint8_t asked = auth_state == Cleartext      ? method_password
-                                   : auth_state == MD5Password  ? method_md5
-                                   : auth_state == SCRAM_SHA256 ? method_scram
-                                   : auth_state == SSPI         ? method_sspi
-                                   : auth_state == GSS          ? method_gss
-                                                                : 0;
+        _auth_requested = true;
+        if (auth_state == SCRAM_SHA256)
+            return std::nullopt; // SASL: its mechanisms say which method it is -- checked where they are read
+        const std::uint8_t asked = auth_state == Cleartext     ? method_password
+                                   : auth_state == MD5Password ? method_md5
+                                   : auth_state == SSPI        ? method_sspi
+                                   : auth_state == GSS         ? method_gss
+                                                               : 0;
         if (asked == 0)
             return std::nullopt; // a method this client does not implement: refused as such
         if (!(_auth_accepted & asked))
-            return error::connection_error{
-                "require_auth=" + conn_opts_.require_auth + ": the server asked for " + auth_request_name_(asked)
-                + " authentication, which it does not allow"
-            };
+            return not_allowed_(asked);
         if (_binding == binding_mode::require && asked != method_scram)
             return error::connection_error{
                 std::string{"channel_binding=require: the server asked for "} + auth_request_name_(asked)
@@ -2635,7 +2651,8 @@ private:
         method_scram    = 4,
         method_gss      = 8,
         method_sspi     = 16,
-        method_none     = 32
+        method_none     = 32,
+        method_oauth    = 64
     };
     binding_mode _binding        = binding_mode::prefer;
     std::uint8_t _auth_accepted  = 0xff;  ///< the methods require_auth accepts (every one when it is unset)
@@ -2844,8 +2861,9 @@ public:
                 // AuthenticationSASL body: the NUL-terminated mechanism names the
                 // server offers, ended by an empty string -- named by a refusal in
                 // either build (Huly QB-1283).
-                bool        offers_plus = false;
-                bool        offers      = false;
+                bool        offers_plus  = false;
+                bool        offers       = false;
+                bool        offers_oauth = false;
                 std::string offered;
                 std::string mech;
                 while (msg.read(mech) && !mech.empty()) {
@@ -2853,7 +2871,20 @@ public:
                         offers_plus = true;
                     else if (mech == "SCRAM-SHA-256")
                         offers = true;
+                    else if (mech == "OAUTHBEARER")
+                        offers_oauth = true;
                     offered += (offered.empty() ? "" : ", ") + mech;
+                }
+                // require_auth, against the method this SASL request is: SCRAM when a SCRAM mechanism is offered (the one
+                // this client runs), OAuth when OAUTHBEARER is -- before anything is answered (Huly QB-1283).
+                if (const std::uint8_t sasl = offers || offers_plus ? method_scram
+                                              : offers_oauth        ? method_oauth
+                                                                    : 0;
+                    sasl != 0 && !(_auth_accepted & sasl)) {
+                    const auto why = not_allowed_(sasl);
+                    QB_LOG_CRIT("[pgsql] " << why.what());
+                    refuse_startup_(why);
+                    break;
                 }
                 if (!offers && !offers_plus) {
                     // Another SASL mechanism alone (OAUTHBEARER, ...): retrying cannot make it succeed (Huly QB-1283)

@@ -117,7 +117,7 @@ rarely build it by hand — a connection string is parsed into it — but these 
 | `ssl_verify`         | `ssl_verify_mode` | TLS certificate verification level: `none` (encrypt only, **default**) or `full` (verify chain + host); see below |
 | `ssl_root_cert`      | `std::string`     | PEM CA file/dir trusted IN ADDITION to the system store (libpq `sslrootcert`); lets `full` validate a private CA    |
 | `ssl_cert`, `ssl_key`| `std::string`     | PEM client certificate + private key for mutual TLS (libpq `sslcert`/`sslkey`); **both** required to take effect    |
-| `channel_binding`    | `std::string`     | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**), `require`; see *Startup and authentication*      |
+| `channel_binding`    | `std::string`     | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**; `disable` without TLS), `require`; see below   |
 | `require_auth`       | `std::string`     | the authentication methods accepted, libpq's list (`password,md5,...` or `!md5`); **empty = all (default)**         |
 | `keepalive_interval` | `int`             | seconds between TCP keepalive probes; **0 = disabled (default)**                                                  |
 | `keepalive_probes`   | `int`             | unanswered probes before the socket is considered dead; default 3                                                 |
@@ -318,15 +318,21 @@ anything is sent, an unknown value, a mixed or repeated `require_auth` list is a
 value, never a default.
 - `channel_binding`: `"disable"` never binds -- SCRAM-SHA-256 with the gs2 header `n,,` (the client does not support
   binding), so a server whose certificate gives no end-point hash (Ed25519) is reachable over TLS; a server that offers
-  SCRAM-SHA-256-PLUS alone is refused. `"prefer"`, the default, is the behaviour above, unchanged. `"require"` refuses
+  SCRAM-SHA-256-PLUS alone is refused. `"prefer"`, the default in a build with TLS, is the behaviour above, unchanged;
+  in a build without TLS the default is `"disable"` (libpq's rule). `"require"` refuses
   the session unless SCRAM-SHA-256-PLUS completes with a binding: a server that asks for a cleartext or MD5 password,
   for SCRAM without -PLUS, or that sends AuthenticationOk with no SASL exchange is refused before the client answers
-  it; on a link that is not TLS (`tcp::database`) `connect()` is refused before anything is sent.
+  it; on a link that is not TLS (`tcp::database`) `connect()` is refused before anything is sent (this client's choice:
+  libpq's documentation does not say when it fails there), and in a build without TLS it is refused naming the build.
 - `require_auth`: a comma-separated list of the methods the client accepts -- `password` (cleartext), `md5`,
-  `scram-sha-256`, `gss`, `sspi`, `none` (the server asks for no authentication) -- or of their negations (`!md5`:
-  every method but those); positive and negative entries do not mix. Empty, the default, accepts every method this
-  client implements. A request outside it is refused BEFORE the client answers it: no password, no SASL response
-  leaves.
+  `scram-sha-256`, `gss`, `sspi`, `oauth` (SASL OAUTHBEARER), `none` (the server asks for no authentication), libpq's
+  names -- or of their negations (`!md5`: every method but those); positive and negative entries do not mix. Empty, the
+  default, accepts any method. A request outside it is refused BEFORE the client answers it: no password, no SASL
+  response leaves; a SASL request is the method of the mechanism the client would run (SCRAM when offered, else
+  OAUTHBEARER), and a method the list allows that this client does not implement (`gss`, `sspi`, `oauth`) is refused all
+  the same. An AuthenticationOk after an unfinished SCRAM exchange is refused whatever the list (the mutual-auth gate
+  above). Spaces around the commas are ignored and an empty `channel_binding` reads as `"prefer"`: this client's
+  leniency, which libpq's documentation does not state.
 - A refusal by either is the handshake's refusal (`down(handshake_refused)`, never retried); its text names the option,
   its value and what the server asked (`require_auth=password: the server asked for md5 authentication, which it does
   not allow`; `channel_binding=require: the server asked for password (cleartext) authentication, which binds no

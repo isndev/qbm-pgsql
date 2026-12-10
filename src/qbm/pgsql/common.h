@@ -191,23 +191,34 @@ struct connection_options {
      * @details - `"disable"`: never bind -- SCRAM-SHA-256 with the gs2 header that says the client does not support
      *            binding (`n,,`), so a server whose certificate gives no TLS end-point hash (an Ed25519 certificate) is
      *            reachable; a server that offers SCRAM-SHA-256-PLUS alone is refused.
-     *          - `"prefer"` (the default): bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (refused when
-     *            that link gives no end-point hash), `y,,` on TLS when it does not, `n,,` on a cleartext link.
+     *          - `"prefer"`: bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (refused when that link gives
+     *            no end-point hash), `y,,` on TLS when it does not, `n,,` on a cleartext link.
      *          - `"require"`: the session is refused unless SCRAM-SHA-256-PLUS completes with a binding -- a server that
      *            asks for any other method, or sends AuthenticationOk with no SASL exchange, is refused before the
-     *            client answers it; on a link that is not TLS, connect() is refused before anything is sent.
-     *          Validated at connect(): any other value is a refusal that names it.
+     *            client answers it; on a link that is not TLS, connect() is refused before anything is sent (this
+     *            client's choice: libpq's documentation does not say when it fails there), and in a build without
+     *            TLS, where it cannot be met, connect() refuses it naming the build.
+     *          The default is libpq's: `"prefer"` in a build with TLS (QB_HAS_SSL), `"disable"` without. Validated at
+     *          connect(): any other value is a refusal that names it (an empty value reads as the default `"prefer"`:
+     *          this client's).
      */
+#ifdef QB_HAS_SSL
     std::string channel_binding{"prefer"};
+#else
+    std::string channel_binding{"disable"}; // libpq's default without SSL support
+#endif
 
     /**
      * @brief The authentication methods the client accepts, libpq's `require_auth`, set programmatically (Huly QB-1283).
-     * @details A comma-separated list of `password` (cleartext), `md5`, `scram-sha-256`, `gss`, `sspi` and `none` (the
-     *          server asks for no authentication), or of their negations (`!md5`: every method but those); positive and
-     *          negative entries do not mix, none appears twice. Empty (the default): every method this client
-     *          implements. A request outside it refuses the session BEFORE the client answers it -- nothing secret is
-     *          sent. Validated at connect(): an unknown method, a mixed list, a repeated method is a refusal that names
-     *          it.
+     * @details A comma-separated list of libpq's method names -- `password` (cleartext), `md5`, `scram-sha-256`,
+     *          `gss`, `sspi`, `oauth` (SASL OAUTHBEARER) and `none` (the server asks for no authentication) -- or of
+     *          their negations (`!md5`: every method but those); positive and negative entries do not mix, none appears
+     *          twice. Empty (the default): any method. A request outside it refuses the session BEFORE the client answers
+     *          it -- nothing secret is sent; a SASL request is the method of the mechanism this client would run
+     *          (SCRAM when offered, else OAUTHBEARER). A method allowed here that this client does not implement (gss,
+     *          sspi, oauth) is refused all the same. Spaces around the commas are ignored (this client's leniency:
+     *          libpq's documentation does not say). Validated at connect(): an unknown method, a mixed list, a repeated
+     *          method is a refusal that names it.
      */
     std::string require_auth;
 

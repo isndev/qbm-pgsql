@@ -12,18 +12,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding`:
   `"disable"` never binds (SCRAM-SHA-256, gs2 `n,,`) -- the way to a server whose TLS certificate gives no end-point
   hash (an Ed25519 certificate), which 3.4's refusal of SCRAM-SHA-256-PLUS there left with none --; `"prefer"`, the
-  default, the behaviour unchanged; `"require"` refuses the session unless SCRAM-SHA-256-PLUS completes with a binding:
+  default in a build with TLS, the behaviour unchanged (`"disable"` in a build without, libpq's rule); `"require"`
+  refuses the session unless SCRAM-SHA-256-PLUS completes with a binding:
   a cleartext or MD5 password request, SCRAM without -PLUS, an AuthenticationOk with no SASL exchange are refused before
-  they are answered, and on a link that is not TLS connect() is refused before anything is sent. `require_auth`: the
-  methods the client accepts (`password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `none`, or their `!` negations; empty,
-  the default, accepts all): a request outside it is refused before the client answers it -- until now nothing let a
+  they are answered, and on a link that is not TLS connect() is refused before anything is sent (this client's choice:
+  libpq's documentation does not say when it fails there), in a build without TLS naming the build. `require_auth`: the
+  methods the client accepts, libpq's names (`password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or
+  their `!` negations; empty, the default, accepts any): a request outside it is refused before the client answers it --
+  a SASL request is the method of the mechanism the client would run, SCRAM when offered, else OAUTHBEARER; a method the
+  list allows and this client does not implement (gss, sspi, oauth) is refused all the same -- until now nothing let a
   client forbid a cleartext or MD5 password request. Both set on the options struct, like `ssl_verify`; validated at
-  connect() (an unknown value, a mixed or repeated list: a refusal that names it); a refusal is the handshake's
+  connect() (an unknown value, a mixed or repeated list: a refusal that names it; spaces around the commas ignored and
+  an empty `channel_binding` read as `"prefer"`: this client's, libpq's documentation does not say); a refusal is the
+  handshake's
   (`down(handshake_refused)`, never retried), its text naming the option, its value and what the server asked. Cases:
   every cell of {disable, prefer, require} x {SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a
   cleartext password, MD5, trust} x {TLS with an end-point hash, TLS without one, a cleartext link} on the fake backend,
-  what it answered or that it answered nothing; require_auth lists and negations against each request; the invalid
-  values; live, what the local PostgreSQL 18 allows.
+  what it answered or that it answered nothing; require_auth lists and negations against each request, `oauth` each way,
+  an AuthenticationOk after an unfinished SCRAM exchange refused; the invalid values; the default and `"require"` in a
+  build without TLS (the SSL-off tree); live, what the local PostgreSQL 18 allows.
 
 - **A `Database` kept in static storage is witnessed through process exit, and what it does there is written down
   (Huly QB-1246).** `exit()` destroys the main thread's event loop, a thread-local, before the objects with static
@@ -139,14 +146,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   Ed25519 cause needs nobody in the way. An Ed25519 signature has no digest of its own: RFC 5929 section 4.1 defines no
   end-point hash for it, PostgreSQL and libpq compute none, and qb-io now gives none (qb's CHANGELOG); PostgreSQL offers
   -PLUS on every TLS link. Over TLS, a server that presents an Ed25519 certificate can therefore not be authenticated
-  with SCRAM by this client -- and never could: through 3.3.0 the client bound there, with a SHA-256 of the certificate
+  with SCRAM by this client under the default `channel_binding` -- and never could: through 3.3.0 the client bound
+  there, with a SHA-256 of the certificate
   that the server does not compute (read in 3.3.0's lines), and PostgreSQL ended that authentication with a FATAL of its
   own, XX000 "could not find digest for NID UNDEF" (run against PostgreSQL 18.7 presenting an Ed25519 certificate, with
   the client as it was before this change, whose hash for that certificate is 3.3.0's). The client now refuses before
   any SASL answer, in the words above. libpq fails that server by default with the server's own words, and connects to
-  it over TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has no such switch. The bound is unchanged, and is
+  it over TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has it since this release (`channel_binding`, ###
+  Added). The bound is unchanged, and is
   not this entry's to move: on a link whose certificate is not verified the same party can ask for a cleartext or an MD5
-  password instead, which the client answers on any link -- one row of the SCRAM table fails closed by name, an
+  password instead, which the client answers on any link unless `require_auth` or `channel_binding = "require"` forbids
+  it (### Added) -- one row of the SCRAM table fails closed by name, an
   unverified link does not thereby resist an active party (`ssl_verify_mode::full` is what verifies the server). An
   authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
   protocol violation (`protocol`), unanswered, never a refusal written over a session that goes on. 3.3.0 handled it

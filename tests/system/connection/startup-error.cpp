@@ -2061,7 +2061,7 @@ await_a_statement_of(qb::pg::detail::Transaction &block, std::shared_ptr<Awaited
 
 #ifdef QB_HAS_SSL
 /// What a server asks for, in AuthBackend.
-enum class Ask { sasl_plus_and_plain, sasl_plain, sasl_plus, cleartext, md5, trust };
+enum class Ask { sasl_plus_and_plain, sasl_plain, sasl_plus, cleartext, md5, trust, sasl_oauth, sasl_then_ok };
 
 /// A backend on one link -- TLS with the given certificate, or cleartext -- that asks for ONE authentication method and
 /// records what the client answers: its SASL mechanism and gs2 header, its password message; or that the client
@@ -2139,6 +2139,12 @@ private:
             case Ask::trust:
                 request = together({authentication_ok(), ready_for_query()});
                 break;
+            case Ask::sasl_oauth:
+                request = authentication_sasl({"OAUTHBEARER"});
+                break;
+            case Ask::sasl_then_ok: // SCRAM-SHA-256, then AuthenticationOk at the client's first message: no final message
+                request = authentication_sasl({"SCRAM-SHA-256"});
+                break;
         }
         if (!send(request))
             return;
@@ -2163,6 +2169,8 @@ private:
             const std::string first(nul + 5, body.end());
             gs2 = first.substr(0, first.find(",n=") + 1);
         }
+        if (_ask == Ask::sasl_then_ok)
+            (void) send(together({authentication_ok(), ready_for_query()}));
     }
     void
     serve() {
@@ -2174,7 +2182,7 @@ private:
             connected = true;
             exchange([&session](std::uint8_t *at, std::size_t n) { return tls_recv_exact(session, at, n); },
                      [&session](std::vector<std::uint8_t> const &m) { return tls_send_all(session, m); });
-            if (!answered) // an answer read: the backend closes at once; else it waits for the client's close
+            if (!answered || _ask == Ask::sasl_then_ok) // an answer read: it closes at once; else it waits for the client
                 (void) tls_read_until_closed(session);
             session.disconnect();
             return;
@@ -2188,7 +2196,7 @@ private:
         exchange([&peer](std::uint8_t *at, std::size_t n) { return recv_exact(peer, at, n, 5s); },
                  [&peer](std::vector<std::uint8_t> const &m) { return send_all(peer, m); });
         std::uint8_t sink = 0;
-        while (!answered && recv_exact(peer, &sink, 1, 5s)) {
+        while ((!answered || _ask == Ask::sasl_then_ok) && recv_exact(peer, &sink, 1, 5s)) {
         }
         peer.disconnect();
     }
@@ -7944,6 +7952,31 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
     }
 }
 
+// channel_binding's default is libpq's: "prefer" in a build with TLS, "disable" in a build without it, where "require"
+// cannot be met -- connect() refuses it naming the build, before anything is sent. With TLS, "require" on tcp::database is
+// refused before anything is sent too (this client's choice: libpq's documentation does not say when it fails there).
+TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
+#ifdef QB_HAS_SSL
+    EXPECT_EQ(qb::pg::connection_options{}.channel_binding, "prefer");
+    const std::string named = "channel_binding=require, and this connection is not TLS";
+#else
+    EXPECT_EQ(qb::pg::connection_options{}.channel_binding, "disable");
+    const std::string named = "channel_binding=require, and this build has no TLS (qb built without OpenSSL)";
+#endif
+    qb::io::tcp::listener listener;
+    ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+    auto options =
+        qb::pg::connection_options::parse("tcp://test:test@127.0.0.1:" + std::to_string(listener.local_endpoint().port()) + "[test]");
+    options.channel_binding = "require";
+    qb::pg::tcp::database db;
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(std::string{db.error().what()}.rfind(named, 0), 0u) << db.error().what();
+    EXPECT_LE(qb::io::socket::handle_read_ready(listener.native_handle(), std::chrono::milliseconds(200)), 0)
+        << "the client connected: something was sent before the refusal";
+    listener.disconnect();
+}
+
 #ifdef QB_HAS_SSL
 // channel_binding, on libpq's model (the sixteenth pass, part B): every cell of {disable, prefer, require} x {the server
 // offers SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a cleartext password, MD5, trust} x
@@ -8051,6 +8084,37 @@ TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
             EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
             EXPECT_NE(c.error.find(std::string{"require_auth="} + row.list), std::string::npos) << c.error;
         }
+    }
+    // oauth, libpq's name for a server that asks for an OAuth bearer token (SASL OAUTHBEARER): refused by require_auth
+    // under a positive list without it; allowed by the list, refused all the same -- this client cannot answer it; a SCRAM
+    // request is refused under `oauth`, answered under `!oauth`.
+    {
+        const auto c = auth_cell(Link::tls_with_hash, Ask::sasl_oauth, "prefer", "scram-sha-256");
+        EXPECT_FALSE(c.answered);
+        EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
+        EXPECT_NE(c.error.find("require_auth=scram-sha-256: the server asked for oauth (SASL OAUTHBEARER) authentication"), std::string::npos)
+            << c.error;
+        const auto d = auth_cell(Link::tls_with_hash, Ask::sasl_oauth, "prefer", "oauth");
+        EXPECT_FALSE(d.answered);
+        EXPECT_EQ(d.down, qb::io::down_reason::handshake_refused);
+        EXPECT_NE(d.error.find("OAUTHBEARER"), std::string::npos) << d.error;
+        EXPECT_NE(d.error.find("which this client does not implement"), std::string::npos) << d.error;
+        const auto e = auth_cell(Link::tls_with_hash, Ask::sasl_plain, "prefer", "oauth");
+        EXPECT_FALSE(e.answered);
+        EXPECT_NE(e.error.find("require_auth=oauth: the server asked for scram-sha-256"), std::string::npos) << e.error;
+        const auto f = auth_cell(Link::tls_with_hash, Ask::sasl_plain, "prefer", "!oauth");
+        EXPECT_TRUE(f.answered) << f.error;
+        EXPECT_EQ(f.mechanism, "SCRAM-SHA-256");
+    }
+    // "The authentication handshake is not fully completed": an AuthenticationOk at the client's first SCRAM message, no
+    // final message -- refused under require_auth=scram-sha-256, as under every setting (the mutual-auth gate).
+    for (const char *list : {"scram-sha-256", ""}) {
+        SCOPED_TRACE(std::string{"an unfinished SCRAM exchange, require_auth="} + list);
+        const auto c = auth_cell(Link::tls_with_hash, Ask::sasl_then_ok, "prefer", list);
+        EXPECT_TRUE(c.answered) << "the precondition: the client sent its first SCRAM message";
+        EXPECT_FALSE(c.connected);
+        EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
+        EXPECT_NE(c.error.find("AuthenticationOk without a verified SCRAM server signature"), std::string::npos) << c.error;
     }
     struct Invalid {
         char const *channel_binding, *require_auth, *named;

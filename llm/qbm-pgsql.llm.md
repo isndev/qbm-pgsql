@@ -163,9 +163,9 @@ Huly QB-1096).
 `ssl_verify` (`ssl_verify_mode`, **default `ssl_verify_mode::none`**),
 `ssl_root_cert`/`ssl_cert`/`ssl_key` (optional PEM paths: private CA + client-cert mTLS),
 `channel_binding` (libpq's: `"disable"` never binds -- reaches a server whose certificate
-gives no end-point hash, Ed25519 --, `"prefer"` **default**, `"require"` refuses anything
+gives no end-point hash, Ed25519 --, `"prefer"` **default** (`"disable"` without TLS), `"require"` refuses anything
 but a completed SCRAM-SHA-256-PLUS binding, and refuses a non-TLS link before sending),
-`require_auth` (libpq's list: `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `none`, or
+`require_auth` (libpq's list: `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or
 their `!` negations; **empty = all**; a request outside it is refused before it is
 answered), `keepalive_interval/idle/probes`. The DSN only carries
 user/password/database/host:port; set the rest on the struct (the DSN **cannot**
