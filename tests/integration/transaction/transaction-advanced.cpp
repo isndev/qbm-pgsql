@@ -225,6 +225,188 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
     ASSERT_TRUE(clear());
 }
 
+/**
+ * @brief Every door a COMMIT can go through, in a failed and a good transaction, on PostgreSQL itself: what the client
+ *        reports, what the table keeps, whether the block is still open (Huly QB-1283, review 66-L Q1).
+ *
+ * A failed transaction is never reported committed (a comment, an empty statement or a form feed before the COMMIT,
+ * PREPARE TRANSACTION: ok on 9b6b9e5); a committed one is never reported failed (a string that later rolls back: 25P02
+ * on 9b6b9e5); an inline `query("COMMIT", arg)` in a failed transaction is refused by the server at Bind (25P02) and the
+ * block stays OPEN and failed. PREPARE TRANSACTION in a good transaction: this server has prepared transactions disabled
+ * (55000), which ends the block.
+ */
+TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
+    struct Door {
+        char const *name;
+        std::string sql;    ///< sent with execute(); empty: the door below
+        int         how;    ///< 0 execute(sql), 1 commit(), 2 a prepared COMMIT, 3 a prepared END, 4 query("COMMIT", 42)
+        char const *failed; ///< in a failed transaction: the code reported
+        char const *failed_rows;
+        char        failed_txn; ///< I / T / E after it
+        char const *good;       ///< in a good transaction
+        char const *good_rows;
+    };
+    auto const ins = [](int v) {
+        return "INSERT INTO test_advanced_transactions (value) VALUES ('door-" + std::to_string(v) + "')";
+    };
+    std::vector<Door> doors = {
+        {"commit()", "", 1, "25P02", "", 'I', "", "1"},
+        {"commit (lower case)", "commit", 0, "25P02", "", 'I', "", "1"},
+        {"END", "END", 0, "25P02", "", 'I', "", "1"},
+        {"  end ;", "  end ;", 0, "25P02", "", 'I', "", "1"},
+        {"COMMIT WORK", "COMMIT WORK", 0, "25P02", "", 'I', "", "1"},
+        {"END TRANSACTION", "END TRANSACTION", 0, "25P02", "", 'I', "", "1"},
+        {"COMMIT AND CHAIN", "COMMIT AND CHAIN", 0, "25P02", "", 'T', "", "1"},
+        {"a block comment", "/* app */ COMMIT", 0, "25P02", "", 'I', "", "1"},
+        {"a line comment", "-- done\nCOMMIT", 0, "25P02", "", 'I', "", "1"},
+        {"an empty statement", "; COMMIT", 0, "25P02", "", 'I', "", "1"},
+        {"a form feed", "\fCOMMIT", 0, "25P02", "", 'I', "", "1"},
+        {"PREPARE TRANSACTION", "PREPARE TRANSACTION 'qb_door_gid'", 0, "25P02", "", 'I', "55000", ""},
+        {"COMMIT; SELECT 1", "COMMIT; SELECT 1", 0, "25P02", "", 'I', "", "1"},
+        {"COMMIT; INSERT 61", "COMMIT; " + ins(61), 0, "25P02", "61", 'I', "", "1,61"},
+        {"COMMIT; BEGIN; INSERT 71; ROLLBACK", "COMMIT; BEGIN; " + ins(71) + "; ROLLBACK", 0, "25P02", "", 'I', "", "1"},
+        {"the savepoint form", "COMMIT; BEGIN; SAVEPOINT a; " + ins(81) + "; ROLLBACK TO a; " + ins(82) + "; COMMIT", 0, "25P02", "82", 'I', "",
+         "1,82"},
+        {"END; ABORT", "END; ABORT", 0, "25P02", "", 'I', "", "1"},
+        {"a prepared COMMIT", "", 2, "25P02", "", 'I', "", "1"},
+        {"a prepared END", "", 3, "25P02", "", 'I', "", "1"},
+        {"an inline query(\"COMMIT\", 42)", "", 4, "25P02", "", 'E', "", "1"},
+    };
+    auto rows = [this] {
+        auto st =
+            db_->execute("SELECT value FROM test_advanced_transactions WHERE value LIKE 'door-%' ORDER BY value", discard_query, discard_error)
+                .await();
+        if (!st)
+            return std::string{"<select failed>"};
+        std::string out;
+        auto        rs = st.results();
+        for (std::size_t i = 0; i < rs.size(); ++i)
+            out += (out.empty() ? "" : ",") + rs[i][0].as<std::string>().substr(5);
+        return out;
+    };
+    ASSERT_TRUE(db_->prepare("qb_door_commit", "COMMIT", type_oid_sequence{}, discard_prepare, discard_error).await());
+    ASSERT_TRUE(db_->prepare("qb_door_end", "END", type_oid_sequence{}, discard_prepare, discard_error).await());
+    for (auto const &door : doors)
+        for (const bool failed : {true, false}) {
+            SCOPED_TRACE(std::string{door.name} + (failed ? ", a failed transaction" : ", a good transaction"));
+            ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'door-%'", discard_query, discard_error).await());
+            std::string code = "<not answered>";
+            char        txn  = '?';
+            qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+                (void) co_await db_->begin();
+                (void) co_await db_->execute(ins(1));
+                if (failed)
+                    (void) co_await db_->execute("INSERT INTO test_advanced_transactions (bad_col) VALUES (99)");
+                qb::pg::Reply<qb::pg::resultset> r = qb::pg::Reply<qb::pg::resultset>::failure(qb::pg::error::client_error{"no door"});
+                if (door.how == 0)
+                    r = co_await db_->execute(door.sql);
+                else if (door.how == 1)
+                    r = co_await db_->commit();
+                else if (door.how == 2)
+                    r = co_await db_->execute("qb_door_commit", QueryParams{});
+                else if (door.how == 3)
+                    r = co_await db_->execute("qb_door_end", QueryParams{});
+                else
+                    r = co_await db_->query("COMMIT", 42);
+                code = r.ok() ? std::string{} : std::string{r.error().code};
+                txn  = db_->in_failed_transaction() ? 'E' : db_->in_transaction() ? 'T' : 'I';
+                co_return;
+            }());
+            (void) db_->execute("ROLLBACK", discard_query, discard_error).await();
+            EXPECT_EQ(code, failed ? door.failed : door.good);
+            EXPECT_EQ(rows(), failed ? door.failed_rows : door.good_rows);
+            if (failed) {
+                EXPECT_EQ(txn, door.failed_txn);
+            }
+        }
+    ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'door-%'", discard_query, discard_error).await());
+}
+
+/**
+ * @brief with_transaction's six bodies on PostgreSQL itself (review 66-L): a body that ended the block itself owns its
+ *        outcome -- its own COMMIT answered ROLLBACK and ignored is never ok (9b6b9e5: ok); a deliberate ROLLBACK keeps
+ *        3.3.0's ok --; nothing of a failed transaction is kept.
+ */
+TEST_F(AdvancedTransactionTest, AWithTransactionBodyOnTheServer) {
+    using Body     = std::function<qb::io::async::task<void>(Transaction &)>;
+    auto const ins = [](int v) {
+        return "INSERT INTO test_advanced_transactions (value) VALUES ('body-" + std::to_string(v) + "')";
+    };
+    constexpr char const *bad = "INSERT INTO test_advanced_transactions (bad_col) VALUES (99)";
+    struct Row {
+        char const *name;
+        Body        body;
+        bool        ok;
+        char const *rows;
+    };
+    std::vector<Row> bodies = {
+        {"good",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute(ins(3));
+         },
+         true, "1,3"},
+        {"swallows a failure in the middle",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute(bad);
+             (void) co_await tr.execute(ins(3));
+         },
+         false, ""},
+        {"swallows a failure of its last statement",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute(bad);
+         },
+         false, ""},
+        {"recovers with a savepoint",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute("SAVEPOINT s");
+             (void) co_await tr.execute(bad);
+             (void) co_await tr.execute("ROLLBACK TO SAVEPOINT s");
+             (void) co_await tr.execute(ins(3));
+         },
+         true, "1,3"},
+        {"commits itself after a failure and ignores the answer",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute(bad);
+             (void) co_await tr.commit();
+         },
+         false, ""},
+        {"rolls back itself after a failure",
+         [ins](Transaction &tr) -> qb::io::async::task<void> {
+             (void) co_await tr.execute(ins(1));
+             (void) co_await tr.execute(bad);
+             (void) co_await tr.rollback();
+         },
+         true, ""},
+    };
+    for (auto const &row : bodies) {
+        SCOPED_TRACE(row.name);
+        ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'body-%'", discard_query, discard_error).await());
+        bool ok = !row.ok;
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            auto r = co_await with_transaction(*db_, row.body);
+            ok     = r.ok();
+            co_return;
+        }());
+        auto st =
+            db_->execute("SELECT value FROM test_advanced_transactions WHERE value LIKE 'body-%' ORDER BY value", discard_query, discard_error)
+                .await();
+        ASSERT_TRUE(st);
+        std::string kept;
+        auto        rs = st.results();
+        for (std::size_t i = 0; i < rs.size(); ++i)
+            kept += (kept.empty() ? "" : ",") + rs[i][0].as<std::string>().substr(5);
+        EXPECT_EQ(ok, row.ok);
+        EXPECT_EQ(kept, row.rows);
+        EXPECT_FALSE(db_->in_transaction());
+    }
+    ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'body-%'", discard_query, discard_error).await());
+}
+
 /** @brief READ COMMITTED (explicit mode) reads the seeded counter. */
 TEST_F(AdvancedTransactionTest, ExplicitReadCommitted) {
     bool             ok = false;

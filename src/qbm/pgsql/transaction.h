@@ -211,6 +211,63 @@ protected:
     sessions_begun_() const noexcept {
         return 0;
     }
+    // A failed node's refusal and keeping, called by the connection and the closing nodes only (detail; review 66-L d8):
+    template <typename, typename>
+    friend class Database;
+    template <typename>
+    friend class End;
+    template <typename>
+    friend class EndSavePoint;
+
+    /**
+     * @brief This node failed and leaves its parent with work still queued on it: that work is never sent, and each of
+     *        its statements gets its one outcome -- its error callback, with `why` -- rather than none (a coroutine
+     *        that awaits one of them is resumed). Called before the node is popped (Huly QB-1283).
+     */
+    void fail_queued(error::db_error const &why, drained_query_observer *observer = nullptr);
+
+    /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
+    /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
+    /// result means "roll back", never this.
+    [[nodiscard]] virtual bool
+    failed_block() const noexcept {
+        return false;
+    }
+
+    /// A block's or a savepoint's closing node -- its End / EndSavePoint, queued after it in the same parent --, null
+    /// for every other node (Huly QB-1283).
+    [[nodiscard]] virtual Transaction *
+    closer() const noexcept {
+        return nullptr;
+    }
+
+    /**
+     * @brief Keeps @p node alive until this closing node is destroyed (Huly QB-1283).
+     *
+     * A block or a savepoint that failed in its callback's own turn sends nothing it queued and leaves its parent at
+     * once; its closing node keeps it until its ROLLBACK / ROLLBACK TO is answered, so a reference its callback handed
+     * out stays valid as long as it did while its first queued statement was in flight. Every other node lets it go.
+     */
+    virtual void
+    keep(std::unique_ptr<Transaction> node) noexcept {
+        (void) node;
+    }
+
+    /// The node this closing node keeps (keep()), null for every other node: a drain that fails this node tells what
+    /// was queued on the kept one meanwhile with the same error, one rule for one event (Huly QB-1283).
+    [[nodiscard]] virtual Transaction *
+    kept() const noexcept {
+        return nullptr;
+    }
+
+    /// A closing node goes: what was queued meanwhile on the node it kept is told the block has ENDED -- never when the
+    /// connection is being destroyed, whose callbacks never run (review 66-L m3, d5), counted as a completed query (d3).
+    void tell_kept_(Transaction *kept);
+    /// On the ROOT, the Database overrides it: what counts the statements a failed node refuses (a completed query each).
+    [[nodiscard]] virtual drained_query_observer *
+    refusal_observer_() noexcept {
+        return nullptr;
+    }
     /// On the ROOT, the Database overrides the three: the first cause of a failure that reached the root since its
     /// result was last made true -- kept (the first only), read (by an await() that finds a failure while error() holds
     /// no cause), forgotten (wherever the root's result is made true) (Huly QB-1283).
@@ -366,6 +423,16 @@ public:
     }
 
     /**
+     * @brief Whether the last transaction block a statement ended had FAILED -- a COMMIT answered ROLLBACK, a COMMIT that
+     *        failed --; a BEGIN clears it. `with_transaction` reads it when its body ended the block itself (Huly QB-1283).
+     */
+    [[nodiscard]] virtual bool
+    last_transaction_failed() const noexcept {
+        const Transaction *p = parent();
+        return p != nullptr && p->last_transaction_failed();
+    }
+
+    /**
      * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or callback
      *        of it made while its state is not ready (a session that ended, or one not begun yet).
      * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits: made
@@ -476,47 +543,6 @@ public:
      *        what that callback does next (a disconnect(), a refused push) never replaces the cause (Huly QB-1283).
      */
     void query_failed(error::db_error const &why);
-
-    /**
-     * @brief This node failed and leaves its parent with work still queued on it: that work is never sent, and each of
-     *        its statements gets its one outcome -- its error callback, with `why` -- rather than none (a coroutine
-     *        that awaits one of them is resumed). Called before the node is popped (Huly QB-1283).
-     */
-    void fail_queued(error::db_error const &why, drained_query_observer *observer = nullptr);
-
-    /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
-    /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
-    /// result means "roll back", never this.
-    [[nodiscard]] virtual bool
-    failed_block() const noexcept {
-        return false;
-    }
-
-    /// A block's or a savepoint's closing node -- its End / EndSavePoint, queued after it in the same parent --, null
-    /// for every other node (Huly QB-1283).
-    [[nodiscard]] virtual Transaction *
-    closer() const noexcept {
-        return nullptr;
-    }
-
-    /**
-     * @brief Keeps @p node alive until this closing node is destroyed (Huly QB-1283).
-     *
-     * A block or a savepoint that failed in its callback's own turn sends nothing it queued and leaves its parent at
-     * once; its closing node keeps it until its ROLLBACK / ROLLBACK TO is answered, so a reference its callback handed
-     * out stays valid as long as it did while its first queued statement was in flight. Every other node lets it go.
-     */
-    virtual void
-    keep(std::unique_ptr<Transaction> node) noexcept {
-        (void) node;
-    }
-
-    /// The node this closing node keeps (keep()), null for every other node: a drain that fails this node tells what
-    /// was queued on the kept one meanwhile with the same error, one rule for one event (Huly QB-1283).
-    [[nodiscard]] virtual Transaction *
-    kept() const noexcept {
-        return nullptr;
-    }
 
     /**
      * @brief Called when a new command is started

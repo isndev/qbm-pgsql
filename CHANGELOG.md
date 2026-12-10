@@ -428,67 +428,86 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   it or turns it into a success; with nothing recorded and nothing queued at entry, a failure found there that no
   `await()` reported yet, its text the connection's word at that time -- or, when that word holds no cause (a throw
   leaves the connection none), the first cause that reached the connection since its result was last made true, which
-  that `await()` reports once and every later failure replaces (with work queued at entry, it is reported by no
-  `await()`, and that `await()` resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it
-  goes: an `await()` opened between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never
-  a success for a failure recorded on the awaiting node (a statement a savepoint recovered is none). The record is per
-  node: an `await()` reports its node's outcome, and never changes the state of a node below the connection's root -- a
-  block's result is its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the
-  queue read: a block that failed (its callback threw, a statement failed, a `.then()` chained in it threw) is rolled
-  back, awaited or not. What it waits on may be destroyed while it waits -- the connection by a hook allowed to destroy
-  it, a block's node by its own completion when the block is awaited outside its callbacks --: it then returns at once
-  and reads nothing of it again, false with `the connection was destroyed while this await() waited`, or the block's
-  outcome: the first failure of its subtree -- the failing statement's error, however deep, recorded on every node it
-  fails --, else success: its statements' outcome, not its COMMIT's, which an `await()` on the connection reports (a
-  ROLLBACK with the block's cause); and no rows (they are its callbacks'). Such a block's `await()` returns when the
-  block's node completes, its COMMIT or ROLLBACK still queued; an `await()` on the connection waits for those too
-  (`db.begin(...).then()`). The block reference -- the `Transaction &` its callback is handed -- is valid until the
-  block completes: using or awaiting it after is a dangling reference -- a block or a savepoint that has failed stays
-  valid until its ROLLBACK / ROLLBACK TO is answered. Every statement has ONE outcome: a block or a savepoint that has
-  failed sends nothing more, and each statement queued on it -- one its callback queued before it threw, one a failing
-  statement's error callback queued, one queued after a failing one -- is told, a client error naming the block's
-  failure (`not sent: the block it was queued in had failed -- ...`); a statement queued under a statement's callback
-  after one that failed is told the same (`not sent: the statement it was queued under had failed -- ...`); a coroutine
-  awaiting one is resumed with it. A statement that must run after a failure is queued on the CONNECTION
-  (`db.execute(...)` from the error callback), never on the failed block's or the failed statement's handle; it runs
-  after the block's ROLLBACK. A session that ends while a failed block's ROLLBACK is in flight tells what was queued on
-  that block the connection's word, as every other statement of that drain. A savepoint's `await()` likewise reports its
-  own outcome: rolled back to -- its callback threw, a statement in it failed --, it reports why, and a fluent
-  `.error()` chained in it runs and a `.then()` does not, though the enclosing block goes on and may commit; its error
-  callback that throws is contained: the enclosing block is rolled back, the throw its cause, and the link goes on. A
-  COMMIT that PostgreSQL answers with ROLLBACK -- the transaction had failed -- is a FAILURE, SQLSTATE 25P02, on every
-  form (`co_await db.commit()`, `execute("COMMIT")` or `END`, a prepared COMMIT or END executed by name -- its SQL read
-  from the statement cache --, a block's own COMMIT, a query stream's shared block); an inline `query(sql, args...)`
-  cannot carry a COMMIT (it needs an argument, and PostgreSQL refuses it in a failed transaction: 25P02);
-  `with_transaction` sends ROLLBACK, not COMMIT, when the block reads failed at its body's end, and fails with 25P02. On
-  the connection it then leaves `error()` and the result: made from the connection's own drain, or from one of its hooks
-  or callbacks while it is not `ready` (a session that ended, or one not begun yet), as it found them; if a session -- a
-  live link, from AuthenticationOk, lost or ended by the client -- ended while it waited, `error()` is the connection's
-  word at return (the loss, the FATAL, the client's end -- or, once a new attempt's link is installed, that attempt's:
-  nothing yet, `unknown error`); if a session began while it waited, `error()` as the connection left it, neutral at
-  `ready`; made while the connection is not `ready`, `error()` and the word kept beside it as found -- the connection's
-  last word, which `disconnect()` and every "once down" reading read; otherwise both reset, as 3.3.0 did. Outside the
-  first case the result is reset: a failure is reported once -- the `status`, what failed in its window or was found
-  unreported with nothing queued; `error()`, the connection's last word; a word put back (`disconnect()` between two
-  attempts) keeps its reported mark. Under a completion callback of the connection, or a handler of its read dispatch
-  (`on_notify`, `on_notice`), where nothing of the connection is sent or read until the handler returns, an `await()`
-  that finds work queued could never return: it is refused at once, its `status` saying why, and cancels nothing -- the
-  work stays queued and runs (under a read-dispatch handler it was already sent): do not submit it again. On the
-  connection during a handshake, an `await()` waits for the handshake's own statements (the LISTEN replay, the hook's)
-  and reports them. A session begins at `ready`, with the result true and `error()` neutral, whatever its handshake
-  failed; the link's install sets no result, as in 3.3.0, so an `await()` with nothing queued made during a later
-  handshake reports the earlier drain's failure if no `await()` reported it. `detail::Transaction::calling_back()` and
-  `refuses_await()` are virtual, the `Database` overriding them. Relative to 3.3.0, whose `await()` read its status from
-  the connection's shared `error()` and result when it returned, and reset both after every call -- the awaiting node's
-  too, a block's: a commit on a failed transaction now reports the failure (3.3.0 answered ok: `co_await db.commit()`
-  after a failed statement, and `with_transaction` whose body did not look at a failed Reply, PostgreSQL having rolled
-  back and kept 0 rows, measured by review 66-K; a prepared COMMIT or END executed by name, measured here on PostgreSQL
-  18); every statement has one outcome (3.3.0 dropped one queued on a failed block, or under a statement's callback
-  after one that failed, with neither callback, measured by review 66-K, and a coroutine awaiting it was never resumed,
-  measured here); a begin or a savepoint callback that throws sends nothing it queued (3.3.0 sent its first statement
-  after the throw, then rolled back, measured by review 66-K); a savepoint's error callback that throws rolls the block
-  back and the link goes on (3.3.0 ended the link, measured by review 66-K); a savepoint that was rolled back to reports
-  why and runs its fluent `.error()`, not its `.then()` (3.3.0, awaited from main, read the freed savepoint, measured by
+  that `await()` reports once and every later failure replaces -- a new attempt (`prepare_reconnect()`, a new link)
+  forgets it, as it resets `error()` (with work queued at entry, it is reported by no `await()`, and that `await()`
+  resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened
+  between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never a success for a failure
+  recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()`
+  reports its node's outcome, and never changes the state of a node below the connection's root -- a block's result is
+  its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a block
+  that failed (its callback threw, a statement failed, a `.then()` chained in it threw) is rolled back, awaited or not.
+  What it waits on may be destroyed while it waits -- the connection by a hook allowed to destroy it, a block's node by
+  its own completion when the block is awaited outside its callbacks --: it then returns at once and reads nothing of it
+  again, false with `the connection was destroyed while this await() waited`, or the block's outcome: the first failure
+  of its subtree -- the failing statement's error, however deep, recorded on every node it fails --, else success: its
+  statements' outcome, not its COMMIT's, which an `await()` on the connection reports (a ROLLBACK with the block's
+  cause); and no rows (they are its callbacks'). Such a block's `await()` returns when the block's node completes, its
+  COMMIT or ROLLBACK still queued; an `await()` on the connection waits for those too (`db.begin(...).then()`). The
+  block reference -- the `Transaction &` its callback is handed -- is valid until the block completes: using or awaiting
+  it after is a dangling reference -- a block or a savepoint that has failed (a statement of it, a callback of it that
+  threw, a `.then()` chained in it that threw) stays valid until its ROLLBACK / ROLLBACK TO is answered. Every statement
+  has ONE outcome: a block, a savepoint or a statement's callback that has failed -- a callback that threw at any level
+  included -- sends nothing more it queued, and each statement queued on it -- one its callback queued before it threw,
+  one a failing statement's error callback queued, one queued after a failing one -- is told, a client error naming the
+  block's failure (`not sent: the block it was queued in had failed -- ...`); a statement queued under a statement's
+  callback after one that failed is told the same (`not sent: the statement it was queued under had failed -- ...`); a
+  coroutine awaiting one is resumed with it. Each is a completed query: `on_query_complete` is told and `stats()` counts
+  it. What is queued on a failed block while it is kept is told when its ROLLBACK is answered, a second text (`not sent:
+  the block it was queued in has ended, rolled back -- ...`): after it the handle is gone. A statement that must run
+  after a failure is queued on the CONNECTION (`db.execute(...)` from the error callback), never on the failed block's
+  or the failed statement's handle; it runs after the block's ROLLBACK. A callback told "not sent" that queues again on
+  the same failed handle is told again at once, for as long as it does (the module logs one warning past 1000 times). A
+  database destroyed while a failed block is kept runs none of its callbacks, nor resumes a coroutine awaiting a
+  statement queued on it. A session that ends while a failed block's ROLLBACK is in flight tells what was queued on that
+  block the connection's word, as every other statement of that drain. A savepoint's `await()` likewise reports its own
+  outcome: rolled back to -- its callback threw, a statement in it failed --, it reports why, and a fluent `.error()`
+  chained in it runs and a `.then()` does not, though the enclosing block goes on and may commit; its error callback
+  that throws is contained: the enclosing block is rolled back, the throw its cause, and the link goes on. A COMMIT, END
+  or PREPARE TRANSACTION that PostgreSQL answers with ROLLBACK -- the transaction had failed -- is a FAILURE, SQLSTATE
+  25P02: the statement the query begins with, read past blanks, empty statements and comments (`co_await db.commit()`,
+  `execute("COMMIT")` or `END`, a prepared COMMIT or END executed by name -- its SQL read from the statement cache --, a
+  block's own COMMIT, a query stream's shared block); a string of several statements reports that first statement's
+  answer -- what follows it in the string ran after it, a later ROLLBACK, ROLLBACK TO or ABORT included. An inline
+  `query("COMMIT", args...)` commits a good transaction; in a failed one PostgreSQL refuses it at Bind with its own
+  25P02, which does NOT end the transaction: the block is still open and failed. The transaction status is known at the
+  answer, not one message late: an ERROR inside a block fails it (`in_failed_transaction()`), the statement that ends it
+  ends it (`in_transaction()`). `with_transaction` sends ROLLBACK, not COMMIT, when the block has failed at its body's
+  end, and fails with 25P02; a body that ended the block itself owns its outcome -- its own COMMIT answered ROLLBACK is
+  a 25P02 failure (`last_transaction_failed()`), a deliberate COMMIT or ROLLBACK keeps its success -- and nothing more
+  is sent to a session no longer in its block. On the connection it then leaves `error()` and the result: made from the
+  connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session that ended, or one
+  not begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost or ended by the client --
+  ended while it waited, `error()` is the connection's word at return (the loss, the FATAL, the client's end -- or, once
+  a new attempt's link is installed, that attempt's: nothing yet, `unknown error`); if a session began while it waited,
+  `error()` as the connection left it, neutral at `ready`; made while the connection is not `ready`, `error()` and the
+  word kept beside it as found -- the connection's last word, which `disconnect()` and every "once down" reading read;
+  otherwise both reset, as 3.3.0 did. Outside the first case the result is reset: a failure is reported once -- the
+  `status`, what failed in its window or was found unreported with nothing queued; `error()`, the connection's last
+  word; a word put back (`disconnect()` between two attempts) keeps its reported mark. Under a completion callback of
+  the connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where nothing of the connection is sent
+  or read until the handler returns, an `await()` that finds work queued could never return: it is refused at once, its
+  `status` saying why, and cancels nothing -- the work stays queued and runs (under a read-dispatch handler it was
+  already sent): do not submit it again. On the connection during a handshake, an `await()` waits for the handshake's
+  own statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`, with the result true and
+  `error()` neutral, whatever its handshake failed; the link's install sets no result, as in 3.3.0, so an `await()` with
+  nothing queued made during a later handshake reports the earlier drain's failure if no `await()` reported it.
+  `detail::Transaction::calling_back()` and `refuses_await()` are virtual, the `Database` overriding them. Relative to
+  3.3.0, whose `await()` read its status from the connection's shared `error()` and result when it returned, and reset
+  both after every call -- the awaiting node's too, a block's: a commit on a failed transaction now reports the failure
+  (3.3.0 answered ok: `co_await db.commit()` after a failed statement, and `with_transaction` whose body did not look at
+  a failed Reply, PostgreSQL having rolled back and kept 0 rows, measured by review 66-K; a prepared COMMIT or END
+  executed by name, measured here on PostgreSQL 18; a COMMIT behind a comment, an empty statement or a form feed, and
+  PREPARE TRANSACTION, measured by review 66-L; a `with_transaction` body whose own commit was answered ROLLBACK,
+  measured by review 66-L, where `with_transaction` then sent a COMMIT of its own to an idle session); every statement
+  has one outcome (3.3.0 dropped one queued on a failed block, or under a statement's callback after one that failed,
+  with neither callback, measured by review 66-K, and a coroutine awaiting it was never resumed, measured here); a
+  callback that throws sends nothing it queued, at every level (3.3.0 sent its first statement after the throw -- a
+  begin or a savepoint callback's, then rolled back, measured by review 66-K; a top-level statement's success
+  callback's, measured by review 66-L); a statement a failed node refuses is a completed query, told to
+  `on_query_complete` and counted by `stats()`; a callback told "not sent" that queues again on the same failed handle
+  is told again (3.3.0 dropped the first retry untold); a savepoint's error callback that throws rolls the block back
+  and the link goes on (3.3.0 ended the link, measured by review 66-K); a savepoint that was rolled back to reports why
+  and runs its fluent `.error()`, not its `.then()` (3.3.0, awaited from main, read the freed savepoint, measured by
   review 66-J; not awaited, it ran the `.then()` and not the `.error()`, measured by review 66-K: `on_before_pop()`
   handed the enclosing block's result to the savepoint itself); a block that failed is never committed (3.3.0, its begin
   callback having thrown and the block awaited from main, sent COMMIT and then read the freed block, measured by review

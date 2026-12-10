@@ -118,13 +118,19 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
             co_await std::invoke(std::forward<F>(f), tr);
         } else {
             T value = co_await std::invoke(std::forward<F>(f), tr);
+            if (!tr.in_transaction()) { // the body ended the block itself: it owns its outcome (review 66-L m4)
+                if (tr.last_transaction_failed())
+                    co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
+                co_return ::qb::pg::Reply<T>::success(std::move(value));
+            }
             if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
                 (void) co_await tr.rollback();
                 co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
             }
             auto c = co_await tr.commit();
             if (!c.ok()) {
-                (void) co_await tr.rollback();
+                if (tr.in_transaction()) // a COMMIT that failed or was answered ROLLBACK ended the block: nothing to undo
+                    (void) co_await tr.rollback();
                 co_return ::qb::pg::Reply<T>::failure(c.error());
             }
             co_return ::qb::pg::Reply<T>::success(std::move(value));
@@ -138,22 +144,30 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
     }
 
     if (which == Catch::transaction_abort) {
-        (void) co_await tr.rollback();
+        if (tr.in_transaction()) // never a ROLLBACK to a session the body already took out of its block
+            (void) co_await tr.rollback();
         co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
     }
     if (which == Catch::rethrow) {
-        (void) co_await tr.rollback();
+        if (tr.in_transaction())
+            (void) co_await tr.rollback();
         std::rethrow_exception(rethrow_ex);
     }
 
     if constexpr (std::is_void_v<T>) {
+        if (!tr.in_transaction()) { // the body ended the block itself: it owns its outcome (review 66-L m4)
+            if (tr.last_transaction_failed())
+                co_return ::qb::pg::Reply<void>::failure(failed_transaction_error());
+            co_return ::qb::pg::Reply<void>::success();
+        }
         if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
             (void) co_await tr.rollback();
             co_return ::qb::pg::Reply<void>::failure(failed_transaction_error());
         }
         auto c = co_await tr.commit();
         if (!c.ok()) {
-            (void) co_await tr.rollback();
+            if (tr.in_transaction()) // a COMMIT that failed or was answered ROLLBACK ended the block: nothing to undo
+                (void) co_await tr.rollback();
             co_return ::qb::pg::Reply<void>::failure(c.error());
         }
         co_return ::qb::pg::Reply<void>::success();

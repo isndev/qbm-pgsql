@@ -1567,6 +1567,7 @@ private:
         _held_notifications.clear(); // a session that never became ready has no notifications to give
         // error() was reset above: the connection's own word. And this link belongs to the lifecycle that installs it.
         _error_kept.reset();
+        _found_cause.reset(); // nor a cause found before this attempt (found_cause_())
         _link_lifecycle = _lifecycle;
         this->template switch_protocol<pg_protocol>(*this);
         this->start();
@@ -2076,6 +2077,8 @@ private:
     Transaction *_current_command           = this;    ///< Current transaction being processed
     ISqlQuery   *_current_query             = nullptr; ///< Current query being executed
     bool         _ready_for_query           = false;   ///< Flag indicating if ready for next query
+    bool         _first_tag                 = true;    ///< No CommandComplete of the query in flight was read yet
+    bool         _last_txn_failed           = false;   ///< The last block a statement ended had failed (last_transaction_failed())
     unsigned     _completion_callback_depth = 0;       ///< Keep a callback's Transaction owner alive until it returns
     unsigned     _drain_depth               = 0;       ///< fail_all_pending_counted() on the stack: it runs failure callbacks
     enum class DeferredDisconnect { none, client, transport };
@@ -2185,6 +2188,28 @@ private:
         }
     };
 
+    /// Counts the statements a failed node refuses -- completed queries that never left the client (Huly QB-1283).
+    struct refusal_counter final : drained_query_observer {
+        Database &db;
+
+        explicit refusal_counter(Database &owner) noexcept
+            : db(owner) {}
+
+        void
+        on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept override {
+            db.count_query(query, false, &err);
+        }
+
+        void
+        on_drained_node() noexcept override {}
+    };
+    refusal_counter _refusals{*this};
+
+    [[nodiscard]] drained_query_observer *
+    refusal_observer_() noexcept override {
+        return &_refusals;
+    }
+
     /// Fail every queued query of the connection, each one counted and reported (Huly QB-115). The failure callbacks
     /// it runs are completion callbacks: no link is installed under one (`link_installable_()`). What waited for its
     /// end is let go by what follows every drain: the end of finish_query_callback(), the link's teardown, or, where
@@ -2289,11 +2314,18 @@ private:
             auto *parent = failed->parent();
             {
                 ++_completion_callback_depth;
-                auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+                auto        callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+                auto *const closer         = failed->closer();
                 failed->fail_queued(
-                    error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + failed->error().what()});
-                auto *const closer = failed->closer();
-                auto        popped = parent->pop_transaction();
+                    error::client_error{
+                        std::string{
+                            closer != nullptr ? "not sent: the block it was queued in had failed -- "
+                                              : "not sent: the statement it was queued under had failed -- "
+                        }
+                        + failed->error().what()
+                    },
+                    &_refusals); // a completed query: counted, and told to on_query_complete (review 66-L d3)
+                auto popped = parent->pop_transaction();
                 if (closer != nullptr)
                     closer->keep(std::move(popped)); // alive until its ROLLBACK / ROLLBACK TO is answered
             }
@@ -2307,6 +2339,7 @@ private:
         if (_current_query) {
             if (qb::likely(_current_query->is_valid())) {
                 _query_bound = false;
+                _first_tag   = true; // the next CommandComplete is this query's first (review 66-L M1)
                 if (storage_.has_stale()) [[unlikely]] {
                     if (reprepare_before_execute_())
                         return true;
@@ -2360,13 +2393,17 @@ private:
                 // A node that failed leaves with work still queued on it -- a statement's callback whose statement
                 // failed, a block's ROLLBACK goes the other way (process_query) --: not sent, each statement told (QB-1283).
                 if (auto *leaving = next_cmd->next_transaction(); leaving != nullptr && !leaving->result()) [[unlikely]]
-                    leaving->fail_queued(error::client_error{
-                        std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
-                    });
+                    leaving->fail_queued(
+                        error::client_error{
+                            std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
+                        },
+                        &_refusals);
                 next_cmd->pop_transaction();
                 if (!_session_live)
                     return false;
-                if (next_cmd->result())
+                // A node that failed inside the pop of one of its children (a `.then()` that threw) takes a failed
+                // node's own step, at once: what it queued is refused, a block kept (review 66-L m2).
+                if (next_cmd->result() || next_cmd->failed_block())
                     break;
                 next_cmd = next_cmd->parent();
             } while (next_cmd);
@@ -2897,27 +2934,91 @@ public:
     // wire message and forwards the parsed tag to the Transaction hook via _current_command.
     using Transaction::on_command_complete;
 
-    /// Whether `query` is a COMMIT: the block End's, or a statement whose first word is COMMIT or END -- a simple query,
-    /// or a prepared statement executed (its SQL read from the statement cache, where it is while it executes).
-    [[nodiscard]] static bool
-    commits_(ISqlQuery const &query) {
+    /// How a statement ends the transaction block, read from its text: the first statement of a simple query, or a
+    /// prepared statement executed (its SQL read from the statement cache, where it is while it executes) -- blanks,
+    /// empty statements, `--` and nested `/* */` comments skipped, as PostgreSQL reads them (Huly QB-1283).
+    enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollback, rollback_chain };
+    [[nodiscard]] static txn_end
+    ends_transaction_(ISqlQuery const &query) {
         const auto info = query.describe();
         if (info.kind == query_kind::commit)
-            return true;
+            return txn_end::commit;
+        if (info.kind == query_kind::rollback)
+            return txn_end::rollback;
         if (info.kind != query_kind::simple && info.kind != query_kind::execute)
-            return false;
-        std::string_view sql = info.sql;
-        while (!sql.empty() && (sql.front() == ' ' || sql.front() == '\t' || sql.front() == '\n' || sql.front() == '\r'))
-            sql.remove_prefix(1);
-        auto word = [&sql](std::string_view w) {
-            if (sql.size() < w.size())
-                return false;
-            for (std::size_t i = 0; i < w.size(); ++i)
-                if (std::toupper(static_cast<unsigned char>(sql[i])) != w[i])
-                    return false;
-            return sql.size() == w.size() || !std::isalnum(static_cast<unsigned char>(sql[w.size()]));
+            return txn_end::none;
+        std::string_view sql  = info.sql;
+        auto             skip = [&sql](bool statements) {
+            for (;;) {
+                while (!sql.empty()
+                       && (sql.front() == ' ' || sql.front() == '\t' || sql.front() == '\n' || sql.front() == '\r' || sql.front() == '\f'
+                           || sql.front() == '\v' || (statements && sql.front() == ';')))
+                    sql.remove_prefix(1);
+                if (sql.size() >= 2 && sql[0] == '-' && sql[1] == '-') {
+                    const auto eol = sql.find('\n');
+                    sql.remove_prefix(eol == std::string_view::npos ? sql.size() : eol + 1);
+                } else if (sql.size() >= 2 && sql[0] == '/' && sql[1] == '*') {
+                    std::size_t depth = 1, at = 2;
+                    for (; at < sql.size() && depth != 0; ++at) {
+                        if (at + 1 < sql.size() && sql[at] == '/' && sql[at + 1] == '*') {
+                            ++depth;
+                            ++at;
+                        } else if (at + 1 < sql.size() && sql[at] == '*' && sql[at + 1] == '/') {
+                            --depth;
+                            ++at;
+                        }
+                    }
+                    sql.remove_prefix(at);
+                } else {
+                    return;
+                }
+            }
         };
-        return word("COMMIT") || word("END");
+        auto next_word = [&sql, &skip]() {
+            skip(false);
+            std::size_t n = 0;
+            while (n < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[n])) || sql[n] == '_'))
+                ++n;
+            const auto word = sql.substr(0, n);
+            sql.remove_prefix(n);
+            return word;
+        };
+        auto is = [](std::string_view word, std::string_view upper) {
+            if (word.size() != upper.size())
+                return false;
+            for (std::size_t at = 0; at < word.size(); ++at)
+                if (std::toupper(static_cast<unsigned char>(word[at])) != upper[at])
+                    return false;
+            return true;
+        };
+        skip(true);
+        const auto first = next_word();
+        txn_end    end   = txn_end::none;
+        if (is(first, "COMMIT") || is(first, "END"))
+            end = txn_end::commit;
+        else if (is(first, "ROLLBACK") || is(first, "ABORT"))
+            end = txn_end::rollback;
+        else if (is(first, "PREPARE"))
+            return is(next_word(), "TRANSACTION") ? txn_end::prepare : txn_end::none;
+        else
+            return txn_end::none;
+        // COMMIT PREPARED, ROLLBACK PREPARED and ROLLBACK TO end no block of this session; AND CHAIN opens the next one
+        bool and_seen = false, no_seen = false;
+        for (auto word = next_word(); !word.empty(); word = next_word()) {
+            if (is(word, "PREPARED") || (end == txn_end::rollback && is(word, "TO")))
+                return txn_end::none;
+            if (is(word, "AND")) {
+                and_seen = true;
+                no_seen  = false;
+            } else if (and_seen && is(word, "NO")) {
+                no_seen = true;
+            } else if (and_seen && is(word, "CHAIN")) {
+                if (!no_seen)
+                    end = end == txn_end::commit ? txn_end::commit_chain : txn_end::rollback_chain;
+                break;
+            }
+        }
+        return end;
     }
 
     /**
@@ -2932,17 +3033,35 @@ public:
         QB_LOG_DEBUG("[pgsql] Command complete (" << cmpl.command_tag << ")");
         if (cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
-        // A COMMIT answered ROLLBACK: the transaction had failed and PostgreSQL rolled it back -- a failure, never a
-        // success (pgx's ErrTxCommitRollback, pgjdbc's raiseExceptionOnSilentRollback) (Huly QB-1283).
-        if (cmpl.command_tag.size() == 8 && cmpl.command_tag == "ROLLBACK" && _current_query && commits_(*_current_query)) [[unlikely]] {
-            on_error_query(error::db_error{
-                "COMMIT answered ROLLBACK: the transaction had failed, and PostgreSQL rolled it back -- "
-                "nothing of it was committed",
-                "ERROR",
-                "25P02",
-                {}
-            });
-            return;
+        // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
+        // string answers for itself (review 66-L M1). The statement that ends the block ends it here, not one message
+        // late; a COMMIT, END or PREPARE TRANSACTION answered ROLLBACK -- the transaction had failed and PostgreSQL rolled
+        // it back -- is a failure, never a success (pgx's ErrTxCommitRollback, pgjdbc's raiseExceptionOnSilentRollback)
+        // (Huly QB-1283).
+        const bool first_tag = std::exchange(_first_tag, false);
+        if (cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") [[unlikely]] {
+            _txn_status      = 'T';
+            _last_txn_failed = false;
+        } else if (first_tag && _current_query
+                   && (cmpl.command_tag == "ROLLBACK" || cmpl.command_tag == "COMMIT" || cmpl.command_tag == "PREPARE TRANSACTION"))
+            [[unlikely]] {
+            const auto end = ends_transaction_(*_current_query);
+            if (end != txn_end::none) {
+                _txn_status      = end == txn_end::commit_chain || end == txn_end::rollback_chain ? 'T' : 'I';
+                _last_txn_failed = cmpl.command_tag == "ROLLBACK" && end != txn_end::rollback && end != txn_end::rollback_chain;
+                if (_last_txn_failed) {
+                    on_error_query(error::db_error{
+                        end == txn_end::prepare ? "PREPARE TRANSACTION answered ROLLBACK: the transaction had failed, and PostgreSQL "
+                                                  "rolled it back -- nothing of it was prepared"
+                                                : "COMMIT answered ROLLBACK: the transaction had failed, and PostgreSQL rolled it back -- "
+                                                  "nothing of it was committed",
+                        "ERROR",
+                        "25P02",
+                        {}
+                    });
+                    return;
+                }
+            }
         }
         if (_current_command)
             _current_command->on_command_complete(cmpl.command_tag);
@@ -2994,6 +3113,16 @@ public:
         if (is_stale_cached_plan(err)) [[unlikely]] {
             if (keep_for_replan_())
                 return;
+        }
+        // PostgreSQL's own rule, known here and not one ReadyForQuery late: an ERROR inside a transaction block fails
+        // it; an ERROR of the statement that ends it -- a COMMIT that fails -- ends it, rolled back (QB-1283).
+        if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
+            if (_first_tag && ends_transaction_(*_current_query) != txn_end::none) {
+                _txn_status      = 'I';
+                _last_txn_failed = true;
+            } else {
+                _txn_status = 'E';
+            }
         }
         on_error_query(err);
     }
@@ -4252,10 +4381,17 @@ public:
         return _txn_status == 'T' || _txn_status == 'E';
     }
 
-    /// Whether the last ReadyForQuery said the transaction block FAILED (`E`) (Huly QB-1283).
+    /// Whether the transaction block has FAILED (`E`): an ERROR inside it, or the last ReadyForQuery (Huly QB-1283).
     [[nodiscard]] bool
     in_failed_transaction() const noexcept override {
         return _txn_status == 'E';
+    }
+
+    /// Whether the last transaction block a statement ended had failed: a COMMIT answered ROLLBACK, a COMMIT that failed
+    /// (a BEGIN clears it) (Huly QB-1283).
+    [[nodiscard]] bool
+    last_transaction_failed() const noexcept override {
+        return _last_txn_failed;
     }
 
     /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a
@@ -5079,6 +5215,7 @@ public:
         _query_sent            = false;
         _ready_for_query       = false;
         _error_kept.reset(); // error() was reset above: the connection's own word
+        _found_cause.reset();
     }
 
     /**

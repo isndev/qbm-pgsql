@@ -1691,10 +1691,11 @@ a_failed_block(BlockFails how, bool await_it) {
 /// per query: hold the answer until release(), close the link, split the ERROR from its ReadyForQuery (the ReadyForQuery
 /// after release()), or answer COMMIT with the tag ROLLBACK whatever the state.
 struct Wish {
-    bool hold                 = false;
-    bool close                = false;
-    bool split                = false;
-    bool commit_says_rollback = false;
+    bool        hold                 = false;
+    bool        close                = false;
+    bool        split                = false;
+    bool        commit_says_rollback = false;
+    std::string force_error_code     = {}; ///< the first statement answers an ERROR with this code, whatever the state says
 };
 
 class TxResponder {
@@ -1759,6 +1760,29 @@ private:
         const auto until = std::chrono::steady_clock::now() + 8s;
         while (_releases.load() < want && std::chrono::steady_clock::now() < until)
             std::this_thread::sleep_for(1ms);
+    }
+    /// A statement without its leading and trailing blanks and its leading comments: what its keywords are read from.
+    static std::string
+    core_of(std::string statement) {
+        auto blank = [](char ch) {
+            return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
+        };
+        for (;;) {
+            while (!statement.empty() && blank(statement.front()))
+                statement.erase(0, 1);
+            if (statement.rfind("--", 0) == 0) {
+                const auto eol = statement.find('\n');
+                statement.erase(0, eol == std::string::npos ? statement.size() : eol + 1);
+            } else if (statement.rfind("/*", 0) == 0) {
+                const auto end = statement.find("*/");
+                statement.erase(0, end == std::string::npos ? statement.size() : end + 2);
+            } else {
+                break;
+            }
+        }
+        while (!statement.empty() && blank(statement.back()))
+            statement.pop_back();
+        return statement;
     }
     static std::string
     name_of(std::string const &text) {
@@ -1861,77 +1885,99 @@ private:
                 wait_release();
             if (w.close)
                 break;
-            std::string tag    = "SELECT 1", code, message;
-            auto        starts = [&text](char const *prefix) {
-                return text.rfind(prefix, 0) == 0;
-            };
-            if (starts("BEGIN")) {
-                in_txn = true;
-                failed = false;
-                savepoints.clear();
-                tag = "BEGIN";
-            } else if (text == "COMMIT" || text == "END" || text == "ROLLBACK") {
-                tag    = (text != "ROLLBACK" && !failed && !w.commit_says_rollback) ? "COMMIT" : "ROLLBACK";
-                in_txn = failed = false;
-                savepoints.clear();
-            } else if (starts("ROLLBACK TO")) {
-                auto it = std::find(savepoints.begin(), savepoints.end(), name_of(text));
-                if (it == savepoints.end()) {
-                    code    = "3B001";
-                    message = "savepoint does not exist";
-                } else {
-                    savepoints.erase(it + 1, savepoints.end());
-                    failed = false;
-                    tag    = "ROLLBACK";
+            // One answer per statement of the string -- a simple query may hold several --, stopping at the first ERROR, as
+            // PostgreSQL does; a statement's keywords are read past its leading blanks and comments.
+            std::vector<std::uint8_t> answers;
+            std::string               code, message;
+            std::size_t               from            = 0;
+            bool                      first_statement = true;
+            for (;;) {
+                const std::size_t to        = std::min(text.find(';', from), text.size());
+                const std::string statement = core_of(text.substr(from, to - from));
+                from                        = to + 1;
+                if (!statement.empty()) {
+                    std::string tag    = "SELECT 1";
+                    auto        starts = [&statement](char const *prefix) {
+                        return statement.rfind(prefix, 0) == 0;
+                    };
+                    if (first_statement && !w.force_error_code.empty()) {
+                        code    = w.force_error_code;
+                        message = "forced by the case";
+                    } else if (starts("BEGIN")) {
+                        in_txn = true;
+                        failed = false;
+                        savepoints.clear();
+                        tag = "BEGIN";
+                    } else if (statement == "COMMIT" || statement == "END" || statement == "ROLLBACK" || statement == "ABORT"
+                               || starts("PREPARE TRANSACTION")) {
+                        const bool rolls_back = statement == "ROLLBACK" || statement == "ABORT";
+                        tag                   = rolls_back || failed || w.commit_says_rollback ? "ROLLBACK"
+                                                : starts("PREPARE TRANSACTION")                ? "PREPARE TRANSACTION"
+                                                                                               : "COMMIT";
+                        in_txn = failed = false;
+                        savepoints.clear();
+                    } else if (starts("ROLLBACK TO")) {
+                        auto it = std::find(savepoints.begin(), savepoints.end(), name_of(statement));
+                        if (it == savepoints.end()) {
+                            code    = "3B001";
+                            message = "savepoint does not exist";
+                        } else {
+                            savepoints.erase(it + 1, savepoints.end());
+                            failed = false;
+                            tag    = "ROLLBACK";
+                        }
+                    } else if (failed) {
+                        code    = "25P02";
+                        message = "current transaction is aborted, commands ignored until end of transaction block";
+                    } else if (starts("RELEASE")) {
+                        auto it = std::find(savepoints.begin(), savepoints.end(), name_of(statement));
+                        if (it == savepoints.end()) {
+                            code    = "3B001";
+                            message = "savepoint does not exist";
+                        } else {
+                            savepoints.erase(it, savepoints.end());
+                            tag = "RELEASE";
+                        }
+                    } else if (starts("SAVEPOINT")) {
+                        if (statement.find("BAD") != std::string::npos) {
+                            code    = "42601";
+                            message = "syntax error at or near a bad savepoint";
+                        } else {
+                            savepoints.push_back(name_of(statement));
+                            tag = "SAVEPOINT";
+                        }
+                    } else if (statement.find("BAD") != std::string::npos) {
+                        code    = "42703";
+                        message = statement.find("BAD_COL2") != std::string::npos ? "column \"bad_col2\" does not exist"
+                                                                                  : "column \"bad_col\" does not exist";
+                    } else if (starts("INSERT")) {
+                        tag = "INSERT 0 1";
+                    }
+                    if (!code.empty() && in_txn)
+                        failed = true;
+                    const auto answer = code.empty() ? command_complete(tag) : error_response("ERROR", code, message);
+                    answers.insert(answers.end(), answer.begin(), answer.end());
+                    first_statement = false;
                 }
-            } else if (failed) {
-                code    = "25P02";
-                message = "current transaction is aborted, commands ignored until end of transaction block";
-            } else if (starts("RELEASE")) {
-                auto it = std::find(savepoints.begin(), savepoints.end(), name_of(text));
-                if (it == savepoints.end()) {
-                    code    = "3B001";
-                    message = "savepoint does not exist";
-                } else {
-                    savepoints.erase(it, savepoints.end());
-                    tag = "RELEASE";
-                }
-            } else if (starts("SAVEPOINT")) {
-                if (text.find("BAD") != std::string::npos) {
-                    code    = "42601";
-                    message = "syntax error at or near a bad savepoint";
-                } else {
-                    savepoints.push_back(name_of(text));
-                    tag = "SAVEPOINT";
-                }
-            } else if (text.find("BAD") != std::string::npos) {
-                code = "42703";
-                message =
-                    text.find("BAD_COL2") != std::string::npos ? "column \"bad_col2\" does not exist" : "column \"bad_col\" does not exist";
-            } else if (starts("INSERT")) {
-                tag = "INSERT 0 1";
+                if (!code.empty() || to >= text.size())
+                    break;
             }
-            if (!code.empty() && in_txn)
-                failed = true;
             if (type == 'E') {
-                if (code.empty())
-                    add(command_complete(tag));
-                else {
-                    add(error_response("ERROR", code, message));
-                    skip_to_sync = true;
-                }
+                add(answers);
+                skip_to_sync = !code.empty();
                 continue;
             }
             const char z    = !in_txn ? 'I' : failed ? 'E' : 'T';
             bool       sent = true;
-            if (code.empty())
-                sent = send_all(peer, together({command_complete(tag), ready_for_query_in(z)}));
-            else if (w.split) {
-                sent = send_all(peer, error_response("ERROR", code, message));
+            if (w.split) {
+                sent = send_all(peer, answers);
                 wait_release();
                 sent = sent && send_all(peer, ready_for_query_in(z));
-            } else
-                sent = send_all(peer, together({error_response("ERROR", code, message), ready_for_query_in(z)}));
+            } else {
+                const auto ready = ready_for_query_in(z);
+                answers.insert(answers.end(), ready.begin(), ready.end());
+                sent = send_all(peer, answers);
+            }
             if (!sent)
                 break;
         }
@@ -6364,7 +6410,8 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
             EXPECT_NE(awaited->what.find("not sent"), std::string::npos) << awaited->what;
             EXPECT_TRUE(qb::pg::test::pump_until([&] { return awaited->resumed_again; }, 3s))
                 << "its retry on the failed block was never resumed";
-            EXPECT_NE(awaited->again.find("not sent: the block it was queued in had failed"), std::string::npos) << awaited->again;
+            EXPECT_NE(awaited->again.find("not sent: the block it was queued in has ended, rolled back"), std::string::npos)
+                << "told when its closing node went, the block ended (review 66-L d5): " << awaited->again;
             EXPECT_EQ(read, "BEGIN | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK") << "nothing queued on the failed block was sent";
         } else {
             EXPECT_EQ(ok3, "ok");
@@ -6964,6 +7011,683 @@ TEST(PgsqlStartupError, AStatementQueuedOnAKeptBlockIsToldTheDrainsWord) {
     ASSERT_TRUE(qb::pg::test::pump_until([&] { return awaited->resumed_again && !on_connection.empty(); }, 5s));
     EXPECT_EQ(awaited->again, on_connection) << "a statement of the kept block and one on the connection, told by the same drain";
     EXPECT_EQ(awaited->again.find("not sent"), std::string::npos) << awaited->again;
+}
+
+// Review 66-L M1: only a query's FIRST CommandComplete can be its COMMIT's. A string whose first statement is COMMIT /
+// END and which later rolls back -- a ROLLBACK, a ROLLBACK TO SAVEPOINT, an ABORT -- committed: it was told FAILED
+// (25P02 "nothing of it was committed") on 9b6b9e5 (59849f3's rule read every tag). In a failed transaction the
+// COMMIT's own answer is the string's: 25P02, and what follows the COMMIT in the string ran after it.
+TEST(PgsqlStartupError, ACommittedTransactionIsNeverToldFailedByALaterStatementsRollback) {
+    struct Row {
+        char const *sql;
+        bool        failed_txn;
+        char const *code;
+    };
+    for (auto const &row :
+         {Row{"COMMIT; BEGIN; INSERT INTO t VALUES (71); ROLLBACK", false, ""},
+          Row{"COMMIT; BEGIN; SAVEPOINT a; INSERT INTO t VALUES (81); ROLLBACK TO a; INSERT INTO t VALUES (82); COMMIT", false, ""},
+          Row{"END; ABORT", false, ""}, Row{"COMMIT; SELECT 1", false, ""}, Row{"COMMIT; SELECT 1", true, "25P02"},
+          Row{"COMMIT; BEGIN; INSERT INTO t VALUES (71); ROLLBACK", true, "25P02"}}) {
+        SCOPED_TRACE(std::string{row.sql} + (row.failed_txn ? ", a failed transaction" : ", a good transaction"));
+        TxSession   s;
+        std::string code = "<not answered>";
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            (void) co_await s.db.begin();
+            (void) co_await s.db.execute(insert(1));
+            if (row.failed_txn)
+                (void) co_await s.db.execute(kBad);
+            auto r = co_await s.db.execute(row.sql);
+            code   = r.ok() ? std::string{} : std::string{r.error().code};
+            co_return;
+        }());
+        EXPECT_EQ(code, row.code) << s.backend.read();
+    }
+}
+
+// Review 66-L m2: a block or a savepoint failed by a `.then()` that threw -- inside the pop of one of its children -- takes
+// a failed node's own step at once: the connection's await() reports THE THROW (9b6b9e5: the refusal of the next
+// statement, where 3.3.0 and pass 12 read the throw), the refused statement is told "the block it was queued in", and the
+// block is KEPT until its ROLLBACK is answered (9b6b9e5: freed, a use-after-free awaited from main). The same under a
+// top-level statement's handle, and through a savepoint (its ROLLBACK TO).
+TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
+    using Tx = qb::pg::detail::Transaction;
+    for (const bool queued_after : {true, false}) {
+        SCOPED_TRACE(queued_after ? "a block's .then() throws, a statement queued after it" : "nothing queued after (the twin)");
+        TxSession   s;
+        std::string e3;
+        s.db.begin(
+            [&](Tx &tr) {
+                tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
+                    throw std::runtime_error("the then threw");
+                });
+                if (queued_after)
+                    tr.execute(insert(3), qb::pg::discard_query, [&e3](qb::pg::error::db_error const &e) { e3 = e.what(); });
+            },
+            qb::pg::discard_error);
+        auto st = s.db.await();
+        EXPECT_FALSE(st);
+        EXPECT_EQ(std::string{st.error().what()}, "the then threw") << "the connection's status names a consequence: " << shown(st);
+        if (queued_after) {
+            EXPECT_EQ(e3, "not sent: the block it was queued in had failed -- the then threw");
+        }
+        EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | ROLLBACK");
+    }
+    {
+        SCOPED_TRACE("under a top-level statement's handle");
+        TxSession   s;
+        std::string e3;
+        s.db.execute(
+            insert(1),
+            [&](Tx &q) {
+                q.execute(insert(2), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
+                    throw std::runtime_error("the then threw");
+                });
+                q.execute(insert(3), qb::pg::discard_query, [&e3](qb::pg::error::db_error const &e) { e3 = e.what(); });
+            },
+            qb::pg::discard_error);
+        auto st = s.db.await();
+        EXPECT_EQ(std::string{st.error().what()}, "the then threw") << shown(st);
+        EXPECT_EQ(e3, "not sent: the statement it was queued under had failed -- the then threw");
+        EXPECT_EQ(s.backend.read(), "INSERT INTO T VALUES (1) | INSERT INTO T VALUES (2)");
+    }
+    {
+        SCOPED_TRACE("a savepoint's .then() throws, a statement queued after it in the savepoint");
+        TxSession   s;
+        std::string e4, sp_heard;
+        auto        st = s.db.begin(
+                                 [&](Tx &tr) {
+                              tr.savepoint(
+                                  "sp1",
+                                  [&](Tx &sp) {
+                                      sp.execute(insert(2), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
+                                          throw std::runtime_error("the sp then threw");
+                                      });
+                                      sp.execute(insert(4), qb::pg::discard_query, [&e4](qb::pg::error::db_error const &e) { e4 = e.what(); });
+                                  },
+                                  [&sp_heard](qb::pg::error::db_error const &e) { sp_heard = e.what(); });
+                              tr.execute(insert(3), qb::pg::discard_query, qb::pg::discard_error);
+                                 },
+                                 qb::pg::discard_error)
+                             .await();
+        EXPECT_EQ(e4, "not sent: the block it was queued in had failed -- the sp then threw");
+        const std::string read = s.backend.read();
+        EXPECT_EQ(read.find("INSERT INTO T VALUES (4)"), std::string::npos) << read;
+        EXPECT_NE(read.find("ROLLBACK TO SAVEPOINT"), std::string::npos) << read;
+        EXPECT_EQ(read.substr(read.size() >= 6 ? read.size() - 6 : 0), "COMMIT") << "the enclosing block goes on and commits: " << read;
+    }
+    for (const int how : {0, 1, 2}) { // the begin callback threw (twin), a .then() threw, a fluent .error() threw (twin)
+        SCOPED_TRACE(how == 0   ? "kept: a begin callback that threw (the twin)"
+                     : how == 1 ? "kept: a block failed by a .then() that threw"
+                                : "kept: a fluent .error() that threw (the twin)");
+        TxSession s([](std::string const &text, int) {
+            Wish w;
+            w.hold = text == "ROLLBACK";
+            return w;
+        });
+        Tx       *block = nullptr;
+        s.db.begin(
+            [&block, how](Tx &tr) {
+                block = &tr;
+                if (how == 0) {
+                    tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                    throw std::runtime_error("the begin callback threw");
+                }
+                if (how == 1)
+                    tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
+                        throw std::runtime_error("the then threw");
+                    });
+                if (how == 2)
+                    tr.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).error([](qb::pg::error::db_error const &) {
+                        throw std::runtime_error("the fluent error threw");
+                    });
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until(
+            [&s] {
+                auto const read = s.backend.read();
+                return read.size() >= 8 && read.substr(read.size() - 8) == "ROLLBACK";
+            },
+            5s));
+        auto st = block->await(); // the ROLLBACK in flight, held: the block is kept, valid
+        EXPECT_FALSE(st);
+        EXPECT_EQ(std::string{st.error().what()}, how == 0   ? "the begin callback threw"
+                                                  : how == 1 ? "the then threw"
+                                                             : "column \"bad_col\" does not exist")
+            << shown(st);
+        s.backend.release();
+        (void) s.db.await();
+    }
+    {
+        SCOPED_TRACE("kept: a savepoint failed by a .then() that threw, its ROLLBACK TO held");
+        TxSession s([](std::string const &text, int) {
+            Wish w;
+            w.hold = text.rfind("ROLLBACK TO", 0) == 0;
+            return w;
+        });
+        Tx       *sp_node = nullptr;
+        s.db.begin(
+            [&sp_node](Tx &tr) {
+                tr.savepoint(
+                    "sp1",
+                    [&sp_node](Tx &sp) {
+                        sp_node = &sp;
+                        sp.execute(insert(2), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
+                            throw std::runtime_error("the sp then threw");
+                        });
+                    },
+                    qb::pg::discard_error);
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("ROLLBACK TO") != std::string::npos; }, 5s));
+        auto st = sp_node->await();
+        EXPECT_EQ(std::string{st.error().what()}, "the sp then threw") << shown(st);
+        s.backend.release();
+        (void) s.db.await();
+    }
+}
+
+// Review 66-L m3: a database destroyed while a block is kept runs NONE of its callbacks -- what was queued on the kept
+// block included (9b6b9e5: its error callback ran inside ~Database, and a coroutine parked on it was resumed); an
+// await() of the kept block under which a timer destroys the connection returns at once.
+TEST(PgsqlStartupError, ADatabaseDestroyedWhileABlockIsKeptRunsNoneOfItsCallbacks) {
+    using Tx           = qb::pg::detail::Transaction;
+    auto hold_rollback = [](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "ROLLBACK";
+        return w;
+    };
+    {
+        SCOPED_TRACE("callbacks");
+        TxResponder backend(hold_rollback);
+        ASSERT_TRUE(backend.listening());
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+        Tx  *block      = nullptr;
+        bool destroying = false;
+        int  on_kept = 0, on_connection = 0;
+        db->begin(
+            [&block](Tx &tr) {
+                block = &tr;
+                tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                throw std::runtime_error("the begin callback threw");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("ROLLBACK") != std::string::npos; }, 5s));
+        block->execute(insert(7), qb::pg::discard_query, [&](qb::pg::error::db_error const &) { on_kept += destroying ? 1 : 0; });
+        db->execute(insert(8), qb::pg::discard_query, [&](qb::pg::error::db_error const &) { on_connection += destroying ? 1 : 0; });
+        destroying = true;
+        db.reset();
+        destroying = false;
+        EXPECT_EQ(on_connection, 0) << "the twin";
+        EXPECT_EQ(on_kept, 0) << "a callback of the destroyed connection ran in its destructor";
+        backend.release();
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("coroutines");
+        TxResponder backend(hold_rollback);
+        ASSERT_TRUE(backend.listening());
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+        Tx *block = nullptr;
+        db->begin(
+            [&block](Tx &tr) {
+                block = &tr;
+                throw std::runtime_error("the begin callback threw");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("ROLLBACK") != std::string::npos; }, 5s));
+        auto on_block = std::make_shared<AwaitedOnTheBlock>(), on_connection = std::make_shared<AwaitedOnTheBlock>();
+        qb::io::async::coro_scheduler().spawn(await_a_statement_of(*block, on_block));
+        qb::io::async::coro_scheduler().spawn(await_a_statement_of(*db, on_connection));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return on_block->pushed && on_connection->pushed; }, 5s));
+        db.reset();
+        qb::pg::test::pump_for(50ms);
+        EXPECT_FALSE(on_connection->resumed) << "the twin";
+        EXPECT_FALSE(on_block->resumed) << "a coroutine of the destroyed connection was resumed by its destructor: " << on_block->what;
+        backend.release();
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a timer destroys the connection under an await() of the kept block");
+        TxResponder backend(hold_rollback);
+        ASSERT_TRUE(backend.listening());
+        auto owner = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(owner->connect(backend.dsn())));
+        Tx  *block   = nullptr;
+        bool e7_told = false;
+        owner->begin(
+            [&block](Tx &tr) {
+                block = &tr;
+                throw std::runtime_error("the begin callback threw");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("ROLLBACK") != std::string::npos; }, 5s));
+        block->execute(insert(7), qb::pg::discard_query, [&e7_told](qb::pg::error::db_error const &) { e7_told = true; });
+        qb::io::async::callback([&owner] { owner.reset(); }, 30ms);
+        auto st = block->await();
+        EXPECT_EQ(owner, nullptr);
+        EXPECT_EQ(std::string{st.error().what()}, "the connection was destroyed while this await() waited") << shown(st);
+        EXPECT_FALSE(e7_told) << "a callback of the destroyed connection ran";
+        backend.release();
+        backend.join();
+    }
+}
+
+// Review 66-L m4 on the fake backend: a COMMIT behind a comment, an empty statement or a form feed, and PREPARE TRANSACTION,
+// answered ROLLBACK, are the same failure (25P02); answered COMMIT / PREPARE TRANSACTION, a success. 9b6b9e5 read the
+// first word after blanks only (ok for all five), and no PREPARE TRANSACTION.
+TEST(PgsqlStartupError, ACommitBehindACommentOrAPrepareTransactionAnsweredRollbackIsAFailure) {
+    for (char const *sql : {"/* app */ COMMIT", "-- done\nCOMMIT", "; COMMIT", "\fCOMMIT", "PREPARE TRANSACTION 'gid'"}) {
+        for (const bool failed_txn : {true, false}) {
+            SCOPED_TRACE(std::string{sql} + (failed_txn ? ", a failed transaction" : ", a good transaction"));
+            TxSession   s;
+            std::string code = "<not answered>";
+            bool        open = true;
+            qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+                (void) co_await s.db.begin();
+                (void) co_await s.db.execute(insert(1));
+                if (failed_txn)
+                    (void) co_await s.db.execute(kBad);
+                auto r = co_await s.db.execute(sql);
+                code   = r.ok() ? std::string{} : std::string{r.error().code};
+                open   = s.db.in_transaction();
+                co_return;
+            }());
+            EXPECT_EQ(code, failed_txn ? "25P02" : "");
+            EXPECT_FALSE(open) << "the statement ended the block";
+        }
+    }
+}
+
+// Review 66-L m4: a with_transaction body that ENDED the block itself owns its outcome. Its own commit() answered
+// ROLLBACK, ignored: with_transaction never answers ok (9b6b9e5: ok, then a COMMIT of its own to an idle session, a 25P01
+// warning); a body that commits or rolls back deliberately keeps 3.3.0's result (ok); nothing more is sent after the
+// body's own end. Twin: a body that swallows a failure and leaves the block open is rolled back (pass 13).
+TEST(PgsqlStartupError, AWithTransactionWhoseBodyEndedTheBlockOwnsItsOutcome) {
+    using Tx = qb::pg::detail::Transaction;
+    enum class Body { commits_after_a_failure, rolls_back_after_a_failure, commits_a_good_block, swallows_a_failure };
+    for (const Body body :
+         {Body::commits_after_a_failure, Body::rolls_back_after_a_failure, Body::commits_a_good_block, Body::swallows_a_failure}) {
+        SCOPED_TRACE(body == Body::commits_after_a_failure      ? "the body commits after a failure and ignores the answer"
+                     : body == Body::rolls_back_after_a_failure ? "the body rolls back after a failure"
+                     : body == Body::commits_a_good_block       ? "the body commits a good block"
+                                                                : "the body swallows a failure (the twin)");
+        TxSession   s;
+        std::string reported = "<not answered>";
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            auto r   = co_await qb::pg::with_transaction(s.db, [body](Tx &tr) -> qb::io::async::task<void> {
+                (void) co_await tr.execute(insert(1));
+                if (body != Body::commits_a_good_block)
+                    (void) co_await tr.execute(kBad);
+                if (body == Body::rolls_back_after_a_failure)
+                    (void) co_await tr.rollback();
+                else if (body != Body::swallows_a_failure)
+                    (void) co_await tr.commit();
+                co_return;
+            });
+            reported = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            co_return;
+        }());
+        EXPECT_EQ(reported, body == Body::commits_after_a_failure || body == Body::swallows_a_failure ? "25P02" : "ok");
+        const std::string read = s.backend.read();
+        const std::string last = body == Body::commits_after_a_failure || body == Body::commits_a_good_block ? "COMMIT" : "ROLLBACK";
+        EXPECT_EQ(read.substr(read.size() >= last.size() ? read.size() - last.size() : 0), last) << read;
+        EXPECT_EQ(read.find(last + " | "), std::string::npos) << "a second end sent after the body's own: " << read;
+    }
+}
+
+// Review 66-L d2: the transaction status is known at the ERROR, not one message late -- with_transaction sends ROLLBACK,
+// never COMMIT, whatever the read boundary (9b6b9e5: the ERROR and its ReadyForQuery in two reads, the body resumed on the
+// stale `T`, COMMIT then ROLLBACK); and in_transaction() says "over" once a COMMIT answered ROLLBACK has ended it, before
+// its ReadyForQuery is read.
+TEST(PgsqlStartupError, TheTransactionStatusIsKnownAtTheAnswerNotOneMessageLate) {
+    using Tx = qb::pg::detail::Transaction;
+    for (const bool split : {true, false}) {
+        SCOPED_TRACE(split ? "the body's last statement fails, its ERROR and ReadyForQuery in two reads" : "in one read (the twin)");
+        TxSession   s([split](std::string const &text, int) {
+            Wish w;
+            w.split = split && text.find("BAD") != std::string::npos;
+            return w;
+        });
+        std::string reported = "<not answered>";
+        bool        resumed = false, done = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &seen, bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await qb::pg::with_transaction(session.db, [&seen](Tx &tr) -> qb::io::async::task<void> {
+                (void) co_await tr.execute(insert(1));
+                (void) co_await tr.execute(kBad); // its last statement: the body does not look at it
+                seen = true;
+            });
+            out    = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            fin    = true;
+        }(s, reported, resumed, done));
+        if (split) {
+            ASSERT_TRUE(qb::pg::test::pump_until([&resumed] { return resumed; }, 5s));
+            qb::pg::test::pump_for(20ms);
+            s.backend.release();
+        }
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+        EXPECT_EQ(reported, "25P02");
+        EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK");
+    }
+    {
+        SCOPED_TRACE("in_transaction() after a COMMIT answered ROLLBACK, its ReadyForQuery not yet read");
+        TxSession s([](std::string const &text, int) {
+            Wish w;
+            w.split = text == "COMMIT";
+            return w;
+        });
+        bool      open = true, answered = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, bool &still_open, bool &fin) -> qb::io::async::task<void> {
+            (void) co_await session.db.begin();
+            (void) co_await session.db.execute(kBad);
+            (void) co_await session.db.commit();
+            still_open = session.db.in_transaction();
+            fin        = true;
+        }(s, open, answered));
+        ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 5s));
+        EXPECT_FALSE(open) << "in_transaction() said open for a transaction that is over";
+        s.backend.release();
+        (void) s.db.await();
+    }
+}
+
+// Review 66-L d3: a statement a failed node refuses is a COMPLETED query -- on_query_complete told, stats() counting it
+// (9b6b9e5: neither); the twin, at a drain, already counted the kept block's.
+TEST(PgsqlStartupError, AStatementAFailedNodeRefusesIsACompletedQuery) {
+    using Tx = qb::pg::detail::Transaction;
+    TxSession   s;
+    std::string hooked;
+    s.db.on_query_complete([&hooked](qb::pg::query_info const &q) {
+        hooked +=
+            std::string{hooked.empty() ? "" : " | "} + (q.sql.empty() ? std::string{"<end>"} : std::string{q.sql}) + (q.ok ? ":ok" : ":failed");
+    });
+    const auto before = s.db.stats();
+    (void) s.db
+        .begin(
+            [](Tx &tr) {
+                tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                tr.execute(kBad, qb::pg::discard_query, qb::pg::discard_error);
+                tr.execute(insert(3), qb::pg::discard_query, qb::pg::discard_error);
+                tr.execute(insert(4), qb::pg::discard_query, qb::pg::discard_error);
+            },
+            qb::pg::discard_error)
+        .await();
+    const auto after = s.db.stats();
+    EXPECT_EQ(after.queries - before.queries, 6u) << hooked; // BEGIN, INSERT 1, the bad one, INSERT 3, INSERT 4, ROLLBACK
+    EXPECT_EQ(after.errors - before.errors, 3u) << hooked;
+    EXPECT_NE(hooked.find("INSERT INTO t VALUES (3):failed"), std::string::npos) << hooked;
+    EXPECT_NE(hooked.find("INSERT INTO t VALUES (4):failed"), std::string::npos) << hooked;
+}
+
+// Review 66-L d4: a callback that throws sends NOTHING it queued, at every level. A top-level statement's success callback
+// queued two statements then threw: 9b6b9e5 SENT the first after the throw (3.3.0 the same) and refused the second with
+// `unknown error`; now neither is sent and both are told, the throw as the cause. Twin: in a block.
+TEST(PgsqlStartupError, ACallbackThatThrowsSendsNothingItQueuedAtAnyLevel) {
+    using Tx = qb::pg::detail::Transaction;
+    for (const bool in_block : {false, true}) {
+        SCOPED_TRACE(in_block ? "a block's statement (the twin)" : "a top-level statement");
+        TxSession   s;
+        std::string e2, e3;
+        auto        statement = [&](Tx &on) {
+            on.execute(
+                insert(1),
+                [&](Tx &q) {
+                    q.execute(insert(2), qb::pg::discard_query, [&e2](qb::pg::error::db_error const &e) { e2 = e.what(); });
+                    q.execute(insert(3), qb::pg::discard_query, [&e3](qb::pg::error::db_error const &e) { e3 = e.what(); });
+                    throw std::runtime_error("the success callback threw");
+                },
+                qb::pg::discard_error);
+        };
+        if (in_block)
+            s.db.begin([&statement](Tx &tr) { statement(tr); }, qb::pg::discard_error);
+        else
+            statement(s.db);
+        auto st = s.db.await();
+        EXPECT_EQ(std::string{st.error().what()}, "the success callback threw") << shown(st);
+        const std::string told =
+            std::string{
+                in_block ? "not sent: the block it was queued in had failed -- " : "not sent: the statement it was queued under had failed -- "
+            }
+            + "the success callback threw";
+        EXPECT_EQ(e2, told);
+        EXPECT_EQ(e3, told);
+        EXPECT_EQ(s.backend.read(), in_block ? "BEGIN | INSERT INTO T VALUES (1) | ROLLBACK" : "INSERT INTO T VALUES (1)");
+    }
+}
+
+// Review 66-L d5: the refusal told while the failed block is kept ("... had failed") and the one told when its closing
+// node goes ("... has ended, rolled back") read differently: after the second, the handle is gone. A statement first
+// queued on an already-kept block is told the second (measured).
+TEST(PgsqlStartupError, ARefusalSaysWhetherItsBlockHasEnded) {
+    using Tx = qb::pg::detail::Transaction;
+    TxSession   s([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "ROLLBACK";
+        return w;
+    });
+    Tx         *block = nullptr;
+    std::string first, later;
+    s.db.begin(
+        [&](Tx &tr) {
+            block = &tr;
+            tr.execute(insert(1), qb::pg::discard_query, [&first](qb::pg::error::db_error const &e) { first = e.what(); });
+            throw std::runtime_error("the begin callback threw");
+        },
+        qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("ROLLBACK") != std::string::npos; }, 5s));
+    block->execute(insert(7), qb::pg::discard_query, [&later](qb::pg::error::db_error const &e) { later = e.what(); });
+    s.backend.release();
+    (void) s.db.await();
+    EXPECT_EQ(first, "not sent: the block it was queued in had failed -- the begin callback threw");
+    EXPECT_EQ(later, "not sent: the block it was queued in has ended, rolled back -- the begin callback threw");
+}
+
+// Review 66-L d6: an error callback that queues again on its failed block each time it is told is told again at once, for
+// as long as it does -- never sent (3.3.0 dropped the first retry untold); bounded here at 1500 generations, past the 1000
+// after which the module logs one warning.
+TEST(PgsqlStartupError, AnErrorCallbackThatQueuesAgainOnItsFailedBlockIsToldEachTime) {
+    using Tx = qb::pg::detail::Transaction;
+    TxSession                 s;
+    Tx                       *block = nullptr;
+    int                       told  = 0;
+    constexpr int             cap   = 1500;
+    std::function<void(Tx &)> again = [&](Tx &tr) {
+        tr.execute(insert(9), qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            if (++told < cap)
+                again(*block);
+        });
+    };
+    auto st = s.db.begin(
+                      [&](Tx &tr) {
+                          block = &tr;
+                          again(tr);
+                          throw std::runtime_error("the begin callback threw");
+                      },
+                      qb::pg::discard_error)
+                  .await();
+    EXPECT_EQ(told, cap);
+    EXPECT_EQ(std::string{st.error().what()}, "the begin callback threw") << shown(st);
+    EXPECT_EQ(s.backend.read(), "BEGIN | ROLLBACK");
+}
+
+// Review 66-L d7: the found cause goes where error() is reset for a new attempt (prepare_reconnect(), a new link): never
+// read after a disconnect(). G0 reported once; G1 error()'s cause over it; G2 the client's end; G3 after
+// prepare_reconnect(), never the earlier session's throw (9b6b9e5: `boom`); G4 a later success does not make the result
+// true: still reported, once.
+TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
+    using Tx = qb::pg::detail::Transaction;
+    for (const int then_what : {0, 1, 2, 3, 4}) {
+        SCOPED_TRACE("G" + std::to_string(then_what));
+        TxSession s;
+        bool      done = false;
+        s.db.execute(
+            insert(1),
+            [&done](Tx &) {
+                done = true;
+                throw std::runtime_error("boom");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        if (then_what == 1) {
+            bool failed = false;
+            s.db.execute(kBad, qb::pg::discard_query, [&failed](qb::pg::error::db_error const &) { failed = true; });
+            ASSERT_TRUE(qb::pg::test::pump_until([&failed] { return failed; }, 5s));
+            qb::pg::test::pump_for(20ms);
+        }
+        if (then_what == 2 || then_what == 3)
+            s.db.disconnect();
+        if (then_what == 3)
+            s.db.prepare_reconnect();
+        if (then_what == 4) {
+            bool ok = false;
+            s.db.execute(insert(2), [&ok](Tx &) { ok = true; }, qb::pg::discard_error);
+            ASSERT_TRUE(qb::pg::test::pump_until([&ok] { return ok; }, 5s));
+            qb::pg::test::pump_for(20ms);
+        }
+        auto              first = s.db.await();
+        const std::string what  = first.error().what();
+        if (then_what == 0 || then_what == 4) {
+            EXPECT_EQ(what, "boom");
+        } else if (then_what == 1) {
+            EXPECT_EQ(std::string{first.error().code}, "42703") << what;
+        } else if (then_what == 2) {
+            EXPECT_NE(what.find("disconnected"), std::string::npos) << what;
+        } else {
+            EXPECT_NE(what, "boom") << "a cause of the session that ended, read after prepare_reconnect()";
+        }
+        auto second = s.db.await();
+        if (then_what != 2 && then_what != 3) {
+            EXPECT_TRUE(second) << "reported again: " << shown(second);
+        }
+    }
+}
+
+// Review 66-L H (a pin): two failures with distinct SQLSTATEs, a savepoint recovering the first -- the savepoint's
+// fluent `.error()` is handed 23505, the block and the connection report 22012, and the statement queued after the block's
+// failing one is told the block's.
+TEST(PgsqlStartupError, ASavepointRecoversOneFailureTheBlockFailsWithAnother) {
+    using Tx = qb::pg::detail::Transaction;
+    TxSession   s([](std::string const &text, int index) {
+        Wish w;
+        w.hold = index == 1;
+        if (text.find("VALUES (20)") != std::string::npos)
+            w.force_error_code = "23505";
+        if (text.find("VALUES (30)") != std::string::npos)
+            w.force_error_code = "22012";
+        return w;
+    });
+    Tx         *block = nullptr;
+    std::string sp_fluent, e4;
+    s.db.begin(
+        [&](Tx &tr) {
+            block = &tr;
+            tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+            tr.savepoint(
+                "sp1",
+                [&](Tx &sp) {
+                    sp.execute(insert(20), qb::pg::discard_query, qb::pg::discard_error).error([&sp_fluent](qb::pg::error::db_error const &e) {
+                        sp_fluent = e.code;
+                    });
+                },
+                qb::pg::discard_error);
+            tr.execute(insert(30), qb::pg::discard_query, qb::pg::discard_error);
+            tr.execute(insert(4), qb::pg::discard_query, [&e4](qb::pg::error::db_error const &e) { e4 = e.what(); });
+        },
+        qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return block != nullptr && s.backend.queries() >= 2; }, 5s));
+    s.backend.release();
+    auto bst = block->await();
+    auto rst = s.db.await();
+    EXPECT_EQ(sp_fluent, "23505");
+    EXPECT_EQ(std::string{bst.error().code}, "22012") << shown(bst);
+    EXPECT_EQ(std::string{rst.error().code}, "22012") << shown(rst);
+    EXPECT_EQ(e4, "not sent: the block it was queued in had failed -- forced by the case");
+}
+
+// Review 66-L I and J3 (pins): a kept block awaited from main with a statement queued on it, the session lost under its
+// ROLLBACK -- the block reports its throw, the statement is told the connection's word; nested, a savepoint kept, its
+// ROLLBACK TO failing, the block kept in turn -- every statement told, none sent.
+TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
+    using Tx = qb::pg::detail::Transaction;
+    {
+        SCOPED_TRACE("I: the session lost while a kept block is awaited with a statement queued on it");
+        TxResponder backend([](std::string const &text, int) {
+            Wish w;
+            w.hold  = text == "ROLLBACK";
+            w.close = text == "ROLLBACK";
+            return w;
+        });
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        Tx         *block = nullptr;
+        std::string e7;
+        db.begin(
+            [&block](Tx &tr) {
+                block = &tr;
+                tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                throw std::runtime_error("the begin callback threw");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("ROLLBACK") != std::string::npos; }, 5s));
+        block->execute(insert(7), qb::pg::discard_query, [&e7](qb::pg::error::db_error const &e) { e7 = e.what(); });
+        qb::io::async::callback([&backend] { backend.release(); }, 20ms); // the backend closes the link under the ROLLBACK
+        auto st = block->await();
+        EXPECT_EQ(std::string{st.error().what()}, "the begin callback threw") << shown(st);
+        EXPECT_EQ(e7, "database disconnected");
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("J3: a savepoint kept, its ROLLBACK TO fails, its block kept");
+        TxSession   s([](std::string const &text, int) {
+            Wish w;
+            if (text.rfind("ROLLBACK TO", 0) == 0) {
+                w.hold             = true;
+                w.force_error_code = "3B001";
+            } else if (text == "ROLLBACK") {
+                w.hold = true;
+            }
+            return w;
+        });
+        Tx         *block = nullptr, *sp_node = nullptr;
+        std::string e2, e21, e3, e31;
+        auto        tell = [](std::string &into) {
+            return [&into](qb::pg::error::db_error const &e) {
+                into = e.what();
+            };
+        };
+        s.db.begin(
+            [&](Tx &tr) {
+                block = &tr;
+                tr.savepoint(
+                    "sp1",
+                    [&](Tx &sp) {
+                        sp_node = &sp;
+                        sp.execute(insert(2), qb::pg::discard_query, tell(e2));
+                        throw std::runtime_error("the sp callback threw");
+                    },
+                    qb::pg::discard_error);
+                tr.execute(insert(3), qb::pg::discard_query, tell(e3));
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("ROLLBACK TO") != std::string::npos; }, 5s));
+        sp_node->execute(insert(21), qb::pg::discard_query, tell(e21));
+        s.backend.release(); // ROLLBACK TO fails: the block fails
+        ASSERT_TRUE(qb::pg::test::pump_until(
+            [&s] {
+                auto const read = s.backend.read();
+                return read.size() >= 8 && read.substr(read.size() - 8) == "ROLLBACK";
+            },
+            5s));
+        block->execute(insert(31), qb::pg::discard_query, tell(e31));
+        s.backend.release();
+        auto rst = s.db.await();
+        EXPECT_FALSE(rst);
+        EXPECT_FALSE(e2.empty() || e21.empty() || e3.empty() || e31.empty()) << e2 << " / " << e21 << " / " << e3 << " / " << e31;
+        EXPECT_EQ(s.backend.read(), "BEGIN | SAVEPOINT \"SP1\" | ROLLBACK TO SAVEPOINT \"SP1\" | ROLLBACK");
+    }
 }
 
 // The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,

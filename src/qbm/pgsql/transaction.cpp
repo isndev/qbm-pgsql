@@ -147,7 +147,7 @@ Transaction::fail(error::db_error const &err) {
         node->_error    = err;
         node->_reported = false; // a new word: no await() reported it
     }
-    note_failure_();
+    note_failure_up_(err); // every node it fails -- a block's abort mark --, before what it refuses is told (review 66-L m2)
 }
 
 Transaction::error_snapshot
@@ -285,10 +285,29 @@ Transaction::query_failed(error::db_error const &why) {
 }
 
 void
+Transaction::tell_kept_(Transaction *kept) {
+    if (kept == nullptr || discarded_()) // ~Database: none of the destroyed connection's callbacks runs (review 66-L m3)
+        return;
+    Transaction *root = this;
+    while (root->_parent != nullptr)
+        root = root->_parent;
+    kept->fail_queued(
+        error::client_error{std::string{"not sent: the block it was queued in has ended, rolled back -- "} + kept->error().what()},
+        root->refusal_observer_());
+}
+
+void
 Transaction::fail_queued(error::db_error const &why, drained_query_observer *observer) {
     // As the drain does: the queues swapped out first, a throwing callback contained; what a callback queues here
     // meanwhile is failed in turn -- never sent, never left without an outcome.
+    // A callback told "not sent" that queues on this node again is told again at once, for as long as it does: never
+    // sent, never left without an outcome -- and logged once past a bound of generations (review 66-L d6).
+    constexpr unsigned warn_after = 1000;
+    unsigned           generation = 0;
     while (!_queries.empty() || !_sub_commands.empty()) {
+        if (++generation == warn_after) [[unlikely]]
+            QB_LOG_WARN("[pgsql] a callback told \"not sent\" queued on the same failed node " << warn_after
+                                                                                               << " times: queue on the connection instead");
         std::queue<std::unique_ptr<ISqlQuery>>   queries;
         std::queue<std::unique_ptr<Transaction>> subs;
         queries.swap(_queries);
