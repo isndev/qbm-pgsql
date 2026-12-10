@@ -5265,10 +5265,11 @@ TEST(PgsqlStartupError, AStatementTheLossFailedIsNeverReportedAsSuccess) {
         EXPECT_EQ(seen.handed, "database disconnected");
         EXPECT_FALSE(seen.status_ok) << "await() reported success for a statement the loss failed";
         EXPECT_EQ(seen.status_what, "database disconnected");
-        if (seen.state_after == qb::io::connection_state::handshaking)
+        if (seen.state_after == qb::io::connection_state::handshaking) {
             EXPECT_EQ(seen.error_after, "unknown error") << "a new attempt was installed: error() is its";
-        else
+        } else {
             EXPECT_EQ(seen.error_after, "database disconnected");
+        }
         db.disconnect();
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
         backend.join();
@@ -5486,8 +5487,9 @@ TEST(PgsqlStartupError, ACallbacksRefusalDoesNotReplaceTheLossInTheStatus) {
                       db.execute("SELECT 2", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e2) { refused = e2.what(); });
               }).await();
         EXPECT_EQ(handed, "database disconnected");
-        if (push)
+        if (push) {
             EXPECT_EQ(refused, "connection is not established; query rejected (the handle is disconnected)") << "premise";
+        }
         EXPECT_FALSE(st);
         EXPECT_EQ(std::string{st.error().what()}, "database disconnected") << "the status carries another statement's refusal";
         EXPECT_EQ(std::string{db.error().what()}, "database disconnected");
@@ -5643,8 +5645,9 @@ TEST(PgsqlStartupError, ABlocksStatusCarriesTheLossNotACallbacksRefusal) {
         backend.release();
         auto st = block->await();
         EXPECT_EQ(handed, "database disconnected");
-        if (push)
+        if (push) {
             EXPECT_EQ(refused, "connection is not established; query rejected (the handle is disconnected)") << "premise";
+        }
         EXPECT_FALSE(st);
         EXPECT_EQ(std::string{st.error().what()}, "database disconnected") << "the block's status: " << shown(st);
         db.disconnect();
@@ -6223,10 +6226,11 @@ TEST(PgsqlStartupError, ScramPlusAloneOnATlsLinkWithNoEndPointHashIsARefusal) {
 // SHA-256 of the certificate that no server shares --, which PostgreSQL ends with an error of its own (measured on
 // 18.7: FATAL XX000 "could not find digest for NID UNDEF"). It refuses, in words that name the cause.
 TEST(PgsqlStartupError, ScramPlusBehindAnEd25519CertificateIsARefusal) {
-    if (EVP_PKEY *probe = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"))
+    if (EVP_PKEY *probe = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519")) {
         EVP_PKEY_free(probe);
-    else
+    } else {
         GTEST_SKIP() << "this OpenSSL makes no Ed25519 key: there is no such certificate to present";
+    }
     TlsSaslBackend backend({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::no_digest));
     ASSERT_TRUE(backend.listening()) << "this OpenSSL did not make the Ed25519 certificate";
     qb::pg::tcp::ssl::database db;
