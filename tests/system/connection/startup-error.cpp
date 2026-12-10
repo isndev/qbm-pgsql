@@ -7703,6 +7703,7 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
         const bool prepare = then != Then::nothing_prepared;
         SCOPED_TRACE(then == Then::read_before_connect     ? "disconnect(), prepare_reconnect(), read before connect()"
                      : then == Then::read_in_the_hook_only ? "disconnect(), prepare_reconnect(), read in the new handshake only"
+                     : then == Then::read_in_a_runs_hook   ? "disconnect(), prepare_reconnect(), connect_with_retry(): read in its hook"
                                                            : "disconnect() alone (the twin)");
         TxSession s;
         bool      done = false;
@@ -7897,7 +7898,6 @@ TEST(PgsqlStartupError, AnAwaitUnderACompletionCallbackOfItsOwnLiveConnectionIsR
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-                     : then == Then::read_in_a_runs_hook   ? "disconnect(), prepare_reconnect(), connect_with_retry(): read in its hook"
     std::atomic<bool> done{false};
     std::thread       watchdog([&done] {
         for (int i = 0; i < 100 && !done; ++i)
