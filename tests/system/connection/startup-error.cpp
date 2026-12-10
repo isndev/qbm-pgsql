@@ -7693,12 +7693,13 @@ TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
 // prepare_reconnect() begins a new attempt with nothing owed: the old session's statements were each told their outcome
 // when it ended; the root's result is made true where error() is reset for it (the sixteenth pass). Every reader of the
 // root's result between prepare_reconnect() and the next ready: an await() opened after it (before connect()), result(),
-// the new handshake's hook (an await() and result() made there), the connect() that waits for the attempt, an await()
-// after ready. Twin: without prepare_reconnect(), disconnect() alone leaves the client's end, reported (G2).
+// the new handshake's hook (an await() and result() made there) under connect() and under a run (connect_with_retry()),
+// the connect() or the run that waits for the attempt, an await() after ready. Twin: without prepare_reconnect(),
+// disconnect() alone leaves the client's end, reported (G2).
 TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
     using Tx = qb::pg::detail::Transaction;
-    enum class Then { read_before_connect, read_in_the_hook_only, nothing_prepared };
-    for (const Then then : {Then::read_before_connect, Then::read_in_the_hook_only, Then::nothing_prepared}) {
+    enum class Then { read_before_connect, read_in_the_hook_only, read_in_a_runs_hook, nothing_prepared };
+    for (const Then then : {Then::read_before_connect, Then::read_in_the_hook_only, Then::read_in_a_runs_hook, Then::nothing_prepared}) {
         const bool prepare = then != Then::nothing_prepared;
         SCOPED_TRACE(then == Then::read_before_connect     ? "disconnect(), prepare_reconnect(), read before connect()"
                      : then == Then::read_in_the_hook_only ? "disconnect(), prepare_reconnect(), read in the new handshake only"
@@ -7736,7 +7737,10 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
             hook_await.push_back(static_cast<bool>(s.db.await()));
             co_return true;
         });
-        EXPECT_TRUE(qb::io::async::run_sync(s.db.connect(next.dsn()))) << "the connect() that waits for the new attempt";
+        const bool up = then == Then::read_in_a_runs_hook
+                            ? qb::io::async::run_sync(s.db.connect_with_retry(next.dsn(), qb::pg::RetryPolicy{}.with_max_attempts(1)))
+                            : static_cast<bool>(qb::io::async::run_sync(s.db.connect(next.dsn())));
+        EXPECT_TRUE(up) << "the connect() or the run that waits for the new attempt";
         ASSERT_EQ(hook_await.size(), 1u) << "the new handshake's hook never ran";
         EXPECT_TRUE(hook_result[0]) << "result() in the new handshake's hook";
         EXPECT_TRUE(hook_await[0]) << "an await() in the new handshake's hook";
@@ -7893,6 +7897,7 @@ TEST(PgsqlStartupError, AnAwaitUnderACompletionCallbackOfItsOwnLiveConnectionIsR
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+                     : then == Then::read_in_a_runs_hook   ? "disconnect(), prepare_reconnect(), connect_with_retry(): read in its hook"
     std::atomic<bool> done{false};
     std::thread       watchdog([&done] {
         for (int i = 0; i < 100 && !done; ++i)
