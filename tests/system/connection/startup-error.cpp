@@ -8310,7 +8310,8 @@ TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
 // W9): on one database, after connect(options) with require_auth=scram-sha-256 -- a cleartext request refused, nothing
 // sent --, a DSN without the parameters connects with the defaults (the password is answered) and the same DSN with them
 // refuses and sends nothing; the same for the adoption; and the forms with options an adoption and a run did not have --
-// connect(options, raw_io), connect_with_retry(options, policy) -- require what they are given, without a DSN.
+// connect(options, raw_io), connect_with_retry(options, policy) -- require what they are given, without a DSN. Each form
+// with options follows a row that left the defaults stored, so that a form that stored nothing reads the defaults.
 TEST(PgsqlStartupError, EachConnectFormDefinesItsConnectionsOptions) {
     enum class Form { options, dsn, dsn_with_parameters, adopted_dsn, adopted_dsn_with_parameters, adopted_options, run, run_dsn };
     struct Row {
@@ -8322,9 +8323,10 @@ TEST(PgsqlStartupError, EachConnectFormDefinesItsConnectionsOptions) {
     for (auto const &row :
          {Row{Form::options, "connect(options), require_auth=scram-sha-256", false}, Row{Form::dsn, "connect(dsn)", true},
           Row{Form::dsn_with_parameters, "connect(dsn?require_auth=scram-sha-256)", false},
-          Row{Form::adopted_dsn, "connect(dsn, raw_io)", true},
           Row{Form::adopted_dsn_with_parameters, "connect(dsn?require_auth=scram-sha-256, raw_io)", false},
-          Row{Form::adopted_options, "connect(options, raw_io)", false}, Row{Form::run, "connect_with_retry(options, policy)", false},
+          Row{Form::adopted_dsn, "connect(dsn, raw_io)", true}, Row{Form::adopted_options, "connect(options, raw_io)", false},
+          Row{Form::dsn, "connect(dsn), again", true}, Row{Form::run, "connect_with_retry(options, policy)", false},
+          Row{Form::dsn, "connect(dsn), once more", true},
           Row{Form::run_dsn, "connect_with_retry(dsn?require_auth=scram-sha-256, policy)", false}}) {
         SCOPED_TRACE(row.name);
         AuthBackend backend(Ask::cleartext, std::nullopt);
