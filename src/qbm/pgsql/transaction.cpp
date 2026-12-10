@@ -285,14 +285,21 @@ Transaction::query_failed(error::db_error const &why) {
 }
 
 void
-Transaction::tell_kept_(Transaction *kept) {
+Transaction::tell_kept_(Transaction *kept, bool savepoint) {
     if (kept == nullptr || discarded_()) // ~Database: none of the destroyed connection's callbacks runs (review 66-L m3)
         return;
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
+    // A savepoint's ROLLBACK TO rolls the savepoint back and the block goes on: never "the block has ended".
     kept->fail_queued(
-        error::client_error{std::string{"not sent: the block it was queued in has ended, rolled back -- "} + kept->error().what()},
+        error::client_error{
+            std::string{
+                savepoint ? "not sent: the savepoint it was queued in was rolled back -- "
+                          : "not sent: the block it was queued in has ended, rolled back -- "
+            }
+            + kept->error().what()
+        },
         root->refusal_observer_());
 }
 

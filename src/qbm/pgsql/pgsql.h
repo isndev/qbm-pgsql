@@ -1541,6 +1541,7 @@ private:
         storage_.clear();
         server_params_.clear();
         _txn_status            = 'I';
+        _end_error_owed        = false;
         serverPid_             = 0;
         serverSecret_          = 0;
         this->transport()      = std::forward<Sock_>(sock);
@@ -1799,15 +1800,18 @@ private:
     /// and its value, terminal like the server's (Huly QB-1283). Kept for the handshake when valid.
     [[nodiscard]] std::optional<error::db_error>
     auth_options_refusal_() {
-        auto const &cb = conn_opts_.channel_binding;
-        if (cb == "disable")
-            _binding = binding_mode::disable;
-        else if (cb == "prefer" || cb.empty())
-            _binding = binding_mode::prefer;
-        else if (cb == "require")
-            _binding = binding_mode::require;
-        else
-            return error::connection_error{"invalid channel_binding value: \"" + cb + "\" (disable, prefer or require)"};
+        switch (conn_opts_.channel_binding) {
+            case binding_mode::disable:
+            case binding_mode::prefer:
+            case binding_mode::require:
+                _binding = conn_opts_.channel_binding;
+                break;
+            default: // a value cast into the enumeration
+                return error::connection_error{
+                    "invalid channel_binding value: " + std::to_string(static_cast<int>(conn_opts_.channel_binding))
+                    + " (disable, prefer or require)"
+                };
+        }
 #ifndef QB_HAS_SSL
         if (_binding == binding_mode::require)
             return error::connection_error{
@@ -1819,44 +1823,10 @@ private:
             if (_binding == binding_mode::require)
                 return error::connection_error{"channel_binding=require, and this connection is not TLS: channel binding needs a TLS link"};
         }
-        _auth_accepted   = 0xff;
-        auto const &list = conn_opts_.require_auth;
-        if (list.empty())
-            return std::nullopt;
-        std::uint8_t named   = 0;
-        bool         negated = false, positive = false;
-        std::size_t  from = 0;
-        for (;;) {
-            const auto       comma = list.find(',', from);
-            std::string_view entry{list.data() + from, (comma == std::string::npos ? list.size() : comma) - from};
-            while (!entry.empty() && entry.front() == ' ')
-                entry.remove_prefix(1);
-            while (!entry.empty() && entry.back() == ' ')
-                entry.remove_suffix(1);
-            const bool negation = !entry.empty() && entry.front() == '!';
-            if (negation)
-                entry.remove_prefix(1);
-            const std::uint8_t method = entry == "password"        ? method_password
-                                        : entry == "md5"           ? method_md5
-                                        : entry == "scram-sha-256" ? method_scram
-                                        : entry == "gss"           ? method_gss
-                                        : entry == "sspi"          ? method_sspi
-                                        : entry == "none"          ? method_none
-                                        : entry == "oauth"         ? method_oauth
-                                                                   : 0;
-            if (method == 0)
-                return error::connection_error{"invalid require_auth method: \"" + std::string{entry} + "\" in require_auth=" + list};
-            if ((negation && positive) || (!negation && negated))
-                return error::connection_error{"require_auth=" + list + ": negative and positive methods cannot be mixed"};
-            if (named & method)
-                return error::connection_error{"require_auth=" + list + ": the method \"" + std::string{entry} + "\" is named more than once"};
-            named |= method;
-            (negation ? negated : positive) = true;
-            if (comma == std::string::npos)
-                break;
-            from = comma + 1;
-        }
-        _auth_accepted = negated ? static_cast<std::uint8_t>(0xff & ~named) : named;
+        std::string refusal; // the list read by the rules connection_options::parse() applies (Huly QB-1283)
+        _auth_accepted = qb::pg::detail::require_auth_methods(conn_opts_.require_auth, refusal);
+        if (!refusal.empty())
+            return error::connection_error{refusal};
         return std::nullopt;
     }
 
@@ -2644,15 +2614,15 @@ private:
     std::vector<unsigned char> _channel_binding; ///< SCRAM-SHA-256-PLUS channel-binding data (tls-server-end-point); empty when unbound
 
     /// channel_binding and require_auth as connect() validated them (auth_options_refusal_()) (Huly QB-1283).
-    enum class binding_mode : std::uint8_t { disable, prefer, require };
+    using binding_mode = qb::pg::channel_binding_mode;
     enum auth_method : std::uint8_t {
-        method_password = 1,
-        method_md5      = 2,
-        method_scram    = 4,
-        method_gss      = 8,
-        method_sspi     = 16,
-        method_none     = 32,
-        method_oauth    = 64
+        method_password = qb::pg::detail::auth_password,
+        method_md5      = qb::pg::detail::auth_md5,
+        method_scram    = qb::pg::detail::auth_scram,
+        method_gss      = qb::pg::detail::auth_gss,
+        method_sspi     = qb::pg::detail::auth_sspi,
+        method_none     = qb::pg::detail::auth_none,
+        method_oauth    = qb::pg::detail::auth_oauth
     };
     binding_mode _binding        = binding_mode::prefer;
     std::uint8_t _auth_accepted  = 0xff;  ///< the methods require_auth accepts (every one when it is unset)
@@ -2742,6 +2712,8 @@ private:
         }};
     }
     char _txn_status{'I'}; ///< Last ReadyForQuery transaction status: 'I' idle, 'T' in a block, 'E' failed block
+    /// An ERROR answered a statement that would end the block: whether it ran is the ReadyForQuery's word (QB-1283).
+    bool _end_error_owed = false;
 
     /// Where the execution in flight stands with the re-preparation of its statement (Huly QB-114).
     enum class replan_phase : std::uint8_t {
@@ -2900,8 +2872,21 @@ public:
                 // neither exists without OpenSSL.
                 refuse_auth_without_ssl(("SASL mechanism " + offered).c_str());
 #else
+                // SCRAM-SHA-256-PLUS offered on a link that is not TLS: refused, whatever else is offered -- libpq's rule (a
+                // proxy may have stripped the encryption); 3.3.0 answered SCRAM-SHA-256 with `n,,` (review 66-M d5).
+                if constexpr (!std::remove_cvref_t<typename QB_IO_::transport_io_type>::is_secure()) {
+                    if (offers_plus) {
+                        QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS on a connection that is not TLS");
+                        refuse_startup_(error::connection_error{
+                            "the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS: refused, whatever else it offers (a "
+                            "proxy may have stripped the encryption)"
+                        });
+                        break;
+                    }
+                }
                 // Negotiate channel binding (RFC 5802 §6 gs2-cbind-flag / RFC 5929):
-                //   - cleartext link             -> "n,," (binding not applicable): the one link that says it
+                //   - cleartext link             -> "n,," (binding not applicable): the one link that says it; -PLUS
+                //                                   offered there was refused above, whatever else was offered
                 //   - TLS + server offers -PLUS  -> "p=tls-server-end-point,," + bind data
                 //   - TLS + server lacks -PLUS   -> "y,," (we support it; the server then
                 //                                   detects a MITM that stripped -PLUS)
@@ -2914,8 +2899,6 @@ public:
                 //                                   relay the exchange unbound (a server accepts "n"), and "y,," is
                 //                                   what a server that offered -PLUS must fail (PostgreSQL: 28000).
                 //                                   The client fails closed (Huly QB-1283)
-                //   - cleartext + -PLUS alone    -> a refusal: the only mechanism offered
-                //                                   cannot run on this link (Huly QB-1283)
                 using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
                 _channel_binding.clear();
                 // channel_binding=disable: never bind -- SCRAM-SHA-256 and `n,,`, a server that offers -PLUS alone refused
@@ -2952,13 +2935,6 @@ public:
                     refuse_startup_(error::connection_error{
                         "channel_binding=require: the server offers " + offered
                         + ", and the session needs SCRAM-SHA-256-PLUS with a channel binding"
-                    });
-                    break;
-                }
-                if (!offers && _channel_binding.empty()) {
-                    QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS alone, and this link gives no channel binding");
-                    refuse_startup_(error::connection_error{
-                        "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give"
                     });
                     break;
                 }
@@ -3242,12 +3218,12 @@ public:
         if (cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
         // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
-        // string answers for itself (review 66-L M1). The statement that ends the block ends it here, not one message
-        // late; a COMMIT, END or PREPARE TRANSACTION answered ROLLBACK -- the transaction had failed and PostgreSQL rolled
-        // it back -- is a failure, never a success (pgx's ErrTxCommitRollback, pgjdbc's raiseExceptionOnSilentRollback)
-        // (Huly QB-1283).
+        // string answers for itself (review 66-L M1). A statement that RAN and ended the block -- the first of its string
+        // -- ends it here, not one message late; a COMMIT, END or PREPARE TRANSACTION answered ROLLBACK -- the transaction
+        // had failed and PostgreSQL rolled it back -- is a failure, never a success (pgx's ErrTxCommitRollback, pgjdbc's
+        // raiseExceptionOnSilentRollback). BEGIN and START TRANSACTION start one (Huly QB-1283).
         const bool first_tag = std::exchange(_first_tag, false);
-        if (cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") [[unlikely]] {
+        if ((cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") || cmpl.command_tag == "START TRANSACTION") [[unlikely]] {
             _txn_status      = 'T';
             _last_txn_failed = false;
         } else if (first_tag && _current_query
@@ -3322,15 +3298,15 @@ public:
             if (keep_for_replan_())
                 return;
         }
-        // PostgreSQL's own rule, known here and not one ReadyForQuery late: an ERROR inside a transaction block fails
-        // it; an ERROR of the statement that ends it -- a COMMIT that fails -- ends it, rolled back (QB-1283).
+        // PostgreSQL's own rule: an ERROR inside a transaction block fails it. An ERROR that answers a statement which
+        // would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed: one that ran ended the
+        // block, rolled back (a deferred constraint: Z:I), one that did not run left it open and failed (a syntax error:
+        // Z:E) -- the status stays as it was until the ReadyForQuery says which (Huly QB-1283, review 66-M m1).
         if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
-            if (_first_tag && ends_transaction_(*_current_query) != txn_end::none) {
-                _txn_status      = 'I';
-                _last_txn_failed = true;
-            } else {
+            if (_first_tag && ends_transaction_(*_current_query) != txn_end::none)
+                _end_error_owed = true;
+            else
                 _txn_status = 'E';
-            }
         }
         on_error_query(err);
     }
@@ -3426,6 +3402,8 @@ public:
         msg.read(stat);
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
+        if (std::exchange(_end_error_owed, false) && stat == 'I')
+            _last_txn_failed = true;
         PreparedQuery const *const statement = storage_.find(_current_query->prepared_statement());
         const char                *failure   = nullptr;
         if (!statement)
@@ -3544,6 +3522,8 @@ public:
         // I = idle, T = in transaction block, E = failed transaction (must ROLLBACK)
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
+        if (std::exchange(_end_error_owed, false) && stat == 'I')
+            _last_txn_failed = true; // the statement that would end the block failed and ended it, rolled back
         if (stat == 'E') {
             QB_LOG_WARN("[pgsql] ReadyForQuery: backend session is in failed transaction "
                         "(SQLSTATE implicit); issue ROLLBACK before new commands");
@@ -4048,6 +4028,7 @@ public:
         qb::duration                                      timeout{};
         std::shared_ptr<connect_completion>               done{};
         std::optional<typename QB_IO_::transport_io_type> adopted{}; ///< the transport to run the handshake on, if any
+        bool refused = false; ///< made on a ready session under other options: resolves false at once (review 66-M d6)
 
         explicit connect_awaiter(Database<QB_IO_, NotifyDerived> &d, qb::duration t = qb::duration::zero()) noexcept
             : db(d)
@@ -4071,7 +4052,7 @@ public:
         await_ready() const noexcept {
             // An adopting connect always goes through await_suspend: on a ready connection it must still
             // close the transport it was given, and say false.
-            return !adopted && db._state == qb::io::connection_state::ready;
+            return refused || (!adopted && db._state == qb::io::connection_state::ready);
         }
 
         bool
@@ -4088,6 +4069,8 @@ public:
 
         [[nodiscard]] bool
         await_resume() const noexcept {
+            if (refused)
+                return false;
             return done ? done->ok : db._state == qb::io::connection_state::ready;
         }
     };
@@ -4108,27 +4091,72 @@ public:
         return connect_awaiter{*this, timeout};
     }
 
-    /** @brief Parse connection string then connect. The options change only while the connection is idle
-     *         or down: a live connection, and the reconnection run that may follow it, keep theirs. */
+    /** @brief Parse connection string then connect: the string defines this connection's options -- whatever an
+     *         earlier form set and the string does not carry is the default (a conninfo string's model). The options
+     *         change only while the connection is idle or down: a connection in progress, and the reconnection run
+     *         that may follow a session, keep theirs. On a ready connection: `true` only when the session was made under
+     *         equal options, else `false` at once, logged naming the field that differs (3.3.0 answered `true`). */
     [[nodiscard]] connect_awaiter
     connect(std::string const &conn_opts) {
+        if (_state == qb::io::connection_state::ready)
+            return connect_ready_(connection_options::parse(conn_opts));
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
             conn_opts_ = connection_options::parse(conn_opts);
         return connect();
     }
 
+    /// The first field in which `opts` differs from the options the session was made under -- every field but the alias,
+    /// a label -- or null (review 66-M d6).
+    [[nodiscard]] char const *
+    options_differ_(connection_options const &opts) const noexcept {
+        auto const &now = conn_opts_;
+        return opts.schema != now.schema                           ? "schema"
+               : opts.uri != now.uri                               ? "uri"
+               : opts.database != now.database                     ? "database"
+               : opts.user != now.user                             ? "user"
+               : opts.password != now.password                     ? "password"
+               : opts.connect_timeout != now.connect_timeout       ? "connect_timeout"
+               : opts.ssl_verify != now.ssl_verify                 ? "ssl_verify"
+               : opts.ssl_root_cert != now.ssl_root_cert           ? "ssl_root_cert"
+               : opts.ssl_cert != now.ssl_cert                     ? "ssl_cert"
+               : opts.ssl_key != now.ssl_key                       ? "ssl_key"
+               : opts.keepalive_interval != now.keepalive_interval ? "keepalive_interval"
+               : opts.keepalive_probes != now.keepalive_probes     ? "keepalive_probes"
+               : opts.keepalive_idle != now.keepalive_idle         ? "keepalive_idle"
+               : opts.channel_binding != now.channel_binding       ? "channel_binding"
+               : opts.require_auth != now.require_auth             ? "require_auth"
+                                                                   : nullptr;
+    }
+
+    /// A connect form with options on a READY connection: `true` only when the session was made under equal options;
+    /// else refused, logged naming what differs -- never a silent `true` (review 66-M d6).
+    [[nodiscard]] connect_awaiter
+    connect_ready_(connection_options const &opts) {
+        connect_awaiter awaiter{*this};
+        if (char const *const field = options_differ_(opts)) {
+            QB_LOG_WARN("[pgsql] connect() on a ready connection made under other options ("
+                        << field << " differs): refused, the session left as it is");
+            awaiter.refused = true;
+        }
+        return awaiter;
+    }
+
     /**
      * @brief Connect with a fully-specified options struct.
      *
-     * The connection string carries only `user`/`password`/`host:port`/`database`; use
-     * this overload to also set the fields that are NOT expressible in the string —
-     * notably `ssl_verify` (TLS verification level), `connect_timeout`, and the keepalive
-     * settings. Typical: `auto o = connection_options::parse(dsn); o.ssl_verify =
-     * ssl_verify_mode::full; co_await db.connect(o);`. As with the string form, the options change
-     * only while the connection is idle or down.
+     * The connection string carries `user`/`password`/`host:port`/`database` and the parameters
+     * `channel_binding`, `require_auth`, `ssl_verify`; use this overload to also set the fields it does
+     * not carry -- `connect_timeout`, the TLS material, the keepalive settings. Typical: `auto o =
+     * connection_options::parse(dsn); o.ssl_verify = ssl_verify_mode::full; co_await db.connect(o);`. The
+     * struct defines this connection's options, as a string does; they change only while the connection is
+     * idle or down. On a ready connection: `true` only when the session was made under equal options, else
+     * `false` at once, logged naming the field that differs -- never a silent `true` (3.3.0 answered `true`
+     * and kept the session's, `ssl_verify` included).
      */
     [[nodiscard]] connect_awaiter
     connect(connection_options opts) {
+        if (_state == qb::io::connection_state::ready)
+            return connect_ready_(opts);
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
             conn_opts_ = std::move(opts);
         return connect();
@@ -4165,11 +4193,29 @@ public:
         co_return co_await establish_(std::move(policy), run_mode::run, _alive, _epoch);
     }
 
-    /** @brief Parse connection string then `connect_with_retry(policy)` (the options change only while idle or down). */
+    /** @brief Parse connection string then `connect_with_retry(policy)`: the string defines the run's options (they
+     *         change only while idle or down; on a ready connection, `true` only under equal options). */
     qb::io::async::task<bool>
     connect_with_retry(std::string const &conn_opts, RetryPolicy policy = RetryPolicy{}) {
+        co_return co_await connect_with_retry(connection_options::parse(conn_opts), std::move(policy));
+    }
+
+    /** @brief `connect_with_retry(policy)` under `opts`: the struct defines the run's options, as a string does --
+     *         a run can be required to bind, or restricted to a method, without a DSN (review 66-M m3). They change
+     *         only while idle or down; on a ready connection, `true` only when the session was made under equal options,
+     *         else `false`, logged naming the field that differs. */
+    qb::io::async::task<bool>
+    connect_with_retry(connection_options opts, RetryPolicy policy = RetryPolicy{}) {
+        if (_state == qb::io::connection_state::ready) {
+            if (char const *const field = options_differ_(opts)) {
+                QB_LOG_WARN("[pgsql] connect_with_retry() on a ready connection made under other options ("
+                            << field << " differs): refused, the session left as it is");
+                co_return false;
+            }
+            co_return true;
+        }
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = connection_options::parse(conn_opts);
+            conn_opts_ = std::move(opts);
         co_return co_await connect_with_retry(std::move(policy));
     }
 
@@ -4354,6 +4400,18 @@ public:
     connect(std::string const &conn_opts, typename QB_IO_::transport_io_type &&raw_io) {
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
             conn_opts_ = connection_options::parse(conn_opts);
+        return connect_awaiter{*this, std::move(raw_io)};
+    }
+
+    /**
+     * @brief The adoption under `opts`: the struct defines this connection's options, as the DSN does for
+     *        `connect(dsn, raw_io)` -- an adopted transport can be required to bind, or restricted to a method
+     *        (review 66-M m3). Everything else is `connect(dsn, raw_io)`'s.
+     */
+    [[nodiscard]] connect_awaiter
+    connect(connection_options opts, typename QB_IO_::transport_io_type &&raw_io) {
+        if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
+            conn_opts_ = std::move(opts);
         return connect_awaiter{*this, std::move(raw_io)};
     }
 

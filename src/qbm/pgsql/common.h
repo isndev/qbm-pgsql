@@ -146,6 +146,29 @@ enum class ssl_verify_mode {
 };
 
 /**
+ * @brief SCRAM channel binding, libpq's `channel_binding` and its three values (Huly QB-1283).
+ *
+ *   - `disable` -- never bind: SCRAM-SHA-256 with the gs2 header `n,,` (the client does not support binding), so a
+ *     server whose certificate gives no TLS end-point hash (an Ed25519 certificate) is reachable over TLS; a server
+ *     that offers SCRAM-SHA-256-PLUS alone is refused;
+ *   - `prefer` -- bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (refused when that link gives no
+ *     end-point hash), `y,,` on TLS when it does not; the default in every build (in a build without TLS it binds
+ *     nothing, as libpq's `disable`, its default there);
+ *   - `require` -- the session is refused unless SCRAM-SHA-256-PLUS completes with a binding: a server that asks for
+ *     any other method, or sends AuthenticationOk with no SASL exchange, is refused before the client answers it; on a
+ *     link that is not TLS `connect()` is refused before anything is sent (this client's choice: libpq's documentation
+ *     does not say when it fails there), and in a build without TLS `connect()` refuses it naming the build.
+ *
+ * SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused whatever the value (libpq's rule: a proxy may have
+ * stripped the encryption). The connection string carries it as a parameter: `...[database]?channel_binding=require`.
+ */
+enum class channel_binding_mode {
+    disable, ///< Never bind.
+    prefer,  ///< Bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (default).
+    require, ///< Refuse the session unless SCRAM-SHA-256-PLUS completes with a binding.
+};
+
+/**
  * @brief PostgreSQL connection options
  *
  * This structure contains all the parameters needed to establish a connection
@@ -185,31 +208,21 @@ struct connection_options {
     std::string ssl_cert;      ///< Client certificate (PEM) for mTLS. Empty = no client certificate.
     std::string ssl_key;       ///< Client private key (PEM) for mTLS. Pairs with ssl_cert.
 
-    /**
-     * @brief SCRAM channel binding, libpq's `channel_binding`, set programmatically (like `ssl_verify`; the connection
-     *        string carries no parameter) (Huly QB-1283).
-     * @details - `"disable"`: never bind -- SCRAM-SHA-256 with the gs2 header that says the client does not support
-     *            binding (`n,,`), so a server whose certificate gives no TLS end-point hash (an Ed25519 certificate) is
-     *            reachable; a server that offers SCRAM-SHA-256-PLUS alone is refused.
-     *          - `"prefer"`: bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (refused when that link gives
-     *            no end-point hash), `y,,` on TLS when it does not, `n,,` on a cleartext link.
-     *          - `"require"`: the session is refused unless SCRAM-SHA-256-PLUS completes with a binding -- a server that
-     *            asks for any other method, or sends AuthenticationOk with no SASL exchange, is refused before the
-     *            client answers it; on a link that is not TLS, connect() is refused before anything is sent (this
-     *            client's choice: libpq's documentation does not say when it fails there), and in a build without
-     *            TLS, where it cannot be met, connect() refuses it naming the build.
-     *          The default is libpq's: `"prefer"` in a build with TLS (QB_HAS_SSL), `"disable"` without. Validated at
-     *          connect(): any other value is a refusal that names it (an empty value reads as the default `"prefer"`:
-     *          this client's).
-     */
-#ifdef QB_HAS_SSL
-    std::string channel_binding{"prefer"};
-#else
-    std::string channel_binding{"disable"}; // libpq's default without SSL support
-#endif
+    // P1-1: Connection health check / keepalive settings
+    int keepalive_interval{0}; /**< TCP keepalive interval in seconds (0 = disabled) */
+    int keepalive_probes{3};   /**< Number of keepalive probes before considering dead */
+    int keepalive_idle{60};    /**< Seconds of idle time before sending keepalive probes */
+
+    // Appended after 3.3.0's fields: their offsets, and a positional aggregate initialisation of them, are unchanged.
 
     /**
-     * @brief The authentication methods the client accepts, libpq's `require_auth`, set programmatically (Huly QB-1283).
+     * @brief SCRAM channel binding, libpq's `channel_binding` (see @ref channel_binding_mode); default `prefer`. The
+     *        connection string carries it: `...[database]?channel_binding=require` (Huly QB-1283).
+     */
+    channel_binding_mode channel_binding{channel_binding_mode::prefer};
+
+    /**
+     * @brief The authentication methods the client accepts, libpq's `require_auth` (Huly QB-1283).
      * @details A comma-separated list of libpq's method names -- `password` (cleartext), `md5`, `scram-sha-256`,
      *          `gss`, `sspi`, `oauth` (SASL OAUTHBEARER) and `none` (the server asks for no authentication) -- or of
      *          their negations (`!md5`: every method but those); positive and negative entries do not mix, none appears
@@ -217,15 +230,11 @@ struct connection_options {
      *          it -- nothing secret is sent; a SASL request is the method of the mechanism this client would run
      *          (SCRAM when offered, else OAUTHBEARER). A method allowed here that this client does not implement (gss,
      *          sspi, oauth) is refused all the same. Spaces around the commas are ignored (this client's leniency:
-     *          libpq's documentation does not say). Validated at connect(): an unknown method, a mixed list, a repeated
-     *          method is a refusal that names it.
+     *          libpq's documentation does not say). The connection string carries it:
+     *          `...[database]?require_auth=scram-sha-256`; validated there and at connect() -- an unknown method, a mixed
+     *          list, a repeated method is a refusal that names it.
      */
-    std::string require_auth;
-
-    // P1-1: Connection health check / keepalive settings
-    int keepalive_interval{0}; /**< TCP keepalive interval in seconds (0 = disabled) */
-    int keepalive_probes{3};   /**< Number of keepalive probes before considering dead */
-    int keepalive_idle{60};    /**< Seconds of idle time before sending keepalive probes */
+    std::string require_auth{};
 
     /**
      * @brief Generate an alias from connection parameters
@@ -253,13 +262,27 @@ struct connection_options {
      * opts = "socket:///tmp/.s.PGSQL.5432[database]"_pg;
      * @endcode
      *
+     * After the database, a parameter list in libpq's URI form may follow: `?name=value&name=value`, the names
+     * `channel_binding` (`disable`, `prefer`, `require`), `require_auth` (libpq's list) and `ssl_verify` (`none`,
+     * `full`); then white space only. Every other field keeps its default. An unknown name, a value that is not one, a
+     * name given twice, or any other text after the database is refused: a string that seems to carry an option is
+     * never accepted and ignored (3.3.0 accepted and ignored any text there) (Huly QB-1283).
+     *
      * @param connstr The connection string to parse
      * @return A populated connection_options structure
-     * @throws std::runtime_error If the connection string has invalid format
+     * @throws std::runtime_error If the connection string has invalid format, naming what is wrong
      * @see connstring
      */
     static connection_options parse(std::string const &connstr);
 };
+
+namespace detail {
+/// require_auth's methods, one bit each (libpq's names) (Huly QB-1283).
+inline constexpr std::uint8_t auth_password = 1, auth_md5 = 2, auth_scram = 4, auth_gss = 8, auth_sspi = 16, auth_none = 32, auth_oauth = 64;
+/// The methods a require_auth list accepts -- every one when it is empty -- by libpq's rules; `refusal` gets the words
+/// that name what is wrong (left empty when the list is valid).
+[[nodiscard]] std::uint8_t require_auth_methods(std::string const &list, std::string &refusal);
+} // namespace detail
 
 /**
  * @brief Transaction isolation levels for PostgreSQL

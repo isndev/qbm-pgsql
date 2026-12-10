@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <gtest/gtest.h>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include "../../shared/pg_integration_fixture.hpp"
@@ -232,8 +233,10 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
  * A failed transaction is never reported committed (a comment, an empty statement or a form feed before the COMMIT,
  * PREPARE TRANSACTION: ok on 9b6b9e5); a committed one is never reported failed (a string that later rolls back: 25P02
  * on 9b6b9e5); an inline `query("COMMIT", arg)` in a failed transaction is refused by the server at Bind (25P02) and the
- * block stays OPEN and failed. PREPARE TRANSACTION in a good transaction: this server has prepared transactions disabled
- * (55000), which ends the block.
+ * block stays OPEN and failed. PREPARE TRANSACTION in a good transaction, on both server configurations: prepared
+ * transactions disabled (`max_prepared_transactions = 0`), 55000, which ends the block; allowed, the PREPARE succeeds --
+ * and the prepared transaction is rolled back by its gid on every exit of its door, a failed assertion included, so that
+ * no lock outlives the case (review 66-M m5).
  */
 TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
     struct Door {
@@ -249,6 +252,10 @@ TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
     auto const ins = [](int v) {
         return "INSERT INTO test_advanced_transactions (value) VALUES ('door-" + std::to_string(v) + "')";
     };
+    const bool prepared_allowed = [this] {
+        auto st = db_->execute("SHOW max_prepared_transactions", discard_query, discard_error).await();
+        return st && st.results().size() == 1 && st.results()[0][0].as<std::string>() != "0";
+    }();
     std::vector<Door> doors = {
         {"commit()", "", 1, "25P02", "", 'I', "", "1"},
         {"commit (lower case)", "commit", 0, "25P02", "", 'I', "", "1"},
@@ -261,7 +268,7 @@ TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
         {"a line comment", "-- done\nCOMMIT", 0, "25P02", "", 'I', "", "1"},
         {"an empty statement", "; COMMIT", 0, "25P02", "", 'I', "", "1"},
         {"a form feed", "\fCOMMIT", 0, "25P02", "", 'I', "", "1"},
-        {"PREPARE TRANSACTION", "PREPARE TRANSACTION 'qb_door_gid'", 0, "25P02", "", 'I', "55000", ""},
+        {"PREPARE TRANSACTION", "PREPARE TRANSACTION 'qb_door_gid'", 0, "25P02", "", 'I', prepared_allowed ? "" : "55000", ""},
         {"COMMIT; SELECT 1", "COMMIT; SELECT 1", 0, "25P02", "", 'I', "", "1"},
         {"COMMIT; INSERT 61", "COMMIT; " + ins(61), 0, "25P02", "61", 'I', "", "1,61"},
         {"COMMIT; BEGIN; INSERT 71; ROLLBACK", "COMMIT; BEGIN; " + ins(71) + "; ROLLBACK", 0, "25P02", "", 'I', "", "1"},
@@ -289,6 +296,15 @@ TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
     for (auto const &door : doors)
         for (const bool failed : {true, false}) {
             SCOPED_TRACE(std::string{door.name} + (failed ? ", a failed transaction" : ", a good transaction"));
+            struct RollBackPrepared { // a transaction this door prepared never outlives it, whatever ends the iteration
+                qb::pg::tcp::database &db;
+                ~RollBackPrepared() {
+                    (void) db.execute("ROLLBACK PREPARED 'qb_door_gid'", discard_query, discard_error).await();
+                }
+            };
+            std::optional<RollBackPrepared> prepared;
+            if (door.sql.rfind("PREPARE TRANSACTION", 0) == 0)
+                prepared.emplace(RollBackPrepared{*db_});
             ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'door-%'", discard_query, discard_error).await());
             std::string code = "<not answered>";
             char        txn  = '?';

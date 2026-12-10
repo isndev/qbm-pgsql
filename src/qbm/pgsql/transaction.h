@@ -260,9 +260,10 @@ protected:
         return nullptr;
     }
 
-    /// A closing node goes: what was queued meanwhile on the node it kept is told the block has ENDED -- never when the
-    /// connection is being destroyed, whose callbacks never run (review 66-L m3, d5), counted as a completed query (d3).
-    void tell_kept_(Transaction *kept);
+    /// A closing node goes: what was queued meanwhile on the node it kept is told the block has ENDED, or its savepoint
+    /// was rolled back (review 66-M m2) -- never when the connection is being destroyed, whose callbacks never run
+    /// (review 66-L m3, d5), counted as a completed query (d3).
+    void tell_kept_(Transaction *kept, bool savepoint);
     /// On the ROOT, the Database overrides it: what counts the statements a failed node refuses (a completed query each).
     [[nodiscard]] virtual drained_query_observer *
     refusal_observer_() noexcept {

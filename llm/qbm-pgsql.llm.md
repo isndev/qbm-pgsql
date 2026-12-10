@@ -148,9 +148,14 @@ if (!qb::io::async::run_sync(db.connect("tcp://user:secret@localhost:5432[mydb]"
 
 Overloads (all return `connect_awaiter`): `connect()` (stored options),
 `connect(qb::duration timeout)` (override handshake deadline),
-`connect(std::string const& dsn)` (re-parse then connect),
+`connect(std::string const& dsn)` (the string defines this connection's options, its
+`?channel_binding=...&require_auth=...&ssl_verify=...` parameters included, then connect),
 `connect(connection_options opts)` (fully-specified options — the only way to set
-the fields the DSN string cannot carry, esp. `ssl_verify`, `channel_binding`, `require_auth`),
+the fields the DSN string cannot carry: `connect_timeout`, the TLS material, keepalive),
+`connect(connection_options opts, transport_io_type&& raw_io)` and
+`connect_with_retry(connection_options opts, RetryPolicy)` (an adoption and a run under
+`opts`); each form's argument defines that connection's options, and on a ready
+connection a form with options answers `true` only under equal options (else `false`),
 `connect(dsn, transport_io_type&& raw_io)` (adopt an already-connected transport for the
 first connection: the handshake runs on it, a reconnection dials the DSN; on
 `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake on it;
@@ -162,14 +167,16 @@ Huly QB-1096).
 `user`, `password`, `connect_timeout` (`qb::duration`, **default 10 s**),
 `ssl_verify` (`ssl_verify_mode`, **default `ssl_verify_mode::none`**),
 `ssl_root_cert`/`ssl_cert`/`ssl_key` (optional PEM paths: private CA + client-cert mTLS),
-`channel_binding` (libpq's: `"disable"` never binds -- reaches a server whose certificate
-gives no end-point hash, Ed25519 --, `"prefer"` **default** (`"disable"` without TLS), `"require"` refuses anything
+`channel_binding` (`channel_binding_mode`, libpq's values: `disable` never binds --
+reaches a server whose certificate gives no end-point hash, Ed25519 --, `prefer` **default**
+in every build, `require` refuses anything
 but a completed SCRAM-SHA-256-PLUS binding, and refuses a non-TLS link before sending),
 `require_auth` (libpq's list: `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or
 their `!` negations; **empty = all**; a request outside it is refused before it is
 answered), `keepalive_interval/idle/probes`. The DSN only carries
-user/password/database/host:port; set the rest on the struct (the DSN **cannot**
-carry TLS fields). User-defined literals: `"...dsn..."_pg → connection_options`,
+user/password/database/host:port and, after the database, `?channel_binding=...`,
+`&require_auth=...`, `&ssl_verify=...` (libpq's URI parameters; any other text there is
+refused at parse); set the rest on the struct (the DSN **cannot** carry the TLS material). User-defined literals: `"...dsn..."_pg → connection_options`,
 `"label"_db → dbalias`.
 
 **TLS verification — `ssl_verify_mode { none, full }`.** `none` (default) is
@@ -590,7 +597,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:1915-1954,1962-1979,2831-2847,3591-3600)_
+_(src/qbm/pgsql/pgsql.h:1885-1924,1932-1949,2803-2819,3571-3580)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -645,7 +652,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:3920-3931`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:3900-3911`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -743,9 +750,10 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   mechanism other than SCRAM-SHA-256), SCRAM-SHA-256-PLUS offered on a TLS link that
   gives no end-point hash (no server certificate, one signed Ed25519 -- a signature
   with no digest of its own: over TLS, a PostgreSQL server presenting one cannot be
-  authenticated with SCRAM by this client, which has no `channel_binding=disable` --, or one whose
+  authenticated with SCRAM by this client under the default `channel_binding`;
+  `channel_binding_mode::disable` reaches it --, or one whose
   signature digest cannot be computed: the peer's choice on an unverified link; never
-  answered `n` or `y` there) or alone on a cleartext link, or the hook returning
+  answered `n` or `y` there) or on a link that is not TLS (libpq's rule), or the hook returning
   `false` / throwing — `down(handshake_refused)`, never retried. Any other startup
   failure, a lost link or a handshake past the attempt's deadline is one more attempt,
   each ending with an error of its own: the server's error that ended it -- a startup it
@@ -836,7 +844,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   after one that failed, is not sent, its error callback told (`not sent: ...`), a
   coroutine awaiting it resumed -- a completed query (`on_query_complete`, `stats()`),
   told again at once if its callback queues again on the failed handle, told `... has
-  ended, rolled back` once the kept block's ROLLBACK is answered (the handle gone); a
+  ended, rolled back` once the kept block's ROLLBACK is answered (the handle gone; on a
+  kept savepoint, `not sent: the savepoint it was queued in was rolled back`); a
   callback that throws sends nothing it queued, at any level -- one rule: a node whose
   result goes false (its callback threw, a statement it queued failed, a `.then()` on it
   threw) refuses what it queued; `prepare_reconnect()` makes the result true (a new

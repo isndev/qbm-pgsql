@@ -54,7 +54,7 @@ public:
     /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
     /// too, never dropped (QB-1283).
     ~End() override {
-        tell_kept_(_kept.get());
+        tell_kept_(_kept.get(), false);
     }
 
     /**
@@ -219,7 +219,7 @@ public:
     }
     /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
     ~EndSavePoint() override {
-        tell_kept_(_kept.get());
+        tell_kept_(_kept.get(), true);
     }
 
     /**

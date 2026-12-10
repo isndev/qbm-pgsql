@@ -353,6 +353,11 @@ TEST_F(SslConnection, ChannelBindingAndRequireAuthAgainstTheLiveServer) {
         bool        ready, bound;
         const char *refusal;
     };
+    auto const mode_of = [](std::string const &name) {
+        return name == "disable"   ? qb::pg::channel_binding_mode::disable
+               : name == "require" ? qb::pg::channel_binding_mode::require
+                                   : qb::pg::channel_binding_mode::prefer;
+    };
     for (auto const &row :
          {Row{"require", "", true, true, ""}, Row{"prefer", "", true, true, ""}, Row{"disable", "", true, false, ""},
           Row{"require", "scram-sha-256", true, true, ""}, Row{"prefer", "!password,!md5", true, true, ""},
@@ -362,7 +367,7 @@ TEST_F(SslConnection, ChannelBindingAndRequireAuthAgainstTheLiveServer) {
           Row{"prefer", "!scram-sha-256", false, false, "require_auth=!scram-sha-256: the server asked for scram-sha-256"}}) {
         SCOPED_TRACE(std::string{"TLS, channel_binding="} + row.channel_binding + ", require_auth=" + row.require_auth);
         auto opts            = qb::pg::connection_options::parse(dsn_ssl_string());
-        opts.channel_binding = row.channel_binding;
+        opts.channel_binding = mode_of(row.channel_binding);
         opts.require_auth    = row.require_auth;
         qb::pg::tcp::ssl::database db;
         const bool                 ready = qb::io::async::run_sync(db.connect(opts));
@@ -379,7 +384,7 @@ TEST_F(SslConnection, ChannelBindingAndRequireAuthAgainstTheLiveServer) {
     for (const char *cb : {"require", "disable"}) {
         SCOPED_TRACE(std::string{"cleartext link, channel_binding="} + cb);
         auto opts            = qb::pg::connection_options::parse(dsn_ssl_string());
-        opts.channel_binding = cb;
+        opts.channel_binding = mode_of(cb);
         qb::pg::tcp::database db;
         const bool            ready = qb::io::async::run_sync(db.connect(opts));
         if (std::string{cb} == "disable") {

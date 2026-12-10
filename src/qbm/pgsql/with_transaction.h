@@ -129,8 +129,9 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
             }
             auto c = co_await tr.commit();
             if (!c.ok()) {
-                if (tr.in_transaction()) // a COMMIT that failed or was answered ROLLBACK ended the block: nothing to undo
-                    (void) co_await tr.rollback();
+                // Unconditionally, as 3.3.0: a COMMIT an ERROR pre-empted left the block open and failed, and its status is
+                // the ReadyForQuery's word, not yet read; a ROLLBACK outside a block is only a warning (review 66-M m1).
+                (void) co_await tr.rollback();
                 co_return ::qb::pg::Reply<T>::failure(c.error());
             }
             co_return ::qb::pg::Reply<T>::success(std::move(value));
@@ -166,8 +167,7 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
         }
         auto c = co_await tr.commit();
         if (!c.ok()) {
-            if (tr.in_transaction()) // a COMMIT that failed or was answered ROLLBACK ended the block: nothing to undo
-                (void) co_await tr.rollback();
+            (void) co_await tr.rollback(); // unconditionally, as 3.3.0: see the non-void arm (review 66-M m1)
             co_return ::qb::pg::Reply<void>::failure(c.error());
         }
         co_return ::qb::pg::Reply<void>::success();

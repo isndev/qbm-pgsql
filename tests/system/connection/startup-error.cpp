@@ -1697,6 +1697,8 @@ struct Wish {
     bool        split                = false;
     bool        commit_says_rollback = false;
     std::string force_error_code     = {}; ///< the first statement answers an ERROR with this code, whatever the state says
+    /// That ERROR ends the block (a COMMIT that ran and failed: Z:I).
+    bool error_ends_block = false;
 };
 
 class TxResponder {
@@ -1904,11 +1906,11 @@ private:
                     if (first_statement && !w.force_error_code.empty()) {
                         code    = w.force_error_code;
                         message = "forced by the case";
-                    } else if (starts("BEGIN")) {
+                    } else if (starts("BEGIN") || starts("START TRANSACTION")) {
                         in_txn = true;
                         failed = false;
                         savepoints.clear();
-                        tag = "BEGIN";
+                        tag = starts("BEGIN") ? "BEGIN" : "START TRANSACTION";
                     } else if (statement == "COMMIT" || statement == "END" || statement == "ROLLBACK" || statement == "ABORT"
                                || starts("PREPARE TRANSACTION")) {
                         const bool rolls_back = statement == "ROLLBACK" || statement == "ABORT";
@@ -1956,6 +1958,8 @@ private:
                     }
                     if (!code.empty() && in_txn)
                         failed = true;
+                    if (!code.empty() && w.error_ends_block)
+                        in_txn = failed = false;
                     const auto answer = code.empty() ? command_complete(tag) : error_response("ERROR", code, message);
                     answers.insert(answers.end(), answer.begin(), answer.end());
                     first_statement = false;
@@ -2220,8 +2224,21 @@ struct AuthCell {
     std::string         error, mechanism, gs2, password;
 };
 
+/// channel_binding for a cell: by its name, as libpq spells it, or a value cast into the enumeration.
+struct Cb {
+    qb::pg::channel_binding_mode mode;
+    Cb(qb::pg::channel_binding_mode m) // NOLINT(google-explicit-constructor)
+        : mode(m) {}
+    Cb(std::string const &name) // NOLINT(google-explicit-constructor)
+        : mode(name == "disable"   ? qb::pg::channel_binding_mode::disable
+               : name == "require" ? qb::pg::channel_binding_mode::require
+                                   : qb::pg::channel_binding_mode::prefer) {}
+    Cb(char const *name) // NOLINT(google-explicit-constructor)
+        : Cb(std::string{name}) {}
+};
+
 AuthCell
-auth_cell(Link link, Ask ask, std::string const &channel_binding, std::string const &require_auth) {
+auth_cell(Link link, Ask ask, Cb channel_binding, std::string const &require_auth) {
     AuthCell                            out;
     std::optional<qb::io::ssl::Context> tls;
     if (link != Link::cleartext)
@@ -2231,7 +2248,7 @@ auth_cell(Link link, Ask ask, std::string const &channel_binding, std::string co
     if (!out.listening)
         return out;
     auto options            = qb::pg::connection_options::parse("tcp://test:secret-pw@127.0.0.1:" + std::to_string(backend.port()) + "[test]");
-    options.channel_binding = channel_binding;
+    options.channel_binding = channel_binding.mode;
     options.require_auth    = require_auth;
     auto run                = [&](auto &db) {
         out.connected = static_cast<bool>(qb::io::async::run_sync(db.connect(options)));
@@ -2506,14 +2523,16 @@ TEST(PgsqlStartupError, AScramListIsNamedByABuildWithoutOpenSsl) {
 
 #ifdef QB_HAS_SSL
 // Review 62 d2: SCRAM-SHA-256-PLUS offered ALONE on a link that gives no channel binding (this cleartext one) can never
-// succeed: a refusal naming why, never an answer naming SCRAM-SHA-256, which the server did not offer.
+// succeed: a refusal naming why, never an answer naming SCRAM-SHA-256, which the server did not offer -- since review 66-M
+// d5, libpq's words for any -PLUS offer on a link that is not TLS.
 TEST(PgsqlStartupError, ScramPlusAloneWithNoChannelBindingIsARefusal) {
     const auto o = connect_through({say(authentication_sasl({"SCRAM-SHA-256-PLUS"})), read_until_closed()});
     ASSERT_EQ(o.startups, 1);
     EXPECT_TRUE(o.scripted) << "the client did not close the link";
     EXPECT_FALSE(o.connected);
     EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
-    EXPECT_EQ(o.what, "the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give");
+    EXPECT_EQ(o.what, "the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS: refused, whatever else it offers (a proxy may "
+                      "have stripped the encryption)");
 }
 
 // Review 61 d2 (d): a throw of the authentication's answer -- a SCRAM server nonce that does not extend the client's --
@@ -7952,22 +7971,22 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
     }
 }
 
-// channel_binding's default is libpq's: "prefer" in a build with TLS, "disable" in a build without it, where "require"
-// cannot be met -- connect() refuses it naming the build, before anything is sent. With TLS, "require" on tcp::database is
-// refused before anything is sent too (this client's choice: libpq's documentation does not say when it fails there).
+// channel_binding's default is `prefer` in every build (review 66-M d7: no build-dependent initialiser in the public
+// header; without TLS it binds nothing). In a build without TLS `require` cannot be met: connect() refuses it naming the
+// build, before anything is sent. With TLS, `require` on tcp::database is refused before anything is sent too (this
+// client's choice: libpq's documentation does not say when it fails there).
 TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
+    EXPECT_EQ(qb::pg::connection_options{}.channel_binding, qb::pg::channel_binding_mode::prefer);
 #ifdef QB_HAS_SSL
-    EXPECT_EQ(qb::pg::connection_options{}.channel_binding, "prefer");
     const std::string named = "channel_binding=require, and this connection is not TLS";
 #else
-    EXPECT_EQ(qb::pg::connection_options{}.channel_binding, "disable");
     const std::string named = "channel_binding=require, and this build has no TLS (qb built without OpenSSL)";
 #endif
     qb::io::tcp::listener listener;
     ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
     auto options =
         qb::pg::connection_options::parse("tcp://test:test@127.0.0.1:" + std::to_string(listener.local_endpoint().port()) + "[test]");
-    options.channel_binding = "require";
+    options.channel_binding = qb::pg::channel_binding_mode::require;
     qb::pg::tcp::database db;
     EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
@@ -7977,13 +7996,162 @@ TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
     listener.disconnect();
 }
 
+// with_transaction sends ROLLBACK after ANY failed COMMIT, as 3.3.0 did: a COMMIT an ERROR pre-empted (57014 here, as a
+// cancel read before the command runs) leaves the block open and failed (Z:E), the ERROR and its ReadyForQuery in one
+// read and in two. The session is idle after it and the next with_transaction runs (review 66-M m1, its T1).
+TEST(PgsqlStartupError, WithTransactionRollsBackAfterAnyFailedCommit) {
+    for (const bool split : {false, true}) {
+        SCOPED_TRACE(split ? "the ERROR and its ReadyForQuery in two reads" : "in one read");
+        auto        commits = std::make_shared<int>(0);
+        TxSession   s([split, commits](std::string const &text, int) {
+            Wish w;
+            if (text == "COMMIT" && ++*commits == 1) { // the first COMMIT only: the next with_transaction's is answered
+                w.force_error_code = "57014";
+                w.split            = split;
+            }
+            return w;
+        });
+        std::string reported = "<not answered>";
+        bool        done     = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await qb::pg::with_transaction(
+                session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); });
+            out = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            fin = true;
+        }(s, reported, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        s.backend.release(); // the ReadyForQuery of a split answer
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+        const bool  failed_block = s.db.in_failed_transaction();
+        std::string next         = "<not answered>";
+        bool        next_done    = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await qb::pg::with_transaction(
+                session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(2)); });
+            out = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+            fin = true;
+        }(s, next, next_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&next_done] { return next_done; }, 5s));
+        const std::string reads = s.backend.read();
+        EXPECT_EQ(reported, "57014");
+        EXPECT_NE(reads.find("COMMIT | ROLLBACK"), std::string::npos) << "no ROLLBACK after the failed COMMIT: " << reads;
+        EXPECT_FALSE(failed_block) << "with_transaction returned and left the session in a failed block";
+        EXPECT_EQ(next, "ok") << "the next with_transaction on this connection: " << next;
+    }
+}
+
+// An ERROR that answers a statement which would end the block is not guessed: one that did not run -- a syntax error in
+// the COMMIT text: PostgreSQL 18.7 answers E:42601 | Z:E (review 66-M M13) -- leaves the block open and failed; one that
+// ran -- a deferred constraint at COMMIT: E:23503 | Z:I (M8b) -- ended it, rolled back. Inside the error callback, the
+// ReadyForQuery not read yet, the status is the one before (in a block, nothing failed: review 66-M T2); after it, the
+// server's word.
+TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusToItsReadyForQuery) {
+    for (const bool ran : {false, true}) {
+        SCOPED_TRACE(ran ? "the COMMIT ran and failed: Z:I" : "the COMMIT did not run: Z:E");
+        TxSession s([ran](std::string const &text, int) {
+            Wish w;
+            if (text.rfind("COMMIT", 0) == 0) {
+                w.force_error_code = ran ? "23503" : "42601";
+                w.error_ends_block = ran;
+                w.split            = true;
+            }
+            return w;
+        });
+        bool      in_txn = false, last_failed = true, told = false;
+        ASSERT_TRUE(s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+        s.db.execute(ran ? "COMMIT" : "COMMIT garbage", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            in_txn      = s.db.in_transaction();
+            last_failed = s.db.last_transaction_failed();
+            told        = true;
+        });
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return told; }, 5s));
+        s.backend.release();
+        (void) s.db.await();
+        EXPECT_TRUE(in_txn) << "inside the error callback, the block was read as over: the server had not said it";
+        EXPECT_FALSE(last_failed) << "inside the error callback, the block was read as ended, failed";
+        if (ran) {
+            EXPECT_FALSE(s.db.in_transaction()) << "after Z:I";
+            EXPECT_TRUE(s.db.last_transaction_failed()) << "after Z:I: the block the COMMIT ended had failed";
+        } else {
+            EXPECT_TRUE(s.db.in_failed_transaction()) << "after Z:E";
+            EXPECT_FALSE(s.db.last_transaction_failed());
+            (void) s.db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await();
+        }
+    }
+}
+
+// A statement queued on a kept SAVEPOINT -- a savepoint whose callback threw, its ROLLBACK TO in flight -- is told its
+// savepoint was rolled back, never that the block "has ended, rolled back": the block goes on and commits what it did
+// (review 66-M m2, its T4).
+TEST(PgsqlStartupError, AStatementQueuedOnAKeptSavepointIsToldTheSavepointWasRolledBack) {
+    TxSession                    s([](std::string const &text, int) {
+        Wish w;
+        w.hold = text.rfind("ROLLBACK TO", 0) == 0;
+        return w;
+    });
+    qb::pg::detail::Transaction *sp = nullptr;
+    std::string                  told;
+    s.db.begin(
+        [&sp](qb::pg::detail::Transaction &block) {
+            block.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+            block.savepoint(
+                "sp1",
+                [&sp](qb::pg::detail::Transaction &inner) {
+                    sp = &inner;
+                    throw std::runtime_error("the sp callback threw");
+                },
+                qb::pg::discard_error);
+            block.execute(insert(3), qb::pg::discard_query, qb::pg::discard_error);
+        },
+        qb::pg::discard_error);
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("ROLLBACK TO") != std::string::npos; }, 5s));
+    ASSERT_NE(sp, nullptr);
+    sp->execute(insert(7), qb::pg::discard_query, [&told](qb::pg::error::db_error const &e) { told = e.what(); });
+    s.backend.release();
+    auto              st   = s.db.await();
+    const std::string read = s.backend.read();
+    EXPECT_TRUE(st) << shown(st);
+    ASSERT_GE(read.size(), 6u);
+    EXPECT_EQ(read.substr(read.size() - 6), "COMMIT") << "the premise: the block went on and committed -- " << read;
+    EXPECT_NE(read.find("INSERT INTO T VALUES (3)"), std::string::npos) << read; // the responder reads upper case
+    EXPECT_EQ(read.find("INSERT INTO T VALUES (7)"), std::string::npos) << "the statement queued on the kept savepoint was sent: " << read;
+    EXPECT_EQ(told, "not sent: the savepoint it was queued in was rolled back -- the sp callback threw");
+}
+
+// START TRANSACTION starts a block for the client's own reading as BEGIN does -- PostgreSQL 18.7 answers its own tag,
+// C:START TRANSACTION (review 66-M M9, d3): last_transaction_failed() is cleared by it, and an ERROR later in the same
+// string is read at that ERROR -- the block failed (Z:E) --, not one message late.
+TEST(PgsqlStartupError, StartTransactionStartsABlockForTheClientsReading) {
+    TxSession s;
+    ASSERT_TRUE(s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+    (void) s.db.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).await();
+    (void) s.db.execute("COMMIT", qb::pg::discard_query, qb::pg::discard_error).await();
+    ASSERT_TRUE(s.db.last_transaction_failed()) << "the premise: a COMMIT answered ROLLBACK";
+    ASSERT_TRUE(s.db.execute("START TRANSACTION", qb::pg::discard_query, qb::pg::discard_error).await());
+    EXPECT_FALSE(s.db.last_transaction_failed()) << "START TRANSACTION did not clear the failed block's mark";
+    EXPECT_TRUE(s.db.in_transaction());
+    (void) s.db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await();
+    bool failed_at_error = false, told = false;
+    s.db.execute(std::string{"START TRANSACTION; "} + kBad, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        failed_at_error = s.db.in_failed_transaction();
+        told            = true;
+    });
+    (void) s.db.await();
+    EXPECT_TRUE(told);
+    EXPECT_TRUE(failed_at_error) << "the ERROR after START TRANSACTION in one string was read one message late";
+    EXPECT_TRUE(s.db.in_failed_transaction());
+    (void) s.db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await();
+}
+
 #ifdef QB_HAS_SSL
 // channel_binding, on libpq's model (the sixteenth pass, part B): every cell of {disable, prefer, require} x {the server
 // offers SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a cleartext password, MD5, trust} x
 // {TLS with an end-point hash, TLS without one (an Ed25519 certificate), a cleartext link}: what the client answers --
 // the SASL mechanism and its gs2 header, the password --, or the refusal, before which NOTHING was answered (the
 // backend received no password message, no SASL response); on a cleartext link channel_binding=require is refused
-// before anything is sent (the backend never sees a connection). prefer is today's behaviour, unchanged.
+// before anything is sent (the backend never sees a connection), and SCRAM-SHA-256-PLUS offered there is refused whatever
+// else is offered (libpq's rule, review 66-M d5; 3.3.0 answered `n,,` beside SCRAM-SHA-256).
 TEST(PgsqlStartupError, ChannelBindingEveryCell) {
     struct Expect {
         std::string mechanism, gs2, refused; ///< refused: a fragment of the error, empty when the client answers
@@ -8002,6 +8170,8 @@ TEST(PgsqlStartupError, ChannelBindingEveryCell) {
                        ? Expect{"", "", std::string{"channel_binding=require: the server asked for "} + (ask == Ask::md5 ? "md5" : "password")}
                        : Expect{};
         const bool plus = ask != Ask::sasl_plain, plain = ask != Ask::sasl_plus;
+        if (!tls && plus) // libpq's rule: -PLUS offered on a link that is not TLS, whatever else is offered (review 66-M d5)
+            return {"", "", "the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS"};
         if (cb == "disable")
             return plain ? Expect{"SCRAM-SHA-256", "n,,", ""}
                          : Expect{"", "", "channel_binding=disable: the server offers only SCRAM-SHA-256-PLUS"};
@@ -8015,7 +8185,7 @@ TEST(PgsqlStartupError, ChannelBindingEveryCell) {
             };
         }
         if (!tls)
-            return plain ? Expect{"SCRAM-SHA-256", "n,,", ""} : Expect{"", "", "the server offers only SCRAM-SHA-256-PLUS"};
+            return {"SCRAM-SHA-256", "n,,", ""};
         if (plus)
             return hash ? Expect{"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", ""} : Expect{"", "", "which needs the TLS end-point hash"};
         return {"SCRAM-SHA-256", "y,,", ""};
@@ -8117,14 +8287,16 @@ TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
         EXPECT_NE(c.error.find("AuthenticationOk without a verified SCRAM server signature"), std::string::npos) << c.error;
     }
     struct Invalid {
-        char const *channel_binding, *require_auth, *named;
+        Cb          channel_binding;
+        char const *require_auth, *named;
     };
     for (auto const &bad :
          {Invalid{"prefer", "kerberos", "invalid require_auth method: \"kerberos\""},
           Invalid{"prefer", "password,!md5", "negative and positive methods cannot be mixed"},
           Invalid{"prefer", "md5,md5", "the method \"md5\" is named more than once"},
-          Invalid{"maybe", "", "invalid channel_binding value: \"maybe\""}}) {
-        SCOPED_TRACE(std::string{"channel_binding="} + bad.channel_binding + ", require_auth=" + bad.require_auth);
+          Invalid{static_cast<qb::pg::channel_binding_mode>(7), "", "invalid channel_binding value: 7"}}) {
+        SCOPED_TRACE(std::string{"channel_binding="} + std::to_string(static_cast<int>(bad.channel_binding.mode))
+                     + ", require_auth=" + bad.require_auth);
         const auto c = auth_cell(Link::cleartext, Ask::cleartext, bad.channel_binding, bad.require_auth);
         ASSERT_TRUE(c.listening);
         EXPECT_FALSE(c.backend_connected) << "something was sent before the refusal";
@@ -8132,6 +8304,108 @@ TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
         EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
         EXPECT_NE(c.error.find(bad.named), std::string::npos) << c.error;
     }
+}
+
+// Each connect form's argument defines the options of THAT connection, a conninfo string's model (review 66-M m3, its
+// W9): on one database, after connect(options) with require_auth=scram-sha-256 -- a cleartext request refused, nothing
+// sent --, a DSN without the parameters connects with the defaults (the password is answered) and the same DSN with them
+// refuses and sends nothing; the same for the adoption; and the forms with options an adoption and a run did not have --
+// connect(options, raw_io), connect_with_retry(options, policy) -- require what they are given, without a DSN.
+TEST(PgsqlStartupError, EachConnectFormDefinesItsConnectionsOptions) {
+    enum class Form { options, dsn, dsn_with_parameters, adopted_dsn, adopted_dsn_with_parameters, adopted_options, run, run_dsn };
+    struct Row {
+        Form        form;
+        char const *name;
+        bool        answered;
+    };
+    qb::pg::tcp::database db;
+    for (auto const &row :
+         {Row{Form::options, "connect(options), require_auth=scram-sha-256", false}, Row{Form::dsn, "connect(dsn)", true},
+          Row{Form::dsn_with_parameters, "connect(dsn?require_auth=scram-sha-256)", false},
+          Row{Form::adopted_dsn, "connect(dsn, raw_io)", true},
+          Row{Form::adopted_dsn_with_parameters, "connect(dsn?require_auth=scram-sha-256, raw_io)", false},
+          Row{Form::adopted_options, "connect(options, raw_io)", false}, Row{Form::run, "connect_with_retry(options, policy)", false},
+          Row{Form::run_dsn, "connect_with_retry(dsn?require_auth=scram-sha-256, policy)", false}}) {
+        SCOPED_TRACE(row.name);
+        AuthBackend backend(Ask::cleartext, std::nullopt);
+        ASSERT_TRUE(backend.listening());
+        const std::string plain   = "tcp://test:secret-pw@127.0.0.1:" + std::to_string(backend.port()) + "[test]";
+        const std::string with    = plain + "?require_auth=scram-sha-256";
+        auto              options = qb::pg::connection_options::parse(plain);
+        options.require_auth      = "scram-sha-256";
+        auto adopt                = [&backend] {
+            qb::io::tcp::socket raw;
+            EXPECT_EQ(raw.connect_v4("127.0.0.1", backend.port()), 0);
+            return raw;
+        };
+        const auto policy = qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false);
+        bool       up     = true;
+        switch (row.form) {
+            case Form::options:
+                up = qb::io::async::run_sync(db.connect(options));
+                break;
+            case Form::dsn:
+                up = qb::io::async::run_sync(db.connect(plain));
+                break;
+            case Form::dsn_with_parameters:
+                up = qb::io::async::run_sync(db.connect(with));
+                break;
+            case Form::adopted_dsn:
+                up = qb::io::async::run_sync(db.connect(plain, adopt()));
+                break;
+            case Form::adopted_dsn_with_parameters:
+                up = qb::io::async::run_sync(db.connect(with, adopt()));
+                break;
+            case Form::adopted_options:
+                up = qb::io::async::run_sync(db.connect(options, adopt()));
+                break;
+            case Form::run:
+                up = qb::io::async::run_sync(db.connect_with_retry(options, policy));
+                break;
+            case Form::run_dsn:
+                up = qb::io::async::run_sync(db.connect_with_retry(with, policy));
+                break;
+        }
+        const std::string error = db.error().what();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+        backend.join();
+        EXPECT_FALSE(up) << "the backend closes after a password: never ready";
+        EXPECT_EQ(backend.answered.load(), row.answered) << error;
+        if (row.answered) {
+            EXPECT_EQ(backend.password, "secret-pw");
+        } else {
+            EXPECT_NE(error.find("require_auth=scram-sha-256"), std::string::npos) << error;
+        }
+    }
+}
+
+// connect() with options on a READY connection answers true only when the session was made under equal options; else
+// false at once, the session left as it is -- never a silent true (3.3.0 answered true, `ssl_verify` included: review
+// 66-M d6). The forms without options answer true, as before.
+TEST(PgsqlStartupError, ConnectOnAReadySessionAnswersTrueOnlyUnderEqualOptions) {
+    AuthBackend backend(Ask::trust, std::nullopt);
+    ASSERT_TRUE(backend.listening());
+    const std::string     dsn     = "tcp://test:secret-pw@127.0.0.1:" + std::to_string(backend.port()) + "[test]";
+    const auto            options = qb::pg::connection_options::parse(dsn);
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(options))) << db.error().what();
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect(options))) << "equal options";
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect(dsn))) << "the same DSN";
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect())) << "no options: the session's";
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect_with_retry(options, qb::pg::RetryPolicy{}))) << "equal options, a run";
+    auto other         = options;
+    other.require_auth = "password";
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(other))) << "require_auth differs";
+    other            = options;
+    other.ssl_verify = qb::pg::ssl_verify_mode::full;
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(other))) << "ssl_verify differs";
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(dsn + "?channel_binding=disable"))) << "channel_binding differs";
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect_with_retry(other, qb::pg::RetryPolicy{}))) << "ssl_verify differs, a run";
+    EXPECT_EQ(db.state(), qb::io::connection_state::ready) << "a refused connect() left the session as it was";
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+    backend.join();
 }
 
 // The two options are read per attempt, from the options that attempt was given: a request seen on one link does not make
@@ -8166,7 +8440,7 @@ TEST(PgsqlStartupError, TheAuthenticationOptionsAreReadPerAttempt) {
         AuthBackend                first(Ask::sasl_plus_and_plain, server_tls(EndPointHash::computable));
         ASSERT_TRUE(first.listening());
         auto options = qb::pg::connection_options::parse("tcp://test:secret-pw@127.0.0.1:" + std::to_string(first.port()) + "[test]");
-        options.channel_binding = "disable";
+        options.channel_binding = qb::pg::channel_binding_mode::disable;
         EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
         (void) qb::pg::test::pump_until([&first] { return first.ended(); }, 10s);
         first.join();
@@ -8885,9 +9159,10 @@ TEST(PgsqlStartupError, ScramOnATlsLinkWhoseServerOffersNoPlusSaysItCouldBind) {
     EXPECT_EQ(backend.first_message().substr(0, 3), "y,,") << "the client's first message: " << backend.first_message();
 }
 
-// A cleartext link, -PLUS and SCRAM-SHA-256 offered: "n" -- no binding applies there; the one link that says it.
+// A cleartext link, SCRAM-SHA-256 offered: "n" -- no binding applies there; the one link that says it. (-PLUS offered
+// beside it on a link that is not TLS is refused since review 66-M d5, libpq's rule: ChannelBindingEveryCell.)
 TEST(PgsqlStartupError, ScramOnACleartextLinkSaysItDoesNotBind) {
-    Backend backend({{say(authentication_sasl({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"})), read_message('p')}});
+    Backend backend({{say(authentication_sasl({"SCRAM-SHA-256"})), read_message('p')}});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     const bool            connected = qb::io::async::run_sync(db.connect(backend.dsn()));

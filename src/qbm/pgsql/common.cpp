@@ -19,6 +19,8 @@
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 #include "./common.h"
 
@@ -175,6 +177,66 @@ struct connect_string_parser {
      * @return A populated connection_options structure
      * @throws std::runtime_error If the connection string has invalid format
      */
+    /// After the database: white space only, or `?name=value&...` (libpq's URI form) then white space.
+    static void
+    apply_parameters(connection_options &opts, std::string_view rest) {
+        while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.back())))
+            rest.remove_suffix(1);
+        if (rest.empty())
+            return;
+        if (rest.front() != '?')
+            throw std::runtime_error("invalid connection string: unexpected text after the database: \"" + std::string{rest} + "\"");
+        rest.remove_prefix(1);
+        if (rest.empty())
+            throw std::runtime_error("invalid connection string: an empty parameter list after '?'");
+        bool seen_channel_binding = false, seen_require_auth = false, seen_ssl_verify = false;
+        for (;;) {
+            const auto             amp  = rest.find('&');
+            const std::string_view item = rest.substr(0, amp);
+            const auto             eq   = item.find('=');
+            if (eq == std::string_view::npos || eq == 0)
+                throw std::runtime_error("invalid connection string: the parameter \"" + std::string{item} + "\" is not name=value");
+            const std::string_view name = item.substr(0, eq), value = item.substr(eq + 1);
+            auto                   once = [&name](bool &seen) {
+                if (std::exchange(seen, true))
+                    throw std::runtime_error("invalid connection string: the parameter " + std::string{name} + " is given twice");
+            };
+            if (name == "channel_binding") {
+                once(seen_channel_binding);
+                if (value == "disable")
+                    opts.channel_binding = channel_binding_mode::disable;
+                else if (value == "prefer")
+                    opts.channel_binding = channel_binding_mode::prefer;
+                else if (value == "require")
+                    opts.channel_binding = channel_binding_mode::require;
+                else
+                    throw std::runtime_error("invalid connection string: channel_binding=" + std::string{value}
+                                             + " (disable, prefer or require)");
+            } else if (name == "require_auth") {
+                once(seen_require_auth);
+                std::string refusal;
+                (void) detail::require_auth_methods(std::string{value}, refusal);
+                if (!refusal.empty())
+                    throw std::runtime_error("invalid connection string: " + refusal);
+                opts.require_auth = std::string{value};
+            } else if (name == "ssl_verify") {
+                once(seen_ssl_verify);
+                if (value == "none")
+                    opts.ssl_verify = ssl_verify_mode::none;
+                else if (value == "full")
+                    opts.ssl_verify = ssl_verify_mode::full;
+                else
+                    throw std::runtime_error("invalid connection string: ssl_verify=" + std::string{value} + " (none or full)");
+            } else {
+                throw std::runtime_error("invalid connection string: unknown parameter \"" + std::string{name}
+                                         + "\" (channel_binding, require_auth, ssl_verify)");
+            }
+            if (amp == std::string_view::npos)
+                return;
+            rest.remove_prefix(amp + 1);
+        }
+    }
+
     connection_options
     operator()(std::string const &literal) {
         std::string        current;
@@ -250,6 +312,10 @@ struct connect_string_parser {
                         if (state == database) {
                             opts.database.swap(current);
                             state = done;
+                            // What follows the database: its parameters, then white space -- never text accepted and
+                            // ignored, as it was through 3.3.0 (Huly QB-1283, review 66-M d2).
+                            apply_parameters(opts, std::string_view{literal}.substr(static_cast<std::size_t>(p - literal.begin()) + 1));
+                            return opts;
                         } else {
                             current.push_back(*p);
                         }
@@ -293,6 +359,53 @@ connection_options::generate_alias() {
 connection_options
 connection_options::parse(std::string const &literal) {
     return connect_string_parser()(literal);
+}
+
+std::uint8_t
+detail::require_auth_methods(std::string const &list, std::string &refusal) {
+    refusal.clear();
+    if (list.empty())
+        return 0xff;
+    std::uint8_t named   = 0;
+    bool         negated = false, positive = false;
+    std::size_t  from = 0;
+    for (;;) {
+        const auto       comma = list.find(',', from);
+        std::string_view entry{list.data() + from, (comma == std::string::npos ? list.size() : comma) - from};
+        while (!entry.empty() && entry.front() == ' ')
+            entry.remove_prefix(1);
+        while (!entry.empty() && entry.back() == ' ')
+            entry.remove_suffix(1);
+        const bool negation = !entry.empty() && entry.front() == '!';
+        if (negation)
+            entry.remove_prefix(1);
+        const std::uint8_t method = entry == "password"        ? auth_password
+                                    : entry == "md5"           ? auth_md5
+                                    : entry == "scram-sha-256" ? auth_scram
+                                    : entry == "gss"           ? auth_gss
+                                    : entry == "sspi"          ? auth_sspi
+                                    : entry == "none"          ? auth_none
+                                    : entry == "oauth"         ? auth_oauth
+                                                               : 0;
+        if (method == 0) {
+            refusal = "invalid require_auth method: \"" + std::string{entry} + "\" in require_auth=" + list;
+            return 0;
+        }
+        if ((negation && positive) || (!negation && negated)) {
+            refusal = "require_auth=" + list + ": negative and positive methods cannot be mixed";
+            return 0;
+        }
+        if (named & method) {
+            refusal = "require_auth=" + list + ": the method \"" + std::string{entry} + "\" is named more than once";
+            return 0;
+        }
+        named |= method;
+        (negation ? negated : positive) = true;
+        if (comma == std::string::npos)
+            break;
+        from = comma + 1;
+    }
+    return negated ? static_cast<std::uint8_t>(0xff & ~named) : named;
 }
 
 } // namespace pg

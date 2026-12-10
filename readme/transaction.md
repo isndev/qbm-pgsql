@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:224-261, src/qbm/pgsql/transaction.h:782-838 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:224-261, src/qbm/pgsql/transaction.h:783-839 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -140,7 +140,9 @@ queued after a failing one -- is told, a client error naming the block's failure
 had failed -- ...`); a statement queued under a statement's callback after one that failed is told the same (`not sent:
 the statement it was queued under had failed -- ...`); a coroutine awaiting one is resumed with it. Each is a completed
 query: `on_query_complete` is told and `stats()` counts it. What is queued on a failed block while it is kept is told
-when its ROLLBACK is answered, a second text (`not sent: the block it was queued in has ended, rolled back -- ...`):
+when its ROLLBACK is answered, a second text (`not sent: the block it was queued in has ended, rolled back -- ...`; on a
+kept SAVEPOINT, whose ROLLBACK TO the block goes on after, `not sent: the savepoint it was queued in was rolled back --
+...`):
 after it the handle is gone. A statement that must run after a failure is queued on the CONNECTION (`db.execute(...)`
 from the error callback), never on the failed block's or the failed statement's handle; it runs after the block's
 ROLLBACK. A callback told "not sent" that queues again on the same failed handle is told again at once, for as long as
@@ -157,8 +159,16 @@ read from the statement cache --, a block's own COMMIT, a query stream's shared 
 reports that first statement's answer -- what follows it in the string ran after it, a later ROLLBACK, ROLLBACK TO or
 ABORT included. An inline `query("COMMIT", args...)` commits a good transaction; in a failed one PostgreSQL refuses it
 at Bind with its own 25P02, which does NOT end the transaction: the block is still open and failed. The transaction
-status is known at the answer, not one message late: an ERROR inside a block fails it (`in_failed_transaction()`), the
-statement that ends it ends it (`in_transaction()`). `with_transaction` sends ROLLBACK, not COMMIT, when the block has
+status is known at the answer for a statement that RAN and is its string's first: BEGIN and START TRANSACTION start the
+block, the statement that ends it ends it (`in_transaction()`), and an ERROR inside a block fails it
+(`in_failed_transaction()`). An ERROR that answers a statement which would end the block (COMMIT, END, ROLLBACK, ABORT,
+PREPARE TRANSACTION) is not guessed: one that ran ended the block, rolled back (a deferred constraint at COMMIT:
+`E:23503 | Z:I`), one that did not run left it open and failed (a syntax error in the COMMIT text: `E:42601 | Z:E`,
+PostgreSQL 18.7) -- the status stays as it was until the ReadyForQuery says which, and `last_transaction_failed()` is
+set there when the block ended; a later statement of a string is read at the ReadyForQuery too (an `INSERT ...; COMMIT`
+whose COMMIT fails reads failed and open until `Z:I`). `with_transaction` sends ROLLBACK after any failed COMMIT, as
+3.3.0 did (a ROLLBACK outside a block is a warning, never a harm). `with_transaction` sends ROLLBACK, not COMMIT, when
+the block has
 failed at its body's end, and fails with 25P02; a body that ended the block itself owns its outcome -- its own COMMIT
 answered ROLLBACK is a 25P02 failure (`last_transaction_failed()`), a deliberate COMMIT or ROLLBACK keeps its success --
 and nothing more is sent to a session no longer in its block. On the connection it then leaves `error()` and the result:
@@ -248,7 +258,7 @@ A two-argument `begin(on_success, mode)` overload exists; it installs an empty e
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:731-759, src/qbm/pgsql/commands.h:525-611 -->
+<!-- src: src/qbm/pgsql/transaction.h:732-760, src/qbm/pgsql/commands.h:525-611 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -307,7 +317,7 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:103-139, tests/integration/api/coro-api.cpp:313-350 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:103-140, tests/integration/api/coro-api.cpp:313-350 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown
@@ -408,7 +418,7 @@ on the fluent path.
 
 ## Isolation and transaction modes
 
-<!-- src: src/qbm/pgsql/common.h:227-295, src/qbm/pgsql/common.cpp:98-127 -->
+<!-- src: src/qbm/pgsql/common.h:287-318, src/qbm/pgsql/common.cpp:100-129 -->
 
 `qb::pg::transaction_mode` selects the isolation level and access flags rendered into the `BEGIN` statement:
 
@@ -449,7 +459,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:704-729, src/qbm/pgsql/commands.h:1338-1346, src/qbm/pgsql/queries.h:605-638 -->
+<!-- src: src/qbm/pgsql/transaction.h:705-730, src/qbm/pgsql/commands.h:1338-1346, src/qbm/pgsql/queries.h:605-638 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -484,7 +494,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:483-547; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:409-426,3279-3284,4288-4576 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:484-548; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:409-426,3255-3260,4334-4634 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -579,7 +589,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:4111`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:4094`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

@@ -9,28 +9,36 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Added
 
-- **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding`:
-  `"disable"` never binds (SCRAM-SHA-256, gs2 `n,,`) -- the way to a server whose TLS certificate gives no end-point
-  hash (an Ed25519 certificate), which 3.4's refusal of SCRAM-SHA-256-PLUS there left with none --; `"prefer"`, the
-  default in a build with TLS, the behaviour unchanged (`"disable"` in a build without, libpq's rule); `"require"`
-  refuses the session unless SCRAM-SHA-256-PLUS completes with a binding:
-  a cleartext or MD5 password request, SCRAM without -PLUS, an AuthenticationOk with no SASL exchange are refused before
-  they are answered, and on a link that is not TLS connect() is refused before anything is sent (this client's choice:
-  libpq's documentation does not say when it fails there), in a build without TLS naming the build. `require_auth`: the
-  methods the client accepts, libpq's names (`password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or
-  their `!` negations; empty, the default, accepts any): a request outside it is refused before the client answers it --
-  a SASL request is the method of the mechanism the client would run, SCRAM when offered, else OAUTHBEARER; a method the
-  list allows and this client does not implement (gss, sspi, oauth) is refused all the same -- until now nothing let a
-  client forbid a cleartext or MD5 password request. Both set on the options struct, like `ssl_verify`; validated at
-  connect() (an unknown value, a mixed or repeated list: a refusal that names it; spaces around the commas ignored and
-  an empty `channel_binding` read as `"prefer"`: this client's, libpq's documentation does not say); a refusal is the
-  handshake's
-  (`down(handshake_refused)`, never retried), its text naming the option, its value and what the server asked. Cases:
-  every cell of {disable, prefer, require} x {SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a
-  cleartext password, MD5, trust} x {TLS with an end-point hash, TLS without one, a cleartext link} on the fake backend,
-  what it answered or that it answered nothing; require_auth lists and negations against each request, `oauth` each way,
-  an AuthenticationOk after an unfinished SCRAM exchange refused; the invalid values; the default and `"require"` in a
-  build without TLS (the SSL-off tree); live, what the local PostgreSQL 18 allows.
+- **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding` is an
+  enumeration, `channel_binding_mode`, as `ssl_verify` is `ssl_verify_mode`: `disable` never binds (SCRAM-SHA-256, gs2
+  `n,,`) -- the way to a server whose TLS certificate gives no end-point hash (an Ed25519 certificate), which 3.4's
+  refusal of SCRAM-SHA-256-PLUS there left with none --; `prefer`, the default in every build, the behaviour unchanged
+  (in a build without TLS it binds nothing, as libpq's `disable`, its default there); `require` refuses the session
+  unless SCRAM-SHA-256-PLUS completes with a binding: a cleartext or MD5 password request, SCRAM without -PLUS, an
+  AuthenticationOk with no SASL exchange are refused before they are answered, on a link that is not TLS connect() is
+  refused before anything is sent (this client's choice: libpq's documentation does not say when it fails there), and in
+  a build without TLS it is refused naming the build. `require_auth`, a string in libpq's syntax: the methods the client
+  accepts, libpq's names (`password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or their `!` negations;
+  empty, the default, accepts any): a request outside it is refused before the client answers it -- a SASL request is
+  the method of the mechanism the client would run, SCRAM when offered, else OAUTHBEARER; a method the list allows and
+  this client does not implement (gss, sspi, oauth) is refused all the same -- until now nothing let a client forbid a
+  cleartext or MD5 password request. Both are APPENDED at the end of `connection_options`, after `keepalive_*`: no field
+  of 3.3.0 moves, and a positional aggregate initialisation of 3.3.0's fields compiles as it did. The connection string
+  carries them, libpq's way: `...[database]?channel_binding=require&require_auth=scram-sha-256` (and `ssl_verify=none` or
+  `full`), read by `connection_options::parse()` -- an unknown parameter, a value that is not one, a parameter given
+  twice or any other text after the database is a refusal at parse that names it. Each connect form's argument defines
+  the options of THAT connection, a conninfo string's model: a string form after `connect(options)` does not keep the
+  earlier options; `connect(connection_options, raw_io)` and `connect_with_retry(connection_options, policy)` give an
+  adoption and a run their options without a DSN. Validated again at connect(), per attempt (a value cast into the
+  enumeration, an unknown method, a mixed or repeated list: a refusal that names it; spaces around the commas ignored:
+  this client's leniency, libpq's documentation does not say); a refusal is the handshake's (`down(handshake_refused)`,
+  never retried), its text naming the option, its value and what the server asked. Cases: every cell of {disable,
+  prefer, require} x {SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a cleartext password, MD5,
+  trust} x {TLS with an end-point hash, TLS without one, a cleartext link} on the fake backend, what it answered or that
+  it answered nothing; require_auth lists and negations against each request, `oauth` each way, an AuthenticationOk after
+  an unfinished SCRAM exchange refused; the invalid values; the default and `require` in a build without TLS (the
+  SSL-off tree); the parameters of a connection string and its refusals, and 3.3.0's positional initialisation
+  (`tests/unit/dsn/dsn-parse.cpp`); every connect form on one database; live, what the local PostgreSQL 18 allows.
 
 - **A `Database` kept in static storage is witnessed through process exit, and what it does there is written down
   (Huly QB-1246).** `exit()` destroys the main thread's event loop, a thread-local, before the objects with static
@@ -82,6 +90,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A connection string, `connect()` on a ready connection, and SCRAM-SHA-256-PLUS on a link that is not TLS: three
+  behaviours that differ from 3.3.0 (Huly QB-1283).** Relative to 3.3.0: any text after the database in a connection
+  string is refused at parse, naming it -- but white space, and the parameter list of `channel_binding`, `require_auth`
+  and `ssl_verify` (3.3.0 accepted and ignored every character there: a string carrying `?channel_binding=require`
+  parsed with the default, measured by review 66-M); `connect()` with options -- a struct or a string -- on a ready
+  connection answers `true` only when the session was made under equal options, else `false` at once, the session left
+  as it is and the field that differs logged (3.3.0 answered `true` and kept the session's options, `ssl_verify`
+  included); SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused whatever else is offered, libpq's rule -- a
+  proxy may have stripped the encryption -- (3.3.0 answered SCRAM-SHA-256 with `n,,` beside it). Cases: the connection
+  string's refusals (`tests/unit/dsn/dsn-parse.cpp`), `ConnectOnAReadySessionAnswersTrueOnlyUnderEqualOptions`,
+  `ChannelBindingEveryCell` (its cleartext rows) and `ScramPlusAloneWithNoChannelBindingIsARefusal`.
+
 - **A `Database` that ends its connection keeps no half-closed descriptor (qb-io, Huly QB-1270).** Since 3.3 a
   `disconnect()` shut the sending side down and the object kept the descriptor until it was destroyed or connected
   again. The descriptor now leaves the object when its teardown completes: the thread's loop sends the FIN -- the
@@ -128,8 +148,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   never one more attempt (it threw, and a run tried again what can never succeed), as a build without OpenSSL asked
   for SCRAM is -- that build now naming the SASL mechanisms the server offered, an OAUTHBEARER list refused in the
   same words as with OpenSSL --; so is SCRAM-SHA-256-PLUS offered alone on a cleartext link, which the client answered
-  with SCRAM-SHA-256, a mechanism the server had not offered: "the server offers only SCRAM-SHA-256-PLUS, which needs
-  channel binding this link cannot give"; and so is SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point
+  with SCRAM-SHA-256, a mechanism the server had not offered (since review 66-M, any -PLUS offer on a link that is not
+  TLS is refused, libpq's rule: ### Changed); and so is SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point
   hash, with SCRAM-SHA-256 beside it or alone: "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point
   hash, and this link gives none: no server certificate, a certificate whose signature has no digest of its own (Ed25519
   is the common case), or one whose digest cannot be computed". Whether that hash is empty is the peer's to decide -- it
@@ -484,7 +504,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   same (`not sent: the statement it was queued under had failed -- ...`); a coroutine awaiting one is resumed with it.
   Each is a completed query: `on_query_complete` is told and `stats()` counts it. What is queued on a failed block while
   it is kept is told when its ROLLBACK is answered, a second text (`not sent: the block it was queued in has ended,
-  rolled back -- ...`): after it the handle is gone. A statement that must run after a failure is queued on the
+  rolled back -- ...`; on a kept SAVEPOINT, whose ROLLBACK TO the block goes on after, `not sent: the savepoint it was
+  queued in was rolled back -- ...`): after it the handle is gone. A statement that must run after a failure is queued
+  on the
   CONNECTION (`db.execute(...)` from the error callback), never on the failed block's or the failed statement's handle;
   it runs after the block's ROLLBACK. A callback told "not sent" that queues again on the same failed handle is told
   again at once, for as long as it does (the module logs one warning past 1000 times). A database destroyed while a
@@ -500,8 +522,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   query stream's shared block); a string of several statements reports that first statement's answer -- what follows it
   in the string ran after it, a later ROLLBACK, ROLLBACK TO or ABORT included. An inline `query("COMMIT", args...)`
   commits a good transaction; in a failed one PostgreSQL refuses it at Bind with its own 25P02, which does NOT end the
-  transaction: the block is still open and failed. The transaction status is known at the answer, not one message late:
-  an ERROR inside a block fails it (`in_failed_transaction()`), the statement that ends it ends it (`in_transaction()`).
+  transaction: the block is still open and failed. The transaction status is known at the answer for a statement that
+  RAN and is its string's first: BEGIN and START TRANSACTION start the block, the statement that ends it ends it
+  (`in_transaction()`), and an ERROR inside a block fails it (`in_failed_transaction()`). An ERROR that answers a
+  statement which would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed: one that ran
+  ended the block, rolled back (a deferred constraint at COMMIT: `E:23503 | Z:I`), one that did not run left it open and
+  failed (a syntax error in the COMMIT text: `E:42601 | Z:E`, PostgreSQL 18.7) -- the status stays as it was until the
+  ReadyForQuery says which, and `last_transaction_failed()` is set there when the block ended; a later statement of a
+  string is read at the ReadyForQuery too (an `INSERT ...; COMMIT` whose COMMIT fails reads failed and open until
+  `Z:I`). `with_transaction` sends ROLLBACK after any failed COMMIT, as 3.3.0 did (a ROLLBACK outside a block is a
+  warning, never a harm).
   `with_transaction` sends ROLLBACK, not COMMIT, when the block has failed at its body's end, and fails with 25P02; a
   body that ended the block itself owns its outcome -- its own COMMIT answered ROLLBACK is a 25P02 failure
   (`last_transaction_failed()`), a deliberate COMMIT or ROLLBACK keeps its success -- and nothing more is sent to a
@@ -537,7 +567,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   callback's, measured by review 66-L); a statement a failed node refuses is a completed query, told to
   `on_query_complete` and counted by `stats()`; a callback told "not sent" that queues again on the same failed handle
   is told again (3.3.0 dropped the first retry untold); `prepare_reconnect()` begins a new attempt with nothing owed:
-  the next `await()` reads ok (3.3.0 reported the old session's failure as FAILED `unknown error`, read); a savepoint's
+  the next `await()` reads ok (3.3.0 reported the old session's failure as FAILED `unknown error`, read); the
+  transaction status is the server's word at a statement's ReadyForQuery but for a statement that ran and is its
+  string's first (3.3.0 read it at the ReadyForQuery alone): an ERROR answering a statement that would end the block
+  leaves it as it was until then, and START TRANSACTION starts a block as BEGIN does (`C:START TRANSACTION`, PostgreSQL
+  18.7, measured by review 66-M); `with_transaction` sends ROLLBACK after any failed COMMIT, as 3.3.0 did; a savepoint's
   error callback that throws rolls the block back and the link goes on (3.3.0 ended the link, measured by review 66-K);
   a savepoint that was rolled back to reports why and runs its fluent `.error()`, not its `.then()` (3.3.0, awaited from
   main, read the freed savepoint, measured by review 66-J; not awaited, it ran the `.then()` and not the `.error()`,

@@ -37,6 +37,25 @@ parse(std::string const &dsn) {
     return connection_options::parse(dsn);
 }
 
+/// A positional aggregate initialisation of the fields 3.3.0 had, as 3.3.0 allowed it: the two options are APPENDED after
+/// them, so it compiles as it did and gives each field what it gave (review 66-M d7). At namespace scope: a field
+/// inserted or moved before `keepalive_idle` is a compile error of this file.
+const connection_options kAsIn330{
+    dbalias{std::string{"primary"}}, "tcp",    "127.0.0.1:5432", "shop",       "bob", "pw", std::chrono::seconds(5),
+    ssl_verify_mode::full,           "ca.pem", "client.pem",     "client.key", 30,    4,    90
+};
+
+/// What parse() refuses, and the words that name it.
+[[nodiscard]] std::string
+refusal_of(std::string const &dsn) {
+    try {
+        (void) connection_options::parse(dsn);
+    } catch (std::runtime_error const &e) {
+        return e.what();
+    }
+    return "<accepted>";
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -163,6 +182,63 @@ TEST(DsnParse, DefaultsAreStableAfterParse) {
     EXPECT_EQ(opts.keepalive_interval, 0); // disabled
     EXPECT_EQ(opts.keepalive_probes, 3);
     EXPECT_EQ(opts.keepalive_idle, 60);
+}
+
+/// 3.3.0's fields, initialised positionally, keep what they were given; the appended options keep their defaults.
+TEST(DsnParse, APositionalInitialisationOf330sFieldsStillCompiles) {
+    EXPECT_EQ(static_cast<std::string const &>(kAsIn330.alias), "primary");
+    EXPECT_EQ(kAsIn330.uri, "127.0.0.1:5432");
+    EXPECT_EQ(kAsIn330.connect_timeout, std::chrono::seconds(5));
+    EXPECT_EQ(kAsIn330.ssl_verify, ssl_verify_mode::full);
+    EXPECT_EQ(kAsIn330.ssl_key, "client.key");
+    EXPECT_EQ(kAsIn330.keepalive_interval, 30);
+    EXPECT_EQ(kAsIn330.keepalive_probes, 4);
+    EXPECT_EQ(kAsIn330.keepalive_idle, 90);
+    EXPECT_EQ(kAsIn330.channel_binding, channel_binding_mode::prefer);
+    EXPECT_TRUE(kAsIn330.require_auth.empty());
+}
+
+/// The connection string carries the options as libpq's URI parameters after the database: `?name=value&...`.
+TEST(DsnParse, TheParametersAfterTheDatabaseCarryTheOptions) {
+    const auto o = parse("tcp://u:p@h:5432[db]?channel_binding=require&require_auth=scram-sha-256&ssl_verify=full");
+    EXPECT_EQ(o.database, "db");
+    EXPECT_EQ(o.channel_binding, channel_binding_mode::require);
+    EXPECT_EQ(o.require_auth, "scram-sha-256");
+    EXPECT_EQ(o.ssl_verify, ssl_verify_mode::full);
+    EXPECT_EQ(parse("tcp://u@h[db]?channel_binding=disable").channel_binding, channel_binding_mode::disable);
+    EXPECT_EQ(parse("tcp://u@h[db]?require_auth=!password,!md5").require_auth, "!password,!md5");
+    EXPECT_EQ(parse("tcp://u@h[db]?ssl_verify=none").ssl_verify, ssl_verify_mode::none);
+    EXPECT_EQ(parse("tcp://u@h[db]?channel_binding=prefer \n").channel_binding, channel_binding_mode::prefer);
+    const auto plain = parse("tcp://u@h[db]  \t");
+    EXPECT_EQ(plain.database, "db") << "trailing white space after the database stays accepted";
+    EXPECT_EQ(plain.channel_binding, channel_binding_mode::prefer);
+    EXPECT_TRUE(plain.require_auth.empty());
+}
+
+/// Anything else after the database is refused, naming it: a string that seems to carry an option is never accepted and
+/// ignored (3.3.0 accepted and ignored every character there: review 66-M d2, its T3).
+TEST(DsnParse, AnyOtherTextAfterTheDatabaseIsRefusedNamingIt) {
+    struct Row {
+        char const *tail, *named;
+    };
+    for (auto const &row :
+         {Row{"?channel_binding=maybe", "channel_binding=maybe (disable, prefer or require)"},
+          Row{"?channel_binding=", "channel_binding= (disable, prefer or require)"},
+          Row{"?require_auth=kerberos", "invalid require_auth method: \"kerberos\""},
+          Row{"?require_auth=password,!md5", "negative and positive methods cannot be mixed"},
+          Row{"?require_auth=md5,md5", "the method \"md5\" is named more than once"},
+          Row{"?ssl_verify=verify-ca", "ssl_verify=verify-ca (none or full)"}, Row{"?sslmode=require", "unknown parameter \"sslmode\""},
+          Row{"?channel_binding=require&channel_binding=disable", "the parameter channel_binding is given twice"},
+          Row{"?channel_binding", "the parameter \"channel_binding\" is not name=value"},
+          Row{"?=require", "the parameter \"=require\" is not name=value"}, Row{"?", "an empty parameter list after '?'"},
+          Row{"?channel_binding=require&", "the parameter \"\" is not name=value"},
+          Row{" junk", "unexpected text after the database: \" junk\""}, Row{"x", "unexpected text after the database: \"x\""},
+          Row{" ?channel_binding=require", "unexpected text after the database"}, Row{"[x]", "unexpected text after the database: \"[x]\""}}) {
+        SCOPED_TRACE(row.tail);
+        const std::string got = refusal_of(std::string{"tcp://u:p@h:5432[db]"} + row.tail);
+        EXPECT_NE(got.find(row.named), std::string::npos) << got;
+        EXPECT_EQ(got.rfind("invalid connection string: ", 0), 0u) << got;
+    }
 }
 
 /// A default-constructed `connection_options` carries the same defaults (no parse path).
@@ -300,7 +376,7 @@ TEST(DbAliasLiteral, ProducesDbaliasFromStringLiteral) {
 }
 
 // ---------------------------------------------------------------------------
-// DSN parser rare default branches (common.cpp:211/226/244/253).
+// DSN parser rare default branches (common.cpp:273/288/306/319).
 // ---------------------------------------------------------------------------
 
 /// A ']' encountered outside the database state is treated as a literal token byte
@@ -327,7 +403,7 @@ TEST(DsnParse, AtSignInUrlIsLiteral) {
 // ---------------------------------------------------------------------------
 
 /// A ':' seen while parsing the host (state == url, after `user@`) is a literal token
-/// byte (common.cpp:209 `case url:` push_back), not a user/password split.
+/// byte (common.cpp:271 `case url:` push_back), not a user/password split.
 TEST(DsnParse, ColonInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a:b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -336,7 +412,7 @@ TEST(DsnParse, ColonInUrlStateIsLiteral) {
 }
 
 /// A second '@' (the first already split user/url, so state == url) hits the '@' default
-/// arm (common.cpp:226) and is kept verbatim in the uri token.
+/// arm (common.cpp:288) and is kept verbatim in the uri token.
 TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a@b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -345,7 +421,7 @@ TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
 }
 
 /// A '[' seen while already parsing the database (state == database, after the first '['
-/// opened it) hits the '[' default arm (common.cpp:244) and is a literal byte.
+/// opened it) hits the '[' default arm (common.cpp:306) and is a literal byte.
 TEST(DsnParse, OpenBracketInDatabaseStateIsLiteral) {
     const auto opts = parse("tcp://u@host[d[b]");
     EXPECT_EQ(opts.uri, "host");

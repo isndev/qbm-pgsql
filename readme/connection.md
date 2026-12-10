@@ -90,7 +90,7 @@ transport aliases in `qb::pg::tcp`:
 | `qb::pg::tcp::database`      | `qb::io::transport::tcp` (cleartext) | always                            |
 | `qb::pg::tcp::ssl::database` | `qb::io::transport::stcp` (TLS)      | only when `QB_HAS_SSL` is defined |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4663,4690 (in that order: tcp::database; tcp::ssl::database) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4721,4748 (in that order: tcp::database; tcp::ssl::database) -->
 
 The transport is a **compile-time** choice baked into the alias. The connection string scheme (`tcp`, `ssl`, `socket`)
 does **not** switch it: a `tcp://…` string on a `tcp::ssl::database` still negotiates TLS, and an `ssl://…` string on a
@@ -117,13 +117,13 @@ rarely build it by hand — a connection string is parsed into it — but these 
 | `ssl_verify`         | `ssl_verify_mode` | TLS certificate verification level: `none` (encrypt only, **default**) or `full` (verify chain + host); see below |
 | `ssl_root_cert`      | `std::string`     | PEM CA file/dir trusted IN ADDITION to the system store (libpq `sslrootcert`); lets `full` validate a private CA    |
 | `ssl_cert`, `ssl_key`| `std::string`     | PEM client certificate + private key for mutual TLS (libpq `sslcert`/`sslkey`); **both** required to take effect    |
-| `channel_binding`    | `std::string`     | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**; `disable` without TLS), `require`; see below   |
-| `require_auth`       | `std::string`     | the authentication methods accepted, libpq's list (`password,md5,...` or `!md5`); **empty = all (default)**         |
 | `keepalive_interval` | `int`             | seconds between TCP keepalive probes; **0 = disabled (default)**                                                  |
 | `keepalive_probes`   | `int`             | unanswered probes before the socket is considered dead; default 3                                                 |
 | `keepalive_idle`     | `int`             | idle seconds before the first probe; default 60                                                                   |
+| `channel_binding`    | `channel_binding_mode` | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**, every build), `require`; see below |
+| `require_auth`       | `std::string`     | the authentication methods accepted, libpq's list (`password,md5,...` or `!md5`); **empty = any (default)** |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:148-228 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:171-237 -->
 
 `connect_timeout` is a `qb::duration` (the framework's `std::chrono`-based duration). A non-positive value falls back to
 the 10 s default. It bounds each attempt: the transport connect and, from the StartupMessage on, the whole handshake —
@@ -131,8 +131,9 @@ authentication, the hook and the LISTEN replay. A `RetryPolicy` with its own `co
 attempts (Huly QB-111).
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1064-1072 -->
 
-> The connection string carries `user`, `password`, `database`, and the `host:port`. The remaining fields (
-`connect_timeout`, `ssl_verify`, keepalive) are **not** expressed in the string — set them on a `connection_options`
+> The connection string carries `user`, `password`, `database`, the `host:port` and, after the database, the parameters
+> `channel_binding`, `require_auth` and `ssl_verify` (`[app]?ssl_verify=full&channel_binding=require`, below). The
+> remaining fields (`connect_timeout`, the TLS material, keepalive) are **not** expressed in the string — set them on a `connection_options`
 > struct and pass it to the `connect(connection_options)` overload, or use the dedicated methods (
 `connect(qb::duration)`,
 `enable_keepalive(...)`). For TLS verification:
@@ -156,7 +157,7 @@ attempts (Huly QB-111).
 `connection_options::parse(std::string const&)` reads the connection string. Its general form is:
 
 ```text
-[alias=]scheme://[user[:password]@]host[:port][database]
+[alias=]scheme://[user[:password]@]host[:port][database][?name=value&...]
 ```
 
 | Part            | Notes                                                                                 |
@@ -166,6 +167,7 @@ attempts (Huly QB-111).
 | `user:password` | credentials, `@`-separated from the host                                              |
 | `host:port`     | port optional; PostgreSQL default is `5432`                                           |
 | `[database]`    | database name in **square brackets** — this module's convention, not a libpq URI      |
+| `?name=value&…` | after the database, libpq's URI parameters: `channel_binding` (`disable`, `prefer`, `require`), `require_auth` (libpq's list), `ssl_verify` (`none`, `full`); white space may follow. Any other text after the database, an unknown name, a value that is not one or a name given twice is refused at parse, naming it (3.3.0 accepted and ignored any text there) |
 
 Examples, including the two user-defined literals — `_pg` builds a `connection_options`, `_db` builds a `dbalias`:
 
@@ -183,7 +185,7 @@ connection_options sock = "socket:///tmp/.s.PGSQL.5432[analytics]"_pg;
 auto label = "analytics"_db;
 ```
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:224,605,627 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:276,665,687 -->
 
 For TLS, the example DSNs use a `tcp://` scheme and let the chosen alias (`tcp::ssl::database`) drive the SSLRequest
 negotiation. A plain `tcp://…` string is fine for an SSL client.
@@ -200,7 +202,7 @@ qb::pg::tcp::database db("tcp://user:secret@localhost:5432[mydb]");  // stores o
 co_await db.connect();                          // uses the stored options
 ```
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2935-2941 (the explicit Database string ctor) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2918-2924 (the explicit Database string ctor) -->
 
 The `connect()` overloads, all returning `connect_awaiter`:
 
@@ -208,12 +210,19 @@ The `connect()` overloads, all returning `connect_awaiter`:
 |:--------------------------------------------------------------|:-----------------------------------------------------------------------------|
 | `connect()`                                                   | connect using the stored `connection_options`                                |
 | `connect(qb::duration timeout)`                               | same, with a per-attempt deadline overriding `connect_timeout`               |
-| `connect(std::string const& dsn)`                             | re-parse `dsn` into the stored options, then connect                         |
-| `connect(connection_options opts)`                            | replace the stored options with `opts` (e.g. to set `ssl_verify`), then connect |
+| `connect(std::string const& dsn)`                             | the string defines this connection's options (its parameters included; what it does not carry is the default), then connect |
+| `connect(connection_options opts)`                            | the struct defines this connection's options (e.g. to set `connect_timeout` or the TLS material), then connect |
 | `connect(std::string const& dsn, transport_io_type&& raw_io)` | adopt an already-connected transport (e.g. from a pool) for the first connection and run the handshake on it; `dsn` still names the session, and a reconnection dials it. On `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake. Busy or ready: `false`, the transport closed unused (Huly QB-1096) |
-| `connect_with_retry(RetryPolicy policy)` (a `task<bool>`, also DSN-first) | the policy's attempts, each a whole handshake, until ready, refused or spent |
+| `connect(connection_options opts, transport_io_type&& raw_io)` | the adoption under `opts`: an adopted transport can be required to bind, or restricted to a method, without a DSN |
+| `connect_with_retry(RetryPolicy policy)` (a `task<bool>`, also DSN-first and options-first) | the policy's attempts, each a whole handshake, until ready, refused or spent |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3024-3064,3211-3243,3080-3095 (in that order: four connect overloads; the transport overload; connect_with_retry) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3000-3040,3187-3219,3056-3071 (in that order: four connect overloads; the transport overload; connect_with_retry) -->
+
+Each form's argument defines the options of THAT connection, a conninfo string's model: a string form after
+`connect(options)` does not keep the earlier options, whatever they set. The options change only while the connection is
+idle or down; on a ready connection a form with options -- a struct or a string -- answers `true` only when the session
+was made under equal options (every field but the alias), else `false` at once, the session left as it is and the field
+that differs logged (3.3.0 answered `true`, `ssl_verify` included); the forms without options answer `true`.
 
 There is **no** callback overload for `connect` (unlike `execute` / `prepare`). Use one of:
 
@@ -237,7 +246,7 @@ why. Re-awaiting a ready connection resolves `true` at once; a connect while a c
 reconnection run is in progress resolves `false` at once. Until 3.3 it resolved at `AuthenticationOk`, before the
 first `ReadyForQuery` — a server that refused the session after authentication (3D000) still reported success (Huly
 QB-111).
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2999-3021 (connect_awaiter await_ready / await_suspend / await_resume) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2975-2997 (connect_awaiter await_ready / await_suspend / await_resume) -->
 
 ---
 
@@ -246,7 +255,7 @@ QB-111).
 After the TCP socket is connected, the client switches to the PostgreSQL protocol, starts its read/write watchers, and
 sends the **startup message**: protocol version 3.0 plus null-terminated `user` and `database` name/value pairs (and any
 client options).
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1216-1218,1594-1610 (in that order: switch_protocol + start + send_startup_message, in install_link_; create_startup_message) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1216-1218,1595-1611 (in that order: switch_protocol + start + send_startup_message, in install_link_; create_startup_message) -->
 
 The server then drives one of the supported authentication exchanges, handled in `on_authentication`:
 
@@ -271,8 +280,9 @@ it — a refusal: `down(handshake_refused)`, never retried. The gate is re-armed
 the connection installs a new link, the single choke point all connect paths funnel through), so a bare reconnect
 cannot carry a stale "verified" flag across connections. GSS/SSPI/Kerberos, an SCM credential, a SASL mechanism other
 than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is a refusal that names it --
-`down(handshake_refused)`, never retried (Huly QB-1283) --, and so are SCRAM-SHA-256-PLUS offered alone on a cleartext
-link ("the server offers only SCRAM-SHA-256-PLUS, which needs channel binding this link cannot give") and
+`down(handshake_refused)`, never retried (Huly QB-1283) --, and so are SCRAM-SHA-256-PLUS offered on a link that is not
+TLS, whatever else is offered ("the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS: refused, whatever
+else it offers (a proxy may have stripped the encryption)": libpq's rule; 3.3.0 answered `n,,` beside SCRAM-SHA-256) and
 SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRAM-SHA-256 beside it or alone ("the
 server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server certificate, a
 certificate whose signature has no digest of its own (Ed25519 is the common case), or one whose digest cannot be
@@ -283,7 +293,7 @@ client could not answer the server's authentication: <what>" (a plain `connect()
 it does **not** call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a
 ready session -- is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss,
 `database disconnected`, as for bytes the protocol refuses.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1199-1200,2115-2118,2072-2073 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1199-1200,2085-2088,2042-2043 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
 
 The `AuthenticationOk` row in the table above is therefore conditional: it lets the session go on *only after* the
 mutual-auth gate is satisfied for a SCRAM handshake.
@@ -293,7 +303,8 @@ mutual-auth gate is satisfied for a SCRAM handshake.
 is mixed into the SCRAM proof, binding the authentication to this exact TLS channel. An active man-in-the-middle holding
 valid credentials cannot relay it onto another channel — the bound proof would not verify. The gs2 cbind-flag follows
 RFC 5802: `p=tls-server-end-point` when bound; `y` over TLS when the server did *not* advertise `-PLUS` (so the server
-can detect a downgrade that stripped it); `n` on a cleartext link, and there alone. Over TLS, `-PLUS` advertised and
+can detect a downgrade that stripped it); `n` on a cleartext link, and there alone (where SCRAM-SHA-256 is offered
+alone: -PLUS offered on a link that is not TLS is refused). Over TLS, `-PLUS` advertised and
 no end-point hash to bind with is a **refusal** since 3.4 (Huly QB-1283), `SCRAM-SHA-256` advertised beside it or
 not: `down(handshake_refused)`, no SASL answer sent. The link gives no hash when the server sent no certificate, a
 certificate whose signature has no digest of its own (Ed25519), or one whose signature algorithm names a digest OpenSSL
@@ -312,14 +323,16 @@ cleartext or an MD5 password instead, which the client answers on any link unles
 `require_auth` list forbids it -- the TLS channel itself stays unprotected until `ssl_verify_mode::full` verifies the
 server. Negotiation is automatic; check the result with `db.used_channel_binding()`.
 
-**`channel_binding` and `require_auth` (libpq's, since 3.4; Huly QB-1283).** Two fields of `connection_options`, set
-programmatically like `ssl_verify` (the connection string carries no parameter), validated at `connect()` -- before
-anything is sent, an unknown value, a mixed or repeated `require_auth` list is a refusal that names the option and its
-value, never a default.
-- `channel_binding`: `"disable"` never binds -- SCRAM-SHA-256 with the gs2 header `n,,` (the client does not support
+**`channel_binding` and `require_auth` (libpq's, since 3.4; Huly QB-1283).** Two fields of `connection_options`,
+appended after 3.3.0's (no field of 3.3.0 moves; a positional initialisation of 3.3.0's fields compiles as it did), set
+on the struct or carried by the connection string -- `[db]?channel_binding=require&require_auth=scram-sha-256` -- and
+validated: the string at parse, the struct at `connect()`, before anything is sent; an unknown value, a mixed or
+repeated `require_auth` list is a refusal that names the option and its value, never a default.
+- `channel_binding` is an enumeration, `channel_binding_mode`, as `ssl_verify` is: `disable` never binds --
+  SCRAM-SHA-256 with the gs2 header `n,,` (the client does not support
   binding), so a server whose certificate gives no end-point hash (Ed25519) is reachable over TLS; a server that offers
-  SCRAM-SHA-256-PLUS alone is refused. `"prefer"`, the default in a build with TLS, is the behaviour above, unchanged;
-  in a build without TLS the default is `"disable"` (libpq's rule). `"require"` refuses
+  SCRAM-SHA-256-PLUS alone is refused. `prefer`, the default in every build, is the behaviour above, unchanged (in a
+  build without TLS it binds nothing, as libpq's `disable`, its default there). `require` refuses
   the session unless SCRAM-SHA-256-PLUS completes with a binding: a server that asks for a cleartext or MD5 password,
   for SCRAM without -PLUS, or that sends AuthenticationOk with no SASL exchange is refused before the client answers
   it; on a link that is not TLS (`tcp::database`) `connect()` is refused before anything is sent (this client's choice:
@@ -331,8 +344,9 @@ value, never a default.
   response leaves; a SASL request is the method of the mechanism the client would run (SCRAM when offered, else
   OAUTHBEARER), and a method the list allows that this client does not implement (`gss`, `sspi`, `oauth`) is refused all
   the same. An AuthenticationOk after an unfinished SCRAM exchange is refused whatever the list (the mutual-auth gate
-  above). Spaces around the commas are ignored and an empty `channel_binding` reads as `"prefer"`: this client's
-  leniency, which libpq's documentation does not state.
+  above). Spaces around the commas are ignored: this client's leniency, which libpq's documentation does not state.
+- Each connect form's argument defines the options of THAT connection: `connect(connection_options, raw_io)` and
+  `connect_with_retry(connection_options, policy)` give an adoption and a run their options without a DSN (above).
 - A refusal by either is the handshake's refusal (`down(handshake_refused)`, never retried); its text names the option,
   its value and what the server asked (`require_auth=password: the server asked for md5 authentication, which it does
   not allow`; `channel_binding=require: the server asked for password (cleartext) authentication, which binds no
@@ -389,7 +403,7 @@ even here; it is the TLS channel itself and any non-SCRAM auth that stay unprote
 > connect. libpq's intermediate `verify-ca` (chain without hostname) is intentionally not offered: it accepts a valid
 > certificate issued for a *different* host, leaving an active-MITM window. `disable`/`prefer` map to the transport
 > choice — `tcp::database` never sends an SSLRequest; `tcp::ssl::database` requires TLS.
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:127-146,173; qbm/pgsql/src/qbm/pgsql/pgsql.h:1018-1027,1125-1139 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:127-146,196; qbm/pgsql/src/qbm/pgsql/pgsql.h:1018-1027,1125-1139 -->
 
 ---
 
@@ -400,13 +414,13 @@ even here; it is the TLS channel itself and any non-SCRAM auth that stay unprote
 `is_connection_alive()` returns `false` if the client is not connected, otherwise inspects the socket's `SO_ERROR`. It
 performs **no** wire round-trip, so a half-open or silently dropped connection can read as alive until a keepalive probe
 or the next query fails.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3424-3455 (is_connection_alive) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3400-3433 (is_connection_alive) -->
 
 TCP keepalive is configured through `connection_options` or
 `enable_keepalive(int interval, int idle = 60, int probes = 3)`. Settings are applied to the socket **after** the
 connection is established (on `Authentication OK`); calling `enable_keepalive` before connecting only stores them. An
 `interval` of 0 leaves keepalive disabled.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3387-3401,2049-2054,3983-4030 (in that order: enable_keepalive; applied on AuthenticationOk; apply_keepalive_settings) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3363-3377,2019-2024,3963-4010 (in that order: enable_keepalive; applied on AuthenticationOk; apply_keepalive_settings) -->
 
 ```cpp
 qb::pg::tcp::database db;
@@ -414,7 +428,7 @@ db.enable_keepalive(/*interval=*/10, /*idle=*/60, /*probes=*/3);  // stored now,
 co_await db.connect("tcp://user:secret@localhost:5432[mydb]");
 ```
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3387-3401 (enable_keepalive) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3363-3377 (enable_keepalive) -->
 
 ### Connection introspection
 
@@ -437,7 +451,7 @@ int pid = db.backend_pid();  // 0 until connected
 ```
 
 The returned `std::string_view` from `parameter_status` is valid only while this connection is alive.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3482-3495,3497-3504,3527-3569 (in that order: parameter_status; backend_pid; server_version) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3460-3473,3475-3482,3505-3549 (in that order: parameter_status; backend_pid; server_version) -->
 
 ### Statistics and the query hook
 
@@ -472,7 +486,7 @@ A query is one round trip of the serial queue: `query_kind::simple` (`execute(sq
 callback or awaiter; it must not drive the connection, its views die with the call, and an exception escaping it is
 contained and logged. Without a hook a completion pays one predictable branch; the duration costs one clock read per
 query on a busy connection, because the instant a ReadyForQuery is handled both ends one query and stamps the next.
-<!-- src: qbm/pgsql/src/qbm/pgsql/stats.h:31,50,75 (in that order: query_kind; query_info; stats); qbm/pgsql/src/qbm/pgsql/pgsql.h:3340-3346,3363-3366,1665-1667,1676-1687 (in that order: stats; on_query_complete; clock_now; count_query) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/stats.h:31,50,75 (in that order: query_kind; query_info; stats); qbm/pgsql/src/qbm/pgsql/pgsql.h:3316-3322,3339-3342,1666-1668,1677-1688 (in that order: stats; on_query_complete; clock_now; count_query) -->
 
 
 ### Prometheus snapshot adapter
@@ -534,7 +548,7 @@ if (!r.ok() && r.error().sqlstate == qb::pg::sqlstate::query_canceled)
     handle_timeout();
 ```
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3799-3840,3842-3935 (cancel; cancel_async) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3779-3820,3822-3915 (cancel; cancel_async) -->
 
 **`cancel_async()` (Huly QB-113) is the form to reach for.** It drives the cancel connection through the same async
 connector the session connects through — `qb::io::async::tcp::connect` for a plain database, the STARTTLS connector with
@@ -545,7 +559,7 @@ the session's own connect applies. Its connect budget is `cancel()`'s (`connect_
 or unreachable endpoint costs the caller's coroutine that budget, never the loop.
 For the packet write, native TLS `WANT_READ` waits on readability alone; native TLS otherwise waits on writability,
 as a plain write does. A custom secure transport without native TLS state retains the combined read/write fallback.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3920-3931 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3900-3911 -->
 
 > **`cancel()` is SYNCHRONOUS / BLOCKING — it is *not* non-blocking like the rest of the client.** Unlike every other
 > operation (which is event-loop-driven and `co_await`-only), `cancel()` opens its out-of-band socket and sends the
@@ -574,7 +588,7 @@ stopped — without a loop pass, so it is safe from a coroutine body. From insid
 queued failures run when that callback returns, preserving its transaction owner; teardown follows message dispatch.
 Coroutines awaiting failed queries resume on the caller's next pass. Until 3.3, `disconnect()` ran a nested loop pass,
 which aborted a debug build when called from a coroutine (Huly QB-253, QB-627).
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4201-4250,4260-4274 (disconnect; end_session_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4247-4296,4306-4320 (disconnect; end_session_) -->
 
 The **same** object can call the ordinary `connect()` overloads after `disconnect()` without a preparation step: the connector opens a fresh socket,
 clears stale I/O buffers and protocols before installing that transport, and performs a new handshake. This is tested
@@ -585,7 +599,7 @@ such an `execute(name)` failed on the server with 26000. `prepare_reconnect()` r
 before the next `connect()`. Do **not** call it while SQL is still queued on this object — drain or fail the queue
 first.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1187-1231 (install_link_); qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:228-258 (ReconnectWithoutPrepareReconnectIsUsable) -->
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4157-4199 (prepare_reconnect) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4185-4245 (prepare_reconnect) -->
 
 ```cpp
 ASSERT_TRUE(qb::io::async::run_sync(db.connect(dsn)));
@@ -713,7 +727,7 @@ undo: keep it in objects whose destructors do (Huly QB-1283).
 (the SASL mechanisms offered named) or MD5, an authentication request the client does not implement (Kerberos V5, an
 SCM credential, GSSAPI, SSPI, a SASL mechanism other than SCRAM-SHA-256: "the server asks for <it> authentication (code
 <n>), which this client does not implement"), SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash or
-alone on a cleartext link, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never
+on a link that is not TLS, and a hook that returns `false` or throws are refusals: `down(handshake_refused)`, never
 retried, `error()` holding the reason. Any other startup failure (57P03, the server is starting; 53300, too many
 connections), a link lost during the handshake or a handshake past the attempt's deadline is one more attempt, and every
 attempt ends with an error of its own: the server's error that ended it -- a startup the server failed, a FATAL of the
@@ -807,7 +821,9 @@ told, a client error naming the block's failure (`not sent: the block it was que
 queued under a statement's callback after one that failed is told the same (`not sent: the statement it was queued under
 had failed -- ...`); a coroutine awaiting one is resumed with it. Each is a completed query: `on_query_complete` is told
 and `stats()` counts it. What is queued on a failed block while it is kept is told when its ROLLBACK is answered, a
-second text (`not sent: the block it was queued in has ended, rolled back -- ...`): after it the handle is gone. A
+second text (`not sent: the block it was queued in has ended, rolled back -- ...`; on a kept SAVEPOINT, whose ROLLBACK
+TO the block goes on after, `not sent: the savepoint it was queued in was rolled back -- ...`): after it the handle is
+gone. A
 statement that must run after a failure is queued on the CONNECTION (`db.execute(...)` from the error callback), never
 on the failed block's or the failed statement's handle; it runs after the block's ROLLBACK. A callback told "not sent"
 that queues again on the same failed handle is told again at once, for as long as it does (the module logs one warning
@@ -824,8 +840,15 @@ cache --, a block's own COMMIT, a query stream's shared block); a string of seve
 statement's answer -- what follows it in the string ran after it, a later ROLLBACK, ROLLBACK TO or ABORT included. An
 inline `query("COMMIT", args...)` commits a good transaction; in a failed one PostgreSQL refuses it at Bind with its own
 25P02, which does NOT end the transaction: the block is still open and failed. The transaction status is known at the
-answer, not one message late: an ERROR inside a block fails it (`in_failed_transaction()`), the statement that ends it
-ends it (`in_transaction()`). `with_transaction` sends ROLLBACK, not COMMIT, when the block has failed at its body's
+answer for a statement that RAN and is its string's first: BEGIN and START TRANSACTION start the block, the statement
+that ends it ends it (`in_transaction()`), and an ERROR inside a block fails it (`in_failed_transaction()`). An ERROR
+that answers a statement which would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed:
+one that ran ended the block, rolled back (a deferred constraint at COMMIT: `E:23503 | Z:I`), one that did not run left
+it open and failed (a syntax error in the COMMIT text: `E:42601 | Z:E`, PostgreSQL 18.7) -- the status stays as it was
+until the ReadyForQuery says which, and `last_transaction_failed()` is set there when the block ended; a later statement
+of a string is read at the ReadyForQuery too (an `INSERT ...; COMMIT` whose COMMIT fails reads failed and open until
+`Z:I`). `with_transaction` sends ROLLBACK after any failed COMMIT, as 3.3.0 did (a ROLLBACK outside a block is a
+warning, never a harm). `with_transaction` sends ROLLBACK, not COMMIT, when the block has failed at its body's
 end, and fails with 25P02; a body that ended the block itself owns its outcome -- its own COMMIT answered ROLLBACK is a
 25P02 failure (`last_transaction_failed()`), a deliberate COMMIT or ROLLBACK keeps its success -- and nothing more is
 sent to a session no longer in its block. On the connection it then leaves `error()` and the result: made from the
@@ -871,8 +894,8 @@ made there starts no run, whatever the policy: armed when the link was lost, the
 `down_reason::user` at once; armed by that same callback, it stays `down` as the loss left it. A `connect()` made there
 (accepted when no policy is armed: the connection reads `down`; refused while it reads `reconnecting`) is not undone
 -- the loss never settles `down`, so `on_down` does not fire for it.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4093-4097 (_epoch read before any callback runs) -->
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4131-4132 (_epoch compared after the hook) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4076-4080 (_epoch read before any callback runs) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4157-4160 (_epoch compared after the hook) -->
 
 **LISTEN survives a reconnection.** `listen()`, `unlisten()` and `unlisten_all()` maintain the connection's listened
 set (`listened_channels()`) when the server confirms them, and every new session replays it before any other query. A
@@ -888,7 +911,7 @@ hanging forever. `fail_all_pending` swaps the queues out before draining, so an 
 does not re-enter the traversal. The connection drains through `fail_all_pending_counted`, which hands the traversal a
 `drained_query_observer`: every drained query is counted in `stats()` and reported to an `on_query_complete` hook before
 its own error callback runs (Huly QB-115).
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4052-4141,4111 (in that order: the on disconnected handler; the fail_all_pending_counted call); qbm/pgsql/src/qbm/pgsql/transaction.h:266; qbm/pgsql/src/qbm/pgsql/transaction.cpp:149-178 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4033-4169,4094 (in that order: the on disconnected handler; the fail_all_pending_counted call); qbm/pgsql/src/qbm/pgsql/transaction.h:267; qbm/pgsql/src/qbm/pgsql/transaction.cpp:149-178 -->
 
 This also covers a malformed wire message and an unsupported/hostile auth method: both mark the protocol invalid (
 `not_ok()`), which disposes the I/O layer and fires `event::disconnected`, whose handler fails pending work; during a
