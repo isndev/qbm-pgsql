@@ -47,7 +47,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:924-933,1020-1029 -->
+<!-- src: src/qbm/pgsql/commands.h:986-995,1082-1091 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -253,7 +253,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1885-1924,1932-1949,2803-2819,3571-3580 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1886-1925,1933-1950,2807-2823,3585-3594 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -299,7 +299,7 @@ transaction is never joined and never ended by `query_stream`.
 > caller-owned only once its `BEGIN` has **completed** — `in_transaction()` mirrors the last `ReadyForQuery`. Started
 > before that, the stream reads the session as idle and opens (and later ends) a block of its own. `co_await` the
 > `begin()` first.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3657-3777,3671-3689,3691-3694,3749-3769,3445-3453 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3671-3791,3685-3703,3705-3708,3763-3783,3457-3465 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction) -->
 
 ---
 
@@ -341,7 +341,7 @@ db.prepare_file("mig", std::filesystem::path{"mig.sql"},
 The payload must contain fewer than 8,000 bytes. Both public forms accept 7,999 bytes and reject 8,000 bytes or more
 locally before SQL is queued, with `client_error` (`code == "00000"`). Empty payloads still omit the payload clause.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1249-1256,1673-1675 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1311-1318,1735-1737 -->
 
 **Coroutine**
 

@@ -72,12 +72,6 @@ template <typename F>
 concept pg_with_transaction_fn = std::invocable<std::decay_t<F> &, Transaction &>
                                  && requires { typename pg_task_result<std::invoke_result_t<std::decay_t<F> &, Transaction &>>::type; };
 
-/**
- * @brief Shared implementation: `co_await begin_op(tr)`, run `f(tr)`, then COMMIT / ROLLBACK.
- *
- * `BeginOp` is invoked as `begin_op(tr)` and must return the same awaitable as `tr.begin()` /
- * `tr.begin(mode)` (`pg_reply_awaiter<resultset>`).
- */
 /// The result of a body whose transaction FAILED -- a statement of it failed and the body went on: PostgreSQL would answer
 /// its COMMIT with ROLLBACK; it is rolled back, nothing of it committed (25P02) (Huly QB-1283).
 inline error::db_error
@@ -91,20 +85,53 @@ failed_transaction_error() {
     };
 }
 
-template <typename T, typename F, typename BeginOp>
+/// A transaction is in progress on the connection -- or another unit's BEGIN was answered first: not this unit's to run in.
+inline error::db_error
+nested_transaction_error() {
+    return error::client_error{"with_transaction: connection already in a transaction block; nested transactions are not "
+                               "supported (PostgreSQL flattens them, silently losing isolation) — use a SAVEPOINT instead"};
+}
+
+/// What a block its body ended itself is told: success when it ended by the statement the server accepted (a COMMIT, a
+/// ROLLBACK, a PREPARE TRANSACTION: the body's own outcome); the failure when that statement was answered against it,
+/// or the session ended first.
+[[nodiscard]] inline std::optional<error::db_error>
+body_ended_failure(block_watch const &watch) {
+    using end_type = block_watch::end_type;
+    if (watch.how == end_type::committed || watch.how == end_type::rolled_back || watch.how == end_type::prepared)
+        return std::nullopt;
+    if (watch.how == end_type::lost)
+        return pg_not_connected_error();
+    return watch.error ? *watch.error : failed_transaction_error();
+}
+
+/**
+ * @brief Shared implementation: BEGIN, the body, then what the server said of THIS block decides (Huly QB-1283).
+ * @details The unit's BEGIN arms the record of the block it opens (block_watch); every decision after the body, after
+ *          a failed COMMIT, after an abort is taken at a sync point -- every statement queued before it has had its
+ *          ReadyForQuery -- on that record, never on the connection's status when this coroutine happens to run: a
+ *          COMMIT that ran and failed left the session idle, and another unit may have begun its own block since.
+ */
+template <typename T, typename F>
 qb::io::async::task<::qb::pg::Reply<T>>
-with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
+with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // Fail FAST on a nested transaction: PostgreSQL has one transaction per session, so a second
     // BEGIN while already in a block warns 25001 and flattens the nesting — the inner scope's
     // COMMIT/ROLLBACK would end the OUTER transaction and the other scope's writes would run
     // outside any transaction (silent lost isolation). Reject it loudly; use SAVEPOINTs to nest.
-    if (tr.in_transaction()) {
-        co_return ::qb::pg::Reply<T>::failure(
-            error::client_error{"with_transaction: connection already in a transaction block; nested transactions are not "
-                                "supported (PostgreSQL flattens them, silently losing isolation) — use a SAVEPOINT instead"});
-    }
-    auto b = co_await std::invoke(std::forward<BeginOp>(begin_op), tr);
+    if (tr.in_transaction())
+        co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
+    block_owner  owner{std::make_shared<block_watch>()};
+    block_watch &watch = *owner.watch;
+    auto         b     = co_await begin_watched(tr, mode, owner.watch);
+    if (watch.not_opened) // its BEGIN found a block open: another unit's, begun since the test above
+        co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
     if (!b.ok()) {
+        if (watch.live()) { // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
+            (void) co_await sync_point(tr);
+            if (watch.live())
+                (void) co_await tr.rollback();
+        }
         co_return ::qb::pg::Reply<T>::failure(b.error());
     }
 
@@ -112,29 +139,15 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
     Catch                          which = Catch::none;
     std::optional<error::db_error> abort_err;
     std::exception_ptr             rethrow_ex;
+    using held_type = std::conditional_t<std::is_void_v<T>, bool, T>;
+    std::optional<held_type> value;
 
     try {
         if constexpr (std::is_void_v<T>) {
             co_await std::invoke(std::forward<F>(f), tr);
+            value.emplace(true);
         } else {
-            T value = co_await std::invoke(std::forward<F>(f), tr);
-            if (!tr.in_transaction()) { // the body ended the block itself: it owns its outcome (review 66-L m4)
-                if (tr.last_transaction_failed())
-                    co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
-                co_return ::qb::pg::Reply<T>::success(std::move(value));
-            }
-            if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
-                (void) co_await tr.rollback();
-                co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
-            }
-            auto c = co_await tr.commit();
-            if (!c.ok()) {
-                // Unconditionally, as 3.3.0: a COMMIT an ERROR pre-empted left the block open and failed, and its status is
-                // the ReadyForQuery's word, not yet read; a ROLLBACK outside a block is only a warning (review 66-M m1).
-                (void) co_await tr.rollback();
-                co_return ::qb::pg::Reply<T>::failure(c.error());
-            }
-            co_return ::qb::pg::Reply<T>::success(std::move(value));
+            value.emplace(co_await std::invoke(std::forward<F>(f), tr));
         }
     } catch (::qb::pg::transaction_abort const &ab) {
         which     = Catch::transaction_abort;
@@ -143,37 +156,40 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
         which      = Catch::rethrow;
         rethrow_ex = std::current_exception();
     }
+    auto succeed = [&value]() {
+        if constexpr (std::is_void_v<T>)
+            return ::qb::pg::Reply<void>::success();
+        else
+            return ::qb::pg::Reply<T>::success(std::move(*value));
+    };
 
-    if (which == Catch::transaction_abort) {
-        if (tr.in_transaction()) // never a ROLLBACK to a session the body already took out of its block
+    // Every statement queued before this point has had its ReadyForQuery: the record says where THIS block stands.
+    (void) co_await sync_point(tr);
+    if (which != Catch::none) {
+        if (watch.live()) // never a ROLLBACK to a block the body already ended: another unit's may be open by now
             (void) co_await tr.rollback();
-        co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
-    }
-    if (which == Catch::rethrow) {
-        if (tr.in_transaction())
-            (void) co_await tr.rollback();
+        if (which == Catch::transaction_abort)
+            co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
         std::rethrow_exception(rethrow_ex);
     }
-
-    if constexpr (std::is_void_v<T>) {
-        if (!tr.in_transaction()) { // the body ended the block itself: it owns its outcome (review 66-L m4)
-            if (tr.last_transaction_failed())
-                co_return ::qb::pg::Reply<void>::failure(failed_transaction_error());
-            co_return ::qb::pg::Reply<void>::success();
-        }
-        if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
-            (void) co_await tr.rollback();
-            co_return ::qb::pg::Reply<void>::failure(failed_transaction_error());
-        }
-        auto c = co_await tr.commit();
-        if (!c.ok()) {
-            (void) co_await tr.rollback(); // unconditionally, as 3.3.0: see the non-void arm (review 66-M m1)
-            co_return ::qb::pg::Reply<void>::failure(c.error());
-        }
-        co_return ::qb::pg::Reply<void>::success();
-    } else {
-        qb::unreachable();
+    if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
+        if (auto failure = body_ended_failure(watch))
+            co_return ::qb::pg::Reply<T>::failure(std::move(*failure));
+        co_return succeed();
     }
+    if (watch.state == block_watch::state_type::failed) { // a statement of the body failed and the body went on
+        (void) co_await tr.rollback();
+        co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
+    }
+    auto c = co_await tr.commit();
+    if (c.ok())
+        co_return succeed();
+    // Its COMMIT failed: the status of that COMMIT's ReadyForQuery decides. E -- the block open and failed, nobody else
+    // can have begun --: ROLLBACK. I -- the server ended the block --: nothing is sent.
+    (void) co_await sync_point(tr);
+    if (watch.live())
+        (void) co_await tr.rollback();
+    co_return ::qb::pg::Reply<T>::failure(c.error());
 }
 
 } // namespace qb::pg::detail
@@ -183,9 +199,12 @@ namespace qb::pg {
 /**
  * @brief Run a coroutine body inside a single SQL transaction (BEGIN → body → COMMIT).
  *
- * On success the body’s `task<T>` result is wrapped in `Reply<T>::success`. On `begin` failure,
- * `commit` failure, `transaction_abort`, or a C++ exception after `begin`, the client issues
- * `ROLLBACK` (best-effort) before returning or rethrowing.
+ * On success the body’s `task<T>` result is wrapped in `Reply<T>::success`. Every decision is taken on the record of
+ * the block ITS BEGIN opened, once every statement queued before has had its ReadyForQuery: open and sound, COMMIT;
+ * open and failed, or `transaction_abort` / an exception from the body, ROLLBACK; ended by the body, nothing is sent and
+ * its value is the success unless the block ended against the statement meant to end it; a failed COMMIT is followed by
+ * ROLLBACK only when its ReadyForQuery left the block open (`E`). A frame destroyed while its block is open leaves that
+ * block to the connection, which rolls it back by the same rule (Huly QB-1283).
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
@@ -198,7 +217,7 @@ template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, F &&f) {
     using T = detail::pg_with_transaction_value_t<F>;
-    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), [](detail::Transaction &t) { return t.begin(); });
+    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), transaction_mode{});
 }
 
 /**
@@ -209,7 +228,7 @@ template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, transaction_mode mode, F &&f) {
     using T = detail::pg_with_transaction_value_t<F>;
-    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), [mode](detail::Transaction &t) { return t.begin(mode); });
+    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), mode);
 }
 
 } // namespace qb::pg

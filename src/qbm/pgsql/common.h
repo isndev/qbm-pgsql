@@ -196,8 +196,8 @@ struct connection_options {
     ssl_verify_mode ssl_verify{ssl_verify_mode::none};
 
     /**
-     * @brief Optional TLS material for `ssl://` connections — set programmatically (like `ssl_verify`),
-     *        NOT part of the DSN string.
+     * @brief Optional TLS material for `ssl://` connections — set programmatically: never part of the connection
+     *        string, which carries `ssl_verify`, `channel_binding` and `require_auth` after the database.
      * @details Empty by default (system trust store, no client certificate):
      *          - `ssl_root_cert` — PEM CA file or directory trusted IN ADDITION to the system store
      *            (libpq `sslrootcert`); lets `ssl_verify_mode::full` validate against a private CA.
@@ -266,7 +266,11 @@ struct connection_options {
      * `channel_binding` (`disable`, `prefer`, `require`), `require_auth` (libpq's list) and `ssl_verify` (`none`,
      * `full`); then white space only. Every other field keeps its default. An unknown name, a value that is not one, a
      * name given twice, or any other text after the database is refused: a string that seems to carry an option is
-     * never accepted and ignored (3.3.0 accepted and ignored any text there) (Huly QB-1283).
+     * never accepted and ignored (3.3.0 accepted and ignored any text there) (Huly QB-1283). A `=` in the user and the
+     * password is sent as written; elsewhere before the `]` it ends the optional alias or is refused, as a `?` inside the
+     * brackets or a `?` list with no [database] is. White space before the `]` is stripped, as through 3.3.0. A string has
+     * no escaping: the user cannot carry `:`, `@`, `[`; the password `@`, `[`; the database `]`, `=`, `?`; none white
+     * space -- the struct's fields carry any byte.
      *
      * @param connstr The connection string to parse
      * @return A populated connection_options structure

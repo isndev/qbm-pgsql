@@ -7996,10 +7996,11 @@ TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
     listener.disconnect();
 }
 
-// with_transaction sends ROLLBACK after ANY failed COMMIT, as 3.3.0 did: a COMMIT an ERROR pre-empted (57014 here, as a
-// cancel read before the command runs) leaves the block open and failed (Z:E), the ERROR and its ReadyForQuery in one
-// read and in two. The session is idle after it and the next with_transaction runs (review 66-M m1, its T1).
-TEST(PgsqlStartupError, WithTransactionRollsBackAfterAnyFailedCommit) {
+// with_transaction sends ROLLBACK after a failed COMMIT whose ReadyForQuery left the block open: a COMMIT an ERROR
+// pre-empted (57014 here, as a cancel read before the command runs) leaves the block open and failed (Z:E), the ERROR
+// and its ReadyForQuery in one read and in two. The session is idle after it and the next with_transaction
+// runs (review 66-M m1, its T1).
+TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpen) {
     for (const bool split : {false, true}) {
         SCOPED_TRACE(split ? "the ERROR and its ReadyForQuery in two reads" : "in one read");
         auto        commits = std::make_shared<int>(0);
@@ -8038,6 +8039,407 @@ TEST(PgsqlStartupError, WithTransactionRollsBackAfterAnyFailedCommit) {
         EXPECT_NE(reads.find("COMMIT | ROLLBACK"), std::string::npos) << "no ROLLBACK after the failed COMMIT: " << reads;
         EXPECT_FALSE(failed_block) << "with_transaction returned and left the session in a failed block";
         EXPECT_EQ(next, "ok") << "the next with_transaction on this connection: " << next;
+    }
+}
+
+namespace startup_error_test {
+/// A unit of work: its with_transaction's verdict (the SQLSTATE, `ok`), and that its body ran.
+qb::io::async::task<void>
+unit_of_work(qb::pg::tcp::database &db, std::string sql, std::string &verdict, bool &body_ran, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, [&body_ran, sql](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute(sql);
+        body_ran = true;
+    });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    done    = true;
+}
+
+/// Another unit of work on the same connection: it waits until the connection is out of a block (or, `retries`, calls
+/// with_transaction and tries again when told the connection is in one), then runs two statements in a transaction.
+qb::io::async::task<void>
+other_unit(qb::pg::tcp::database &db, std::string first, std::string second, bool const &go, bool retries, std::string &verdict, bool &done) {
+    for (;;) {
+        if (!go || (!retries && db.in_transaction())) {
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            continue;
+        }
+        auto r = co_await qb::pg::with_transaction(db, [&first, &second](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+            auto one = co_await tr.execute(first);
+            if (!one.ok())
+                throw qb::pg::transaction_abort{one.error()};
+            auto two = co_await tr.execute(second);
+            if (!two.ok())
+                throw qb::pg::transaction_abort{two.error()};
+        });
+        if (retries && !r.ok() && std::string{r.error().what()}.find("already in a transaction block") != std::string::npos) {
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            continue;
+        }
+        verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+        break;
+    }
+    done = true;
+}
+} // namespace startup_error_test
+
+// A COMMIT that RAN and failed -- a serialization failure, a deferred constraint: ERROR, then ReadyForQuery 'I', in one
+// read and in two -- ended the block, rolled back. Another unit of work that begins on the connection once it is out of
+// the block -- waiting for it, or trying again when refused -- runs in a block of its own: the first unit sends nothing
+// after its failed COMMIT, so nothing ends the other's block; both are told their own outcome (Huly QB-1283).
+TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
+    for (const bool split : {false, true})
+        for (const bool retries : {false, true}) {
+            SCOPED_TRACE(std::string{split ? "ERROR and ReadyForQuery in two reads" : "in one read"}
+                         + (retries ? ", the other unit retries" : ""));
+            auto        commits = std::make_shared<int>(0);
+            TxSession   s([split, commits](std::string const &text, int) {
+                Wish w;
+                if (text == "COMMIT" && ++*commits == 1) {
+                    w.force_error_code = "40001";
+                    w.error_ends_block = true;
+                    w.split            = split;
+                }
+                return w;
+            });
+            std::string a = "<not answered>", b = "<not answered>";
+            bool        body_ran = false, a_done = false, b_done = false;
+            qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, body_ran, a_done));
+            qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done));
+            if (split) {
+                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+                qb::pg::test::pump_for(20ms);
+                s.backend.release(); // the failed COMMIT's ReadyForQuery
+            }
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
+            qb::pg::test::pump_for(20ms);
+            EXPECT_EQ(a, "40001");
+            EXPECT_EQ(b, "ok");
+            EXPECT_EQ(s.backend.read(),
+                      "BEGIN | INSERT INTO T VALUES (1) | COMMIT | BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT")
+                << "something was sent after the failed COMMIT, or the other unit's block was ended";
+        }
+}
+
+// The body ends its block itself with a COMMIT the server fails (ERROR, then ReadyForQuery 'I'), and does not read the
+// reply: in one read and in two, with_transaction tells the failure, with the server's error, and sends nothing more.
+TEST(PgsqlStartupError, ABodysOwnCommitThatFailedIsTheFailure) {
+    for (const bool split : {false, true}) {
+        SCOPED_TRACE(split ? "ERROR and ReadyForQuery in two reads" : "in one read");
+        TxSession   s([split](std::string const &text, int) {
+            Wish w;
+            if (text == "COMMIT") {
+                w.force_error_code = "40001";
+                w.error_ends_block = true;
+                w.split            = split;
+            }
+            return w;
+        });
+        std::string out  = "<not answered>";
+        bool        done = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await qb::pg::with_transaction(session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                (void) co_await tr.execute(insert(1));
+                (void) co_await tr.execute("COMMIT"); // the body ends its block; the reply is not read
+            });
+            o      = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            fin    = true;
+        }(s, out, done));
+        if (split) {
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+            qb::pg::test::pump_for(20ms);
+            s.backend.release();
+        }
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(out, "40001") << "a transaction its COMMIT failed (rolled back) was told something else";
+        EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT") << "something was sent after the body's COMMIT";
+    }
+}
+
+// The body ends its block itself -- a COMMIT the server accepts, a ROLLBACK (a dry run) --: its outcome is how that block
+// ended, success with the body's value, nothing more sent; and another unit that begins right after is untouched.
+TEST(PgsqlStartupError, ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit) {
+    for (char const *end : {"COMMIT", "ROLLBACK"}) {
+        SCOPED_TRACE(end);
+        TxSession   s;
+        std::string a = "<not answered>", b = "<not answered>";
+        bool        body_ran = false, a_done = false, b_done = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string sql, std::string &o, bool &ran,
+                                                 bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await qb::pg::with_transaction(session.db, [&ran, sql](qb::pg::detail::Transaction &tr) -> qb::io::async::task<int> {
+                (void) co_await tr.execute(insert(1));
+                (void) co_await tr.execute(sql);
+                ran = true;
+                co_return 7;
+            });
+            o      = r.ok() ? "ok " + std::to_string(r.result()) : std::string{r.error().code};
+            fin    = true;
+        }(s, end, a, body_ran, a_done));
+        qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, false, b, b_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(a, "ok 7");
+        EXPECT_EQ(b, "ok");
+        EXPECT_EQ(s.backend.read(), std::string{"BEGIN | INSERT INTO T VALUES (1) | "} + end
+                                        + " | BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT");
+    }
+}
+
+// Two units of work begun in one drain: both pass the entry test -- no BEGIN answered yet --, and the second's BEGIN
+// finds the first's block open (PostgreSQL's 25001: the BEGIN changes nothing). That block is not the second's: it is
+// refused, "already in a transaction block", its body never runs and it sends nothing more; the first commits its own.
+TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
+    TxSession   s;
+    std::string a = "<not answered>", b = "<not answered>";
+    bool        a_ran = false, b_ran = false, a_done = false, b_done = false;
+    qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, a_ran, a_done));
+    qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(2), b, b_ran, b_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(a, "ok");
+    EXPECT_TRUE(a_ran);
+    EXPECT_NE(b, "ok") << "the second unit ran in the first's block";
+    EXPECT_FALSE(b_ran) << "the second unit's body ran in a block that is not its own";
+    EXPECT_EQ(s.backend.read(), "BEGIN | BEGIN | INSERT INTO T VALUES (1) | COMMIT");
+}
+
+// A body that ends its block and begins another in one string (`COMMIT; BEGIN`): its block ended there, committed --
+// its outcome --, and the block it then began is its own business: nothing is sent for it.
+TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst) {
+    TxSession   s;
+    std::string out  = "<not answered>";
+    bool        done = false;
+    qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &fin) -> qb::io::async::task<void> {
+        auto r = co_await qb::pg::with_transaction(session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+            (void) co_await tr.execute(insert(1));
+            (void) co_await tr.execute("COMMIT; BEGIN");
+        });
+        o      = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+        fin    = true;
+    }(s, out, done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(out, "ok");
+    EXPECT_TRUE(s.db.in_transaction()) << "the block the body began is the body's";
+    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT; BEGIN");
+}
+
+// A unit of work whose frame is destroyed in the middle of its body -- the caller's deadline fell, a when_any lost --
+// leaves its block to the connection, which ends it by the unit's own rule: once every statement queued before has had
+// its ReadyForQuery, ROLLBACK if that block is still open. The next with_transaction on the connection runs.
+TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) {
+    TxSession   s([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "INSERT INTO T VALUES (1)"; // answered once the frame is gone
+        return w;
+    });
+    std::string first      = "<not answered>";
+    bool        first_done = false;
+    qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
+        try {
+            auto r = co_await qb::io::async::with_deadline(
+                qb::pg::with_transaction(session.db,
+                                         [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                             (void) co_await tr.execute(insert(1));
+                                             (void) co_await tr.execute(insert(2));
+                                         }),
+                std::chrono::steady_clock::now() + 200ms);
+            out = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+        } catch (qb::io::async::timeout_error const &) {
+            out = "timeout_error";
+        }
+        fin = true;
+    }(s, first, first_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
+    EXPECT_EQ(first, "timeout_error");
+    s.backend.release();
+    std::string second     = "<not answered>";
+    bool        second_ran = false, second_done = false;
+    qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(3), insert(4), first_done, false, second, second_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return second_done; }, 5s));
+    (void) second_ran;
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(second, "ok");
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(s.backend.read(),
+              "BEGIN | INSERT INTO T VALUES (1) | ROLLBACK | BEGIN | INSERT INTO T VALUES (3) | INSERT INTO T VALUES (4) | COMMIT");
+}
+
+namespace startup_error_test {
+/// A unit of work whose body runs `first` -- unless empty --, then waits, its frame alive, until `stop`: what destroys
+/// that frame is the case's. `frame_gone` is set when the body's frame is destroyed.
+qb::io::async::task<void>
+waiting_unit(qb::pg::tcp::database &db, std::string first, bool const &stop, std::shared_ptr<std::atomic<bool>> frame_gone, bool &done) {
+    struct mark {
+        std::shared_ptr<std::atomic<bool>> gone;
+        ~mark() {
+            *gone = true;
+        }
+    };
+    try {
+        (void) co_await qb::io::async::with_deadline(
+            qb::pg::with_transaction(db,
+                                     [first, &stop, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                         mark m{frame_gone};
+                                         if (!first.empty())
+                                             (void) co_await tr.execute(first);
+                                         while (!stop)
+                                             co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                     }),
+            std::chrono::steady_clock::now() + 400ms);
+    } catch (qb::io::async::timeout_error const &) {
+    }
+    done = true;
+}
+} // namespace startup_error_test
+
+// A unit of work's frame destroyed while its block is open, in every order with the connection's own end: the frame
+// destroyed AFTER the connection is destroyed, after its thread's loop is gone, after the link is lost, after
+// disconnect(); and BEFORE them -- the connection's own sync point then drained by the loss, or discarded with the
+// connection --. Nothing is read of a connection that is gone, no ROLLBACK is sent where no block can be open, and the
+// case's sanitizers are the judge (Huly QB-1283).
+TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
+    enum class order { connection_destroyed, loop_gone, link_lost, disconnected, abandoned_then_lost, abandoned_then_destroyed };
+    for (const auto o :
+         {order::connection_destroyed, order::loop_gone, order::link_lost, order::disconnected, order::abandoned_then_lost,
+          order::abandoned_then_destroyed}) {
+        const bool before = o == order::abandoned_then_lost || o == order::abandoned_then_destroyed;
+        SCOPED_TRACE(static_cast<int>(o));
+        TxResponder backend([o, before](std::string const &text, int) {
+            Wish w;
+            if (text == "INSERT INTO T VALUES (1)") {
+                w.hold  = before;                                                   // the frame goes while it waits
+                w.close = o == order::link_lost || o == order::abandoned_then_lost; // the link ends without an answer
+            }
+            return w;
+        });
+        ASSERT_TRUE(backend.listening());
+        auto gone = std::make_shared<std::atomic<bool>>(false);
+        if (o == order::loop_gone) {
+            // A thread of its own: its connection, its loop and its scheduler end with it, the unit still waiting. What
+            // the unit reads outlives that thread: its loop runs once more as it is torn down.
+            bool        thread_stop = false, thread_done = false;
+            std::thread worker([&backend, gone, &thread_stop, &thread_done] {
+                qb::pg::tcp::database db;
+                if (!qb::io::async::run_sync(db.connect(backend.dsn())))
+                    return;
+                qb::io::async::coro_scheduler().spawn(waiting_unit(db, insert(1), thread_stop, gone, thread_done));
+                qb::pg::test::pump_for(100ms);
+            });
+            worker.join();
+            backend.release();
+            (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+            backend.join();
+            EXPECT_EQ(backend.read(), "BEGIN | INSERT INTO T VALUES (1)");
+            std::cout << "loop gone: the unit's frame destroyed with its thread: " << gone->load() << std::endl;
+            continue;
+        }
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+        bool stop = false, done = false;
+        qb::io::async::coro_scheduler().spawn(waiting_unit(*db, insert(1), stop, gone, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("INSERT") != std::string::npos; }, 5s));
+        if (before) {
+            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s)); // the deadline: the frame is gone first
+            if (o == order::abandoned_then_destroyed)
+                db.reset();
+            backend.release(); // abandoned_then_lost: the server closes the link instead of answering
+        } else {
+            if (o == order::connection_destroyed)
+                db.reset();
+            else if (o == order::disconnected)
+                db->disconnect();
+            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s)); // the deadline: the frame goes after
+        }
+        qb::pg::test::pump_for(50ms);
+        db.reset();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+        EXPECT_TRUE(gone->load()) << "the body's frame was not destroyed";
+        EXPECT_EQ(backend.read(), "BEGIN | INSERT INTO T VALUES (1)") << "something was sent where no block could be open";
+    }
+}
+
+// A server that holds the ReadyForQuery of a failed COMMIT: the wrapper waits for it as every statement waits for its
+// answer -- here until the caller's deadline ends the wrapper. Once the answer comes, the connection ends the block by
+// the rule: still open and failed ('E', a COMMIT an ERROR pre-empted) it is rolled back; ended ('I', a COMMIT that ran
+// and failed) nothing is sent. The next with_transaction runs.
+TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTheRule) {
+    for (const bool ran : {false, true}) {
+        SCOPED_TRACE(ran ? "the COMMIT ran and failed: 'I'" : "an ERROR pre-empted the COMMIT: 'E'");
+        auto        commits = std::make_shared<int>(0);
+        TxSession   s([ran, commits](std::string const &text, int) {
+            Wish w;
+            if (text == "COMMIT" && ++*commits == 1) {
+                w.force_error_code = ran ? "40001" : "57014";
+                w.error_ends_block = ran;
+                w.split            = true; // the ERROR now, the ReadyForQuery once release() is called
+            }
+            return w;
+        });
+        std::string first      = "<not answered>";
+        bool        first_done = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
+            try {
+                auto r = co_await qb::io::async::with_deadline(
+                    qb::pg::with_transaction(
+                        session.db,
+                        [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); }),
+                    std::chrono::steady_clock::now() + 300ms);
+                out = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            } catch (qb::io::async::timeout_error const &) {
+                out = "timeout_error";
+            }
+            fin = true;
+        }(s, first, first_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
+        EXPECT_EQ(first, "timeout_error") << "the wrapper ended before the held answer came";
+        s.backend.release();
+        std::string second      = "<not answered>";
+        bool        second_done = false;
+        qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), first_done, false, second, second_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return second_done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(second, "ok");
+        EXPECT_EQ(s.backend.read(), std::string{"BEGIN | INSERT INTO T VALUES (1) | COMMIT | "} + (ran ? "" : "ROLLBACK | ")
+                                        + "BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT");
+    }
+}
+
+// query_stream's own block takes the same rule: its COMMIT that RAN and failed ended the block -- nothing is sent after
+// it, and another unit that begins then is untouched --; one an ERROR pre-empted left it open and failed -- ROLLBACK, and
+// the next stream opens a block of its own, never joining a failed one.
+TEST(PgsqlStartupError, AStreamsOwnBlockEndsByTheServersWord) {
+    for (const bool ran : {true, false}) {
+        SCOPED_TRACE(ran ? "its COMMIT ran and failed: 'I'" : "an ERROR pre-empted its COMMIT: 'E'");
+        auto        commits = std::make_shared<int>(0);
+        TxSession   s([ran, commits](std::string const &text, int) {
+            Wish w;
+            if (text == "COMMIT" && ++*commits == 1) {
+                w.force_error_code = ran ? "40001" : "57014";
+                w.error_ends_block = ran;
+            }
+            return w;
+        });
+        std::string a = "<not answered>", b = "<not answered>";
+        bool        streamed = false, a_done = false, b_done = false;
+        qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &ran_, bool &fin) -> qb::io::async::task<void> {
+            auto r = co_await session.db.query_stream("SELECT 1", 10, [](auto const &) {});
+            ran_   = true;
+            o      = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+            fin    = true;
+        }(s, a, streamed, a_done));
+        qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), streamed, false, b, b_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        const std::string reads = s.backend.read();
+        EXPECT_EQ(a, ran ? "40001" : "57014");
+        EXPECT_EQ(b, "ok");
+        const auto commit = reads.find("| COMMIT");
+        ASSERT_NE(commit, std::string::npos) << reads;
+        EXPECT_EQ(reads.substr(commit), std::string{"| COMMIT | "} + (ran ? "" : "ROLLBACK | ")
+                                            + "BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT")
+            << reads;
     }
 }
 
@@ -8407,6 +8809,107 @@ TEST(PgsqlStartupError, ConnectOnAReadySessionAnswersTrueOnlyUnderEqualOptions) 
     EXPECT_EQ(db.state(), qb::io::connection_state::ready) << "a refused connect() left the session as it was";
     db.disconnect();
     (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+    backend.join();
+}
+
+// A connect form given a string it refuses answers false at once, never throwing: on a connection that is not ready,
+// error() names the refusal; on a READY one the session and error() are left as they are -- error() is that session's
+// word -- and the refusal is logged; connection_options::parse() on the same string says why, throwing. Every form that
+// takes a string: connect(dsn), connect(dsn, raw_io), connect_with_retry(dsn, policy) (Huly QB-1283).
+TEST(PgsqlStartupError, AConnectFormAnswersFalseForAStringItRefuses) {
+    const std::string bad_tail = "?bogus=1";
+    {
+        SCOPED_TRACE("not ready");
+        TxResponder backend;
+        ASSERT_TRUE(backend.listening());
+        const std::string     bad = backend.dsn() + bad_tail;
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(bad)));
+        EXPECT_NE(std::string{db.error().what()}.find("unknown parameter \"bogus\""), std::string::npos) << db.error().what();
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect_with_retry("tcp://u:p@127.0.0.1:1?channel_binding=require", qb::pg::RetryPolicy{})));
+        EXPECT_NE(std::string{db.error().what()}.find("with no [database]"), std::string::npos) << db.error().what();
+        qb::io::tcp::socket raw;
+        ASSERT_EQ(raw.connect_v4("127.0.0.1", static_cast<std::uint16_t>(std::stoi(backend.dsn().substr(backend.dsn().rfind(':') + 1)))), 0);
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(bad, std::move(raw))));
+        EXPECT_NE(std::string{db.error().what()}.find("unknown parameter \"bogus\""), std::string::npos) << db.error().what();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s)) << "the transport it was given was not closed";
+        backend.join();
+        EXPECT_EQ(backend.queries(), 0);
+    }
+    {
+        SCOPED_TRACE("ready");
+        TxSession         s;
+        const std::string bad    = s.backend.dsn() + bad_tail;
+        const std::string before = s.db.error().what();
+        EXPECT_FALSE(qb::io::async::run_sync(s.db.connect(bad)));
+        EXPECT_FALSE(qb::io::async::run_sync(s.db.connect_with_retry(bad, qb::pg::RetryPolicy{})));
+        qb::io::tcp::socket raw;
+        ASSERT_EQ(raw.connect_v4("127.0.0.1", static_cast<std::uint16_t>(std::stoi(s.backend.dsn().substr(s.backend.dsn().rfind(':') + 1)))),
+                  0);
+        EXPECT_FALSE(qb::io::async::run_sync(s.db.connect(bad, std::move(raw))));
+        EXPECT_EQ(s.db.state(), qb::io::connection_state::ready);
+        EXPECT_EQ(std::string{s.db.error().what()}, before) << "a refused connect wrote the ready session's error()";
+        auto empty = s.db.await();
+        EXPECT_TRUE(static_cast<bool>(empty)) << "the next empty await() reported something new: " << empty.error().what();
+        EXPECT_TRUE(static_cast<bool>(qb::io::async::run_sync(s.db.execute(insert(1))))) << "the session no longer answers";
+    }
+    EXPECT_THROW((void) qb::pg::connection_options::parse("tcp://u:p@h:5432[db]" + bad_tail), std::runtime_error) << "parse() says why";
+}
+
+// connect() with options decides at its call what its awaiter answers: called while another connect's handshake is in
+// progress -- its options cannot be applied -- it answers false, even when it is awaited after that handshake made the
+// session ready under the other options (Huly QB-1283).
+TEST(PgsqlStartupError, ConnectDecidesAtItsCallWhatItsAwaiterAnswers) {
+    Backend backend({{until_released(), say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    bool                  first = false, first_done = false;
+    qb::io::async::coro_scheduler().spawn([](qb::pg::tcp::database &d, std::string dsn, bool &ok, bool &fin) -> qb::io::async::task<void> {
+        ok  = co_await d.connect(dsn);
+        fin = true;
+    }(db, backend.dsn(), first, first_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 5s));
+    auto other         = qb::pg::connection_options::parse(backend.dsn());
+    other.require_auth = "none";
+    auto later         = db.connect(other); // the handshake under the first call's options is in progress
+    backend.release();
+    ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
+    ASSERT_TRUE(first) << db.error().what();
+    EXPECT_FALSE(qb::io::async::run_sync(std::move(later)))
+        << "a session made under other options answered a call that could not apply its own";
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+    backend.join();
+    // Made on a connection that is idle, its options replaced by another call before it is awaited: it answers its own
+    // attempt -- none, the session the other call made is not its own --, false.
+    TxResponder           second;
+    qb::pg::tcp::database idle;
+    auto                  mine = idle.connect(second.dsn());
+    auto                  next = qb::pg::connection_options::parse(second.dsn());
+    next.require_auth          = "none";
+    ASSERT_TRUE(qb::io::async::run_sync(idle.connect(next))) << idle.error().what();
+    EXPECT_FALSE(qb::io::async::run_sync(std::move(mine))) << "a call answered by a session made under the options of another";
+    idle.disconnect();
+    (void) qb::pg::test::pump_until([&second] { return second.ended(); }, 5s);
+    second.join();
+}
+
+// "Equal options" compares require_auth as the list it parses to: order and blanks do not make two lists (Huly QB-1283).
+TEST(PgsqlStartupError, EqualOptionsCompareRequireAuthAsTheListItParsesTo) {
+    TxResponder backend;
+    ASSERT_TRUE(backend.listening());
+    auto options         = qb::pg::connection_options::parse(backend.dsn());
+    options.require_auth = "none, password";
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(options))) << db.error().what();
+    for (char const *same : {"password,none", " password , none ", "none,password"}) {
+        options.require_auth = same;
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(options))) << same;
+    }
+    options.require_auth = "password";
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(options))) << "a list that parses to other methods";
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
     backend.join();
 }
 

@@ -169,6 +169,40 @@ TEST(DsnParse, AsciiWhitespaceInTokensIsStripped) {
     EXPECT_EQ(opts.database, "mydb");
 }
 
+/// A `=` in the user and the password is theirs, sent as written -- through 3.3.0 it was dropped, so a password that ends in
+/// `=` was not the one sent; the alias' `=` keeps its meaning (Huly QB-1283).
+TEST(DsnParse, AnEqualsSignInTheUserAndThePasswordIsKept) {
+    const auto opts = parse("tcp://a=b:p==@localhost:5432[db]");
+    EXPECT_EQ(opts.user, "a=b");
+    EXPECT_EQ(opts.password, "p==");
+    EXPECT_EQ(opts.uri, "localhost:5432");
+    EXPECT_EQ(opts.database, "db");
+    const auto aliased = parse("ro=tcp://a=b:p=@localhost:5432[db]");
+    EXPECT_EQ(aliased.alias, "ro");
+    EXPECT_EQ(aliased.user, "a=b");
+    EXPECT_EQ(aliased.password, "p=");
+    EXPECT_EQ(parse("tcp://u:p?x@localhost:5432[db]").password, "p?x") << "a '?' in a password is the password's";
+}
+
+/// Where a `=` or a `?` was neither kept nor acted on before the `]` -- the host and port, a second alias, inside the
+/// brackets, a `?` list with no [database] --, the string is refused, naming the place: nothing of a string is accepted
+/// and ignored (Huly QB-1283).
+TEST(DsnParse, AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused) {
+    struct Row {
+        char const *dsn, *words;
+    };
+    for (auto const &row :
+         {Row{"tcp://u:p@h=x:5432[db]", "a '=' in the host and port"}, Row{"a=b=tcp://u:p@h:5432[db]", "a '=' after the alias's"},
+          Row{"tcp://u:p@h:5432[d=b]", "a '=' inside [database]"},
+          Row{"tcp://u:p@h:5432[db?channel_binding=require]", "a '?' inside [database]"},
+          Row{"tcp://u:p@h:5432?channel_binding=require", "a '?' list after the host, with no [database]"},
+          Row{"tcp://u:p@h:5432/db?channel_binding=require", "a '?' list after the host, with no [database]"},
+          Row{"tcp://h:5432?channel_binding=require", "a '?' list after the host, with no [database]"}}) {
+        const std::string got = refusal_of(row.dsn);
+        EXPECT_NE(got.find(row.words), std::string::npos) << row.dsn << " -> " << got;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Defaults (lock down so a future field-reorder / default change is caught)
 // ---------------------------------------------------------------------------

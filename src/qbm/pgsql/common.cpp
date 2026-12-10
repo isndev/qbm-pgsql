@@ -251,10 +251,27 @@ struct connect_string_parser {
                     break;
                 default: {
                     if (*p == '=') {
+                        // The optional alias ends at its `=`; in the user and the password a `=` is theirs, sent as
+                        // written; anywhere else before the `]` -- through 3.3.0 dropped, neither kept nor acted on --
+                        // it is refused, naming the place (Huly QB-1283).
                         if (state == alias) {
                             opts.alias.swap(current);
                             state = schema;
+                        } else if (state == user || state == password) {
+                            current.push_back(*p);
+                        } else {
+                            throw std::runtime_error(std::string{"invalid connection string: a '=' "}
+                                                     + (state == schema     ? "after the alias's (a second alias?)"
+                                                        : state == database ? "inside [database] (parameters go after the ']')"
+                                                                            : "in the host and port")
+                                                     + " -- a '=' is kept only in the user and the password");
                         }
+                    } else if (*p == '?' && (state == url || state == database)) {
+                        // Parameters are read after the `]` only: anywhere else they would be accepted and ignored.
+                        throw std::runtime_error(state == database
+                                                     ? "invalid connection string: a '?' inside [database] -- parameters go after the ']'"
+                                                     : "invalid connection string: a '?' list after the host, with no [database] -- "
+                                                       "parameters go after the ']'");
                     } else if (*p == ':') {
                         // current string is a scheme or a user or host
                         switch (state) {
@@ -329,6 +346,10 @@ struct connect_string_parser {
                 }
             }
         }
+        // The string ended before an `@` or a `[`: what was read last is the host, never a password, and a `?` list in it
+        // would be ignored -- refused (Huly QB-1283).
+        if ((state == user || state == password) && current.find('?') != std::string::npos)
+            throw std::runtime_error("invalid connection string: a '?' list after the host, with no [database] -- parameters go after the ']'");
         return opts;
     }
 };

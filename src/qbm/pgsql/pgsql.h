@@ -1540,6 +1540,7 @@ private:
         this->reset_for_reconnect();
         storage_.clear();
         server_params_.clear();
+        let_go_block_();
         _txn_status            = 'I';
         _end_error_owed        = false;
         serverPid_             = 0;
@@ -2338,6 +2339,7 @@ private:
         drain_counter counter{*this};
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
+        let_go_block_(); // the session ended: the block it watched is lost, before what waits for it is drained
         root_transaction()->fail_all_pending(err, &counter);
         restore_error_(); // nor what the last one did
         _query_sent = false;
@@ -2714,6 +2716,8 @@ private:
     char _txn_status{'I'}; ///< Last ReadyForQuery transaction status: 'I' idle, 'T' in a block, 'E' failed block
     /// An ERROR answered a statement that would end the block: whether it ran is the ReadyForQuery's word (QB-1283).
     bool _end_error_owed = false;
+    /// The record of the block a unit of work opened, while that block is open (block_watch) (Huly QB-1283).
+    std::shared_ptr<detail::block_watch> _block;
 
     /// Where the execution in flight stands with the re-preparation of its statement (Huly QB-114).
     enum class replan_phase : std::uint8_t {
@@ -3223,7 +3227,11 @@ public:
         // had failed and PostgreSQL rolled it back -- is a failure, never a success (pgx's ErrTxCommitRollback, pgjdbc's
         // raiseExceptionOnSilentRollback). BEGIN and START TRANSACTION start one (Huly QB-1283).
         const bool first_tag = std::exchange(_first_tag, false);
+        if (_block) [[unlikely]]
+            block_tag_(cmpl.command_tag);
         if ((cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") || cmpl.command_tag == "START TRANSACTION") [[unlikely]] {
+            if (_current_command)
+                _current_command->on_block_begin_(_txn_status == 'I');
             _txn_status      = 'T';
             _last_txn_failed = false;
         } else if (first_tag && _current_query
@@ -3302,6 +3310,8 @@ public:
         // would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed: one that ran ended the
         // block, rolled back (a deferred constraint: Z:I), one that did not run left it open and failed (a syntax error:
         // Z:E) -- the status stays as it was until the ReadyForQuery says which (Huly QB-1283, review 66-M m1).
+        if (_block) [[unlikely]]
+            _block->error = err;
         if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
             if (_first_tag && ends_transaction_(*_current_query) != txn_end::none)
                 _end_error_owed = true;
@@ -3404,6 +3414,8 @@ public:
             _txn_status = stat;
         if (std::exchange(_end_error_owed, false) && stat == 'I')
             _last_txn_failed = true;
+        if (_block) [[unlikely]]
+            block_ready_(stat);
         PreparedQuery const *const statement = storage_.find(_current_query->prepared_statement());
         const char                *failure   = nullptr;
         if (!statement)
@@ -3524,6 +3536,8 @@ public:
             _txn_status = stat;
         if (std::exchange(_end_error_owed, false) && stat == 'I')
             _last_txn_failed = true; // the statement that would end the block failed and ended it, rolled back
+        if (_block) [[unlikely]]
+            block_ready_(stat);
         if (stat == 'E') {
             QB_LOG_WARN("[pgsql] ReadyForQuery: backend session is in failed transaction "
                         "(SQLSTATE implicit); issue ROLLBACK before new commands");
@@ -3974,6 +3988,7 @@ public:
         for (auto *frame = std::exchange(_await_frames, nullptr); frame != nullptr; frame = frame->prev)
             frame->gone = await_frame::gone_t::connection_destroyed;
         discard_(); // what is queued goes with it: none of its callbacks runs, a fluent node's included
+        let_go_block_();
         *_alive          = false;
         _gate->live      = 0;
         _gate->admitting = false;
@@ -4028,7 +4043,8 @@ public:
         qb::duration                                      timeout{};
         std::shared_ptr<connect_completion>               done{};
         std::optional<typename QB_IO_::transport_io_type> adopted{}; ///< the transport to run the handshake on, if any
-        bool refused = false; ///< made on a ready session under other options: resolves false at once (review 66-M d6)
+        std::optional<bool> decided{};      ///< what the call decided -- a ready session, a refused string --: answered as is
+        bool                begins = false; ///< made with options on a connection idle or down: answered by its own attempt
 
         explicit connect_awaiter(Database<QB_IO_, NotifyDerived> &d, qb::duration t = qb::duration::zero()) noexcept
             : db(d)
@@ -4052,7 +4068,7 @@ public:
         await_ready() const noexcept {
             // An adopting connect always goes through await_suspend: on a ready connection it must still
             // close the transport it was given, and say false.
-            return refused || (!adopted && db._state == qb::io::connection_state::ready);
+            return decided.has_value() || (!adopted && !begins && db._state == qb::io::connection_state::ready);
         }
 
         bool
@@ -4069,8 +4085,8 @@ public:
 
         [[nodiscard]] bool
         await_resume() const noexcept {
-            if (refused)
-                return false;
+            if (decided)
+                return *decided;
             return done ? done->ok : db._state == qb::io::connection_state::ready;
         }
     };
@@ -4095,14 +4111,41 @@ public:
      *         earlier form set and the string does not carry is the default (a conninfo string's model). The options
      *         change only while the connection is idle or down: a connection in progress, and the reconnection run
      *         that may follow a session, keep theirs. On a ready connection: `true` only when the session was made under
-     *         equal options, else `false` at once, logged naming the field that differs (3.3.0 answered `true`). */
+     *         equal options, else `false` at once, logged naming the field that differs (3.3.0 answered `true`). A string
+     *         it refuses: `false` at once, never a throw -- on a ready connection the session and error() left as they
+     *         are, the refusal logged; elsewhere error() names it; connection_options::parse() on it says why. Decided at
+     *         the call: made while a connection is in progress, `false`, whenever it is awaited (Huly QB-1283). */
     [[nodiscard]] connect_awaiter
     connect(std::string const &conn_opts) {
-        if (_state == qb::io::connection_state::ready)
-            return connect_ready_(connection_options::parse(conn_opts));
-        if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = connection_options::parse(conn_opts);
-        return connect();
+        auto opts = parse_or_refuse_(conn_opts);
+        if (!opts)
+            return refused_awaiter_();
+        return connect(std::move(*opts));
+    }
+
+    /// A connection string a connect form is given: its options, or nothing -- the form then answers false at once. On a
+    /// ready connection the refusal is logged and the session and error() are left as they are -- error() is that
+    /// session's word --; elsewhere error() names the refusal. connection_options::parse() on the same string throws
+    /// naming it (Huly QB-1283).
+    [[nodiscard]] std::optional<connection_options>
+    parse_or_refuse_(std::string const &conn_opts) {
+        try {
+            return connection_options::parse(conn_opts);
+        } catch (std::exception const &e) {
+            if (_state == qb::io::connection_state::ready)
+                QB_LOG_WARN("[pgsql] connect() on a ready connection: " << e.what() << ": refused, the session left as it is");
+            else
+                own_error_(error::client_error{e.what()});
+            return std::nullopt;
+        }
+    }
+
+    /// An awaiter that answers false at once: what its call decided.
+    [[nodiscard]] connect_awaiter
+    refused_awaiter_() noexcept {
+        connect_awaiter awaiter{*this};
+        awaiter.decided = false;
+        return awaiter;
     }
 
     /// The first field in which `opts` differs from the options the session was made under -- every field but the alias,
@@ -4110,22 +4153,37 @@ public:
     [[nodiscard]] char const *
     options_differ_(connection_options const &opts) const noexcept {
         auto const &now = conn_opts_;
-        return opts.schema != now.schema                           ? "schema"
-               : opts.uri != now.uri                               ? "uri"
-               : opts.database != now.database                     ? "database"
-               : opts.user != now.user                             ? "user"
-               : opts.password != now.password                     ? "password"
-               : opts.connect_timeout != now.connect_timeout       ? "connect_timeout"
-               : opts.ssl_verify != now.ssl_verify                 ? "ssl_verify"
-               : opts.ssl_root_cert != now.ssl_root_cert           ? "ssl_root_cert"
-               : opts.ssl_cert != now.ssl_cert                     ? "ssl_cert"
-               : opts.ssl_key != now.ssl_key                       ? "ssl_key"
-               : opts.keepalive_interval != now.keepalive_interval ? "keepalive_interval"
-               : opts.keepalive_probes != now.keepalive_probes     ? "keepalive_probes"
-               : opts.keepalive_idle != now.keepalive_idle         ? "keepalive_idle"
-               : opts.channel_binding != now.channel_binding       ? "channel_binding"
-               : opts.require_auth != now.require_auth             ? "require_auth"
-                                                                   : nullptr;
+        return opts.schema != now.schema                                  ? "schema"
+               : opts.uri != now.uri                                      ? "uri"
+               : opts.database != now.database                            ? "database"
+               : opts.user != now.user                                    ? "user"
+               : opts.password != now.password                            ? "password"
+               : opts.connect_timeout != now.connect_timeout              ? "connect_timeout"
+               : opts.ssl_verify != now.ssl_verify                        ? "ssl_verify"
+               : opts.ssl_root_cert != now.ssl_root_cert                  ? "ssl_root_cert"
+               : opts.ssl_cert != now.ssl_cert                            ? "ssl_cert"
+               : opts.ssl_key != now.ssl_key                              ? "ssl_key"
+               : opts.keepalive_interval != now.keepalive_interval        ? "keepalive_interval"
+               : opts.keepalive_probes != now.keepalive_probes            ? "keepalive_probes"
+               : opts.keepalive_idle != now.keepalive_idle                ? "keepalive_idle"
+               : opts.channel_binding != now.channel_binding              ? "channel_binding"
+               : !same_require_auth_(opts.require_auth, now.require_auth) ? "require_auth"
+                                                                          : nullptr;
+    }
+
+    /// Two require_auth lists that parse to the same methods -- order and blanks make no difference -- are equal.
+    [[nodiscard]] static bool
+    same_require_auth_(std::string const &a, std::string const &b) noexcept {
+        if (a == b)
+            return true;
+        try {
+            std::string refused_a, refused_b;
+            const auto  methods_a = qb::pg::detail::require_auth_methods(a, refused_a);
+            const auto  methods_b = qb::pg::detail::require_auth_methods(b, refused_b);
+            return refused_a.empty() && refused_b.empty() && methods_a == methods_b;
+        } catch (...) {
+            return false;
+        }
     }
 
     /// A connect form with options on a READY connection: `true` only when the session was made under equal options;
@@ -4136,7 +4194,9 @@ public:
         if (char const *const field = options_differ_(opts)) {
             QB_LOG_WARN("[pgsql] connect() on a ready connection made under other options ("
                         << field << " differs): refused, the session left as it is");
-            awaiter.refused = true;
+            awaiter.decided = false;
+        } else {
+            awaiter.decided = true;
         }
         return awaiter;
     }
@@ -4157,9 +4217,12 @@ public:
     connect(connection_options opts) {
         if (_state == qb::io::connection_state::ready)
             return connect_ready_(opts);
-        if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = std::move(opts);
-        return connect();
+        if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
+            return refused_awaiter_(); // a connection in progress: its options cannot be applied -- decided now, false
+        conn_opts_ = std::move(opts);
+        connect_awaiter awaiter{*this};
+        awaiter.begins = true; // the answer is this call's own attempt, never a session another call brought up meanwhile
+        return awaiter;
     }
 
     /**
@@ -4194,10 +4257,14 @@ public:
     }
 
     /** @brief Parse connection string then `connect_with_retry(policy)`: the string defines the run's options (they
-     *         change only while idle or down; on a ready connection, `true` only under equal options). */
+     *         change only while idle or down; on a ready connection, `true` only under equal options). A string it
+     *         refuses: `false`, as connect(dsn) answers it (Huly QB-1283). */
     qb::io::async::task<bool>
     connect_with_retry(std::string const &conn_opts, RetryPolicy policy = RetryPolicy{}) {
-        co_return co_await connect_with_retry(connection_options::parse(conn_opts), std::move(policy));
+        auto opts = parse_or_refuse_(conn_opts);
+        if (!opts)
+            co_return false;
+        co_return co_await connect_with_retry(std::move(*opts), std::move(policy));
     }
 
     /** @brief `connect_with_retry(policy)` under `opts`: the struct defines the run's options, as a string does --
@@ -4391,16 +4458,20 @@ public:
      * transport unused -- the connection already has its link and the transport was not adopted; a plain
      * `connect()` on a ready connection resolves `true`, since it asks for no particular transport. The
      * options change only while the connection is idle or down. Until 3.3 this overload stored the
-     * transport and then dialled `conn_opts` itself, so the given transport was never used.
+     * transport and then dialled `conn_opts` itself, so the given transport was never used. A string it
+     * refuses: `false` at once and the transport closed, as connect(dsn) answers it (Huly QB-1283).
      *
      * @param conn_opts The session's DSN
      * @param raw_io The connected transport to adopt
      */
     [[nodiscard]] connect_awaiter
     connect(std::string const &conn_opts, typename QB_IO_::transport_io_type &&raw_io) {
-        if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = connection_options::parse(conn_opts);
-        return connect_awaiter{*this, std::move(raw_io)};
+        auto opts = parse_or_refuse_(conn_opts);
+        if (!opts) {
+            [[maybe_unused]] auto dropped = std::move(raw_io); // the transport it was given closes here, not adopted
+            return refused_awaiter_();
+        }
+        return connect(std::move(*opts), std::move(raw_io));
     }
 
     /**
@@ -4653,11 +4724,86 @@ public:
         return _txn_status == 'E';
     }
 
-    /// Whether the last transaction block a statement ended had failed: a COMMIT answered ROLLBACK, a COMMIT that failed
-    /// (a BEGIN clears it) (Huly QB-1283).
+    /// Whether the last transaction block a statement ended had failed (a COMMIT answered ROLLBACK, a COMMIT that failed):
+    /// each statement that ends a block sets it -- false for a COMMIT, a ROLLBACK accepted --, a BEGIN clears it (QB-1283).
     [[nodiscard]] bool
     last_transaction_failed() const noexcept override {
         return _last_txn_failed;
+    }
+
+    /// The record of the block a unit of work opened, kept while that block is open (block_watch) (Huly QB-1283).
+    void
+    watch_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
+        _block       = watch;
+        watch->state = detail::block_watch::state_type::open;
+        watch->root  = this;
+        if (watch->abandoned) [[unlikely]] // its owner went before its BEGIN was answered
+            end_abandoned_block_(watch);
+    }
+
+    /// The owner of `watch` is gone: a sync point of the connection's own, then ROLLBACK only if that block is still open
+    /// there -- never one queued blindly, which could end the block another unit began after a COMMIT ended this one.
+    void
+    end_abandoned_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
+        watch->abandoned = true;
+        if (!watch->live() || !_session_live)
+            return;
+        try {
+            this->push_transaction(std::unique_ptr<detail::Transaction>(new detail::SyncPoint(this, [watch](detail::Transaction &root) {
+                if (watch->live() && watch->root == &root)
+                    root.execute("ROLLBACK", [](detail::Transaction &) {}, [](error::db_error const &) {});
+            })));
+        } catch (...) { // an allocation failure: the block stays open, as it would have without the owner's end
+        }
+    }
+
+    /// The record of the block in progress, if a unit watches it: let go -- the session ended, or a new one begins.
+    void
+    let_go_block_() noexcept {
+        if (auto watch = std::exchange(_block, nullptr)) {
+            watch->state = detail::block_watch::state_type::ended;
+            watch->how   = detail::block_watch::end_type::lost;
+            watch->root  = nullptr;
+        }
+    }
+
+    /// A CommandComplete of a statement of the watched block: how the block may end; a BEGIN after such an end begins
+    /// another block -- the watched one ended there (a string `COMMIT; BEGIN; ...`).
+    QB_NOINLINE QB_COLD void
+    block_tag_(std::string const &tag) noexcept {
+        using end_type = detail::block_watch::end_type;
+        if (tag == "COMMIT")
+            _block->noted = end_type::committed;
+        else if (tag == "ROLLBACK")
+            _block->noted = end_type::rolled_back;
+        else if (tag == "PREPARE TRANSACTION")
+            _block->noted = end_type::prepared;
+        else if ((tag == "BEGIN" || tag == "START TRANSACTION") && _block->noted != end_type::none)
+            end_block_(_last_txn_failed ? end_type::failed : _block->noted);
+    }
+
+    /// A ReadyForQuery while a block is watched: its status is the server's word on that block.
+    QB_NOINLINE QB_COLD void
+    block_ready_(char stat) noexcept {
+        using state_type = detail::block_watch::state_type;
+        using end_type   = detail::block_watch::end_type;
+        if (stat == 'I') {
+            // Ended: by the statement the server accepted, unless that statement was answered against it -- an ERROR, or
+            // a COMMIT answered ROLLBACK (last_transaction_failed()).
+            end_block_(_last_txn_failed || _block->noted == end_type::none ? end_type::failed : _block->noted);
+            return;
+        }
+        _block->state = stat == 'E' ? state_type::failed : state_type::open;
+        _block->noted = end_type::none;
+        _block->error.reset(); // the error kept is the one of the statement that ends the block
+    }
+
+    void
+    end_block_(detail::block_watch::end_type how) noexcept {
+        auto watch   = std::exchange(_block, nullptr);
+        watch->state = detail::block_watch::state_type::ended;
+        watch->how   = how;
+        watch->root  = nullptr;
     }
 
     /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a
@@ -4912,10 +5058,19 @@ public:
         // every later stream believe a block is open and declare its cursor outside one. The
         // normal paths below clear both flags first, leaving this a no-op.
         auto txn_guard = qb::scope_guard([this, &registered, &closing] {
+            const bool held = registered || closing;
             if (registered)
                 --_stream_txn_users;
             if (closing)
                 _stream_txn_closing = false;
+            // The last seat gone with its block still open -- a frame destroyed while it waits: the connection ends that
+            // block by the streams' own rule (end_abandoned_block_()) (Huly QB-1283).
+            if (held && _stream_txn_users == 0 && _stream_block) {
+                auto block       = std::exchange(_stream_block, nullptr);
+                block->abandoned = true;
+                if (block->live() && block->root != nullptr)
+                    block->root->end_abandoned_block_(block);
+            }
         });
 
         // Unique per stream on this connection — see `_stream_cursor_seq`. The name is built from
@@ -4927,11 +5082,14 @@ public:
         const std::string close_sql   = "CLOSE " + cursor;
 
         if (opens_txn) {
-            auto b = co_await this->begin();
+            // The record of the block this BEGIN opens: the last stream out decides on it, at a sync point (Huly QB-1283).
+            _stream_block = std::make_shared<detail::block_watch>();
+            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block);
+            if (_stream_block && _stream_block->not_opened)
+                _stream_block.reset(); // its BEGIN found a block open: not the streams' to end
             if (!b.ok()) {
-                // No block was opened, so there is nothing to end here — the guard drops the seat.
-                // Mark the failure for any stream that joined behind us: it will ROLLBACK rather
-                // than COMMIT (both only warn when no block is in progress).
+                // Mark the failure for any stream that joined behind us: the block, if its string opened one, is
+                // rolled back -- by the rule, at the last stream's end.
                 _stream_txn_failed = true;
                 co_return qb::pg::Reply<void>::failure(b.error());
             }
@@ -4985,14 +5143,24 @@ public:
                 // that is already being closed (`in_transaction()` still reports the stale 'T').
                 closing             = true;
                 _stream_txn_closing = true;
-                if (_stream_txn_failed) {
-                    (void) co_await this->rollback();
-                } else {
-                    auto c = co_await this->commit();
-                    if (!c.ok()) {
-                        failed = true;
-                        err    = c.error();
+                // Every statement of the streams has had its ReadyForQuery: what the server said of THIS block decides --
+                // open and sound: COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing is sent (Huly QB-1283).
+                if (auto block = _stream_block) {
+                    (void) co_await detail::sync_point(*this);
+                    if (block->state == detail::block_watch::state_type::failed || (block->live() && _stream_txn_failed)) {
+                        (void) co_await this->rollback();
+                    } else if (block->live()) {
+                        auto c = co_await this->commit();
+                        if (!c.ok()) {
+                            failed = true;
+                            err    = c.error();
+                            // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
+                            (void) co_await detail::sync_point(*this);
+                            if (block->live())
+                                (void) co_await this->rollback();
+                        }
                     }
+                    _stream_block.reset();
                 }
                 closing             = false;
                 _stream_txn_closing = false;
@@ -5189,6 +5357,8 @@ private:
     std::uint32_t _stream_txn_users{0};
     bool          _stream_txn_closing{false};
     bool          _stream_txn_failed{false};
+    /// The record of the block the streams opened, while it is theirs (block_watch) (Huly QB-1283).
+    std::shared_ptr<detail::block_watch> _stream_block;
 
     /**
      * @brief Apply keepalive settings to the socket (P1-1)
@@ -5471,6 +5641,7 @@ public:
         storage_.clear();
         // P9: transaction status is per-session.
         _txn_status = 'I';
+        let_go_block_();
         // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
         _scram_pending         = false;
         _scram_server_verified = false;

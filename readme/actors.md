@@ -277,19 +277,22 @@ For a deadline rather than a kill, `qb::io::async::with_deadline(run_lookup(db, 
 the same two caveats, and throws `timeout_error`. Both are documented, with their teardown order, on
 [C++20 coroutines](https://github.com/isndev/qb/blob/main/readme/3_qb_io/coroutines.md#cancellation).
 
-### Do not wrap `with_transaction`
+### Wrapping `with_transaction`
 
 The wrapper works by **destroying** the inner coroutine frame. Destroying a suspended coroutine runs the destructors of
-its live locals and nothing else: no `catch` block, no statement after the suspension point. `with_transaction` issues
-its `ROLLBACK` from exactly those places — a `catch (transaction_abort)`, a `catch (...)`, and the tail after a failed
-`commit`.
-<!-- src: qbm/pgsql/src/qbm/pgsql/with_transaction.h:115-130 (the two catch arms and the rollback tail) -->
+its live locals and nothing else: no `catch` block, no statement after the suspension point -- `with_transaction`'s own
+`COMMIT` and `ROLLBACK` never run there. Its frame holds the owner of the block its `BEGIN` opened, whose destructor
+hands that block to the connection, and the connection ends it by the wrapper's own rule: once every statement queued
+before has had its ReadyForQuery, `ROLLBACK` if the block is still open there, nothing if a `COMMIT` in flight ended it
+(Huly QB-1283).
+<!-- src: qbm/pgsql/src/qbm/pgsql/commands.h (block_owner); qbm/pgsql/src/qbm/pgsql/pgsql.h (end_abandoned_block_) -->
 
-So a `co_await ctx.cancellable(with_transaction(db, body))` that is cancelled mid-body leaves **`BEGIN` issued and
-never ended**. The connection stays inside an open transaction block, and every later statement on it runs in that
-abandoned transaction.
+So a `co_await ctx.cancellable(with_transaction(db, body))` cancelled mid-body leaves no block open: the statement in
+flight is answered, then the connection rolls the block back. The caller gets `cancelled_error` (`timeout_error` from
+`with_deadline()`), never the transaction's outcome -- a `COMMIT` already in flight may have committed. Through 3.3 the
+block was left open, and every later `with_transaction` on that connection was refused.
 
-The un-wrapped form is the safe one here, for the same reason it was the awkward one above: because the awaiter is not
+The un-wrapped form is the one that tells the outcome, for the same reason it was the awkward one above: because the awaiter is not
 cancellation-aware, `kill()` does not touch it. The block runs to its own `COMMIT` or `ROLLBACK`, and the result event
 is pushed to an actor that may no longer exist, where it is disposed. To bound a transaction, bound it *inside* the
 database instead:
@@ -326,7 +329,7 @@ The two arities are fixed and checked at compile time: the success handler is `(
 `(Transaction&)` alone, and the error handler takes `(error::db_error const&)` — one argument, no transaction. The
 shipped no-ops `qb::pg::discard_query` and `qb::pg::discard_error` have exactly those signatures and are the right
 placeholder when you read the side effects elsewhere.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4684-4692 (discard_query_results_t; discard_error_t) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4830-4838 (discard_query_results_t; discard_error_t) -->
 
 `this` is safe in a callback in a way it is not in a coroutine, but only because of a difference worth naming: the
 callback is invoked from the reply path of a connection the actor owns, and the actor's `KillEvent` handler
@@ -359,7 +362,7 @@ here because an actor is where the cost lands.
   a coroutine. Inside its own query or fluent `.then` / `.error` callback, queued failures run after it returns, then teardown
   follows message dispatch (Huly QB-627). Until 3.3 it ran one `EVRUN_NOWAIT` pass after close, which re-entered the
   coroutine scheduler when called from a coroutine (an abort in a debug build — Huly QB-253).
-  <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4265-4296,4306-4320 (in that order: disconnect, its teardown through drop_link_ and disconnect_now; end_session_, the immediate or deferred drain) -->
+  <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4332-4363,4373-4387 (in that order: disconnect, its teardown through drop_link_ and disconnect_now; end_session_, the immediate or deferred drain) -->
 
 ---
 

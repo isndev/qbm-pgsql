@@ -117,6 +117,31 @@ struct await_frame {
     std::optional<error::db_error> error;
 };
 
+/// One transaction block a unit of work opened -- `with_transaction`'s, `query_stream`'s own --, and what the server said
+/// of it. Armed by that unit's own BEGIN when that BEGIN OPENED the block (no block was open before its tag), kept by the
+/// connection while the block is open, updated by the messages of the statements that run in it, let go where the block
+/// ends. The unit decides on THIS record at a sync point, never on the connection's status when its coroutine happens to
+/// run: by then the block may have ended and another unit begun one of its own (Huly QB-1283).
+struct block_watch {
+    enum class state_type : std::uint8_t { queued, open, failed, ended };
+    /// How it ended: by a statement the server accepted -- COMMIT, ROLLBACK, PREPARE TRANSACTION --; against the statement
+    /// meant to end it -- answered with an ERROR, or a COMMIT answered ROLLBACK --; by the end of the session.
+    enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost };
+    state_type                     state      = state_type::queued;
+    end_type                       how        = end_type::none; ///< once ended
+    end_type                       noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
+    bool                           not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
+    bool                           abandoned  = false;          ///< its owner is gone: the connection ends the block
+    Transaction                   *root       = nullptr;        ///< the connection, while it keeps the record
+    std::optional<error::db_error> error{};                     ///< the last error a statement of the block was answered
+
+    /// Open on the server, sound or failed: the connection keeps it.
+    [[nodiscard]] bool
+    live() const noexcept {
+        return state == state_type::open || state == state_type::failed;
+    }
+};
+
 class Transaction {
 protected:
     Transaction                             *_parent{nullptr}; ///< Parent transaction (for nested transactions)
@@ -426,12 +451,32 @@ public:
 
     /**
      * @brief Whether the last transaction block a statement ended had FAILED -- a COMMIT answered ROLLBACK, a COMMIT that
-     *        failed --; a BEGIN clears it. `with_transaction` reads it when its body ended the block itself (Huly QB-1283).
+     *        failed --: each statement that ends a block sets it, a BEGIN clears it (Huly QB-1283).
      */
     [[nodiscard]] virtual bool
     last_transaction_failed() const noexcept {
         const Transaction *p = parent();
         return p != nullptr && p->last_transaction_failed();
+    }
+
+    /// The BEGIN this node sent was answered BEGIN; `opened`: no block was open before it. The root calls it on the node
+    /// whose statement is in flight; the node of a unit that watches the block it opens overrides it (Huly QB-1283).
+    virtual void
+    on_block_begin_(bool /*opened*/) noexcept {}
+
+    /// The root keeps `watch` as the record of the block its statements now run in; a node forwards it up.
+    virtual void
+    watch_block_(std::shared_ptr<block_watch> const &watch) noexcept {
+        if (_parent != nullptr)
+            _parent->watch_block_(watch);
+    }
+
+    /// The owner of `watch` is gone while its block may be open: the root ends it by the owner's own rule -- a sync point,
+    /// then ROLLBACK only if the block is still open there (Huly QB-1283). A node forwards it up.
+    virtual void
+    end_abandoned_block_(std::shared_ptr<block_watch> const &watch) noexcept {
+        if (_parent != nullptr)
+            _parent->end_abandoned_block_(watch);
     }
 
     /**

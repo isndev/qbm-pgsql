@@ -24,9 +24,9 @@ here so you can navigate the implementation — application code never includes 
 - **OID.** A PostgreSQL type identifier from the `pg_type` catalog (e.g. `23` = `int4`, `1184` = `timestamptz`).
   `qbm-pgsql` models the common ones as `enum class qb::pg::oid` ([`src/qbm/pgsql/pg_types.h`](../src/qbm/pgsql/pg_types.h)).
 - **`type_oid_sequence`.** `using type_oid_sequence = std::vector<oid>` ([`src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). You pass
-  one to `prepare()` to declare each parameter's type. <!-- src: src/qbm/pgsql/common.h:555-560 -->
+  one to `prepare()` to declare each parameter's type. <!-- src: src/qbm/pgsql/common.h:559-564 -->
 - **`params`.** `using params = detail::QueryParams` ([`pgsql.h`](../src/qbm/pgsql/pgsql.h)). A heterogeneous container of bind values
-  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:4678 -->
+  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:4824 -->
 - **`type_mapping<T>`.** Compile-time C++-type → OID lookup ([`src/qbm/pgsql/type_mapping.h`](../src/qbm/pgsql/type_mapping.h)). Drives
   `get_type_oid<T>()` and `fill_types<T...>()`. The primary template is **intentionally ill-formed** (a `static_assert`):
   a C++ type with no mapping is a **hard compile error**, not a silent fallback to OID `705` (unknown). Add a
@@ -153,7 +153,7 @@ rendering reads that carrier directly without an intermediate text copy.
 - **`qb::json` → `json` (114).** Sent and received as JSON text with a length prefix.
 - **`qb::jsonb` → `jsonb` (3802).** Sent in PostgreSQL's `jsonb_recv` binary form (a version byte `1` followed by UTF-8
   JSON). Unlike string-like types, **`jsonb` stays binary on the result wire** — it is not in the text-preferring
-  set. <!-- src: src/qbm/pgsql/type_converter.h:983-1024; src/qbm/pgsql/common.h:455 (jsonb binary case) -->
+  set. <!-- src: src/qbm/pgsql/type_converter.h:983-1024; src/qbm/pgsql/common.h:459 (jsonb binary case) -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -256,7 +256,7 @@ From a `const qb::json`, build the element explicitly — `std::optional<qb::jso
 nlohmann 3.12, MSVC rejects copy-initialising the optional from it, and a brace list such as
 `{doc, std::nullopt}` then fails to compile or falls back to `vector(count, value)`, converting
 the document to a count.
-<!-- src: src/qbm/pgsql/common.h:463-476; src/qbm/pgsql/type_converter.h:1725-1816 -->
+<!-- src: src/qbm/pgsql/common.h:467-480; src/qbm/pgsql/type_converter.h:1725-1816 -->
 
 Limits:
 
@@ -347,18 +347,18 @@ safer for overloaded operators and for `NULL` parameters whose type the server c
 - **Result columns:** chosen per column by `type_oid_prefers_binary_result_format(oid)` ([
   `src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). After `Bind`, the client patches each `RowDescription` column's `format_code` to
   match what it requested, via `sync_field_format_codes_with_extended_query_bind` (because `Describe('S')` always
-  reports `0`). <!-- src: src/qbm/pgsql/common.h:440-492 -->
+  reports `0`). <!-- src: src/qbm/pgsql/common.h:444-496 -->
     - **Binary on the wire** (format code 1) is an **opt-in whitelist** of OIDs with a `from_binary` decoder:
       `bool`, `int2`, `int4`, `int8`, `float4`, `float8`, `numeric`,
       `bytea`, `uuid`, `jsonb`, `timestamp`, `timestamptz`, `date`, `time`, `timetz`, `interval`, and the 1-D
       array OIDs (`boolean_array`, `int2_array`, `int4_array`, `int8_array`, `float4_array`, `float8_array`,
       `text_array`, `uuid_array`, `timestamptz_array`, `numeric_array`, `json_array`, `jsonb_array`).
-      <!-- src: src/qbm/pgsql/common.h:440-476 -->
+      <!-- src: src/qbm/pgsql/common.h:444-480 -->
     - **Text on the wire** (format code 0) is the **default**, reached by the `switch`'s `default:` arm: every OID the
       list above does not name — `text`, `varchar`, `bpchar`, `name`, `unknown`, `xml`, `cstring`, `json`, `tsvector`,
       `tsquery`, `gtsvector`, the `reg*` catalog types, `money` (`cash`), the network / bit / geometric / range types,
       and every extension OID. These decode through the text path so they match `std::string` consumption.
-      <!-- src: src/qbm/pgsql/common.h:477-480 -->
+      <!-- src: src/qbm/pgsql/common.h:481-484 -->
 
   The polarity matters: this is deliberately the inverse of a denylist, so a type the module cannot decode in binary
   degrades to its readable text form instead of letting raw binary bytes reach the `std::string` decoder.
@@ -372,7 +372,7 @@ column-OID conversion. <!-- src: src/qbm/pgsql/resultset.h:558-586,594,643,653 -
 An OID the whitelist does not name — every extension type, `citext` among them — therefore arrives as **text**, which
 `as<std::string>()` reads correctly; there is no "silently classified as binary" direction to guard against. To move a
 type onto the binary path, implement its `TypeConverter::from_binary` and add its OID to that `switch`.
-<!-- src: src/qbm/pgsql/common.h:432-442 -->
+<!-- src: src/qbm/pgsql/common.h:436-446 -->
 
 `format_code` is the only thing `as<T>()` branches on, so a column can still be *decoded* either way: if you need the
 text form of a whitelisted type, cast it in SQL (`SELECT id::text`).

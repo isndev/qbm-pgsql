@@ -671,6 +671,68 @@ public:
 };
 
 /**
+ * @brief A node that sends nothing: reached once every statement queued before it on its parent has had its
+ *        ReadyForQuery (the status of the last one applied), it calls back and leaves.
+ * @details Run in its destructor -- reached, or drained by the end of the session --, never when its connection is
+ *          being destroyed (Huly QB-1283).
+ */
+class SyncPoint final : public Transaction {
+    std::function<void(Transaction &)> _reached;
+
+public:
+    SyncPoint(Transaction *parent, std::function<void(Transaction &)> reached)
+        : Transaction(parent)
+        , _reached(std::move(reached)) {}
+
+    ~SyncPoint() {
+        if (discarded_() || !_reached)
+            return;
+        try {
+            _reached(*parent());
+        } catch (...) {
+        }
+    }
+};
+
+/**
+ * @brief The BEGIN of a block a unit of work watches: told by the root, at its own `BEGIN` tag, whether it OPENED the
+ *        block -- the connection then keeps the unit's record -- or found one open (Huly QB-1283).
+ * @details Its statement fails and succeeds as any statement's node does (`Query`).
+ */
+class BlockBegin final : public Transaction {
+    [[nodiscard]] bool
+    failed_block() const noexcept override {
+        return !_result;
+    }
+
+    std::shared_ptr<block_watch>             _watch;
+    std::function<void(Reply<resultset> &&)> _complete;
+
+public:
+    BlockBegin(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> watch, std::function<void(Reply<resultset> &&)> complete)
+        : Transaction(parent)
+        , _watch(std::move(watch))
+        , _complete(std::move(complete)) {
+        push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
+            std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
+            [this](auto const &err) {
+                _result = false;
+                _complete(Reply<resultset>::failure(err));
+                if (_parent)
+                    _parent->on_sub_command_failed(err);
+            })));
+    }
+
+    void
+    on_block_begin_(bool opened) noexcept override {
+        if (opened)
+            watch_block_(_watch);
+        else
+            _watch->not_opened = true;
+    }
+};
+
+/**
  * @brief Command for handling errors
  *
  * Executes a callback when an error occurs in the transaction. This provides
@@ -1738,6 +1800,44 @@ inline pg_reply_awaiter<resultset>
 Transaction::rollback() {
     return execute("ROLLBACK");
 }
+
+/// Resumes once every statement queued on `tr` before it has had its ReadyForQuery, the status of the last one applied:
+/// the server's word on the block a unit watches is then in its record (block_watch) (Huly QB-1283).
+inline pg_reply_awaiter<void>
+sync_point(Transaction &tr) {
+    return pg_reply_awaiter<void>{[&tr](pg_coro_complete<void> complete) {
+        tr.push_transaction(std::unique_ptr<Transaction>(
+            new SyncPoint(&tr, [complete = std::move(complete)](Transaction &) mutable { complete(::qb::pg::Reply<void>::success()); })));
+    }};
+}
+
+/// The unit's BEGIN, which arms `watch` if it opens the block (BlockBegin).
+inline pg_reply_awaiter<resultset>
+begin_watched(Transaction &tr, transaction_mode mode, std::shared_ptr<block_watch> watch) {
+    if (!tr.is_connection_usable())
+        return pg_fail<resultset>(pg_not_connected_error());
+    std::string sql = "BEGIN ";
+    sql += to_string(mode);
+    pg_append_set_local_statement_timeout(sql, tr.get_timeout());
+    return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), watch = std::move(watch)](pg_coro_complete<resultset> complete) mutable {
+        tr.push_transaction(std::unique_ptr<Transaction>(new BlockBegin(&tr, std::move(sql), std::move(watch), std::move(complete))));
+    }};
+}
+
+/// The owner of a watched block: a frame destroyed while its block may be open -- a caller's deadline, a when_any lost
+/// -- leaves that block to the connection, which ends it by the owner's rule (end_abandoned_block_()). A frame that
+/// finishes finds its block ended, or never opened: nothing to do (Huly QB-1283).
+struct block_owner {
+    std::shared_ptr<block_watch> watch;
+
+    ~block_owner() {
+        if (watch->state == block_watch::state_type::ended || watch->not_opened)
+            return;
+        watch->abandoned = true; // a BEGIN not answered yet: the connection ends the block when it arms the record
+        if (watch->live() && watch->root != nullptr)
+            watch->root->end_abandoned_block_(watch);
+    }
+};
 
 inline pg_reply_awaiter<resultset>
 Transaction::savepoint(std::string_view name) {

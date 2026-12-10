@@ -190,8 +190,13 @@ but a completed SCRAM-SHA-256-PLUS binding, and refuses a non-TLS link before se
 their `!` negations; **empty = all**; a request outside it is refused before it is
 answered), `keepalive_interval/idle/probes`. The DSN only carries
 user/password/database/host:port and, after the database, `?channel_binding=...`,
-`&require_auth=...`, `&ssl_verify=...` (libpq's URI parameters; any other text there is
-refused at parse); set the rest on the struct (the DSN **cannot** carry the TLS material). User-defined literals: `"...dsn..."_pg → connection_options`,
+`&require_auth=...`, `&ssl_verify=...` (libpq's URI parameters; any other text there is refused, naming it); set the
+rest on the struct (the DSN **cannot** carry the TLS material). A `=` in the user and the password is sent as written;
+elsewhere before the `]` it ends the alias or is refused; white space before the `]` is stripped; a string has no
+escaping (the user cannot carry `:`, `@`, `[`; the password `@`, `[`; the database `]`, `=`, `?`), the struct carries
+any byte. A connect form given a string it refuses answers `false`, never throws (on a ready connection the session and
+`error()` stay as they are; `parse()` says why); `connect()` with options decides at its call (made while a connection
+is in progress: `false`). User-defined literals: `"...dsn..."_pg → connection_options`,
 `"label"_db → dbalias`.
 
 **TLS verification — `ssl_verify_mode { none, full }`.** `none` (default) is
@@ -873,9 +878,12 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   COMMIT, a stream's shared block); a string reports its first statement's answer, what
   follows ran after it; an inline `query("COMMIT", arg)` in a failed transaction gets
   the server's 25P02 at Bind and the block stays open; `in_transaction()` /
-  `in_failed_transaction()` know the status at the answer; a `with_transaction` body
-  that ends the block owns its outcome (`last_transaction_failed()`); `with_transaction`
-  rolls back a failed block and fails with 25P02. A savepoint rolled back to reports why
+  `in_failed_transaction()` know the status at the answer; a `with_transaction` (and a stream's own block) decides on
+  the record of ITS block, after every statement queued before it has had its ReadyForQuery: open, COMMIT; failed,
+  ROLLBACK and 25P02; ended by the body with a statement the server accepted (COMMIT, ROLLBACK, PREPARE TRANSACTION),
+  the body's success; ended against it, the server's error; after a failed COMMIT, ROLLBACK only if its ReadyForQuery
+  said `E`; a wrapper destroyed mid-block leaves the block to the connection, which rolls it back by the same rule. A
+  savepoint rolled back to reports why
   and runs its fluent `.error()`, not its `.then()`, though the enclosing block may
   commit. On the connection it leaves `error()`/result as found from the connection's
   drain or a hook/callback while not `ready`; the connection's word at return if a

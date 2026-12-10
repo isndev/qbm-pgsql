@@ -175,8 +175,13 @@ but a completed SCRAM-SHA-256-PLUS binding, and refuses a non-TLS link before se
 their `!` negations; **empty = all**; a request outside it is refused before it is
 answered), `keepalive_interval/idle/probes`. The DSN only carries
 user/password/database/host:port and, after the database, `?channel_binding=...`,
-`&require_auth=...`, `&ssl_verify=...` (libpq's URI parameters; any other text there is
-refused at parse); set the rest on the struct (the DSN **cannot** carry the TLS material). User-defined literals: `"...dsn..."_pg → connection_options`,
+`&require_auth=...`, `&ssl_verify=...` (libpq's URI parameters; any other text there is refused, naming it); set the
+rest on the struct (the DSN **cannot** carry the TLS material). A `=` in the user and the password is sent as written;
+elsewhere before the `]` it ends the alias or is refused; white space before the `]` is stripped; a string has no
+escaping (the user cannot carry `:`, `@`, `[`; the password `@`, `[`; the database `]`, `=`, `?`), the struct carries
+any byte. A connect form given a string it refuses answers `false`, never throws (on a ready connection the session and
+`error()` stay as they are; `parse()` says why); `connect()` with options decides at its call (made while a connection
+is in progress: `false`). User-defined literals: `"...dsn..."_pg → connection_options`,
 `"label"_db → dbalias`.
 
 **TLS verification — `ssl_verify_mode { none, full }`.** `none` (default) is
@@ -515,7 +520,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1249-1256,1673-1675`).
+`src/qbm/pgsql/commands.h:1311-1318,1735-1737`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -597,7 +602,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:1885-1924,1932-1949,2803-2819,3571-3580)_
+_(src/qbm/pgsql/pgsql.h:1886-1925,1933-1950,2807-2823,3585-3594)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -652,7 +657,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:3900-3911`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:3914-3925`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -858,9 +863,12 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   COMMIT, a stream's shared block); a string reports its first statement's answer, what
   follows ran after it; an inline `query("COMMIT", arg)` in a failed transaction gets
   the server's 25P02 at Bind and the block stays open; `in_transaction()` /
-  `in_failed_transaction()` know the status at the answer; a `with_transaction` body
-  that ends the block owns its outcome (`last_transaction_failed()`); `with_transaction`
-  rolls back a failed block and fails with 25P02. A savepoint rolled back to reports why
+  `in_failed_transaction()` know the status at the answer; a `with_transaction` (and a stream's own block) decides on
+  the record of ITS block, after every statement queued before it has had its ReadyForQuery: open, COMMIT; failed,
+  ROLLBACK and 25P02; ended by the body with a statement the server accepted (COMMIT, ROLLBACK, PREPARE TRANSACTION),
+  the body's success; ended against it, the server's error; after a failed COMMIT, ROLLBACK only if its ReadyForQuery
+  said `E`; a wrapper destroyed mid-block leaves the block to the connection, which rolls it back by the same rule. A
+  savepoint rolled back to reports why
   and runs its fluent `.error()`, not its `.then()`, though the enclosing block may
   commit. On the connection it leaves `error()`/result as found from the connection's
   drain or a hook/callback while not `ready`; the connection's word at return if a

@@ -90,9 +90,27 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A connection string's characters, and a connect form given one it refuses (Huly QB-1283).** Relative to 3.3.0: a
+  `=` in the user and the password is sent as written (3.3.0 dropped it: a password that ends in `=` was not the one
+  sent); a `=` anywhere else before the `]` but the alias' is refused, naming the place (3.3.0 dropped it); a `?`
+  inside the brackets, or a `?` list with no `[database]`, is refused, naming the place (3.3.0 kept the first in the
+  database's name and ignored the second); white space before the `]` is stripped, as through 3.3.0, and is now
+  documented, with every character a string cannot carry (it has no escaping; the struct's fields carry any byte).
+  `connect(dsn)`, `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once for a string
+  they refuse, never throwing (3.3.0, read, let the parser's exception out of each while the connection was idle or
+  down -- a scheme with one slash, `tcp:/host` --, and read no string otherwise): `error()` names the refusal, but on
+  a ready connection, whose session and `error()` are left as they are and the refusal logged;
+  `connection_options::parse()` and the `_pg` literal still throw, naming it. `connect()` with options decides at its
+  call what it answers: one made while another connection, handshake or run is in progress answers `false`, even when
+  it is awaited after that handshake made the session ready (3.3.0, read, answered `true` there, under the other
+  call's options); on a ready connection, "equal options" compares `require_auth` as the list it parses to. Cases:
+  `AnEqualsSignInTheUserAndThePasswordIsKept`, `AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused`
+  (`tests/unit/dsn/dsn-parse.cpp`), `AConnectFormAnswersFalseForAStringItRefuses`,
+  `ConnectDecidesAtItsCallWhatItsAwaiterAnswers`, `EqualOptionsCompareRequireAuthAsTheListItParsesTo`.
+
 - **A connection string, `connect()` on a ready connection, and SCRAM-SHA-256-PLUS on a link that is not TLS: three
   behaviours that differ from 3.3.0 (Huly QB-1283).** Relative to 3.3.0: any text after the database in a connection
-  string is refused at parse, naming it -- but white space, and the parameter list of `channel_binding`, `require_auth`
+  string is refused, naming it -- but white space, and the parameter list of `channel_binding`, `require_auth`
   and `ssl_verify` (3.3.0 accepted and ignored every character there: a string carrying `?channel_binding=require`
   parsed with the default, measured by review 66-M); `connect()` with options -- a struct or a string -- on a ready
   connection answers `true` only when the session was made under equal options, else `false` at once, the session left
@@ -112,6 +130,35 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
+  transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
+  resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
+  ended the block and left the session idle; another unit of work of the application that began its transaction on the
+  same connection before that coroutine resumed had that transaction ended by the ROLLBACK: its statements then ran
+  alone, each committed, while it was told "failed, rolled back" (PostgreSQL 18.7, a deferred foreign key: the other
+  unit's first row committed in 99 rounds of 100 for a unit that waits for the connection to leave the block, 100 of
+  100 for one that retries when refused). A body that ended its block with a COMMIT the server failed was reported
+  committed when the ERROR and its ReadyForQuery came in two reads (106 rounds of 300); a wrapper destroyed in the
+  middle of its body -- a caller's deadline -- left its block open on the connection, every later `with_transaction`
+  refused. 3.3.0, read, has all three. Now the unit's BEGIN arms a record of the block it opens -- only a BEGIN that
+  OPENED it: one that finds a block open is refused, its body never run --; the connection updates that record at the
+  messages of the statements that run in the block, and lets it go where the block ends; every decision is taken at a
+  sync point -- once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT
+  if open and sound, ROLLBACK if failed, nothing if the body ended it (its outcome: success for a COMMIT, a ROLLBACK,
+  a PREPARE TRANSACTION the server accepted, the server's error for one answered against it); after a failed COMMIT,
+  ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT
+  an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A frame destroyed while
+  its block is open leaves that block to the connection, which ends it by the same rule. A statement outside a wrapper
+  pays one test of a null pointer at its CommandComplete, its ErrorResponse and its ReadyForQuery. Cases
+  (`tests/system/connection/startup-error.cpp`, on the suite's responder):
+  `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
+  `ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit`, `TwoWithTransactionsBegunInOneDrainRunOneAtATime`,
+  `ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst`, `AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen`,
+  `ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTheRule`, `AStreamsOwnBlockEndsByTheServersWord`,
+  `AnAbandonedBlockSurvivesEveryTeardownOrder`; on PostgreSQL itself
+  (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (100
+  rounds a row: the other unit waiting, retrying, beside a stream, and a control),
+  `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN).
 - **The server's error that ended a session is the connection's error, every attempt says how it ended, and a run
   that spends its policy says why its last attempt failed (Huly QB-1283).** A server that fails a session's startup
   sends a FATAL and closes the link. When the FATAL comes after AuthenticationOk, the session was live: 53300 for a
@@ -175,8 +222,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   it over TLS with `channel_binding=disable` (18.7, run); qbm-pgsql has it since this release (`channel_binding`, ###
   Added). The bound is unchanged, and is
   not this entry's to move: on a link whose certificate is not verified the same party can ask for a cleartext or an MD5
-  password instead, which the client answers on any link unless `require_auth` or `channel_binding = "require"` forbids
-  it (### Added) -- one row of the SCRAM table fails closed by name, an
+  password instead, which the client answers on any link unless `require_auth` or `channel_binding =
+  channel_binding_mode::require` forbids it (### Added) -- one row of the SCRAM table fails closed by name, an
   unverified link does not thereby resist an active party (`ssl_verify_mode::full` is what verifies the server). An
   authentication request once the startup is settled -- under the hook, on a ready session -- ends the link as a
   protocol violation (`protocol`), unanswered, never a refusal written over a session that goes on. 3.3.0 handled it
@@ -530,12 +577,24 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed (a syntax error in the COMMIT text: `E:42601 | Z:E`, PostgreSQL 18.7) -- the status stays as it was until the
   ReadyForQuery says which, and `last_transaction_failed()` is set there when the block ended; a later statement of a
   string is read at the ReadyForQuery too (an `INSERT ...; COMMIT` whose COMMIT fails reads failed and open until
-  `Z:I`). `with_transaction` sends ROLLBACK after any failed COMMIT, as 3.3.0 did (a ROLLBACK outside a block is a
-  warning, never a harm).
-  `with_transaction` sends ROLLBACK, not COMMIT, when the block has failed at its body's end, and fails with 25P02; a
-  body that ended the block itself owns its outcome -- its own COMMIT answered ROLLBACK is a 25P02 failure
-  (`last_transaction_failed()`), a deliberate COMMIT or ROLLBACK keeps its success -- and nothing more is sent to a
-  session no longer in its block. On the connection it then leaves `error()` and the result: made from the connection's
+  `Z:I`). `with_transaction` -- and a `query_stream`'s own block -- acts on ITS block, on the server's word. Its BEGIN
+  arms a record of the block it opens (a BEGIN that finds a block open is refused, "connection already in a transaction
+  block", and the body never runs); every decision after it is taken once each statement queued before has had its
+  ReadyForQuery, on that record -- never on `in_transaction()` when the coroutine happens to run: a COMMIT that ran and
+  failed leaves the session idle, and another unit of work may have begun a block of its own by then. When the body
+  returns: the block open and sound, COMMIT; open and failed, ROLLBACK and 25P02; ended by the body with a COMMIT, a
+  ROLLBACK or a PREPARE TRANSACTION the server accepted, nothing is sent and the body's value is the success --
+  "success" means the body returned and its block did not end against it --; ended against the statement meant to end it
+  (an ERROR, a COMMIT answered ROLLBACK), the failure with the server's error, nothing sent; ended by the end of the
+  session, the failure. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the block left
+  open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's, ended as
+  every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline (`with_deadline()`),
+  which destroys the wrapper. A wrapper -- or the last stream of a block -- whose frame is destroyed while its block is
+  open leaves that block to the connection, which ends it by the same rule: once every statement queued before has had
+  its ReadyForQuery, ROLLBACK if the block is still open there, nothing if it ended. A server that holds a ReadyForQuery
+  holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that rule and the
+  next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result: made from the
+  connection's
   own drain, or from one of its hooks or callbacks while it is not `ready` (a session that ended, or one not begun yet),
   as it found them; if a session -- a live link, from AuthenticationOk, lost or ended by the client -- ended while it
   waited, `error()` is the connection's word at return (the loss, the FATAL, the client's end -- or, once a new
@@ -571,7 +630,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   transaction status is the server's word at a statement's ReadyForQuery but for a statement that ran and is its
   string's first (3.3.0 read it at the ReadyForQuery alone): an ERROR answering a statement that would end the block
   leaves it as it was until then, and START TRANSACTION starts a block as BEGIN does (`C:START TRANSACTION`, PostgreSQL
-  18.7, measured by review 66-M); `with_transaction` sends ROLLBACK after any failed COMMIT, as 3.3.0 did; a savepoint's
+  18.7, measured by review 66-M); after a failed COMMIT, `with_transaction` and a stream's own block send ROLLBACK only
+  when that COMMIT's ReadyForQuery left the block open (3.3.0, read, sent it after any failed COMMIT: after a COMMIT
+  that ran and failed, that ROLLBACK ended the transaction another unit of work had begun on the connection, whose
+  statements then ran alone while it was told "rolled back"); a body that ended its block itself is told how that block
+  ended (3.3.0 sent a COMMIT of its own after it and reported success); a wrapper whose frame is destroyed while its
+  block is open leaves no block open (3.3.0, read, left it open: every later
+  `with_transaction` on the connection was refused); a savepoint's
   error callback that throws rolls the block back and the link goes on (3.3.0 ended the link, measured by review 66-K);
   a savepoint that was rolled back to reports why and runs its fluent `.error()`, not its `.then()` (3.3.0, awaited from
   main, read the freed savepoint, measured by review 66-J; not awaited, it ran the `.then()` and not the `.error()`,

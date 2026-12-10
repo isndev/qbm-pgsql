@@ -70,6 +70,56 @@ protected:
 
 } // namespace
 
+namespace transaction_advanced_test {
+using qb::pg::detail::Transaction;
+
+/// A unit of work whose body runs `sql`, then its with_transaction's verdict; `body_ran` once its statement answered.
+qb::io::async::task<void>
+unit_of_work(qb::pg::tcp::database &db, std::string sql, std::string &verdict, bool &body_ran, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, [&body_ran, sql](Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute(sql);
+        body_ran = true;
+    });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    done    = true;
+}
+
+/// A query_stream whose cursor writes (a volatile function) -- its own block then has something to commit.
+qb::io::async::task<void>
+streaming_unit(qb::pg::tcp::database &db, std::string sql, std::string &verdict, bool &streamed, bool &done) {
+    auto r   = co_await db.query_stream(std::move(sql), 10, [](auto const &) {});
+    streamed = true;
+    verdict  = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    done     = true;
+}
+
+/// Another unit of work on the same connection: once the connection is out of a block (or, `retries`, trying again
+/// when told it is in one), a transaction of two statements -- the second fails on a duplicate key.
+qb::io::async::task<void>
+other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string &verdict, bool &done) {
+    for (;;) {
+        if (!go || (!retries && db.in_transaction())) {
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            continue;
+        }
+        auto r = co_await qb::pg::with_transaction(db, [](Transaction &tr) -> qb::io::async::task<void> {
+            for (int i = 0; i < 2; ++i) {
+                auto one = co_await tr.execute("INSERT INTO qb_unit_b VALUES (1)");
+                if (!one.ok())
+                    throw qb::pg::transaction_abort{one.error()};
+            }
+        });
+        if (retries && !r.ok() && std::string{r.error().what()}.find("already in a transaction block") != std::string::npos) {
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            continue;
+        }
+        verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+        break;
+    }
+    done = true;
+}
+} // namespace transaction_advanced_test
+
 /**
  * @brief A block that FAILED is never committed, awaited from main or not (Huly QB-1283, review 66-J M1).
  *
@@ -909,4 +959,109 @@ main(int argc, char **argv) {
     qb::io::async::init();
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
+}
+
+/**
+ * @brief A COMMIT that RAN and failed (a deferred constraint: ERROR, then ReadyForQuery 'I') ended its block, rolled back.
+ *        Another unit of work that begins once the connection is out of that block -- waiting for it, or trying again
+ *        when refused -- runs in a transaction of its own, whole: told its duplicate key, nothing of it stays. The
+ *        first unit -- a with_transaction, a query_stream's own block -- sends nothing after its failed COMMIT, the rule
+ *        that keeps the other unit's block from being ended under it (Huly QB-1283). The control: a COMMIT that succeeds.
+ */
+TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction) {
+    using namespace transaction_advanced_test;
+    using namespace std::chrono_literals;
+    auto run = [this](char const *sql) {
+        return static_cast<bool>(db_->execute(sql, discard_query, discard_error).await());
+    };
+    (void) run("DROP TABLE IF EXISTS qb_unit_child, qb_unit_parent, qb_unit_b");
+    (void) run("DROP FUNCTION IF EXISTS qb_unit_write()");
+    ASSERT_TRUE(run("CREATE TABLE qb_unit_parent(id int primary key)"));
+    ASSERT_TRUE(run("CREATE TABLE qb_unit_child(id int, pid int REFERENCES qb_unit_parent(id) DEFERRABLE INITIALLY DEFERRED)"));
+    ASSERT_TRUE(run("CREATE TABLE qb_unit_b(id int primary key)"));
+    ASSERT_TRUE(run("CREATE FUNCTION qb_unit_write() RETURNS int AS 'INSERT INTO qb_unit_child VALUES (1, 999) RETURNING 1' LANGUAGE sql"));
+    struct Row {
+        char const *name;
+        bool        stream, fails, retries;
+    };
+    for (auto const &row :
+         {Row{"with_transaction, the other unit waits", false, true, false},
+          Row{"with_transaction, the other unit retries when refused", false, true, true},
+          Row{"query_stream's own block, the other unit waits", true, true, false},
+          Row{"control: a COMMIT that succeeds", false, false, false}}) {
+        SCOPED_TRACE(row.name);
+        int kept = 0, rounds = 0, a_failed = 0, b_failed = 0;
+        for (int round = 0; round < 100; ++round) {
+            std::string a = "<not answered>", b = "<not answered>";
+            bool        body_ran = false, a_done = false, b_done = false;
+            if (row.stream)
+                qb::io::async::coro_scheduler().spawn(streaming_unit(*db_, "SELECT qb_unit_write()", a, body_ran, a_done));
+            else
+                qb::io::async::coro_scheduler().spawn(unit_of_work(*db_,
+                                                                   row.fails
+                                                                       ? std::string{"INSERT INTO qb_unit_child VALUES (1, 999)"}
+                                                                       : "INSERT INTO qb_unit_parent VALUES (" + std::to_string(round) + ")",
+                                                                   a, body_ran, a_done));
+            qb::io::async::coro_scheduler().spawn(other_unit(*db_, body_ran, row.retries, b, b_done));
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 10s)) << "round " << round;
+            ++rounds;
+            a_failed += a == "23503";
+            b_failed += b == "23505";
+            kept += !run("INSERT INTO qb_unit_b VALUES (1)"); // B was told it failed: its first row must not be there
+            ASSERT_TRUE(run("DELETE FROM qb_unit_b"));
+            ASSERT_FALSE(db_->in_transaction()) << "round " << round << ": a block was left open";
+        }
+        EXPECT_EQ(rounds, 100);
+        EXPECT_EQ(a_failed, row.fails ? 100 : 0);
+        EXPECT_EQ(b_failed, 100);
+        EXPECT_EQ(kept, 0) << "a transaction told it failed and rolled back left a row committed";
+    }
+    (void) run("DROP TABLE IF EXISTS qb_unit_child, qb_unit_parent, qb_unit_b");
+    (void) run("DROP FUNCTION IF EXISTS qb_unit_write()");
+}
+
+/**
+ * @brief A body that ends its block itself: by a COMMIT that the server fails (a deferred constraint), it is never
+ *        told committed -- 300 rounds; by a ROLLBACK (a dry run), it is its own outcome, nothing of it kept; by a
+ *        COMMIT AND CHAIN, the block goes on and with_transaction commits the chained transaction (Huly QB-1283).
+ */
+TEST_F(AdvancedTransactionTest, ABodyThatEndsItsBlockIsToldHowItEnded) {
+    auto run = [this](char const *sql) {
+        return static_cast<bool>(db_->execute(sql, discard_query, discard_error).await());
+    };
+    (void) run("DROP TABLE IF EXISTS qb_body_child, qb_body_parent");
+    ASSERT_TRUE(run("CREATE TABLE qb_body_parent(id int primary key)"));
+    ASSERT_TRUE(run("CREATE TABLE qb_body_child(id int, pid int REFERENCES qb_body_parent(id) DEFERRABLE INITIALLY DEFERRED)"));
+    int told_committed = 0, told_failed = 0, rounds = 0;
+    for (int round = 0; round < 300; ++round) {
+        auto r = qb::io::async::run_sync(qb::pg::with_transaction(*db_, [](Transaction &tr) -> qb::io::async::task<void> {
+            (void) co_await tr.execute("INSERT INTO qb_body_child VALUES (1, 999)");
+            (void) co_await tr.execute("COMMIT"); // the body ends its block; the reply is not read
+        }));
+        ++rounds;
+        told_committed += r.ok();
+        told_failed += !r.ok() && std::string{r.error().code} == "23503";
+    }
+    EXPECT_EQ(rounds, 300);
+    EXPECT_EQ(told_committed, 0) << "a transaction its own COMMIT failed (rolled back) was told committed";
+    EXPECT_EQ(told_failed, 300) << "the failure is the server's own error";
+
+    auto dry = qb::io::async::run_sync(qb::pg::with_transaction(*db_, [](Transaction &tr) -> qb::io::async::task<int> {
+        (void) co_await tr.execute("INSERT INTO qb_body_parent VALUES (1)");
+        (void) co_await tr.execute("ROLLBACK");
+        co_return 7;
+    }));
+    ASSERT_TRUE(dry.ok()) << dry.error().what();
+    EXPECT_EQ(dry.result(), 7);
+    EXPECT_TRUE(run("INSERT INTO qb_body_parent VALUES (1)")) << "the dry run's row was kept";
+
+    auto chained = qb::io::async::run_sync(qb::pg::with_transaction(*db_, [](Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute("INSERT INTO qb_body_parent VALUES (2)");
+        (void) co_await tr.execute("COMMIT AND CHAIN");
+        (void) co_await tr.execute("INSERT INTO qb_body_parent VALUES (3)");
+    }));
+    ASSERT_TRUE(chained.ok()) << chained.error().what();
+    EXPECT_FALSE(db_->in_transaction()) << "the chained transaction was left open";
+    EXPECT_FALSE(run("INSERT INTO qb_body_parent VALUES (3)")) << "the chained transaction was not committed";
+    (void) run("DROP TABLE IF EXISTS qb_body_child, qb_body_parent");
 }
