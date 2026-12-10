@@ -2335,10 +2335,12 @@ private:
                 // parent until no code below still reads next_cmd.
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
-                // A node that failed leaves with work still queued on it: not sent, each statement told (QB-1283).
+                // A node that failed leaves with work still queued on it -- a statement's callback whose statement
+                // failed, a block's ROLLBACK goes the other way (process_query) --: not sent, each statement told (QB-1283).
                 if (auto *leaving = next_cmd->next_transaction(); leaving != nullptr && !leaving->result()) [[unlikely]]
-                    leaving->fail_queued(
-                        error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + leaving->error().what()});
+                    leaving->fail_queued(error::client_error{
+                        std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
+                    });
                 next_cmd->pop_transaction();
                 if (!_session_live)
                     return false;

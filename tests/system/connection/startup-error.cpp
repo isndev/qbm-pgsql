@@ -1845,11 +1845,17 @@ private:
                     tag = "RELEASE";
                 }
             } else if (starts("SAVEPOINT")) {
-                savepoints.push_back(name_of(text));
-                tag = "SAVEPOINT";
+                if (text.find("BAD") != std::string::npos) {
+                    code    = "42601";
+                    message = "syntax error at or near a bad savepoint";
+                } else {
+                    savepoints.push_back(name_of(text));
+                    tag = "SAVEPOINT";
+                }
             } else if (text.find("BAD") != std::string::npos) {
-                code    = "42703";
-                message = "column \"bad_col\" does not exist";
+                code = "42703";
+                message =
+                    text.find("BAD_COL2") != std::string::npos ? "column \"bad_col2\" does not exist" : "column \"bad_col\" does not exist";
             } else if (starts("INSERT")) {
                 tag = "INSERT 0 1";
             }
@@ -6162,6 +6168,16 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
             EXPECT_FALSE(st);
             EXPECT_EQ(code_of(st), "42703") << shown(st);
         }
+    {
+        SCOPED_TRACE("m3: the begin callback threw and the block's error callback disconnects, awaited on the connection");
+        TxSession s;
+        auto      st = s.db.begin([](Tx &) { throw std::runtime_error("the callback threw"); },
+                                  [&s](qb::pg::error::db_error const &) { s.db.disconnect(); })
+                           .await();
+        EXPECT_FALSE(st);
+        EXPECT_EQ(std::string{st.error().what()}, "the callback threw")
+            << "the throw is told before the block's error callback runs: " << shown(st);
+    }
     for (const int where : {1, 2, 0}) {
         SCOPED_TRACE(where == 1   ? "m3: the begin callback threw, awaited on the connection"
                      : where == 2 ? "m3: a block statement's success callback threw, awaited on the connection"
@@ -6224,7 +6240,8 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
 // one its failing statement's error callback queued, one queued after the failing one -- and a coroutine that awaited a
 // statement of that block was never resumed (3.3.0 the same). Not sent, each is told now, a client error naming the
 // block's failure; the coroutine resumes with it. Twin: the block does not fail -- everything is sent and succeeds
-// (review 66-K d2).
+// (review 66-K d2). The same with no block: a statement queued from a top-level statement's callback after one that
+// failed was dropped untold; it is told now.
 TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
     using Tx = qb::pg::detail::Transaction;
     for (const bool fail : {true, false}) {
@@ -6266,6 +6283,23 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
             EXPECT_TRUE(awaited->ok) << awaited->what;
             EXPECT_EQ(read, "BEGIN | INSERT INTO T VALUES (1) | INSERT INTO T VALUES (3) | INSERT INTO T VALUES (5) | COMMIT");
         }
+    }
+    {
+        SCOPED_TRACE("no block: a top-level statement's callback queued a failing statement and another");
+        TxSession   s;
+        std::string e5;
+        s.db.execute(
+            insert(1),
+            [&e5](Tx &q) {
+                q.execute(kBad, qb::pg::discard_query, qb::pg::discard_error);
+                q.execute(insert(5), qb::pg::discard_query, [&e5](qb::pg::error::db_error const &e) { e5 = e.what(); });
+            },
+            qb::pg::discard_error);
+        auto st = s.db.await();
+        EXPECT_FALSE(st);
+        EXPECT_EQ(e5, "not sent: the statement it was queued under had failed -- column \"bad_col\" does not exist");
+        EXPECT_EQ(s.backend.read(), "INSERT INTO T VALUES (1) | INSERT INTO T (BAD_COL) VALUES (99)")
+            << "a statement of the failed node was sent";
     }
 }
 
@@ -6325,6 +6359,167 @@ TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
         EXPECT_EQ(std::string{first.error().code}, "42703") << shown(first);
         EXPECT_FALSE(second);
         EXPECT_EQ(std::string{second.error().code}, "42703") << "the ROLLBACK reported without its cause: " << shown(second);
+    }
+}
+
+// A failed block's ROLLBACK, heard by an await() on the connection after the block's (or a savepoint's) own await(),
+// reports the block's cause -- review 66-K's 17 awaited matrix runs that end in ROLLBACK, each `FAILED unknown error` on
+// the connection (d3). The block's own await() reports the same cause. `begin_cb_throws` is the one run whose block is
+// awaited on the connection only: its callback threw, it sends nothing it queued and completes in that callback's turn
+// (d4).
+TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnection) {
+    using Tx = qb::pg::detail::Transaction;
+    enum class Through { block, savepoint, connection };
+    struct Run {
+        char const                      *name;
+        Through                          through;
+        char const                      *cause; ///< a fragment of the cause the connection's await() reports
+        std::function<void(Tx &, Tx *&)> body;  ///< the begin callback's body; sets the savepoint awaited, if any
+    };
+    auto ok                   = qb::pg::discard_query;
+    auto none                 = qb::pg::discard_error;
+    auto sp_rollback_to_fails = [ok, none](Tx &tr, Tx *&sp_out) {
+        tr.execute(insert(1), ok, none);
+        tr.savepoint(
+            "sp1",
+            [&sp_out, ok, none](Tx &sp) {
+                sp_out = &sp;
+                sp.execute(insert(2), ok, none);
+                sp.execute("RELEASE SAVEPOINT \"sp1\"", ok, none);
+                sp.execute(kBad, ok, none);
+            },
+            none);
+        tr.execute(insert(3), ok, none).then([](Tx &) {});
+    };
+    auto sp_release_fails = [ok, none](Tx &tr, Tx *&sp_out) {
+        tr.execute(insert(1), ok, none);
+        tr.savepoint(
+            "sp1",
+            [&sp_out, ok, none](Tx &sp) {
+                sp_out = &sp;
+                sp.execute(insert(2), ok, none);
+                sp.execute("RELEASE SAVEPOINT \"sp1\"", ok, none);
+            },
+            none);
+        tr.execute(insert(3), ok, none);
+    };
+    auto sp_recovered_then_block_stmt_fails = [ok, none](Tx &tr, Tx *&sp_out) {
+        tr.execute(insert(1), ok, none);
+        tr.savepoint(
+            "sp1",
+            [&sp_out, ok, none](Tx &sp) {
+                sp_out = &sp;
+                sp.execute(kBad, ok, none);
+            },
+            none);
+        tr.execute(insert(3), ok, none);
+        tr.execute("INSERT INTO t (bad_col2) VALUES (98)", ok, none);
+        tr.execute(insert(6), ok, none).then([](Tx &) {}).error([](qb::pg::error::db_error const &) {});
+    };
+    const std::vector<Run> runs = {
+        {"stmt_fails", Through::block, "\"bad_col\"",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.execute(kBad, ok, none);
+             tr.execute(insert(3), ok, none).then([](Tx &) {}).error([](qb::pg::error::db_error const &) {});
+         }},
+        {"nested_stmt_fails", Through::block, "\"bad_col\"",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), [ok, none](Tx &q) { q.execute(kBad, ok, none); }, none);
+             tr.execute(insert(3), ok, none);
+         }},
+        {"success_cb_throws", Through::block, "the success callback threw",
+         [none](Tx &tr, Tx *&) { tr.execute(insert(1), [](Tx &) { throw std::runtime_error("the success callback threw"); }, none); }},
+        {"begin_cb_throws", Through::connection, "the begin callback threw",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             throw std::runtime_error("the begin callback threw");
+         }},
+        {"then_throws", Through::block, "the then threw",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none).then([](Tx &) { throw std::runtime_error("the then threw"); });
+             tr.execute(insert(3), ok, none);
+         }},
+        {"nested_then_throws", Through::block, "the nested then threw",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(
+                 insert(1),
+                 [ok, none](Tx &q) { q.execute(insert(2), ok, none).then([](Tx &) { throw std::runtime_error("the nested then threw"); }); },
+                 none);
+             tr.execute(insert(3), ok, none);
+         }},
+        {"fluent_error_throws", Through::block, "\"bad_col\"",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.execute(kBad, ok, none).error([](qb::pg::error::db_error const &) { throw std::runtime_error("the fluent error threw"); });
+             tr.execute(insert(3), ok, none);
+         }},
+        {"unknown_prepared_refused", Through::block, "couldn't be processed",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.execute("startup_error_no_such_statement", qb::pg::detail::QueryParams{}, ok, none);
+             tr.execute(insert(3), ok, none);
+         }},
+        {"stmt_fails_its_error_cb_queues_on_the_block", Through::block, "\"bad_col\"",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.execute(kBad, ok, [&tr, ok, none](qb::pg::error::db_error const &) { tr.execute(insert(7), ok, none); });
+             tr.execute(insert(3), ok, none);
+         }},
+        {"stmt_fails_its_error_cb_sets_the_blocks_result_true", Through::block, "\"bad_col\"",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.execute(kBad, ok, [&tr](qb::pg::error::db_error const &) { tr.result(true); });
+             tr.execute(insert(3), ok, none).then([](Tx &q) { q.result(true); });
+         }},
+        {"sp_create_fails", Through::block, "a bad savepoint",
+         [ok, none](Tx &tr, Tx *&) {
+             tr.execute(insert(1), ok, none);
+             tr.savepoint("bad", [ok, none](Tx &sp) { sp.execute(insert(2), ok, none); }, none);
+             tr.execute(insert(3), ok, none);
+         }},
+        {"sp_rollback_to_fails", Through::block, "savepoint does not exist", sp_rollback_to_fails},
+        {"sp_rollback_to_fails", Through::savepoint, "savepoint does not exist", sp_rollback_to_fails},
+        {"sp_release_fails", Through::block, "savepoint does not exist", sp_release_fails},
+        {"sp_release_fails", Through::savepoint, "savepoint does not exist", sp_release_fails},
+        {"sp_recovered_then_block_stmt_fails", Through::block, "\"bad_col2\"", sp_recovered_then_block_stmt_fails},
+        {"sp_recovered_then_block_stmt_fails", Through::savepoint, "\"bad_col2\"", sp_recovered_then_block_stmt_fails},
+    };
+    for (auto const &run : runs) {
+        SCOPED_TRACE(std::string{run.name}
+                     + (run.through == Through::block       ? ", the block awaited"
+                        : run.through == Through::savepoint ? ", the savepoint awaited"
+                                                            : ", on the connection only"));
+        const int hold = run.through == Through::savepoint ? 3 : 1;
+        TxSession s([hold, &run](std::string const &, int index) {
+            Wish w;
+            w.hold = run.through != Through::connection && index == hold;
+            return w;
+        });
+        Tx       *block = nullptr, *sp = nullptr;
+        s.db.begin(
+            [&](Tx &tr) {
+                block = &tr;
+                run.body(tr, sp);
+            },
+            none);
+        std::string own;
+        if (run.through != Through::connection) {
+            Tx *const *awaited = run.through == Through::block ? &block : &sp;
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return *awaited != nullptr && s.backend.queries() >= hold + 1; }, 5s))
+                << s.backend.read();
+            s.backend.release();
+            auto st = (*awaited)->await();
+            own     = st.error().what();
+        }
+        auto root = s.db.await();
+        EXPECT_FALSE(root);
+        EXPECT_NE(std::string{root.error().what()}.find(run.cause), std::string::npos) << "the ROLLBACK without its cause: " << shown(root);
+        if (run.through == Through::block) {
+            EXPECT_EQ(own, std::string{root.error().what()}) << "the block's own await() and the connection's";
+        }
+        const std::string read = s.backend.read();
+        EXPECT_EQ(read.substr(read.size() >= 8 ? read.size() - 8 : 0), "ROLLBACK") << read;
     }
 }
 
