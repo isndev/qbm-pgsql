@@ -941,6 +941,9 @@ private:
             : _db(db)
             , _alive(std::move(alive))
             , _sleep(qb::io::async::sleep(wait)) {}
+        // Its destructor takes back what await_suspend() registered: a copy would undo it for the live one (QB-302).
+        backoff_awaiter(backoff_awaiter const &)            = delete;
+        backoff_awaiter &operator=(backoff_awaiter const &) = delete;
         ~backoff_awaiter() {
             if (*_alive && _db._backoff == this)
                 _db._backoff = nullptr; // resumed, or destroyed while it waits: nothing of this frame stays behind
@@ -953,6 +956,7 @@ private:
 
         void
         await_suspend(std::coroutine_handle<> h) {
+            qb::io::async::track_suspension(h, "pgsql back-off");
             _db._backoff = this;
             _sleep.await_suspend(h);
         }
