@@ -5654,6 +5654,46 @@ TEST(PgsqlStartupError, ABlocksStatusCarriesTheLossNotACallbacksRefusal) {
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
         backend.join();
     }
+    {
+        // The in-flight statement belongs to a SAVEPOINT of the awaited block: its failure is recorded, before its
+        // callback, on the savepoint only (query_failed(): the node and its parent) -- the block's frame hears the loss
+        // from the session's end recorded on every frame, or from no one before that callback's refused push.
+        SCOPED_TRACE("a savepoint's statement in flight; its callback pushes on the block");
+        Responder backend([](std::string const &text, int index) {
+            Answer a = answer_by_text(text);
+            if (text.rfind("SAVEPOINT", 0) == 0)
+                a.tag = "SAVEPOINT";
+            if (index == 2) {
+                a.kind = Answer::Kind::close; // the savepoint's statement: the backend closes under it once released
+                a.hold = true;
+            }
+            return a;
+        });
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        qb::pg::detail::Transaction *block = nullptr;
+        std::string                  handed, refused;
+        db.begin([&](qb::pg::detail::Transaction &tr) {
+            block = &tr;
+            tr.savepoint("sp", [&](qb::pg::detail::Transaction &sp) {
+                sp.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &e) {
+                    handed = e.what();
+                    block->execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e2) { refused = e2.what(); });
+                });
+            });
+        });
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return block != nullptr && backend.queries() == 3; }, 5s));
+        backend.release();
+        auto st = block->await();
+        EXPECT_EQ(handed, "database disconnected");
+        EXPECT_EQ(refused, "connection is not established; query rejected (the handle is disconnected)") << "premise";
+        EXPECT_FALSE(st);
+        EXPECT_EQ(std::string{st.error().what()}, "database disconnected") << "the block's status: " << shown(st);
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
+        backend.join();
+    }
 }
 
 // A failing statement's error is recorded BEFORE its callback runs, on the connection too: its error callback called
