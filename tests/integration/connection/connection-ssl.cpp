@@ -336,6 +336,65 @@ TEST_F(SslConnection, ScramChannelBindingNegotiatedOverTls) {
                                                 "TLS against the pinned SCRAM role";
 }
 
+/**
+ * @brief channel_binding and require_auth against the live server, as its configuration allows unchanged (Huly QB-1283).
+ *
+ * The pinned DSN is a scram-sha-256 role over TLS (the operator's word): over TLS, `require` and `prefer` bind,
+ * `disable` connects unbound (gs2 `n`, which the server accepts beside -PLUS); require_auth `scram-sha-256` and
+ * `!password,!md5` connect, `password`, `md5`, `none` and `!scram-sha-256` are refused, the request named, before the
+ * client answers it (`handshake_refused`). On the cleartext link of the same server, `require` is refused before anything
+ * is sent and `disable` connects.
+ */
+TEST_F(SslConnection, ChannelBindingAndRequireAuthAgainstTheLiveServer) {
+    if (!ssl_dsn_pinned())
+        GTEST_SKIP() << "QB_PG_SSL_DSN is unset, so no SCRAM-over-TLS server is pinned; set it to a scram-sha-256 role over TLS.";
+    struct Row {
+        const char *channel_binding, *require_auth;
+        bool        ready, bound;
+        const char *refusal;
+    };
+    for (auto const &row :
+         {Row{"require", "", true, true, ""}, Row{"prefer", "", true, true, ""}, Row{"disable", "", true, false, ""},
+          Row{"require", "scram-sha-256", true, true, ""}, Row{"prefer", "!password,!md5", true, true, ""},
+          Row{"prefer", "password", false, false, "require_auth=password: the server asked for scram-sha-256"},
+          Row{"prefer", "md5", false, false, "require_auth=md5: the server asked for scram-sha-256"},
+          Row{"prefer", "none", false, false, "require_auth=none: the server asked for scram-sha-256"},
+          Row{"prefer", "!scram-sha-256", false, false, "require_auth=!scram-sha-256: the server asked for scram-sha-256"}}) {
+        SCOPED_TRACE(std::string{"TLS, channel_binding="} + row.channel_binding + ", require_auth=" + row.require_auth);
+        auto opts            = qb::pg::connection_options::parse(dsn_ssl_string());
+        opts.channel_binding = row.channel_binding;
+        opts.require_auth    = row.require_auth;
+        qb::pg::tcp::ssl::database db;
+        const bool                 ready = qb::io::async::run_sync(db.connect(opts));
+        if (row.ready) {
+            EXPECT_TRUE(ready) << db.error().what();
+            EXPECT_EQ(db.used_channel_binding(), row.bound);
+        } else {
+            EXPECT_FALSE(ready);
+            EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+            EXPECT_NE(std::string{db.error().what()}.find(row.refusal), std::string::npos) << db.error().what();
+        }
+        db.disconnect();
+    }
+    for (const char *cb : {"require", "disable"}) {
+        SCOPED_TRACE(std::string{"cleartext link, channel_binding="} + cb);
+        auto opts            = qb::pg::connection_options::parse(dsn_ssl_string());
+        opts.channel_binding = cb;
+        qb::pg::tcp::database db;
+        const bool            ready = qb::io::async::run_sync(db.connect(opts));
+        if (std::string{cb} == "disable") {
+            EXPECT_TRUE(ready) << db.error().what();
+            EXPECT_FALSE(db.used_channel_binding());
+        } else {
+            EXPECT_FALSE(ready);
+            EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+            EXPECT_EQ(std::string{db.error().what()},
+                      "channel_binding=require, and this connection is not TLS: channel binding needs a TLS link");
+        }
+        db.disconnect();
+    }
+}
+
 // ======================================================================================
 // SSL WORKLOAD — drive the stcp (qb::pg::tcp::ssl::database) Database<> protocol handlers
 // ======================================================================================

@@ -122,6 +122,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2057,6 +2058,196 @@ await_a_statement_of(qb::pg::detail::Transaction &block, std::shared_ptr<Awaited
     a->resumed_again = true;
     a->again         = again.ok() ? std::string{"ok"} : std::string{again.error().what()};
 }
+
+#ifdef QB_HAS_SSL
+/// What a server asks for, in AuthBackend.
+enum class Ask { sasl_plus_and_plain, sasl_plain, sasl_plus, cleartext, md5, trust };
+
+/// A backend on one link -- TLS with the given certificate, or cleartext -- that asks for ONE authentication method and
+/// records what the client answers: its SASL mechanism and gs2 header, its password message; or that the client
+/// answers nothing (it closes); or that it never connected. `trust`: AuthenticationOk and ReadyForQuery, then it waits for
+/// the client's close (channel_binding / require_auth, the sixteenth pass).
+class AuthBackend {
+public:
+    AuthBackend(Ask ask, std::optional<qb::io::ssl::Context> tls)
+        : _ask(ask)
+        , _tls(std::move(tls)) {
+        _listening = (!_tls || _tls->ok()) && _listener.listen_v4(0, "127.0.0.1") == qb::io::SocketStatus::Done;
+        if (!_listening)
+            return;
+        _port   = _listener.local_endpoint().port();
+        _thread = std::thread([this] {
+            serve();
+            _ended = true;
+        });
+    }
+    AuthBackend(AuthBackend const &)            = delete;
+    AuthBackend &operator=(AuthBackend const &) = delete;
+    ~AuthBackend() {
+        join();
+    }
+    void
+    join() {
+        if (_thread.joinable())
+            _thread.join();
+        if (std::exchange(_listening, false))
+            _listener.disconnect();
+    }
+    [[nodiscard]] bool
+    listening() const noexcept {
+        return _listening;
+    }
+    [[nodiscard]] std::uint16_t
+    port() const noexcept {
+        return _port;
+    }
+    [[nodiscard]] bool
+    ended() const noexcept {
+        return _ended.load();
+    }
+    std::atomic<bool> connected{false}, answered{false};
+    std::string       mechanism, gs2, password; ///< what the client answered (read after join())
+
+private:
+    template <typename Recv, typename Send>
+    void
+    exchange(Recv recv, Send send) {
+        using namespace qb::pg::test::fake;
+        std::uint8_t length[4];
+        if (!recv(length, sizeof length) || get_i32(length) < 8u || get_i32(length) > 65536u)
+            return;
+        std::vector<std::uint8_t> startup(get_i32(length) - 4u);
+        if (!recv(startup.data(), startup.size()))
+            return;
+        std::vector<std::uint8_t> request;
+        switch (_ask) {
+            case Ask::sasl_plus_and_plain:
+                request = authentication_sasl({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"});
+                break;
+            case Ask::sasl_plain:
+                request = authentication_sasl({"SCRAM-SHA-256"});
+                break;
+            case Ask::sasl_plus:
+                request = authentication_sasl({"SCRAM-SHA-256-PLUS"});
+                break;
+            case Ask::cleartext:
+                request = backend_msg('R', {0, 0, 0, 3});
+                break;
+            case Ask::md5:
+                request = backend_msg('R', {0, 0, 0, 5, 's', 'a', 'l', 't'});
+                break;
+            case Ask::trust:
+                request = together({authentication_ok(), ready_for_query()});
+                break;
+        }
+        if (!send(request))
+            return;
+        std::uint8_t tag = 0;
+        if (!recv(&tag, 1) || tag != 'p')
+            return; // the client closed (a refusal) or, after trust, ended the session
+        std::uint8_t size[4];
+        if (!recv(size, sizeof size) || get_i32(size) < 4u || get_i32(size) > 65536u)
+            return;
+        std::vector<std::uint8_t> body(get_i32(size) - 4u);
+        if (!recv(body.data(), body.size()))
+            return;
+        answered       = true;
+        const auto nul = std::find(body.begin(), body.end(), std::uint8_t{0});
+        if (_ask == Ask::cleartext || _ask == Ask::md5) {
+            password.assign(body.begin(), nul);
+            return;
+        }
+        // SASLInitialResponse: the mechanism, NUL-terminated; the first message's length; the first message.
+        mechanism.assign(body.begin(), nul);
+        if (body.end() - nul >= 5) {
+            const std::string first(nul + 5, body.end());
+            gs2 = first.substr(0, first.find(",n=") + 1);
+        }
+    }
+    void
+    serve() {
+        using namespace qb::pg::test::fake;
+        if (_tls) {
+            qb::io::tcp::ssl::socket session;
+            if (!accept_postgres_tls(_listener, *_tls, session))
+                return;
+            connected = true;
+            exchange([&session](std::uint8_t *at, std::size_t n) { return tls_recv_exact(session, at, n); },
+                     [&session](std::vector<std::uint8_t> const &m) { return tls_send_all(session, m); });
+            if (!answered) // an answer read: the backend closes at once; else it waits for the client's close
+                (void) tls_read_until_closed(session);
+            session.disconnect();
+            return;
+        }
+        if (qb::io::socket::handle_read_ready(_listener.native_handle(), 2s) <= 0)
+            return; // never connected: the client refused before it sent anything
+        qb::io::tcp::socket peer;
+        if (_listener.accept(peer) != qb::io::SocketStatus::Done)
+            return;
+        connected = true;
+        exchange([&peer](std::uint8_t *at, std::size_t n) { return recv_exact(peer, at, n, 5s); },
+                 [&peer](std::vector<std::uint8_t> const &m) { return send_all(peer, m); });
+        std::uint8_t sink = 0;
+        while (!answered && recv_exact(peer, &sink, 1, 5s)) {
+        }
+        peer.disconnect();
+    }
+
+    Ask                                 _ask;
+    std::optional<qb::io::ssl::Context> _tls;
+    qb::io::tcp::listener               _listener;
+    bool                                _listening = false;
+    std::uint16_t                       _port      = 0;
+    std::atomic<bool>                   _ended{false};
+    std::thread                         _thread;
+};
+
+/// The link a cell runs on.
+enum class Link { tls_with_hash, tls_without_hash, cleartext };
+
+/// What connect() with `channel_binding` and `require_auth` gave against an AuthBackend that asks `ask` on `link`.
+struct AuthCell {
+    bool                listening = false, connected = false, backend_connected = false, answered = false;
+    qb::io::down_reason down{};
+    std::string         error, mechanism, gs2, password;
+};
+
+AuthCell
+auth_cell(Link link, Ask ask, std::string const &channel_binding, std::string const &require_auth) {
+    AuthCell                            out;
+    std::optional<qb::io::ssl::Context> tls;
+    if (link != Link::cleartext)
+        tls = server_tls(link == Link::tls_with_hash ? EndPointHash::computable : EndPointHash::no_digest);
+    AuthBackend backend(ask, std::move(tls));
+    out.listening = backend.listening();
+    if (!out.listening)
+        return out;
+    auto options            = qb::pg::connection_options::parse("tcp://test:secret-pw@127.0.0.1:" + std::to_string(backend.port()) + "[test]");
+    options.channel_binding = channel_binding;
+    options.require_auth    = require_auth;
+    auto run                = [&](auto &db) {
+        out.connected = static_cast<bool>(qb::io::async::run_sync(db.connect(options)));
+        out.error     = db.error().what();
+        out.down      = db.down_reason();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+    };
+    if (link == Link::cleartext) {
+        qb::pg::tcp::database db;
+        run(db);
+    } else {
+        qb::pg::tcp::ssl::database db;
+        run(db);
+    }
+    backend.join();
+    out.backend_connected = backend.connected;
+    out.answered          = backend.answered;
+    out.mechanism         = backend.mechanism;
+    out.gs2               = backend.gs2;
+    out.password          = backend.password;
+    return out;
+}
+#endif // QB_HAS_SSL
 
 } // namespace startup_error_test
 
@@ -7752,6 +7943,182 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
         next.join();
     }
 }
+
+#ifdef QB_HAS_SSL
+// channel_binding, on libpq's model (the sixteenth pass, part B): every cell of {disable, prefer, require} x {the server
+// offers SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a cleartext password, MD5, trust} x
+// {TLS with an end-point hash, TLS without one (an Ed25519 certificate), a cleartext link}: what the client answers --
+// the SASL mechanism and its gs2 header, the password --, or the refusal, before which NOTHING was answered (the
+// backend received no password message, no SASL response); on a cleartext link channel_binding=require is refused
+// before anything is sent (the backend never sees a connection). prefer is today's behaviour, unchanged.
+TEST(PgsqlStartupError, ChannelBindingEveryCell) {
+    struct Expect {
+        std::string mechanism, gs2, refused; ///< refused: a fragment of the error, empty when the client answers
+        bool        ready  = false;          ///< trust: the session comes up
+        bool        nobody = false;          ///< refused before connecting
+    };
+    auto expected = [](std::string const &cb, Ask ask, Link link) -> Expect {
+        const bool tls = link != Link::cleartext, hash = link == Link::tls_with_hash;
+        if (!tls && cb == "require")
+            return {"", "", "channel_binding=require, and this connection is not TLS", false, true};
+        if (ask == Ask::trust)
+            return cb == "require" ? Expect{"", "", "channel_binding=require: the server authenticated the client without channel binding"}
+                                   : Expect{"", "", "", true};
+        if (ask == Ask::cleartext || ask == Ask::md5)
+            return cb == "require"
+                       ? Expect{"", "", std::string{"channel_binding=require: the server asked for "} + (ask == Ask::md5 ? "md5" : "password")}
+                       : Expect{};
+        const bool plus = ask != Ask::sasl_plain, plain = ask != Ask::sasl_plus;
+        if (cb == "disable")
+            return plain ? Expect{"SCRAM-SHA-256", "n,,", ""}
+                         : Expect{"", "", "channel_binding=disable: the server offers only SCRAM-SHA-256-PLUS"};
+        if (cb == "require") {
+            if (plus && hash)
+                return {"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", ""};
+            return {
+                "", "",
+                plus ? "channel_binding=require: the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash"
+                     : "channel_binding=require: the server offers SCRAM-SHA-256, and the session needs SCRAM-SHA-256-PLUS"
+            };
+        }
+        if (!tls)
+            return plain ? Expect{"SCRAM-SHA-256", "n,,", ""} : Expect{"", "", "the server offers only SCRAM-SHA-256-PLUS"};
+        if (plus)
+            return hash ? Expect{"SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,", ""} : Expect{"", "", "which needs the TLS end-point hash"};
+        return {"SCRAM-SHA-256", "y,,", ""};
+    };
+    for (std::string const cb : {"disable", "prefer", "require"})
+        for (const Link link : {Link::tls_with_hash, Link::tls_without_hash, Link::cleartext})
+            for (const Ask ask : {Ask::sasl_plus_and_plain, Ask::sasl_plain, Ask::sasl_plus, Ask::cleartext, Ask::md5, Ask::trust}) {
+                if (link == Link::cleartext && cb == "require" && ask != Ask::sasl_plus_and_plain)
+                    continue; // one cell says it: refused before anything is sent, whatever the server would ask
+                SCOPED_TRACE("channel_binding=" + cb + ", ask " + std::to_string(static_cast<int>(ask)) + ", link "
+                             + std::to_string(static_cast<int>(link)));
+                const auto e = expected(cb, ask, link);
+                const auto c = auth_cell(link, ask, cb, "");
+                ASSERT_TRUE(c.listening) << "this OpenSSL did not take the certificate the test made";
+                if (e.nobody) {
+                    EXPECT_FALSE(c.backend_connected) << "something was sent before the refusal";
+                    EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
+                    EXPECT_NE(c.error.find(e.refused), std::string::npos) << c.error;
+                    continue;
+                }
+                if (!e.refused.empty()) {
+                    EXPECT_FALSE(c.connected);
+                    EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused) << "a refusal is terminal, never retried";
+                    EXPECT_FALSE(c.answered) << "answered before the refusal: " << c.mechanism << " " << c.gs2 << c.password;
+                    EXPECT_NE(c.error.find(e.refused), std::string::npos) << c.error;
+                } else if (e.ready) {
+                    EXPECT_TRUE(c.connected) << c.error;
+                } else if (ask == Ask::cleartext) {
+                    EXPECT_EQ(c.password, "secret-pw");
+                } else if (ask == Ask::md5) {
+                    EXPECT_EQ(c.password.rfind("md5", 0), 0u) << c.password;
+                } else {
+                    EXPECT_EQ(c.mechanism, e.mechanism);
+                    EXPECT_EQ(c.gs2, e.gs2);
+                }
+            }
+}
+
+// require_auth, on libpq's model (the sixteenth pass, part B): a list of the methods the client accepts, or of their
+// negations, against each request -- a request outside it is refused BEFORE the client answers it (no password message,
+// no SASL response reached the backend); the trust server is `none`. Invalid values are refused at connect(), before
+// anything is sent, naming the option and the value: an unknown method, a mixed list, a repeated method, and an unknown
+// channel_binding value.
+TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
+    struct Row {
+        char const *list;
+        Ask         ask;
+        bool        accepted;
+    };
+    for (auto const &row :
+         {Row{"password", Ask::cleartext, true}, Row{"password", Ask::md5, false}, Row{"password", Ask::sasl_plain, false},
+          Row{"password", Ask::trust, false}, Row{"md5", Ask::md5, true}, Row{"md5", Ask::cleartext, false},
+          Row{"scram-sha-256", Ask::sasl_plus_and_plain, true}, Row{"scram-sha-256", Ask::cleartext, false}, Row{"none", Ask::trust, true},
+          Row{"none", Ask::cleartext, false}, Row{"!password", Ask::cleartext, false}, Row{"!password", Ask::md5, true},
+          Row{"!password", Ask::trust, true}, Row{"!none", Ask::trust, false}, Row{"!none", Ask::cleartext, true},
+          Row{"password,md5", Ask::md5, true}, Row{"password, md5", Ask::cleartext, true}, Row{"password,md5", Ask::sasl_plain, false},
+          Row{"scram-sha-256,none", Ask::trust, true}}) {
+        SCOPED_TRACE(std::string{"require_auth="} + row.list + ", ask " + std::to_string(static_cast<int>(row.ask)));
+        const auto c = auth_cell(Link::tls_with_hash, row.ask, "prefer", row.list);
+        ASSERT_TRUE(c.listening);
+        if (row.accepted) {
+            EXPECT_TRUE(c.answered || c.connected) << c.error;
+        } else {
+            EXPECT_FALSE(c.answered) << "answered before the refusal: " << c.mechanism << c.password;
+            EXPECT_FALSE(c.connected);
+            EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
+            EXPECT_NE(c.error.find(std::string{"require_auth="} + row.list), std::string::npos) << c.error;
+        }
+    }
+    struct Invalid {
+        char const *channel_binding, *require_auth, *named;
+    };
+    for (auto const &bad :
+         {Invalid{"prefer", "kerberos", "invalid require_auth method: \"kerberos\""},
+          Invalid{"prefer", "password,!md5", "negative and positive methods cannot be mixed"},
+          Invalid{"prefer", "md5,md5", "the method \"md5\" is named more than once"},
+          Invalid{"maybe", "", "invalid channel_binding value: \"maybe\""}}) {
+        SCOPED_TRACE(std::string{"channel_binding="} + bad.channel_binding + ", require_auth=" + bad.require_auth);
+        const auto c = auth_cell(Link::cleartext, Ask::cleartext, bad.channel_binding, bad.require_auth);
+        ASSERT_TRUE(c.listening);
+        EXPECT_FALSE(c.backend_connected) << "something was sent before the refusal";
+        EXPECT_FALSE(c.connected);
+        EXPECT_EQ(c.down, qb::io::down_reason::handshake_refused);
+        EXPECT_NE(c.error.find(bad.named), std::string::npos) << c.error;
+    }
+}
+
+// The two options are read per attempt, from the options that attempt was given: a request seen on one link does not make
+// the next link's AuthenticationOk-alone a request (require_auth=password refuses the trust server after a link that asked
+// for a cleartext password, on the same database); connect(dsn, raw_io) parses its DSN like connect(dsn), so a
+// channel_binding=disable set before it is not kept: over a link that gives the hash, the adopted transport binds.
+TEST(PgsqlStartupError, TheAuthenticationOptionsAreReadPerAttempt) {
+    {
+        qb::pg::tcp::ssl::database db;
+        auto                       connect_to = [&db](AuthBackend &backend) {
+            auto options = qb::pg::connection_options::parse("tcp://test:secret-pw@127.0.0.1:" + std::to_string(backend.port()) + "[test]");
+            options.require_auth = "password";
+            const bool ready     = qb::io::async::run_sync(db.connect(options));
+            (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s);
+            backend.join();
+            return ready;
+        };
+        AuthBackend asks(Ask::cleartext, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(asks.listening());
+        EXPECT_FALSE(connect_to(asks)) << "the backend closes after the password";
+        EXPECT_EQ(asks.password, "secret-pw") << "require_auth=password let the cleartext request through";
+        AuthBackend trusts(Ask::trust, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(trusts.listening());
+        EXPECT_FALSE(connect_to(trusts)) << "the request of the previous link counted for this one";
+        EXPECT_NE(std::string{db.error().what()}.find("require_auth=password: the server authenticated the client without asking"),
+                  std::string::npos)
+            << db.error().what();
+        db.disconnect();
+    }
+    {
+        qb::pg::tcp::ssl::database db;
+        AuthBackend                first(Ask::sasl_plus_and_plain, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(first.listening());
+        auto options = qb::pg::connection_options::parse("tcp://test:secret-pw@127.0.0.1:" + std::to_string(first.port()) + "[test]");
+        options.channel_binding = "disable";
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+        (void) qb::pg::test::pump_until([&first] { return first.ended(); }, 10s);
+        first.join();
+        EXPECT_EQ(first.gs2, "n,,") << "the precondition: channel_binding=disable was applied";
+        db.disconnect();
+        TlsSaslBackend adopted({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(adopted.listening());
+        const auto c = connect_over_tls(adopted, db);
+        ASSERT_TRUE(c.negotiated && c.end_point_hash) << "the adopted link gives no end-point hash: the case tests nothing";
+        EXPECT_EQ(adopted.mechanism(), "SCRAM-SHA-256-PLUS") << "connect(dsn, raw_io) kept the channel_binding of an earlier connect()";
+        EXPECT_EQ(adopted.first_message().rfind("p=tls-server-end-point,,", 0), 0u) << adopted.first_message();
+        db.disconnect();
+    }
+}
+
+#endif // QB_HAS_SSL
 
 // The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,
 // and an empty await() made during the next handshake (here from the handshake hook) reports that failure; on the first

@@ -150,7 +150,7 @@ Overloads (all return `connect_awaiter`): `connect()` (stored options),
 `connect(qb::duration timeout)` (override handshake deadline),
 `connect(std::string const& dsn)` (re-parse then connect),
 `connect(connection_options opts)` (fully-specified options — the only way to set
-the fields the DSN string cannot carry, esp. `ssl_verify`),
+the fields the DSN string cannot carry, esp. `ssl_verify`, `channel_binding`, `require_auth`),
 `connect(dsn, transport_io_type&& raw_io)` (adopt an already-connected transport for the
 first connection: the handshake runs on it, a reconnection dials the DSN; on
 `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake on it;
@@ -162,7 +162,12 @@ Huly QB-1096).
 `user`, `password`, `connect_timeout` (`qb::duration`, **default 10 s**),
 `ssl_verify` (`ssl_verify_mode`, **default `ssl_verify_mode::none`**),
 `ssl_root_cert`/`ssl_cert`/`ssl_key` (optional PEM paths: private CA + client-cert mTLS),
-`keepalive_interval/idle/probes`. The DSN only carries
+`channel_binding` (libpq's: `"disable"` never binds -- reaches a server whose certificate
+gives no end-point hash, Ed25519 --, `"prefer"` **default**, `"require"` refuses anything
+but a completed SCRAM-SHA-256-PLUS binding, and refuses a non-TLS link before sending),
+`require_auth` (libpq's list: `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `none`, or
+their `!` negations; **empty = all**; a request outside it is refused before it is
+answered), `keepalive_interval/idle/probes`. The DSN only carries
 user/password/database/host:port; set the rest on the struct (the DSN **cannot**
 carry TLS fields). User-defined literals: `"...dsn..."_pg → connection_options`,
 `"label"_db → dbalias`.

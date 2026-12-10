@@ -185,6 +185,32 @@ struct connection_options {
     std::string ssl_cert;      ///< Client certificate (PEM) for mTLS. Empty = no client certificate.
     std::string ssl_key;       ///< Client private key (PEM) for mTLS. Pairs with ssl_cert.
 
+    /**
+     * @brief SCRAM channel binding, libpq's `channel_binding`, set programmatically (like `ssl_verify`; the connection
+     *        string carries no parameter) (Huly QB-1283).
+     * @details - `"disable"`: never bind -- SCRAM-SHA-256 with the gs2 header that says the client does not support
+     *            binding (`n,,`), so a server whose certificate gives no TLS end-point hash (an Ed25519 certificate) is
+     *            reachable; a server that offers SCRAM-SHA-256-PLUS alone is refused.
+     *          - `"prefer"` (the default): bind when the server offers SCRAM-SHA-256-PLUS on a TLS link (refused when
+     *            that link gives no end-point hash), `y,,` on TLS when it does not, `n,,` on a cleartext link.
+     *          - `"require"`: the session is refused unless SCRAM-SHA-256-PLUS completes with a binding -- a server that
+     *            asks for any other method, or sends AuthenticationOk with no SASL exchange, is refused before the
+     *            client answers it; on a link that is not TLS, connect() is refused before anything is sent.
+     *          Validated at connect(): any other value is a refusal that names it.
+     */
+    std::string channel_binding{"prefer"};
+
+    /**
+     * @brief The authentication methods the client accepts, libpq's `require_auth`, set programmatically (Huly QB-1283).
+     * @details A comma-separated list of `password` (cleartext), `md5`, `scram-sha-256`, `gss`, `sspi` and `none` (the
+     *          server asks for no authentication), or of their negations (`!md5`: every method but those); positive and
+     *          negative entries do not mix, none appears twice. Empty (the default): every method this client
+     *          implements. A request outside it refuses the session BEFORE the client answers it -- nothing secret is
+     *          sent. Validated at connect(): an unknown method, a mixed list, a repeated method is a refusal that names
+     *          it.
+     */
+    std::string require_auth;
+
     // P1-1: Connection health check / keepalive settings
     int keepalive_interval{0}; /**< TCP keepalive interval in seconds (0 = disabled) */
     int keepalive_probes{3};   /**< Number of keepalive probes before considering dead */

@@ -1548,6 +1548,7 @@ private:
         _scram_server_verified = false;
         _password_salt.clear();
         _auth_message.clear();
+        _auth_requested        = false; // AuthenticationOk alone on this link: no method was asked for (require_auth "none")
         _error                 = error::db_error{no_error_yet};
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
@@ -1793,8 +1794,132 @@ private:
     }
 
     /// One attempt: the transport, then the handshake on the new link.
+    /// channel_binding and require_auth, validated before anything is sent: a value libpq does not take, a mixed or
+    /// repeated require_auth list, channel_binding=require on a link that is not TLS -- a refusal that names the option
+    /// and its value, terminal like the server's (Huly QB-1283). Kept for the handshake when valid.
+    [[nodiscard]] std::optional<error::db_error>
+    auth_options_refusal_() {
+        auto const &cb = conn_opts_.channel_binding;
+        if (cb == "disable")
+            _binding = binding_mode::disable;
+        else if (cb == "prefer" || cb.empty())
+            _binding = binding_mode::prefer;
+        else if (cb == "require")
+            _binding = binding_mode::require;
+        else
+            return error::connection_error{"invalid channel_binding value: \"" + cb + "\" (disable, prefer or require)"};
+        using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
+        if constexpr (!transport_sock::is_secure()) {
+            if (_binding == binding_mode::require)
+                return error::connection_error{"channel_binding=require, and this connection is not TLS: channel binding needs a TLS link"};
+        }
+        _auth_accepted   = 0xff;
+        auto const &list = conn_opts_.require_auth;
+        if (list.empty())
+            return std::nullopt;
+        std::uint8_t named   = 0;
+        bool         negated = false, positive = false;
+        std::size_t  from = 0;
+        for (;;) {
+            const auto       comma = list.find(',', from);
+            std::string_view entry{list.data() + from, (comma == std::string::npos ? list.size() : comma) - from};
+            while (!entry.empty() && entry.front() == ' ')
+                entry.remove_prefix(1);
+            while (!entry.empty() && entry.back() == ' ')
+                entry.remove_suffix(1);
+            const bool negation = !entry.empty() && entry.front() == '!';
+            if (negation)
+                entry.remove_prefix(1);
+            const std::uint8_t method = entry == "password"        ? method_password
+                                        : entry == "md5"           ? method_md5
+                                        : entry == "scram-sha-256" ? method_scram
+                                        : entry == "gss"           ? method_gss
+                                        : entry == "sspi"          ? method_sspi
+                                        : entry == "none"          ? method_none
+                                                                   : 0;
+            if (method == 0)
+                return error::connection_error{"invalid require_auth method: \"" + std::string{entry} + "\" in require_auth=" + list};
+            if ((negation && positive) || (!negation && negated))
+                return error::connection_error{"require_auth=" + list + ": negative and positive methods cannot be mixed"};
+            if (named & method)
+                return error::connection_error{"require_auth=" + list + ": the method \"" + std::string{entry} + "\" is named more than once"};
+            named |= method;
+            (negation ? negated : positive) = true;
+            if (comma == std::string::npos)
+                break;
+            from = comma + 1;
+        }
+        _auth_accepted = negated ? static_cast<std::uint8_t>(0xff & ~named) : named;
+        return std::nullopt;
+    }
+
+    /// What require_auth calls a request, for its refusal.
+    [[nodiscard]] static char const *
+    auth_request_name_(std::uint8_t method) noexcept {
+        switch (method) {
+            case method_password:
+                return "password (cleartext)";
+            case method_md5:
+                return "md5";
+            case method_scram:
+                return "scram-sha-256 (SASL)";
+            case method_gss:
+                return "gss";
+            case method_sspi:
+                return "sspi";
+            default:
+                return "none (no authentication)";
+        }
+    }
+
+    /// The request `auth_state` against channel_binding=require and require_auth, BEFORE it is answered: a refusal that
+    /// names the option, its value and what the server asked -- nothing secret has been sent (Huly QB-1283).
+    [[nodiscard]] std::optional<error::db_error>
+    auth_request_refusal_(integer auth_state) {
+        if (auth_state == SCRAM_SHA256_CLIENT_PROOF || auth_state == SCRAM_SHA256_SERVER_CHECK || auth_state == GSSContinue)
+            return std::nullopt; // the continuation of an exchange already let through
+        if (auth_state == OK) {
+            // require: the session goes on only over a SCRAM-SHA-256-PLUS exchange this link verified -- not over a
+            // server that asked for nothing (libpq checks at the same message).
+            if (_binding == binding_mode::require && (_gs2_header.rfind("p=", 0) != 0 || !_scram_server_verified))
+                return error::connection_error{"channel_binding=require: the server authenticated the client without channel binding"};
+            if (!_auth_requested && !(_auth_accepted & method_none))
+                return error::connection_error{
+                    "require_auth=" + conn_opts_.require_auth
+                    + ": the server authenticated the client without asking for any method (none), which it "
+                      "does not allow"
+                };
+            return std::nullopt;
+        }
+        _auth_requested          = true;
+        const std::uint8_t asked = auth_state == Cleartext      ? method_password
+                                   : auth_state == MD5Password  ? method_md5
+                                   : auth_state == SCRAM_SHA256 ? method_scram
+                                   : auth_state == SSPI         ? method_sspi
+                                   : auth_state == GSS          ? method_gss
+                                                                : 0;
+        if (asked == 0)
+            return std::nullopt; // a method this client does not implement: refused as such
+        if (!(_auth_accepted & asked))
+            return error::connection_error{
+                "require_auth=" + conn_opts_.require_auth + ": the server asked for " + auth_request_name_(asked)
+                + " authentication, which it does not allow"
+            };
+        if (_binding == binding_mode::require && asked != method_scram)
+            return error::connection_error{
+                std::string{"channel_binding=require: the server asked for "} + auth_request_name_(asked)
+                + " authentication, which binds no channel"
+            };
+        return std::nullopt;
+    }
+
     qb::io::async::task<attempt_outcome>
     attempt_(qb::duration limit, std::shared_ptr<bool> alive, std::uint64_t epoch) {
+        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] " << refusal->what());
+            _refusal = *refusal; // nothing is sent: terminal, as the server's refusal (Huly QB-1283)
+            co_return attempt_outcome::refused;
+        }
         transport_awaiter connecting{*this, limit, alive};
         auto              sock = co_await connecting;
         if (!*alive || epoch != _epoch)
@@ -1965,7 +2090,11 @@ private:
             held = !in_time && !link_installable_();
         }
         attempt_outcome outcome = attempt_outcome::transport_failed;
-        if (held) {
+        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] " << refusal->what());
+            _refusal = *refusal; // nothing is sent on the given transport, which closes with this frame (Huly QB-1283)
+            outcome  = attempt_outcome::refused;
+        } else if (held) {
             _loss_cause = qb::io::down_reason::peer; // the transport closes with this frame: no session began on it
             own_error_(link_held_());
         } else if (sock.is_open()) {
@@ -2497,6 +2626,20 @@ private:
     bool                       _scram_server_verified = false;
     std::string                _gs2_header;      ///< SCRAM gs2-header chosen at SASL init (`n,,` / `y,,` / `p=tls-server-end-point,,`)
     std::vector<unsigned char> _channel_binding; ///< SCRAM-SHA-256-PLUS channel-binding data (tls-server-end-point); empty when unbound
+
+    /// channel_binding and require_auth as connect() validated them (auth_options_refusal_()) (Huly QB-1283).
+    enum class binding_mode : std::uint8_t { disable, prefer, require };
+    enum auth_method : std::uint8_t {
+        method_password = 1,
+        method_md5      = 2,
+        method_scram    = 4,
+        method_gss      = 8,
+        method_sspi     = 16,
+        method_none     = 32
+    };
+    binding_mode _binding        = binding_mode::prefer;
+    std::uint8_t _auth_accepted  = 0xff;  ///< the methods require_auth accepts (every one when it is unset)
+    bool         _auth_requested = false; ///< the server asked for a method in this attempt (AuthenticationOk alone: none)
     struct CopyOperation {
         struct SinkInvocation {
             CopyOperation                                         &owner;
@@ -2644,6 +2787,11 @@ public:
     answer_authentication_(message &msg) {
         integer auth_state(-1);
         msg.read(auth_state);
+        if (auto refusal = auth_request_refusal_(auth_state)) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] " << refusal->what());
+            refuse_startup_(*refusal); // before anything is answered: nothing secret has left (Huly QB-1283)
+            return;
+        }
 
         QB_LOG_DEBUG("[pgsql] Handle auth_event");
         switch (auth_state) {
@@ -2739,11 +2887,26 @@ public:
                 //                                   cannot run on this link (Huly QB-1283)
                 using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
                 _channel_binding.clear();
+                // channel_binding=disable: never bind -- SCRAM-SHA-256 and `n,,`, a server that offers -PLUS alone refused
+                // (libpq's way to a server whose certificate gives no end-point hash) (Huly QB-1283).
+                if (_binding == binding_mode::disable && !offers) {
+                    QB_LOG_CRIT("[pgsql] channel_binding=disable, and the server offers SCRAM-SHA-256-PLUS alone");
+                    refuse_startup_(
+                        error::connection_error{"channel_binding=disable: the server offers only " + offered + ", which binds the channel"});
+                    break;
+                }
                 if constexpr (transport_sock::is_secure()) {
-                    if (offers_plus) {
+                    if (offers_plus && _binding != binding_mode::disable) {
                         _channel_binding = this->transport().tls_server_end_point();
                         if (_channel_binding.empty()) {
                             QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS, and this TLS link gives no end-point hash to bind with");
+                            if (_binding == binding_mode::require) {
+                                refuse_startup_(error::connection_error{
+                                    "channel_binding=require: the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, "
+                                    "and this link gives none"
+                                });
+                                break;
+                            }
                             refuse_startup_(error::connection_error{
                                 "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no "
                                 "server certificate, a certificate whose signature has no digest of its own (Ed25519 is the common "
@@ -2752,6 +2915,14 @@ public:
                             break;
                         }
                     }
+                }
+                if (_binding == binding_mode::require && _channel_binding.empty()) {
+                    QB_LOG_CRIT("[pgsql] channel_binding=require, and the server offers no SCRAM-SHA-256-PLUS: " << offered);
+                    refuse_startup_(error::connection_error{
+                        "channel_binding=require: the server offers " + offered
+                        + ", and the session needs SCRAM-SHA-256-PLUS with a channel binding"
+                    });
+                    break;
                 }
                 if (!offers && _channel_binding.empty()) {
                     QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS alone, and this link gives no channel binding");
@@ -2769,6 +2940,8 @@ public:
                     if (!_channel_binding.empty()) {
                         selected_mechanism = "SCRAM-SHA-256-PLUS";
                         _gs2_header        = "p=tls-server-end-point,,";
+                    } else if (_binding == binding_mode::disable) {
+                        _gs2_header = "n,,"; // channel_binding=disable: the client does not support binding
                     } else {
                         _gs2_header = "y,,"; // the server offered no -PLUS: offered and unbindable, it was refused above
                     }

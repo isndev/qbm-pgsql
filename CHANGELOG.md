@@ -9,6 +9,22 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Added
 
+- **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding`:
+  `"disable"` never binds (SCRAM-SHA-256, gs2 `n,,`) -- the way to a server whose TLS certificate gives no end-point
+  hash (an Ed25519 certificate), which 3.4's refusal of SCRAM-SHA-256-PLUS there left with none --; `"prefer"`, the
+  default, the behaviour unchanged; `"require"` refuses the session unless SCRAM-SHA-256-PLUS completes with a binding:
+  a cleartext or MD5 password request, SCRAM without -PLUS, an AuthenticationOk with no SASL exchange are refused before
+  they are answered, and on a link that is not TLS connect() is refused before anything is sent. `require_auth`: the
+  methods the client accepts (`password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `none`, or their `!` negations; empty,
+  the default, accepts all): a request outside it is refused before the client answers it -- until now nothing let a
+  client forbid a cleartext or MD5 password request. Both set on the options struct, like `ssl_verify`; validated at
+  connect() (an unknown value, a mixed or repeated list: a refusal that names it); a refusal is the handshake's
+  (`down(handshake_refused)`, never retried), its text naming the option, its value and what the server asked. Cases:
+  every cell of {disable, prefer, require} x {SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a
+  cleartext password, MD5, trust} x {TLS with an end-point hash, TLS without one, a cleartext link} on the fake backend,
+  what it answered or that it answered nothing; require_auth lists and negations against each request; the invalid
+  values; live, what the local PostgreSQL 18 allows.
+
 - **A `Database` kept in static storage is witnessed through process exit, and what it does there is written down
   (Huly QB-1246).** `exit()` destroys the main thread's event loop, a thread-local, before the objects with static
   storage, so a `static` database is destroyed after the loop it ran on, where a request for the loop stops the

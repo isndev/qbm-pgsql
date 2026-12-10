@@ -117,11 +117,13 @@ rarely build it by hand — a connection string is parsed into it — but these 
 | `ssl_verify`         | `ssl_verify_mode` | TLS certificate verification level: `none` (encrypt only, **default**) or `full` (verify chain + host); see below |
 | `ssl_root_cert`      | `std::string`     | PEM CA file/dir trusted IN ADDITION to the system store (libpq `sslrootcert`); lets `full` validate a private CA    |
 | `ssl_cert`, `ssl_key`| `std::string`     | PEM client certificate + private key for mutual TLS (libpq `sslcert`/`sslkey`); **both** required to take effect    |
+| `channel_binding`    | `std::string`     | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**), `require`; see *Startup and authentication*      |
+| `require_auth`       | `std::string`     | the authentication methods accepted, libpq's list (`password,md5,...` or `!md5`); **empty = all (default)**         |
 | `keepalive_interval` | `int`             | seconds between TCP keepalive probes; **0 = disabled (default)**                                                  |
 | `keepalive_probes`   | `int`             | unanswered probes before the socket is considered dead; default 3                                                 |
 | `keepalive_idle`     | `int`             | idle seconds before the first probe; default 60                                                                   |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:148-191 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:148-217 -->
 
 `connect_timeout` is a `qb::duration` (the framework's `std::chrono`-based duration). A non-positive value falls back to
 the 10 s default. It bounds each attempt: the transport connect and, from the StartupMessage on, the whole handshake —
@@ -299,15 +301,37 @@ cannot compute -- the peer's choice, on a link whose certificate the client does
 what a server that advertised `-PLUS` must fail (RFC 5802 §6 -- PostgreSQL answers 28000, "SCRAM channel binding
 negotiation error"; what the client sent through 3.3 on a link with no hash), and an `n`, which a server accepts, would
 let whoever answers the TLS handshake relay the exchange unbound. libpq fails that link too. **Over TLS, a server that
-presents an Ed25519 certificate cannot be authenticated with SCRAM by this client**: RFC 5929 defines no end-point hash for a
+presents an Ed25519 certificate cannot be authenticated with SCRAM under the default `channel_binding`**: RFC 5929
+defines no end-point hash for a
 signature with no digest of its own, PostgreSQL computes none and offers `-PLUS` on every TLS link, and the client
 refuses (through 3.3 it bound with a SHA-256 of the certificate, which PostgreSQL ends with an error of its own). libpq
-connects to such a server over TLS only with `channel_binding=disable`; qbm-pgsql has no such switch.
+connects to such a server over TLS only with `channel_binding=disable`, and so does qbm-pgsql since 3.4
+(`connection_options::channel_binding = "disable"`, below).
 This closes one row of the SCRAM table by name, nothing more: on an unverified link the same party can ask for a
-cleartext or an MD5 password instead, which the client answers on any link -- the TLS channel itself and any non-SCRAM
-auth stay unprotected until `ssl_verify_mode::full` verifies the server. Negotiation is automatic; check the result
-with `db.used_channel_binding()`.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (on_authentication, answer_authentication_: the gs2 cbind-flag negotiation and cbind_input; used_channel_binding); qb/src/qb/io/tcp/ssl/socket.cpp (tls_server_end_point) -->
+cleartext or an MD5 password instead, which the client answers on any link unless `channel_binding = "require"` or a
+`require_auth` list forbids it -- the TLS channel itself stays unprotected until `ssl_verify_mode::full` verifies the
+server. Negotiation is automatic; check the result with `db.used_channel_binding()`.
+
+**`channel_binding` and `require_auth` (libpq's, since 3.4; Huly QB-1283).** Two fields of `connection_options`, set
+programmatically like `ssl_verify` (the connection string carries no parameter), validated at `connect()` -- before
+anything is sent, an unknown value, a mixed or repeated `require_auth` list is a refusal that names the option and its
+value, never a default.
+- `channel_binding`: `"disable"` never binds -- SCRAM-SHA-256 with the gs2 header `n,,` (the client does not support
+  binding), so a server whose certificate gives no end-point hash (Ed25519) is reachable over TLS; a server that offers
+  SCRAM-SHA-256-PLUS alone is refused. `"prefer"`, the default, is the behaviour above, unchanged. `"require"` refuses
+  the session unless SCRAM-SHA-256-PLUS completes with a binding: a server that asks for a cleartext or MD5 password,
+  for SCRAM without -PLUS, or that sends AuthenticationOk with no SASL exchange is refused before the client answers
+  it; on a link that is not TLS (`tcp::database`) `connect()` is refused before anything is sent.
+- `require_auth`: a comma-separated list of the methods the client accepts -- `password` (cleartext), `md5`,
+  `scram-sha-256`, `gss`, `sspi`, `none` (the server asks for no authentication) -- or of their negations (`!md5`:
+  every method but those); positive and negative entries do not mix. Empty, the default, accepts every method this
+  client implements. A request outside it is refused BEFORE the client answers it: no password, no SASL response
+  leaves.
+- A refusal by either is the handshake's refusal (`down(handshake_refused)`, never retried); its text names the option,
+  its value and what the server asked (`require_auth=password: the server asked for md5 authentication, which it does
+  not allow`; `channel_binding=require: the server asked for password (cleartext) authentication, which binds no
+  channel`).
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (on_authentication, answer_authentication_: the gs2 cbind-flag negotiation and cbind_input; used_channel_binding; auth_options_refusal_, auth_request_refusal_); qbm/pgsql/src/qbm/pgsql/common.h (connection_options::channel_binding, require_auth); qb/src/qb/io/tcp/ssl/socket.cpp (tls_server_end_point) -->
 
 ---
 
