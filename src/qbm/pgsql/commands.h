@@ -39,9 +39,21 @@ using namespace qb::pg;
  */
 template <typename CB_ERROR>
 class End final : public Transaction {
-    CB_ERROR _on_error; ///< Error callback
+    CB_ERROR                     _on_error; ///< Error callback
+    std::unique_ptr<Transaction> _kept;     ///< The block that failed in its callback's turn, until this node goes
 
 public:
+    void
+    keep(std::unique_ptr<Transaction> node) noexcept override {
+        _kept = std::move(node);
+    }
+    /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
+    /// too, never dropped (QB-1283).
+    ~End() override {
+        if (_kept) [[unlikely]]
+            _kept->fail_queued(error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + _kept->error().what()});
+    }
+
     /**
      * @brief Constructs an End command
      *
@@ -109,6 +121,10 @@ public:
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return _aborted;
+    }
+    [[nodiscard]] Transaction *
+    closer() const noexcept override {
+        return _end;
     }
 
     /**
@@ -187,8 +203,19 @@ class EndSavePoint final : public Transaction {
     bool                           _error_reported{false}; ///< The savepoint terminal callback fires once
     std::optional<error::db_error> _rollback_cause;        ///< Callback error held until cleanup finishes
     error_snapshot                 _prior_errors;          ///< Ancestor errors from before the savepoint body
+    std::unique_ptr<Transaction>   _kept;                  ///< The savepoint that failed in its callback's turn
 
 public:
+    void
+    keep(std::unique_ptr<Transaction> node) noexcept override {
+        _kept = std::move(node);
+    }
+    /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
+    ~EndSavePoint() override {
+        if (_kept) [[unlikely]]
+            _kept->fail_queued(error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + _kept->error().what()});
+    }
+
     /**
      * @brief Constructs an EndSavePoint command
      *
@@ -341,6 +368,10 @@ public:
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return _aborted;
+    }
+    [[nodiscard]] Transaction *
+    closer() const noexcept override {
+        return _end;
     }
 
     /**

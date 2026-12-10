@@ -761,35 +761,36 @@ statements' outcome, not its COMMIT's, which an `await()` on the connection repo
 and no rows (they are its callbacks'). Such a block's `await()` returns when the block's node completes, its COMMIT or
 ROLLBACK still queued; an `await()` on the connection waits for those too (`db.begin(...).then()`). The block reference
 -- the `Transaction &` its callback is handed -- is valid until the block completes: using or awaiting it after is a
-dangling reference -- a block or a savepoint whose callback threw completes in that callback's own turn. Every statement
-has ONE outcome: a block or a savepoint that has failed sends nothing more, and each statement queued on it -- one its
-callback queued before it threw, one a failing statement's error callback queued, one queued after a failing one -- is
-told, a client error naming the block's failure (`not sent: the block it was queued in had failed -- ...`); a statement
-queued under a statement's callback after one that failed is told the same (`not sent: the statement it was queued under
-had failed -- ...`); a coroutine awaiting one is resumed with it. A savepoint's `await()` likewise reports its own
-outcome: rolled back to -- its callback threw, a statement in it failed --, it reports why, and a fluent `.error()`
-chained in it runs and a `.then()` does not, though the enclosing block goes on and may commit; its error callback that
-throws is contained: the enclosing block is rolled back, the throw its cause, and the link goes on. A COMMIT that
-PostgreSQL answers with ROLLBACK -- the transaction had failed -- is a FAILURE, SQLSTATE 25P02, on every form (`co_await
-db.commit()`, `execute("COMMIT")` or `END`, a block's own COMMIT); `with_transaction` sends ROLLBACK, not COMMIT, when
-the block reads failed at its body's end, and fails with 25P02. On the connection it then leaves `error()` and the
-result: made from the connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session
-that ended, or one not begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost or ended
-by the client -- ended while it waited, `error()` is the connection's word at return (the loss, the FATAL, the client's
-end -- or, once a new attempt's link is installed, that attempt's: nothing yet, `unknown error`); if a session began
-while it waited, `error()` as the connection left it, neutral at `ready`; made while the connection is not `ready`,
-`error()` and the word kept beside it as found -- the connection's last word, which `disconnect()` and every "once down"
-reading read; otherwise both reset, as 3.3.0 did. Outside the first case the result is reset: a failure is reported once
--- the `status`, what failed in its window or was found unreported with nothing queued; `error()`, the connection's last
-word; a word put back (`disconnect()` between two attempts) keeps its reported mark. Under a completion callback of the
-connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where nothing of the connection is sent or
-read until the handler returns, an `await()` that finds work queued could never return: it is refused at once, its
-`status` saying why, and cancels nothing -- the work stays queued and runs (under a read-dispatch handler it was already
-sent): do not submit it again. On the connection during a handshake, an `await()` waits for the handshake's own
-statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`, with the result true and
-`error()` neutral, whatever its handshake failed; the link's install sets no result, as in 3.3.0, so an `await()` with
-nothing queued made during a later handshake reports the earlier drain's failure if no `await()` reported it. On a live
-session what a fluent callback threw stays: it is that block's failure. The hooks report the transitions once each:
+dangling reference -- a block or a savepoint that has failed stays valid until its ROLLBACK / ROLLBACK TO is answered.
+Every statement has ONE outcome: a block or a savepoint that has failed sends nothing more, and each statement queued on
+it -- one its callback queued before it threw, one a failing statement's error callback queued, one queued after a
+failing one -- is told, a client error naming the block's failure (`not sent: the block it was queued in had failed --
+...`); a statement queued under a statement's callback after one that failed is told the same (`not sent: the statement
+it was queued under had failed -- ...`); a coroutine awaiting one is resumed with it. A savepoint's `await()` likewise
+reports its own outcome: rolled back to -- its callback threw, a statement in it failed --, it reports why, and a fluent
+`.error()` chained in it runs and a `.then()` does not, though the enclosing block goes on and may commit; its error
+callback that throws is contained: the enclosing block is rolled back, the throw its cause, and the link goes on. A
+COMMIT that PostgreSQL answers with ROLLBACK -- the transaction had failed -- is a FAILURE, SQLSTATE 25P02, on every
+form (`co_await db.commit()`, `execute("COMMIT")` or `END`, a block's own COMMIT); `with_transaction` sends ROLLBACK,
+not COMMIT, when the block reads failed at its body's end, and fails with 25P02. On the connection it then leaves
+`error()` and the result: made from the connection's own drain, or from one of its hooks or callbacks while it is not
+`ready` (a session that ended, or one not begun yet), as it found them; if a session -- a live link, from
+AuthenticationOk, lost or ended by the client -- ended while it waited, `error()` is the connection's word at return
+(the loss, the FATAL, the client's end -- or, once a new attempt's link is installed, that attempt's: nothing yet,
+`unknown error`); if a session began while it waited, `error()` as the connection left it, neutral at `ready`; made
+while the connection is not `ready`, `error()` and the word kept beside it as found -- the connection's last word, which
+`disconnect()` and every "once down" reading read; otherwise both reset, as 3.3.0 did. Outside the first case the result
+is reset: a failure is reported once -- the `status`, what failed in its window or was found unreported with nothing
+queued; `error()`, the connection's last word; a word put back (`disconnect()` between two attempts) keeps its reported
+mark. Under a completion callback of the connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where
+nothing of the connection is sent or read until the handler returns, an `await()` that finds work queued could never
+return: it is refused at once, its `status` saying why, and cancels nothing -- the work stays queued and runs (under a
+read-dispatch handler it was already sent): do not submit it again. On the connection during a handshake, an `await()`
+waits for the handshake's own statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`,
+with the result true and `error()` neutral, whatever its handshake failed; the link's install sets no result, as in
+3.3.0, so an `await()` with nothing queued made during a later handshake reports the earlier drain's failure if no
+`await()` reported it. On a live session what a fluent callback threw stays: it is that block's failure. The hooks
+report the transitions once each:
 
 ```cpp
 db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(100ms).with_max_delay(5s));

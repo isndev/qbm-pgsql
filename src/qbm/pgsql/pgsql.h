@@ -2261,7 +2261,8 @@ private:
         if (!_current_command)
             _current_command = root_transaction();
         // A node below the root that has already failed -- a begin or a savepoint callback that threw after queuing --
-        // sends nothing more: what it queued is told "not sent", and it leaves its parent as a failed node does (QB-1283).
+        // sends nothing more: what it queued is told "not sent", and it leaves its parent as a failed node does, kept
+        // alive by its closing node until its ROLLBACK / ROLLBACK TO is answered (QB-1283).
         Transaction *failed = nullptr;
         for (auto *node = _current_command; node != nullptr && node->parent() != nullptr; node = node->parent())
             if (node->failed_block())
@@ -2273,7 +2274,10 @@ private:
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
                 failed->fail_queued(
                     error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + failed->error().what()});
-                parent->pop_transaction();
+                auto *const closer = failed->closer();
+                auto        popped = parent->pop_transaction();
+                if (closer != nullptr)
+                    closer->keep(std::move(popped)); // alive until its ROLLBACK / ROLLBACK TO is answered
             }
             return _session_live && process_query(parent);
         }

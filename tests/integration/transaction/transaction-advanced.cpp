@@ -81,9 +81,6 @@ TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
     enum class How { callback_throws, statement_fails, then_throws };
     for (const How how : {How::callback_throws, How::statement_fails, How::then_throws}) {
         for (const bool await_it : {true, false}) {
-            // A block whose callback threw completes in its callback's own turn (review 66-K d4): not awaited from main.
-            if (await_it && how == How::callback_throws)
-                continue;
             SCOPED_TRACE(std::string{
                              how == How::callback_throws   ? "the begin callback throws"
                              : how == How::statement_fails ? "a statement fails"

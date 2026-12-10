@@ -479,6 +479,25 @@ public:
         return false;
     }
 
+    /// A block's or a savepoint's closing node -- its End / EndSavePoint, queued after it in the same parent --, null
+    /// for every other node (Huly QB-1283).
+    [[nodiscard]] virtual Transaction *
+    closer() const noexcept {
+        return nullptr;
+    }
+
+    /**
+     * @brief Keeps @p node alive until this closing node is destroyed (Huly QB-1283).
+     *
+     * A block or a savepoint that failed in its callback's own turn sends nothing it queued and leaves its parent at
+     * once; its closing node keeps it until its ROLLBACK / ROLLBACK TO is answered, so a reference its callback handed
+     * out stays valid as long as it did while its first queued statement was in flight. Every other node lets it go.
+     */
+    virtual void
+    keep(std::unique_ptr<Transaction> node) noexcept {
+        (void) node;
+    }
+
     /**
      * @brief Called when a new command is started
      *
