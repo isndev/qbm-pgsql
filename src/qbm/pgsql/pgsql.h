@@ -1048,6 +1048,17 @@ private:
         return _ready_times;
     }
 
+    /// A session's end fails every node still queued: recorded, as the connection says its word, in EVERY await() frame
+    /// open on the connection -- the root's and every node's -- that holds none (Huly QB-1283).
+    void
+    note_session_end_() {
+        for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
+            if (!frame->failed) {
+                frame->failed = true;
+                frame->error  = _error;
+            }
+    }
+
     [[nodiscard]] bool
     connection_ready_() const noexcept override {
         return _state == qb::io::connection_state::ready;
@@ -2373,8 +2384,8 @@ private:
             _query_sent    = false;
             return;
         }
-        _current_command->result(false);
-        ++_completion_callback_depth; // the guard first, as in on_success_query()
+        _current_command->query_failed(err); // recorded before its callback runs (QB-1283)
+        ++_completion_callback_depth;        // the guard first, as in on_success_query()
         auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
         auto query          = _current_command->pop_query();
         _current_query      = nullptr;
@@ -4846,7 +4857,7 @@ public:
                                                               : error::db_error{error::client_error("database disconnected")});
         }
         if (was_live)
-            note_failure_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
+            note_session_end_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
         if (was_live && !_server_failed) {
             if (_completion_callback_depth != 0) {
                 _deferred_disconnect = DeferredDisconnect::transport;
@@ -5097,7 +5108,7 @@ private:
         ++_session_ends; // the client's end ends the session
         std::exception_ptr thrown;
         say_client_end_();
-        note_failure_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
+        note_session_end_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
         } else {

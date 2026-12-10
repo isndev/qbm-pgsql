@@ -88,9 +88,15 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class Begin final : public Transaction {
-    End<CB_ERROR>   *_end;        ///< End command for this transaction
-    transaction_mode _mode;       ///< Transaction mode (isolation level, etc.)
-    CB_SUCCESS       _on_success; ///< Success callback
+    End<CB_ERROR>   *_end;            ///< End command for this transaction
+    transaction_mode _mode;           ///< Transaction mode (isolation level, etc.)
+    CB_SUCCESS       _on_success;     ///< Success callback
+    bool             _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
+
+    void
+    failed_() noexcept override {
+        _aborted = true;
+    }
 
 public:
     /**
@@ -112,7 +118,9 @@ public:
                 try {
                     _on_success(*this);
                 } catch (std::exception const &e) {
-                    _result = false;
+                    _result  = false;
+                    _aborted = true;
+                    _error   = error::client_error{e.what()}; // why, for the block's await() and its fluent .error()
                     _end->get_error_callback()((error::db_error) error::client_error{e.what()});
                 }
             },
@@ -126,7 +134,7 @@ public:
      */
     void
     on_before_pop() override {
-        _end->result(_result);
+        _end->result(_result && !_aborted); // COMMIT only a block nothing failed (QB-1283)
         _end->on_end_transaction();
     }
 
@@ -141,6 +149,8 @@ public:
     void
     on_sub_command_status(bool status) final {
         _result &= status;
+        if (!status)
+            _aborted = true;
     }
 };
 

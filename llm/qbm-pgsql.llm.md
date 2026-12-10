@@ -809,24 +809,29 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   stack has returned (the drain, the teardown, its hooks).
   `await()` (on the connection or a block): its `status` is the first failure written on
   the awaiting NODE during its window (per node: an `await()` reports its node's
-  outcome), recorded when written -- a later refusal, install, session start or nested
-  `await()` in the same turn never replaces it or turns it into success; a session's end
-  is recorded as the connection says it --, else, with nothing queued at entry, a
-  failure found there not reported yet (its text the connection's word then); never a
+  outcome, and never changes a node below the root -- a failed block is rolled back,
+  awaited or not), recorded when written -- a later refusal, install, session start or
+  nested `await()` in the same turn never replaces it or turns it into success; a
+  session's end (on every frame) and a statement's ERROR are recorded before any
+  callback runs; a callback that threw, its error --, else, with nothing queued at
+  entry, a failure found there not reported yet (its text the connection's word then;
+  with work queued it is reported by none, and `error()` is reset, as 3.3.0); never a
   success for a failure recorded on that node (a savepoint's recovery is none). If what
   it waits on is destroyed meanwhile (a hook destroying the connection, a block awaited
   outside its callbacks completing), it returns at once: false `the connection was
   destroyed while this await() waited`, or the block's outcome (the first failure of its
-  subtree, the failing statement's error; its COMMIT/ROLLBACK still queued, which an
-  `await()` on the connection waits for). It leaves `error()`/result as found from the
-  connection's drain or a hook/callback while not `ready`; the connection's word at
-  return if a session (a live link) ended while it waited (the new attempt's, `unknown
-  error`, once its link is installed); as the connection left it if a session began
-  meanwhile; `error()` as found if made while not `ready`; else resets both, as 3.3.0. A
-  word put back keeps its reported mark. A refused `await()` (under a completion
-  callback or a read-dispatch handler, work queued) cancels nothing: the work runs; do
-  not resubmit. A session begins at `ready`: result true, `error()` neutral (a failed
-  statement skips later top-level `.then()` until an `await()`, within the session). A
+  subtree, the failing statement's error; its statements', not its COMMIT's; no rows;
+  its COMMIT/ROLLBACK still queued, which an `await()` on the connection waits for and
+  reports). A block reference dangles once the block completed. On the connection it
+  leaves `error()`/result as found from the connection's drain or a hook/callback while
+  not `ready`; the connection's word at return if a session (a live link) ended while it
+  waited (the new attempt's, `unknown error`, once its link is installed); as the
+  connection left it if a session began meanwhile; `error()` as found if made while not
+  `ready`; else resets both, as 3.3.0. A word put back keeps its reported mark. A
+  refused `await()` (under a completion callback or a read-dispatch handler, work
+  queued) cancels nothing: the work runs; do not resubmit. A session begins at `ready`:
+  result true, `error()` neutral (a failed statement skips later top-level `.then()`
+  until an `await()`, within the session). A
   database destroyed runs
   no callback of its queued
   work. A run whose awaiting coroutine is destroyed leaves `connecting` (or

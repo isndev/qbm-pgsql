@@ -27,8 +27,10 @@
 
 #include <chrono>
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <string>
 #include "../../shared/pg_integration_fixture.hpp"
+#include "../../shared/pg_pump.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
 
@@ -66,6 +68,60 @@ protected:
 };
 
 } // namespace
+
+/**
+ * @brief A block that FAILED is never committed, awaited from main or not (Huly QB-1283, review 66-J M1).
+ *
+ * Its begin callback throws after queuing two INSERTs, or one of its statements fails, or a `.then()` chained in it
+ * throws: each awaited through the block from main -- outside every callback of the connection -- and not. An await()
+ * that reset the block's result had it COMMITTED: 2 rows kept on PostgreSQL 18. Here: 0 rows, and the awaited block's
+ * status says why.
+ */
+TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
+    enum class How { callback_throws, statement_fails, then_throws };
+    for (const How how : {How::callback_throws, How::statement_fails, How::then_throws}) {
+        for (const bool await_it : {true, false}) {
+            SCOPED_TRACE(std::string{
+                             how == How::callback_throws   ? "the begin callback throws"
+                             : how == How::statement_fails ? "a statement fails"
+                                                           : "a .then() throws"
+                         }
+                         + (await_it ? ", awaited from main" : ", not awaited"));
+            ASSERT_TRUE(
+                db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'failed-block-%'", discard_query, discard_error).await());
+            Transaction *block = nullptr;
+            bool         heard = false;
+            db_->begin(
+                [&block, how](Transaction &t) {
+                    block = &t;
+                    if (how == How::then_throws)
+                        t.execute("SELECT 0", discard_query, discard_error).then([](Transaction &) {
+                            throw std::runtime_error("the then refused");
+                        });
+                    t.execute(how == How::statement_fails ? "INSERT INTO test_advanced_transactions (no_such_column) VALUES (1)"
+                                                          : "INSERT INTO test_advanced_transactions (value) VALUES ('failed-block-1')",
+                              discard_query, discard_error);
+                    t.execute("INSERT INTO test_advanced_transactions (value) VALUES ('failed-block-2')", discard_query, discard_error);
+                    if (how == How::callback_throws)
+                        throw std::runtime_error("validation failed: abort this block");
+                },
+                [&heard](error::db_error const &) { heard = true; });
+            ASSERT_TRUE(qb::pg::test::pump_until([&block] { return block != nullptr; }, std::chrono::seconds(5)))
+                << "the block's callback never ran";
+            if (await_it) {
+                auto st = block->await(); // from main, outside every callback of the connection
+                EXPECT_FALSE(st) << "a failed block's await() reported success";
+            }
+            (void) db_->await(); // the ROLLBACK (or a COMMIT)
+            auto count = db_->execute("SELECT count(*)::int FROM test_advanced_transactions WHERE value LIKE 'failed-block-%'", discard_query,
+                                      discard_error)
+                             .await();
+            ASSERT_TRUE(count) << count.error().what();
+            EXPECT_EQ(count.results()[0][0].as<int>(), 0) << "the rows of a failed block were COMMITTED";
+            EXPECT_TRUE(heard) << "the block's error callback heard nothing";
+        }
+    }
+}
 
 /** @brief READ COMMITTED (explicit mode) reads the seeded counter. */
 TEST_F(AdvancedTransactionTest, ExplicitReadCommitted) {

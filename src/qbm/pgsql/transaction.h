@@ -175,9 +175,12 @@ protected:
         _reported = false;
     }
     /// Records this node's failure -- its error() now, or `why` -- in every await() open on it that holds none
-    /// (await_frame).
+    /// (await_frame); a block remembers it (failed_()).
     void note_failure_();
     void note_failure_(error::db_error const &why);
+    /// A failure was written on this node: a block (Begin) keeps an abort mark that nothing clears (Huly QB-1283).
+    virtual void
+    failed_() noexcept {}
     /// On the ROOT, the Database overrides it: the head of the await() frames open on the connection's nodes.
     [[nodiscard]] virtual await_frame **
     await_frames_() noexcept {
@@ -427,11 +430,18 @@ public:
     virtual void on_sub_command_status(bool status);
 
     /**
-     * @brief A sub-command failed with `why`: a node under the root -- a block, a savepoint -- records `why` in the
-     *        await() frames open on it, the first failure of its subtree (Huly QB-1283); then on_sub_command_status(false).
-     *        The root records the connection's word instead (on_sub_command_status()).
+     * @brief A sub-command failed with `why`: this node -- a block, a savepoint, the connection's root alike -- records
+     *        `why` in the await() frames open on it, the first failure of its subtree (Huly QB-1283); then
+     *        on_sub_command_status(false). A callback that threw is reported by its error, on the connection too.
      */
     void on_sub_command_failed(error::db_error const &why);
+
+    /**
+     * @brief The query in flight of this node failed with `why`: its result goes false, and `why` is recorded in the
+     *        await() frames of this node and of its parent -- the node it fails -- BEFORE any callback of the user runs:
+     *        what that callback does next (a disconnect(), a refused push) never replaces the cause (Huly QB-1283).
+     */
+    void query_failed(error::db_error const &why);
 
     /**
      * @brief Called when a new command is started

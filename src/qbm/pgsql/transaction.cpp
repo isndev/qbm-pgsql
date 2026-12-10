@@ -73,6 +73,7 @@ Transaction::note_failure_() {
 
 void
 Transaction::note_failure_(error::db_error const &why) {
+    failed_();
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
@@ -241,9 +242,16 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
 
 void
 Transaction::on_sub_command_failed(error::db_error const &why) {
-    if (_parent != nullptr) // a block: the failing statement's error, never its own neutral one (QB-1283)
-        note_failure_(why);
+    note_failure_(why); // a block's and the connection's alike: the failing statement's error (QB-1283)
     on_sub_command_status(false);
+}
+
+void
+Transaction::query_failed(error::db_error const &why) {
+    _result = false;
+    note_failure_(why);
+    if (_parent != nullptr)
+        _parent->note_failure_(why); // the node it fails, before any callback of the user runs (QB-1283)
 }
 
 void
@@ -299,7 +307,8 @@ Transaction::await() {
     // zero loop iterations, and incorrectly reports success (prepared-statement
     // client validation, etc.). When the queue is already empty at entry, snapshot outcome
     // before resetting if that snapshot is not a clean success.
-    results() = {};
+    if (_parent == nullptr)
+        results() = {};
     // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback or a read-dispatch
     // handler of its own connection nothing is sent or read: work found queued here could never leave -- refused at
     // once, cancelling nothing.
@@ -308,11 +317,14 @@ Transaction::await() {
         root = root->_parent;
     if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
         return status{result_impl{}, error::db_error{error::client_error{why}}, false};
-    // What it leaves in error() and the result: owned (calling_back(): a drain, a hook or a callback while the connection
-    // is not ready) -- as found; a session ended under it -- the connection's word at return; a session begun under it
-    // -- error() as the connection left it, neutral at ready; made while the connection is not ready -- error() and the
-    // word kept beside it as found (the connection's word, which disconnect() and every "once down" reading read), the
-    // result reset; otherwise the neutral baseline, as in 3.3.0.
+    // An await() NEVER changes a node's state below the root: a block's result is its accumulated outcome, which its
+    // COMMIT / ROLLBACK, its fluent nodes and the queue read -- its status is its record, else that state (QB-1283).
+    // On the ROOT, what it leaves in error() and the result: owned (calling_back(): a drain, a hook or a callback while
+    // the connection is not ready) -- as found; a session ended under it -- the connection's word at return; a session
+    // begun under it -- error() as the connection left it, neutral at ready; made while the connection is not ready --
+    // error() and the word kept beside it as found (the connection's word, which disconnect() and every "once down"
+    // reading read), the result reset; otherwise the neutral baseline, as in 3.3.0.
+    const bool                     is_root        = _parent == nullptr;
     const bool                     owned          = root->calling_back();
     const bool                     not_ready      = !owned && !root->connection_ready_();
     const bool                     found_result   = _result;
@@ -321,7 +333,7 @@ Transaction::await() {
     std::optional<error::db_error> found_error;
     if (owned || not_ready)
         found_error = _error;
-    else
+    else if (is_root)
         _error_kept.reset();
 
     // Found at entry (3.3.0's snapshot): a failure no await() has reported yet.
@@ -331,8 +343,10 @@ Transaction::await() {
     if (empty_at_entry && !pre_success)
         pre_failure_error = _error;
 
-    _error  = error::db_error{no_error_yet};
-    _result = true;
+    if (is_root) {
+        _error  = error::db_error{no_error_yet};
+        _result = true;
+    }
 
     // The record of its own window: linked on the root while it pumps, the first failure written on this node meanwhile
     // is recorded in it at that moment (note_failure_()); what resets the shared state afterwards in the same loop turn
@@ -371,9 +385,12 @@ Transaction::await() {
 
     // The status: the failure recorded in its window, else a failure found at entry, else what the node holds -- never a
     // success for a failure recorded on the awaiting node.
-    status out = frame.failed        ? status{std::move(results()), std::move(*frame.error), false}
-                 : pre_failure_error ? status{std::move(results()), std::move(*pre_failure_error), false}
-                                     : status{std::move(results()), _error, _result};
+    // A block's status carries no rows: they are its callbacks'.
+    status out = frame.failed        ? status{is_root ? std::move(results()) : result_impl{}, std::move(*frame.error), false}
+                 : pre_failure_error ? status{is_root ? std::move(results()) : result_impl{}, std::move(*pre_failure_error), false}
+                                     : status{is_root ? std::move(results()) : result_impl{}, _error, _result};
+    if (!is_root)
+        return out;
 
     const bool ended_under = root->sessions_ended_() != sessions_ended;
     const bool began_under = root->sessions_begun_() != sessions_begun;
