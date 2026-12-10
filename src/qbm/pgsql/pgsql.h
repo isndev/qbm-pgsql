@@ -826,6 +826,7 @@ private:
     std::uint64_t                   _lifecycle       = 0; ///< how many lifecycles connect() began (begin_lifecycle_())
     std::uint64_t                   _link_lifecycle  = 0; ///< the lifecycle the installed link belongs to
     std::uint64_t                   _handshake_seq   = 0;
+    std::optional<error::db_error>  _found_cause     = std::nullopt; ///< the first cause since the result was made true
     std::shared_ptr<handshake_gate> _gate            = std::make_shared<handshake_gate>();
     std::shared_ptr<startup_slot>   _startup{};
     std::shared_ptr<replay_slot>    _replay{};
@@ -1051,6 +1052,22 @@ private:
     [[nodiscard]] std::uint64_t
     sessions_begun_() const noexcept override {
         return _ready_times;
+    }
+
+    /// The first cause that reached the connection since its result was last made true; error() is left alone: an
+    /// await() reads it only when it finds a failure while error() holds no cause (Huly QB-1283).
+    void
+    keep_found_cause_(error::db_error const &why) override {
+        if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
+            _found_cause = why;
+    }
+    [[nodiscard]] error::db_error const *
+    found_cause_() const noexcept override {
+        return _found_cause ? &*_found_cause : nullptr;
+    }
+    void
+    forget_found_cause_() noexcept override {
+        _found_cause.reset();
     }
 
     /// A session's end fails every node still queued: recorded, as the connection says its word, in EVERY await() frame
@@ -1624,6 +1641,7 @@ private:
         _ever_ready    = true;
         _gate->live    = 0;
         _error_kept.reset(); // nor a word kept beside error(): the session begins with none
+        _found_cause.reset();
         _startup.reset();
         _replay.reset();
         connect_deadline_timer_.reset();
@@ -2879,13 +2897,14 @@ public:
     // wire message and forwards the parsed tag to the Transaction hook via _current_command.
     using Transaction::on_command_complete;
 
-    /// Whether `query` is a COMMIT: the block End's, or a simple query whose first word is COMMIT or END.
+    /// Whether `query` is a COMMIT: the block End's, or a statement whose first word is COMMIT or END -- a simple query,
+    /// or a prepared statement executed (its SQL read from the statement cache, where it is while it executes).
     [[nodiscard]] static bool
     commits_(ISqlQuery const &query) {
         const auto info = query.describe();
         if (info.kind == query_kind::commit)
             return true;
-        if (info.kind != query_kind::simple)
+        if (info.kind != query_kind::simple && info.kind != query_kind::execute)
             return false;
         std::string_view sql = info.sql;
         while (!sql.empty() && (sql.front() == ' ' || sql.front() == '\t' || sql.front() == '\n' || sql.front() == '\r'))

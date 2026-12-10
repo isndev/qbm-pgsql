@@ -66,6 +66,8 @@ Transaction::result(bool value) {
     _result = value;
     if (!value)
         note_failure_();
+    else if (_parent == nullptr)
+        forget_found_cause_(); // the root's result made true: its found cause goes with the failure (QB-1283)
 }
 
 void
@@ -94,6 +96,8 @@ Transaction::note_failure_(error::db_error const &why) {
     // chained on it, and its parent at its pop read it (QB-1283). The root's error() is the connection's word.
     if (_parent != nullptr && &why != &_error && holds_no_cause_())
         _error = why;
+    if (_parent == nullptr)
+        keep_found_cause_(why); // the root: the first cause since its result was made true, beside error() (QB-1283)
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
@@ -260,6 +264,10 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
                 observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
         }
     }
+    // A closing node's kept block or savepoint: what was queued on it meanwhile is told this drain's error, as every
+    // other statement of the drain is (QB-1283).
+    if (auto *const kept_node = kept())
+        kept_node->fail_queued(err, observer);
 }
 
 void
@@ -277,7 +285,7 @@ Transaction::query_failed(error::db_error const &why) {
 }
 
 void
-Transaction::fail_queued(error::db_error const &why) {
+Transaction::fail_queued(error::db_error const &why, drained_query_observer *observer) {
     // As the drain does: the queues swapped out first, a throwing callback contained; what a callback queues here
     // meanwhile is failed in turn -- never sent, never left without an outcome.
     while (!_queries.empty() || !_sub_commands.empty()) {
@@ -289,6 +297,8 @@ Transaction::fail_queued(error::db_error const &why) {
             auto q = std::move(queries.front());
             queries.pop();
             if (q) {
+                if (observer)
+                    observer->on_drained_query(*q, why);
                 try {
                     q->on_error(why);
                 } catch (...) {
@@ -298,8 +308,11 @@ Transaction::fail_queued(error::db_error const &why) {
         while (!subs.empty()) {
             auto sub = std::move(subs.front());
             subs.pop();
-            if (sub)
-                sub->fail_all_pending(why);
+            if (sub) {
+                sub->fail_all_pending(why, observer);
+                if (observer)
+                    observer->on_drained_node();
+            }
         }
     }
 }
@@ -386,16 +399,23 @@ Transaction::await() {
     else if (is_root)
         _error_kept.reset();
 
-    // Found at entry (3.3.0's snapshot): a failure no await() has reported yet.
+    // Found at entry (3.3.0's snapshot): a failure no await() has reported yet -- with error()'s text, or, when error()
+    // holds no cause (a throw leaves the connection no word), with the first cause that reached the root (QB-1283).
     const bool                     empty_at_entry = _sub_commands.empty() && _queries.empty();
     const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code || _reported);
     std::optional<error::db_error> pre_failure_error;
+    std::optional<error::db_error> found_cause;
+    if (is_root) {
+        if (auto const *const kept_cause = found_cause_())
+            found_cause = *kept_cause;
+    }
     if (empty_at_entry && !pre_success)
-        pre_failure_error = _error;
+        pre_failure_error = is_root && holds_no_cause_() && found_cause ? *found_cause : _error;
 
     if (is_root) {
         _error  = error::db_error{no_error_yet};
         _result = true;
+        forget_found_cause_();
     }
 
     // The record of its own window: linked on the root while it pumps, the first failure written on this node meanwhile
@@ -450,9 +470,13 @@ Transaction::await() {
 
     const bool ended_under = root->sessions_ended_() != sessions_ended;
     const bool began_under = root->sessions_begun_() != sessions_begun;
+    // The found cause goes with the result: put back with it as found (owned), forgotten wherever it is made true.
     if (owned) {
         _error  = std::move(*found_error);
         _result = found_result;
+        forget_found_cause_();
+        if (found_cause)
+            keep_found_cause_(*found_cause);
     } else if (ended_under) {
         // The connection's word at return: the loss, the FATAL, the client's end -- or, a new attempt begun meanwhile,
         // that attempt's (install_link_(): from this link on, error() is its). Reported: the next empty await() succeeds.
@@ -473,6 +497,8 @@ Transaction::await() {
         _result   = true;
         _reported = false;
     }
+    if (!owned)
+        forget_found_cause_();
     return out;
 }
 } // namespace qb::pg::detail

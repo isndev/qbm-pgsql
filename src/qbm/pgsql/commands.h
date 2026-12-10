@@ -47,6 +47,10 @@ public:
     keep(std::unique_ptr<Transaction> node) noexcept override {
         _kept = std::move(node);
     }
+    [[nodiscard]] Transaction *
+    kept() const noexcept override {
+        return _kept.get();
+    }
     /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
     /// too, never dropped (QB-1283).
     ~End() override {
@@ -209,6 +213,10 @@ public:
     void
     keep(std::unique_ptr<Transaction> node) noexcept override {
         _kept = std::move(node);
+    }
+    [[nodiscard]] Transaction *
+    kept() const noexcept override {
+        return _kept.get();
     }
     /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
     ~EndSavePoint() override {

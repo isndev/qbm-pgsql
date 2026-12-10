@@ -128,8 +128,9 @@ TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
  *        caller is told so (Huly QB-1283, review 66-K m5).
  *
  * `co_await db.commit()` after a failed statement, and `with_transaction` whose body does not look at a failed Reply,
- * answered ok while PostgreSQL rolled the transaction back (3.3.0 the same). Now: 25P02, and 0 rows. Twin: a body that
- * throws `transaction_abort` (failure, 0 rows) and a good body (ok, its rows).
+ * answered ok while PostgreSQL rolled the transaction back (3.3.0 the same). Now: 25P02, and 0 rows. So does a prepared
+ * COMMIT or END executed by name (the fourteenth pass; ok on cdb1d6e). Twin: a body that throws `transaction_abort`
+ * (failure, 0 rows) and a good body (ok, its rows).
  */
 TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
     auto rows = [this] {
@@ -177,6 +178,27 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
             co_return;
         }());
         EXPECT_FALSE(ok) << "with_transaction answered ok (\"committed\") for a transaction PostgreSQL rolled back";
+        EXPECT_EQ(rows(), 0);
+    }
+    for (char const *word : {"COMMIT", "END"}) {
+        SCOPED_TRACE(std::string{"a prepared "} + word + " executed by name after a failed statement (the fourteenth pass)");
+        ASSERT_TRUE(clear());
+        const std::string name = std::string{"m5_prepared_"} + word;
+        ASSERT_TRUE(db_->prepare(name, word, type_oid_sequence{}, discard_prepare, discard_error).await());
+        bool        end_ok = true;
+        std::string end_code;
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            (void) co_await db_->begin();
+            (void) co_await db_->execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-1')");
+            (void) co_await db_->execute(bad);
+            auto c   = co_await db_->execute(name, QueryParams{});
+            end_ok   = c.ok();
+            end_code = c.ok() ? std::string{} : std::string{c.error().code};
+            co_return;
+        }());
+        EXPECT_FALSE(end_ok) << "a prepared " << word << " answered ROLLBACK reported ok";
+        EXPECT_EQ(end_code, "25P02");
+        EXPECT_FALSE(db_->in_transaction());
         EXPECT_EQ(rows(), 0);
     }
     for (const bool fail : {true, false}) {

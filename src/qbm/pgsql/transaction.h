@@ -211,6 +211,19 @@ protected:
     sessions_begun_() const noexcept {
         return 0;
     }
+    /// On the ROOT, the Database overrides the three: the first cause of a failure that reached the root since its
+    /// result was last made true -- kept (the first only), read (by an await() that finds a failure while error() holds
+    /// no cause), forgotten (wherever the root's result is made true) (Huly QB-1283).
+    virtual void
+    keep_found_cause_(error::db_error const &why) {
+        (void) why;
+    }
+    [[nodiscard]] virtual error::db_error const *
+    found_cause_() const noexcept {
+        return nullptr;
+    }
+    virtual void
+    forget_found_cause_() noexcept {}
     /// This node goes while an await() on it may pump: each of its frames is told (`node_completed`), with the node's
     /// failure if it failed and nothing was recorded, and taken out of the list.
     void end_frames_() noexcept;
@@ -469,7 +482,7 @@ public:
      *        its statements gets its one outcome -- its error callback, with `why` -- rather than none (a coroutine
      *        that awaits one of them is resumed). Called before the node is popped (Huly QB-1283).
      */
-    void fail_queued(error::db_error const &why);
+    void fail_queued(error::db_error const &why, drained_query_observer *observer = nullptr);
 
     /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
     /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
@@ -496,6 +509,13 @@ public:
     virtual void
     keep(std::unique_ptr<Transaction> node) noexcept {
         (void) node;
+    }
+
+    /// The node this closing node keeps (keep()), null for every other node: a drain that fails this node tells what
+    /// was queued on the kept one meanwhile with the same error, one rule for one event (Huly QB-1283).
+    [[nodiscard]] virtual Transaction *
+    kept() const noexcept {
+        return nullptr;
     }
 
     /**
