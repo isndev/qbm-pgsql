@@ -270,7 +270,8 @@ protected:
     }
     /// On the ROOT, the Database overrides the three: the first cause of a failure that reached the root since its
     /// result was last made true -- kept (the first only), read (by an await() that finds a failure while error() holds
-    /// no cause), forgotten (wherever the root's result is made true) (Huly QB-1283).
+    /// no cause), forgotten where the root's result is made true and nowhere else: it lives exactly as long as the false
+    /// result it explains (Huly QB-1283).
     virtual void
     keep_found_cause_(error::db_error const &why) {
         (void) why;

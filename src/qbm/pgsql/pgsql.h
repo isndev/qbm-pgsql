@@ -1055,7 +1055,10 @@ private:
     }
 
     /// The first cause that reached the connection since its result was last made true; error() is left alone: an
-    /// await() reads it only when it finds a failure while error() holds no cause (Huly QB-1283).
+    /// await() reads it only when it finds a failure while error() holds no cause. The invariant: the root's kept cause
+    /// lives exactly as long as the false result it explains -- it is cleared where the root's result is made true (an
+    /// await()'s exit, result(true), a session's ready, prepare_reconnect()), and nowhere else: a reconnection run's new
+    /// link resets error() and keeps the result, and the cause with it (Huly QB-1283).
     void
     keep_found_cause_(error::db_error const &why) override {
         if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
@@ -1565,9 +1568,10 @@ private:
         _startup               = std::make_shared<startup_slot>();
         _replay.reset();
         _held_notifications.clear(); // a session that never became ready has no notifications to give
-        // error() was reset above: the connection's own word. And this link belongs to the lifecycle that installs it.
+        // error() was reset above: the connection's own word. The kept cause stays: this install keeps the result, false
+        // while a loss is still owed, and the cause lives as long as that result (keep_found_cause_()). And this link
+        // belongs to the lifecycle that installs it.
         _error_kept.reset();
-        _found_cause.reset(); // nor a cause found before this attempt (found_cause_())
         _link_lifecycle = _lifecycle;
         this->template switch_protocol<pg_protocol>(*this);
         this->start();

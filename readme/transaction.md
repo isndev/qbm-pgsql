@@ -111,10 +111,12 @@ last one written), and nothing written later in the same loop turn (a callback's
 the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing recorded and nothing
 queued at entry, a failure found there that no `await()` reported yet, its text the connection's word at that time --
 or, when that word holds no cause (a throw leaves the connection none), the first cause that reached the connection
-since its result was last made true, which that `await()` reports once and every later failure replaces -- a new attempt
-(`prepare_reconnect()`, a new link) forgets it, as it resets `error()`; `prepare_reconnect()` also makes the result
-true: a new attempt owes nothing of the old session, whose statements were each told their outcome (a reconnection run's
-new link does not: the loss it follows is still owed to an `await()`) (with work queued at entry, it is reported by no
+since its result was last made true, which that `await()` reports once and every later failure replaces -- the root's
+kept cause lives exactly as long as the false result it explains: it is cleared where the root's result is made true,
+and nowhere else (`prepare_reconnect()` makes it true: a new attempt owes nothing of the old session, whose statements
+were each told their outcome; so does a session's `ready`; a reconnection run's new link resets `error()` and keeps the
+result, and the cause with it: the loss it follows is still owed to an `await()`, in its own words) (with work queued at
+entry, it is reported by no
 `await()`, and that `await()` resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it
 goes: an `await()` opened between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never a
 success for a failure recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node:

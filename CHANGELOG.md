@@ -428,10 +428,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   it or turns it into a success; with nothing recorded and nothing queued at entry, a failure found there that no
   `await()` reported yet, its text the connection's word at that time -- or, when that word holds no cause (a throw
   leaves the connection none), the first cause that reached the connection since its result was last made true, which
-  that `await()` reports once and every later failure replaces -- a new attempt (`prepare_reconnect()`, a new link)
-  forgets it, as it resets `error()`; `prepare_reconnect()` also makes the result true: a new attempt owes nothing of
-  the old session, whose statements were each told their outcome (a reconnection run's new link does not: the loss it
-  follows is still owed to an `await()`) (with work queued at entry, it is reported by no `await()`, and that `await()`
+  that `await()` reports once and every later failure replaces -- the root's kept cause lives exactly as long as the
+  false result it explains: it is cleared where the root's result is made true, and nowhere else (`prepare_reconnect()`
+  makes it true: a new attempt owes nothing of the old session, whose statements were each told their outcome; so does a
+  session's `ready`; a reconnection run's new link resets `error()` and keeps the result, and the cause with it: the
+  loss it follows is still owed to an `await()`, in its own words) (with work queued at entry, it is reported by no
+  `await()`, and that `await()`
   resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened
   between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never a success for a failure
   recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()`
@@ -551,7 +553,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   error callback that throws; a begin callback that throws sends nothing; a COMMIT answered ROLLBACK (and, on
   PostgreSQL, `commit()`, `with_transaction`, a prepared COMMIT and END); a prepared COMMIT or END on the fake backend;
   a query stream's shared block whose COMMIT is answered ROLLBACK; a found cause reported once, never to a later
-  failure, never over error()'s, forgotten by a new session or the result made true; a statement queued on the
+  failure, never over error()'s, forgotten where the result is made true (a new session, `prepare_reconnect()`) and kept
+  through a reconnection run's new link (the empty `await()` in its handshake hook reads `database disconnected`;
+  1ba1d75 read `unknown error`); a statement queued on the
   connection after a failure, beside one queued on the failed handle; a kept block's statement at a session's end told
   the connection's word; an `await()` across the session's start; a loss reported once, then put back; a session ending
   under a top-level `await()` (the loss, a FATAL, a timer's `disconnect()`); an `await()` between two attempts; under a

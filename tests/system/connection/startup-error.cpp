@@ -7776,6 +7776,46 @@ TEST(PgsqlStartupError, AnEmptyAwaitDuringALaterHandshakeReportsTheEarlierDrains
     backend.join();
 }
 
+namespace startup_error_test {
+
+/// A handshake hook that records what an empty await() made there reported.
+qb::io::async::task<bool>
+recording_hook(qb::pg::tcp::database *db, std::vector<std::string> *said) {
+    auto st = db->await();
+    said->push_back(shown(st));
+    co_return true;
+}
+
+} // namespace startup_error_test
+
+// The root's kept cause lives exactly as long as the false result it explains (the sixteenth pass): a reconnection run's
+// new link resets error() and keeps the result, and the cause with it. The empty await() in its handshake hook, after a
+// lost session whose failure nobody awaited, reports that loss in its own words, `database disconnected` (9b6b9e5 the
+// same; 1ba1d75 and 44caece: FAILED `unknown error`, the install forgot the cause). The first connect's hook: ok; an
+// await() after ready: ok (a session's ready made the result true and cleared the cause).
+TEST(PgsqlStartupError, ARunsNewLinkKeepsTheCauseOfTheLossItOwes) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query()}, // the link goes under SELECT 1
+         {say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database    db;
+    std::vector<std::string> said;
+    db.set_handshake([dbp = &db, &said](qb::pg::handshake_session &) { return recording_hook(dbp, &said); });
+    db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error); // no await(): the loss stays owed
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return said.size() == 2 && db.state() == qb::io::connection_state::ready; }, 10s))
+        << "the reconnection's handshake never ran its hook";
+    EXPECT_EQ(said[0].rfind("ok", 0), 0u) << "the first connect's hook: " << said[0];
+    EXPECT_EQ(said[1].rfind("FAILED", 0), 0u) << "the owed loss was not reported: " << said[1];
+    EXPECT_NE(said[1].find("database disconnected"), std::string::npos) << "the owed loss without its own words: " << said[1];
+    auto after = db.await();
+    EXPECT_TRUE(after) << "after ready: " << shown(after);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    backend.join();
+}
+
 // An await() made while the connection is not ready leaves error() and the word kept beside it as found: the caller's
 // own flush between two attempts reset it, and the disconnect() that ended the run then found no error of its own and
 // read "by client" instead of the last attempt's error. Its status reports the attempt's failure once: a second empty
