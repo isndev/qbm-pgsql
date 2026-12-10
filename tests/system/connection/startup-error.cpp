@@ -7513,8 +7513,8 @@ TEST(PgsqlStartupError, AnErrorCallbackThatQueuesAgainOnItsFailedBlockIsToldEach
 
 // Review 66-L d7: the found cause goes where error() is reset for a new attempt (prepare_reconnect(), a new link): never
 // read after a disconnect(). G0 reported once; G1 error()'s cause over it; G2 the client's end; G3 after
-// prepare_reconnect(), never the earlier session's throw (9b6b9e5: `boom`); G4 a later success does not make the result
-// true: still reported, once.
+// prepare_reconnect(), a new attempt owes nothing: ok (9b6b9e5: `boom`; 1ba1d75: FAILED `unknown error`, 3.3.0 the
+// same); G4 a later success does not make the result true: still reported, once.
 TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
     using Tx = qb::pg::detail::Transaction;
     for (const int then_what : {0, 1, 2, 3, 4}) {
@@ -7555,7 +7555,7 @@ TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
         } else if (then_what == 2) {
             EXPECT_NE(what.find("disconnected"), std::string::npos) << what;
         } else {
-            EXPECT_NE(what, "boom") << "a cause of the session that ended, read after prepare_reconnect()";
+            EXPECT_TRUE(first) << "the old session's failure, owed by a new attempt: " << shown(first); // the sixteenth pass
         }
         auto second = s.db.await();
         if (then_what != 2 && then_what != 3) {
@@ -7687,6 +7687,64 @@ TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
         EXPECT_FALSE(rst);
         EXPECT_FALSE(e2.empty() || e21.empty() || e3.empty() || e31.empty()) << e2 << " / " << e21 << " / " << e3 << " / " << e31;
         EXPECT_EQ(s.backend.read(), "BEGIN | SAVEPOINT \"SP1\" | ROLLBACK TO SAVEPOINT \"SP1\" | ROLLBACK");
+    }
+}
+
+// prepare_reconnect() begins a new attempt with nothing owed: the old session's statements were each told their outcome
+// when it ended; the root's result is made true where error() is reset for it (the sixteenth pass). Every reader of the
+// root's result between prepare_reconnect() and the next ready: an await() opened after it (before connect()), result(),
+// the new handshake's hook (an await() and result() made there), the connect() that waits for the attempt, an await()
+// after ready. Twin: without prepare_reconnect(), disconnect() alone leaves the client's end, reported (G2).
+TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
+    using Tx = qb::pg::detail::Transaction;
+    enum class Then { read_before_connect, read_in_the_hook_only, nothing_prepared };
+    for (const Then then : {Then::read_before_connect, Then::read_in_the_hook_only, Then::nothing_prepared}) {
+        const bool prepare = then != Then::nothing_prepared;
+        SCOPED_TRACE(then == Then::read_before_connect     ? "disconnect(), prepare_reconnect(), read before connect()"
+                     : then == Then::read_in_the_hook_only ? "disconnect(), prepare_reconnect(), read in the new handshake only"
+                                                           : "disconnect() alone (the twin)");
+        TxSession s;
+        bool      done = false;
+        s.db.execute(
+            insert(1),
+            [&done](Tx &) {
+                done = true;
+                throw std::runtime_error("boom");
+            },
+            qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        ASSERT_FALSE(s.db.result()) << "the precondition: the root's result is false, nothing awaited it";
+        s.db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.ended(); }, 5s));
+        if (!prepare) {
+            auto st = s.db.await();
+            EXPECT_FALSE(st);
+            EXPECT_NE(std::string{st.error().what()}.find("disconnected"), std::string::npos) << shown(st);
+            continue;
+        }
+        s.db.prepare_reconnect();
+        if (then == Then::read_before_connect) {
+            EXPECT_TRUE(s.db.result()) << "result() after prepare_reconnect()";
+            auto before_connect = s.db.await();
+            EXPECT_TRUE(before_connect) << "an await() after prepare_reconnect(), before connect(): " << shown(before_connect);
+        }
+        TxResponder       next;
+        std::vector<bool> hook_await, hook_result;
+        s.db.set_handshake([&](qb::pg::handshake_session &) -> qb::io::async::task<bool> {
+            hook_result.push_back(s.db.result());
+            hook_await.push_back(static_cast<bool>(s.db.await()));
+            co_return true;
+        });
+        EXPECT_TRUE(qb::io::async::run_sync(s.db.connect(next.dsn()))) << "the connect() that waits for the new attempt";
+        ASSERT_EQ(hook_await.size(), 1u) << "the new handshake's hook never ran";
+        EXPECT_TRUE(hook_result[0]) << "result() in the new handshake's hook";
+        EXPECT_TRUE(hook_await[0]) << "an await() in the new handshake's hook";
+        auto after_ready = s.db.await();
+        EXPECT_TRUE(after_ready) << shown(after_ready);
+        s.db.disconnect();
+        (void) qb::pg::test::pump_until([&next] { return next.ended(); }, 5s);
+        next.join();
     }
 }
 

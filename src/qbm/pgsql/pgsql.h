@@ -5216,6 +5216,9 @@ public:
         _ready_for_query       = false;
         _error_kept.reset(); // error() was reset above: the connection's own word
         _found_cause.reset();
+        // A new attempt owes nothing of the old session: each of its statements was told its outcome when it ended. A
+        // reconnection run's new link (install_link_()) is not one: the loss it follows is still owed to an await().
+        _result = true;
     }
 
     /**

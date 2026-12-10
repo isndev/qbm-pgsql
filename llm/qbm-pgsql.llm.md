@@ -830,29 +830,31 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   coroutine awaiting it resumed -- a completed query (`on_query_complete`, `stats()`),
   told again at once if its callback queues again on the failed handle, told `... has
   ended, rolled back` once the kept block's ROLLBACK is answered (the handle gone); a
-  callback that throws sends nothing it queued, at any level; what must run after a
-  failure is queued on the connection, not on the failed handle; at a session's end, a
-  kept failed block's statements are told the connection's word. The cause is recorded
-  on every node a failure fails (up to the first savepoint) and kept in their `error()`.
-  A COMMIT / END / PREPARE TRANSACTION answered ROLLBACK is a failure, 25P02 -- the
-  query's first statement, past comments (`commit()`, `execute("COMMIT")` / `END`, a
-  prepared COMMIT / END by name, a block's COMMIT, a stream's shared block); a string
-  reports its first statement's answer, what follows ran after it; an inline
-  `query("COMMIT", arg)` in a failed transaction gets the server's 25P02 at Bind and the
-  block stays open; `in_transaction()` / `in_failed_transaction()` know the status at
-  the answer; a `with_transaction` body that ends the block owns its outcome
-  (`last_transaction_failed()`); `with_transaction` rolls back a failed block and fails
-  with 25P02. A savepoint rolled back to reports why and runs its fluent `.error()`, not
-  its `.then()`, though the enclosing block may commit. On the connection it leaves
-  `error()`/result as found from the connection's drain or a hook/callback while not
-  `ready`; the connection's word at return if a session (a live link) ended while it
-  waited (the new attempt's, `unknown error`, once its link is installed); as the
-  connection left it if a session began meanwhile; `error()` as found if made while not
-  `ready`; else resets both, as 3.3.0. A word put back keeps its reported mark. A
-  refused `await()` (under a completion callback or a read-dispatch handler, work
-  queued) cancels nothing: the work runs; do not resubmit. A session begins at `ready`:
-  result true, `error()` neutral (a failed statement skips later top-level `.then()`
-  until an `await()`, within the session). A
+  callback that throws sends nothing it queued, at any level -- one rule: a node whose
+  result goes false (its callback threw, a statement it queued failed, a `.then()` on it
+  threw) refuses what it queued; `prepare_reconnect()` makes the result true (a new
+  attempt owes nothing); what must run after a failure is queued on the connection, not
+  on the failed handle; at a session's end, a kept failed block's statements are told
+  the connection's word. The cause is recorded on every node a failure fails (up to the
+  first savepoint) and kept in their `error()`. A COMMIT / END / PREPARE TRANSACTION
+  answered ROLLBACK is a failure, 25P02 -- the query's first statement, past comments
+  (`commit()`, `execute("COMMIT")` / `END`, a prepared COMMIT / END by name, a block's
+  COMMIT, a stream's shared block); a string reports its first statement's answer, what
+  follows ran after it; an inline `query("COMMIT", arg)` in a failed transaction gets
+  the server's 25P02 at Bind and the block stays open; `in_transaction()` /
+  `in_failed_transaction()` know the status at the answer; a `with_transaction` body
+  that ends the block owns its outcome (`last_transaction_failed()`); `with_transaction`
+  rolls back a failed block and fails with 25P02. A savepoint rolled back to reports why
+  and runs its fluent `.error()`, not its `.then()`, though the enclosing block may
+  commit. On the connection it leaves `error()`/result as found from the connection's
+  drain or a hook/callback while not `ready`; the connection's word at return if a
+  session (a live link) ended while it waited (the new attempt's, `unknown error`, once
+  its link is installed); as the connection left it if a session began meanwhile;
+  `error()` as found if made while not `ready`; else resets both, as 3.3.0. A word put
+  back keeps its reported mark. A refused `await()` (under a completion callback or a
+  read-dispatch handler, work queued) cancels nothing: the work runs; do not resubmit. A
+  session begins at `ready`: result true, `error()` neutral (a failed statement skips
+  later top-level `.then()` until an `await()`, within the session). A
   database destroyed runs
   no callback of its queued
   work. A run whose awaiting coroutine is destroyed leaves `connecting` (or
