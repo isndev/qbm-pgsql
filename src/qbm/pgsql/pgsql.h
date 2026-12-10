@@ -86,6 +86,7 @@
 #pragma once
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
@@ -2259,6 +2260,23 @@ private:
         _current_command = next_transaction(cmd);
         if (!_current_command)
             _current_command = root_transaction();
+        // A node below the root that has already failed -- a begin or a savepoint callback that threw after queuing --
+        // sends nothing more: what it queued is told "not sent", and it leaves its parent as a failed node does (QB-1283).
+        Transaction *failed = nullptr;
+        for (auto *node = _current_command; node != nullptr && node->parent() != nullptr; node = node->parent())
+            if (node->failed_block())
+                failed = node;
+        if (failed != nullptr) [[unlikely]] {
+            auto *parent = failed->parent();
+            {
+                ++_completion_callback_depth;
+                auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+                failed->fail_queued(
+                    error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + failed->error().what()});
+                parent->pop_transaction();
+            }
+            return _session_live && process_query(parent);
+        }
         _current_query = _current_command->next_query();
         // A COPY source/sink is reserved when its coroutine queues SQL, but only
         // the matching query may use it. An older plain COPY can be ahead of it.
@@ -2317,6 +2335,10 @@ private:
                 // parent until no code below still reads next_cmd.
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+                // A node that failed leaves with work still queued on it: not sent, each statement told (QB-1283).
+                if (auto *leaving = next_cmd->next_transaction(); leaving != nullptr && !leaving->result()) [[unlikely]]
+                    leaving->fail_queued(
+                        error::client_error{std::string{"not sent: the block it was queued in had failed -- "} + leaving->error().what()});
                 next_cmd->pop_transaction();
                 if (!_session_live)
                     return false;
@@ -2851,6 +2873,28 @@ public:
     // wire message and forwards the parsed tag to the Transaction hook via _current_command.
     using Transaction::on_command_complete;
 
+    /// Whether `query` is a COMMIT: the block End's, or a simple query whose first word is COMMIT or END.
+    [[nodiscard]] static bool
+    commits_(ISqlQuery const &query) {
+        const auto info = query.describe();
+        if (info.kind == query_kind::commit)
+            return true;
+        if (info.kind != query_kind::simple)
+            return false;
+        std::string_view sql = info.sql;
+        while (!sql.empty() && (sql.front() == ' ' || sql.front() == '\t' || sql.front() == '\n' || sql.front() == '\r'))
+            sql.remove_prefix(1);
+        auto word = [&sql](std::string_view w) {
+            if (sql.size() < w.size())
+                return false;
+            for (std::size_t i = 0; i < w.size(); ++i)
+                if (std::toupper(static_cast<unsigned char>(sql[i])) != w[i])
+                    return false;
+            return sql.size() == w.size() || !std::isalnum(static_cast<unsigned char>(sql[w.size()]));
+        };
+        return word("COMMIT") || word("END");
+    }
+
     /**
      * @brief Handles command complete messages
      *
@@ -2863,6 +2907,18 @@ public:
         QB_LOG_DEBUG("[pgsql] Command complete (" << cmpl.command_tag << ")");
         if (cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
+        // A COMMIT answered ROLLBACK: the transaction had failed and PostgreSQL rolled it back -- a failure, never a
+        // success (pgx's ErrTxCommitRollback, pgjdbc's raiseExceptionOnSilentRollback) (Huly QB-1283).
+        if (cmpl.command_tag.size() == 8 && cmpl.command_tag == "ROLLBACK" && _current_query && commits_(*_current_query)) [[unlikely]] {
+            on_error_query(error::db_error{
+                "COMMIT answered ROLLBACK: the transaction had failed, and PostgreSQL rolled it back -- "
+                "nothing of it was committed",
+                "ERROR",
+                "25P02",
+                {}
+            });
+            return;
+        }
         if (_current_command)
             _current_command->on_command_complete(cmpl.command_tag);
     }
@@ -4169,6 +4225,12 @@ public:
     [[nodiscard]] bool
     in_transaction() const noexcept override {
         return _txn_status == 'T' || _txn_status == 'E';
+    }
+
+    /// Whether the last ReadyForQuery said the transaction block FAILED (`E`) (Huly QB-1283).
+    [[nodiscard]] bool
+    in_failed_transaction() const noexcept override {
+        return _txn_status == 'E';
     }
 
     /// Whether this connection is calling back while it is not `ready` -- a drain on the stack, or a hook or a

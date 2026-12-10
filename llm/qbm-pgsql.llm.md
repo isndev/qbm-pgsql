@@ -822,10 +822,16 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   destroyed while this await() waited`, or the block's outcome (the first failure of its
   subtree, the failing statement's error; its statements', not its COMMIT's; no rows;
   its COMMIT/ROLLBACK still queued, which an `await()` on the connection waits for and
-  reports). A block reference dangles once the block completed. A savepoint rolled back
-  to reports why and runs its fluent `.error()`, not its `.then()`, though the enclosing
-  block may commit. On the connection it leaves `error()`/result as found from the
-  connection's drain or a hook/callback while not `ready`; the connection's word at
+  reports). A block reference dangles once the block completed (a block whose callback
+  threw completes in that callback's turn). Every statement has one outcome: one queued
+  on a failed block or savepoint is not sent, its error callback told (`not sent: ...`),
+  a coroutine awaiting it resumed. The cause is recorded on every node a failure fails
+  (up to the first savepoint) and kept in their `error()`. A COMMIT answered ROLLBACK is
+  a failure, 25P02 (`commit()`, `execute("COMMIT")`, a block's COMMIT);
+  `with_transaction` rolls back a failed block and fails with 25P02. A savepoint rolled
+  back to reports why and runs its fluent `.error()`, not its `.then()`, though the
+  enclosing block may commit. On the connection it leaves `error()`/result as found from
+  the connection's drain or a hook/callback while not `ready`; the connection's word at
   return if a session (a live link) ended while it waited (the new attempt's, `unknown
   error`, once its link is installed); as the connection left it if a session began
   meanwhile; `error()` as found if made while not `ready`; else resets both, as 3.3.0. A

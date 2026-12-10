@@ -81,6 +81,9 @@ TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
     enum class How { callback_throws, statement_fails, then_throws };
     for (const How how : {How::callback_throws, How::statement_fails, How::then_throws}) {
         for (const bool await_it : {true, false}) {
+            // A block whose callback threw completes in its callback's own turn (review 66-K d4): not awaited from main.
+            if (await_it && how == How::callback_throws)
+                continue;
             SCOPED_TRACE(std::string{
                              how == How::callback_throws   ? "the begin callback throws"
                              : how == How::statement_fails ? "a statement fails"
@@ -121,6 +124,86 @@ TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
             EXPECT_TRUE(heard) << "the block's error callback heard nothing";
         }
     }
+}
+
+/**
+ * @brief A COMMIT that PostgreSQL answers with ROLLBACK is a failure: nothing of the transaction is kept, and the
+ *        caller is told so (Huly QB-1283, review 66-K m5).
+ *
+ * `co_await db.commit()` after a failed statement, and `with_transaction` whose body does not look at a failed Reply,
+ * answered ok while PostgreSQL rolled the transaction back (3.3.0 the same). Now: 25P02, and 0 rows. Twin: a body that
+ * throws `transaction_abort` (failure, 0 rows) and a good body (ok, its rows).
+ */
+TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
+    auto rows = [this] {
+        auto c =
+            db_->execute("SELECT count(*)::int FROM test_advanced_transactions WHERE value LIKE 'm5-%'", discard_query, discard_error).await();
+        return c ? c.results()[0][0].as<int>() : -1;
+    };
+    auto clear = [this] {
+        return static_cast<bool>(
+            db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'm5-%'", discard_query, discard_error).await());
+    };
+    constexpr char const *bad = "INSERT INTO test_advanced_transactions (bad_col) VALUES (99)";
+    {
+        SCOPED_TRACE("co_await db.commit() after a failed statement");
+        ASSERT_TRUE(clear());
+        bool        bad_ok = true, commit_ok = true;
+        std::string commit_code;
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            (void) co_await db_->begin();
+            (void) co_await db_->execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-1')");
+            auto b      = co_await db_->execute(bad);
+            bad_ok      = b.ok();
+            auto c      = co_await db_->commit();
+            commit_ok   = c.ok();
+            commit_code = c.ok() ? std::string{} : std::string{c.error().code};
+            co_return;
+        }());
+        EXPECT_FALSE(bad_ok) << "premise";
+        EXPECT_FALSE(commit_ok) << "commit() answered ok for a transaction PostgreSQL rolled back";
+        EXPECT_EQ(commit_code, "25P02");
+        EXPECT_EQ(rows(), 0);
+    }
+    {
+        SCOPED_TRACE("with_transaction whose body swallows a failed Reply");
+        ASSERT_TRUE(clear());
+        bool ok = true;
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            auto r = co_await with_transaction(*db_, [&](Transaction &tr) -> qb::io::async::task<void> {
+                (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-1')");
+                (void) co_await tr.execute(bad); // an optional write the body does not look at
+                (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-3')");
+                co_return;
+            });
+            ok     = r.ok();
+            co_return;
+        }());
+        EXPECT_FALSE(ok) << "with_transaction answered ok (\"committed\") for a transaction PostgreSQL rolled back";
+        EXPECT_EQ(rows(), 0);
+    }
+    for (const bool fail : {true, false}) {
+        SCOPED_TRACE(fail ? "the twin: the body throws transaction_abort" : "the twin: a good body");
+        ASSERT_TRUE(clear());
+        bool ok = fail;
+        qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+            auto r = co_await with_transaction(*db_, [&, fail](Transaction &tr) -> qb::io::async::task<void> {
+                (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-1')");
+                if (fail) {
+                    auto b = co_await tr.execute(bad);
+                    if (!b.ok())
+                        throw transaction_abort{b.error()};
+                }
+                (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('m5-3')");
+                co_return;
+            });
+            ok     = r.ok();
+            co_return;
+        }());
+        EXPECT_EQ(ok, !fail);
+        EXPECT_EQ(rows(), fail ? 0 : 2);
+    }
+    ASSERT_TRUE(clear());
 }
 
 /** @brief READ COMMITTED (explicit mode) reads the seeded counter. */

@@ -62,6 +62,13 @@ public:
         return _on_error;
     }
 
+    /// The block failed: why, so that an await() on the connection reports the block's cause with its ROLLBACK
+    /// (Huly QB-1283).
+    void
+    cause(error::db_error const &why) {
+        _error = why;
+    }
+
     /**
      * @brief Initiates the transaction end sequence
      *
@@ -99,6 +106,11 @@ class Begin final : public Transaction {
     }
 
 public:
+    [[nodiscard]] bool
+    failed_block() const noexcept override {
+        return _aborted;
+    }
+
     /**
      * @brief Constructs a Begin command
      *
@@ -121,6 +133,8 @@ public:
                     _result  = false;
                     _aborted = true;
                     _error   = error::client_error{e.what()}; // why, for the block's await() and its fluent .error()
+                    if (_parent)
+                        _parent->on_sub_command_failed(_error); // and for the connection's await() (QB-1283)
                     _end->get_error_callback()((error::db_error) error::client_error{e.what()});
                 }
             },
@@ -134,7 +148,10 @@ public:
      */
     void
     on_before_pop() override {
-        _end->result(_result && !_aborted); // COMMIT only a block nothing failed (QB-1283)
+        const bool committed = _result && !_aborted; // COMMIT only a block nothing failed (QB-1283)
+        _end->result(committed);
+        if (!committed)
+            _end->cause(_error);
         _end->on_end_transaction();
     }
 
@@ -219,8 +236,24 @@ public:
     report_error(error::db_error const &err) {
         if (!_error_reported) {
             _error_reported = true;
-            _on_error(err);
+            // A callback that throws is contained, as a block's others are: the enclosing block is aborted (ROLLBACK)
+            // with the throw as its cause; the link goes on (QB-1283).
+            try {
+                _on_error(err);
+            } catch (std::exception const &e) {
+                aborted_by_(error::client_error{e.what()});
+            } catch (...) {
+                aborted_by_(error::client_error{"the savepoint's error callback threw a non-standard exception"});
+            }
         }
+    }
+
+    void
+    aborted_by_(error::db_error const &why) {
+        _result = false;
+        _error  = why;
+        if (_parent)
+            _parent->on_sub_command_failed(why);
     }
 
     void
@@ -299,8 +332,17 @@ class SavePoint final : public Transaction {
     failed_() noexcept override {
         _aborted = true;
     }
+    [[nodiscard]] bool
+    recovers_() const noexcept override {
+        return true; // its cleanup rolls back to it: a failure below stops here
+    }
 
 public:
+    [[nodiscard]] bool
+    failed_block() const noexcept override {
+        return _aborted;
+    }
+
     /**
      * @brief Constructs a SavePoint command
      *

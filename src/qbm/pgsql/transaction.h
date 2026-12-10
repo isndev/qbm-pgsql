@@ -181,6 +181,16 @@ protected:
     /// A failure was written on this node: a block (Begin) keeps an abort mark that nothing clears (Huly QB-1283).
     virtual void
     failed_() noexcept {}
+    /// Whether a failure of this node's subtree may stop here: a savepoint's cleanup recovers it (Huly QB-1283).
+    [[nodiscard]] virtual bool
+    recovers_() const noexcept {
+        return false;
+    }
+    /// Records `why` on this node and on every ancestor it fails -- up to the root, or to the first node that recovers
+    /// it (a savepoint, inclusive) -- each in the await() frames open on it, and below the root in its error() too.
+    void note_failure_up_(error::db_error const &why);
+    /// Whether this node's error() holds no cause: nothing was written on it.
+    [[nodiscard]] bool holds_no_cause_() const noexcept;
     /// On the ROOT, the Database overrides it: the head of the await() frames open on the connection's nodes.
     [[nodiscard]] virtual await_frame **
     await_frames_() noexcept {
@@ -332,6 +342,17 @@ public:
     }
 
     /**
+     * @brief Whether the connection's transaction block has FAILED (the last ReadyForQuery said `E`): PostgreSQL
+     *        answers a COMMIT there with ROLLBACK, and every other statement with 25P02, until the block ends.
+     *        `with_transaction` reads it to send ROLLBACK, not COMMIT, and fail (Huly QB-1283).
+     */
+    [[nodiscard]] virtual bool
+    in_failed_transaction() const noexcept {
+        const Transaction *p = parent();
+        return p != nullptr && p->in_failed_transaction();
+    }
+
+    /**
      * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or callback
      *        of it made while its state is not ready (a session that ended, or one not begun yet).
      * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits: made
@@ -442,6 +463,21 @@ public:
      *        what that callback does next (a disconnect(), a refused push) never replaces the cause (Huly QB-1283).
      */
     void query_failed(error::db_error const &why);
+
+    /**
+     * @brief This node failed and leaves its parent with work still queued on it: that work is never sent, and each of
+     *        its statements gets its one outcome -- its error callback, with `why` -- rather than none (a coroutine
+     *        that awaits one of them is resumed). Called before the node is popped (Huly QB-1283).
+     */
+    void fail_queued(error::db_error const &why);
+
+    /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
+    /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
+    /// result means "roll back", never this.
+    [[nodiscard]] virtual bool
+    failed_block() const noexcept {
+        return false;
+    }
 
     /**
      * @brief Called when a new command is started

@@ -24,6 +24,8 @@
  */
 #include <memory>
 #include <optional>
+#include <queue>
+#include <string_view>
 #include <utility>
 
 #include "./transaction.h"
@@ -72,8 +74,26 @@ Transaction::note_failure_() {
 }
 
 void
+Transaction::note_failure_up_(error::db_error const &why) {
+    for (auto *node = this; node != nullptr; node = node->_parent) {
+        node->note_failure_(why);
+        if (node->recovers_())
+            break;
+    }
+}
+
+bool
+Transaction::holds_no_cause_() const noexcept {
+    return !has_error() && std::string_view{_error.what()} == std::string_view{no_error_yet};
+}
+
+void
 Transaction::note_failure_(error::db_error const &why) {
     failed_();
+    // A node below the root keeps why it failed -- the first cause, as its frames do: its await(), a fluent .error()
+    // chained on it, and its parent at its pop read it (QB-1283). The root's error() is the connection's word.
+    if (_parent != nullptr && &why != &_error && holds_no_cause_())
+        _error = why;
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
@@ -174,6 +194,8 @@ Transaction::pop_transaction() {
     auto ret = std::move(_sub_commands.front());
     _sub_commands.pop();
     ret->on_before_pop();
+    if (!ret->_result && !ret->holds_no_cause_())
+        note_failure_up_(ret->_error); // why the child failed, before this node hears that it did (QB-1283)
     on_sub_command_status(ret->_result);
     return ret;
 }
@@ -242,7 +264,7 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
 
 void
 Transaction::on_sub_command_failed(error::db_error const &why) {
-    note_failure_(why); // a block's and the connection's alike: the failing statement's error (QB-1283)
+    note_failure_up_(why); // every node it fails, a block's and the connection's alike: the failing statement's error
     on_sub_command_status(false);
 }
 
@@ -251,7 +273,35 @@ Transaction::query_failed(error::db_error const &why) {
     _result = false;
     note_failure_(why);
     if (_parent != nullptr)
-        _parent->note_failure_(why); // the node it fails, before any callback of the user runs (QB-1283)
+        _parent->note_failure_up_(why); // every node it fails, before any callback of the user runs (QB-1283)
+}
+
+void
+Transaction::fail_queued(error::db_error const &why) {
+    // As the drain does: the queues swapped out first, a throwing callback contained; what a callback queues here
+    // meanwhile is failed in turn -- never sent, never left without an outcome.
+    while (!_queries.empty() || !_sub_commands.empty()) {
+        std::queue<std::unique_ptr<ISqlQuery>>   queries;
+        std::queue<std::unique_ptr<Transaction>> subs;
+        queries.swap(_queries);
+        subs.swap(_sub_commands);
+        while (!queries.empty()) {
+            auto q = std::move(queries.front());
+            queries.pop();
+            if (q) {
+                try {
+                    q->on_error(why);
+                } catch (...) {
+                }
+            }
+        }
+        while (!subs.empty()) {
+            auto sub = std::move(subs.front());
+            subs.pop();
+            if (sub)
+                sub->fail_all_pending(why);
+        }
+    }
 }
 
 void
@@ -358,6 +408,12 @@ Transaction::await() {
         frame.prev = *head;
         *head      = &frame;
         _awaited   = true;
+    }
+    // A node below the root that has already failed: its cause is the first failure of this window too -- what follows
+    // (its skipped statements told "not sent") is the consequence (QB-1283).
+    if (!is_root && !_result && !holds_no_cause_()) [[unlikely]] {
+        frame.failed = true;
+        frame.error  = _error;
     }
     struct unlink {
         await_frame **head;

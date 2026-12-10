@@ -78,6 +78,19 @@ concept pg_with_transaction_fn = std::invocable<std::decay_t<F> &, Transaction &
  * `BeginOp` is invoked as `begin_op(tr)` and must return the same awaitable as `tr.begin()` /
  * `tr.begin(mode)` (`pg_reply_awaiter<resultset>`).
  */
+/// The result of a body whose transaction FAILED -- a statement of it failed and the body went on: PostgreSQL would answer
+/// its COMMIT with ROLLBACK; it is rolled back, nothing of it committed (25P02) (Huly QB-1283).
+inline error::db_error
+failed_transaction_error() {
+    return error::db_error{
+        "with_transaction: the transaction had failed (a statement of the body failed and the body went on): it "
+        "was rolled back, nothing of it committed",
+        "ERROR",
+        "25P02",
+        {}
+    };
+}
+
 template <typename T, typename F, typename BeginOp>
 qb::io::async::task<::qb::pg::Reply<T>>
 with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
@@ -104,8 +117,12 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
         if constexpr (std::is_void_v<T>) {
             co_await std::invoke(std::forward<F>(f), tr);
         } else {
-            T    value = co_await std::invoke(std::forward<F>(f), tr);
-            auto c     = co_await tr.commit();
+            T value = co_await std::invoke(std::forward<F>(f), tr);
+            if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
+                (void) co_await tr.rollback();
+                co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
+            }
+            auto c = co_await tr.commit();
             if (!c.ok()) {
                 (void) co_await tr.rollback();
                 co_return ::qb::pg::Reply<T>::failure(c.error());
@@ -130,6 +147,10 @@ with_transaction_impl(Transaction &tr, F &&f, BeginOp &&begin_op) {
     }
 
     if constexpr (std::is_void_v<T>) {
+        if (tr.in_failed_transaction()) { // a statement of the body failed and the body went on (QB-1283)
+            (void) co_await tr.rollback();
+            co_return ::qb::pg::Reply<void>::failure(failed_transaction_error());
+        }
         auto c = co_await tr.commit();
         if (!c.ok()) {
             (void) co_await tr.rollback();
