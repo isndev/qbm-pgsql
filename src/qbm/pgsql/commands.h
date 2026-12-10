@@ -293,6 +293,12 @@ class SavePoint final : public Transaction {
     EndSavePoint<CB_ERROR> *_end;            ///< End command for this savepoint
     CB_SUCCESS              _on_success;     ///< Success callback
     bool                    _created{false}; ///< A failed SAVEPOINT cannot be rolled back to
+    bool                    _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
+
+    void
+    failed_() noexcept override {
+        _aborted = true;
+    }
 
 public:
     /**
@@ -314,8 +320,10 @@ public:
                 try {
                     _on_success(*this);
                 } catch (std::exception const &e) {
-                    _result = false;
-                    _end->force_rollback(); // Force rollback on exception
+                    _result  = false;
+                    _aborted = true;
+                    _error   = error::client_error{e.what()}; // why, for the savepoint's await() and its fluent .error()
+                    _end->force_rollback();                   // Force rollback on exception
                     _end->defer_rollback_error((error::db_error) error::client_error{e.what()});
                 }
             },
@@ -324,6 +332,14 @@ public:
                 _end->report_error(err);
                 _parent->on_sub_command_failed(err); // the enclosing block: why (QB-1283)
             })));
+    }
+
+    /// Its own outcome comes back before it goes (Huly QB-1283): on_before_pop() handed the enclosing block the cleanup's
+    /// result (true), but what was rolled back failed -- an await() of the savepoint reports why, a fluent .error()
+    /// chained in it runs and a .then() does not, as for a block.
+    ~SavePoint() override {
+        if (_aborted)
+            _result = false;
     }
 
     /**
@@ -352,6 +368,7 @@ public:
     on_sub_command_status(bool status) final {
         _result &= status;
         if (!status) {
+            _aborted = true;
             _end->force_rollback(); // Force rollback on sub-command failure
         }
     }

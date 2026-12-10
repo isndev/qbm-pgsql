@@ -5784,6 +5784,71 @@ TEST(PgsqlStartupError, AThrowingSuccessCallbacksErrorIsTheStatusOnTheConnection
     }
 }
 
+// A savepoint whose callback threw after queuing its statements is rolled back to (ROLLBACK TO, RELEASE) and the
+// enclosing block goes on and commits -- by design. Its own outcome is a failure: awaited from outside its callbacks it
+// reported ok, and a fluent `.error()` chained in it did not run while a `.then()` did -- on_before_pop() hands the
+// enclosing block the cleanup's result (true), and that true was what the savepoint's frame and its fluent children read
+// as it went. Now its await() reports the throw, its `.error()` runs and its `.then()` does not, as for a block; what the
+// backend reads is unchanged (review 66-J J13; the pilot's decision (2) on the twelfth pass).
+TEST(PgsqlStartupError, ASavepointWhoseCallbackThrewReportsItsFailure) {
+    for (const bool await_it : {true, false}) {
+        SCOPED_TRACE(await_it ? "the savepoint awaited from main" : "not awaited");
+        Responder backend([](std::string const &text, int index) {
+            Answer a = answer_by_text(text);
+            for (auto const *tag : {"SAVEPOINT", "RELEASE", "ROLLBACK"})
+                if (text.rfind(tag, 0) == 0)
+                    a.tag = tag;
+            a.hold = index == 2; // the savepoint's first statement: held until main has made its decision
+            return a;
+        });
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        qb::pg::detail::Transaction *sp_node = nullptr;
+        std::string                  sp_heard, block_heard;
+        bool                         error_ran = false, then_ran = false;
+        db.begin(
+            [&](qb::pg::detail::Transaction &tr) {
+                tr.savepoint(
+                    "sp",
+                    [&](qb::pg::detail::Transaction &sp) {
+                        sp_node = &sp;
+                        sp.execute("INSERT INTO t VALUES (1)", qb::pg::discard_query, qb::pg::discard_error)
+                            .error([&error_ran](qb::pg::error::db_error const &) { error_ran = true; })
+                            .then([&then_ran](qb::pg::detail::Transaction &) { then_ran = true; });
+                        sp.execute("INSERT INTO t VALUES (2)", qb::pg::discard_query, qb::pg::discard_error);
+                        throw std::runtime_error("abort the savepoint");
+                    },
+                    [&sp_heard](qb::pg::error::db_error const &e) { sp_heard = e.what(); });
+                tr.execute("INSERT INTO t VALUES (3)", qb::pg::discard_query, qb::pg::discard_error);
+            },
+            [&block_heard](qb::pg::error::db_error const &e) { block_heard = e.what(); });
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return sp_node != nullptr && backend.queries() == 3; }, 5s))
+            << "the savepoint's callback never ran, or its first statement never left";
+        backend.release();
+        if (await_it) {
+            auto st = sp_node->await(); // from main, outside every callback of the connection
+            EXPECT_FALSE(st) << "a savepoint whose callback threw reported success";
+            EXPECT_EQ(std::string{st.error().what()}, "abort the savepoint") << shown(st);
+        }
+        (void) qb::pg::test::pump_until(
+            [&backend] { return backend.read().find("COMMIT") != std::string::npos || backend.read().find("| ROLLBACK") != std::string::npos; },
+            5s);
+        (void) db.await();
+        const std::string read = backend.read();
+        EXPECT_EQ(read, "BEGIN | SAVEPOINT \"SP\" | INSERT INTO t VALUES (1) | ROLLBACK TO SAVEPOINT \"SP\" | RELEASE SAVEPOINT \"SP\" | "
+                        "INSERT INTO t VALUES (3) | COMMIT")
+            << "what the backend read";
+        EXPECT_EQ(sp_heard, "abort the savepoint") << "the savepoint's error callback";
+        EXPECT_TRUE(block_heard.empty()) << "the enclosing block failed: " << block_heard;
+        EXPECT_TRUE(error_ran) << "the savepoint's fluent .error() did not run";
+        EXPECT_FALSE(then_ran) << "the savepoint's fluent .then() ran";
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
+        backend.join();
+    }
+}
+
 // The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,
 // and an empty await() made during the next handshake (here from the handshake hook) reports that failure; on the first
 // connect, nothing failed, it succeeds. Setting the result at the install made the second one a success.

@@ -438,62 +438,68 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   on the connection reports; and no rows (they are its callbacks'). Such a block's `await()` returns when the block's
   node completes, its COMMIT or ROLLBACK still queued; an `await()` on the connection waits for those too
   (`db.begin(...).then()`). The block reference -- the `Transaction &` its callback is handed -- is valid until the
-  block completes: using or awaiting it after is a dangling reference. On the connection it then leaves `error()` and
-  the result: made from the connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a
-  session that ended, or one not begun yet), as it found them; if a session -- a live link, from AuthenticationOk, lost
-  or ended by the client -- ended while it waited, `error()` is the connection's word at return (the loss, the FATAL,
-  the client's end -- or, once a new attempt's link is installed, that attempt's: nothing yet, `unknown error`); if a
-  session began while it waited, `error()` as the connection left it, neutral at `ready`; made while the connection is
-  not `ready`, `error()` and the word kept beside it as found -- the connection's last word, which `disconnect()` and
-  every "once down" reading read; otherwise both reset, as 3.3.0 did. Outside the first case the result is reset: a
-  failure is reported once -- the `status`, what failed in its window or was found unreported with nothing queued;
-  `error()`, the connection's last word; a word put back (`disconnect()` between two attempts) keeps its reported mark.
-  Under a completion callback of the connection, or a handler of its read dispatch (`on_notify`, `on_notice`), where
-  nothing of the connection is sent or read until the handler returns, an `await()` that finds work queued could never
-  return: it is refused at once, its `status` saying why, and cancels nothing -- the work stays queued and runs (under a
-  read-dispatch handler it was already sent): do not submit it again. On the connection during a handshake, an `await()`
-  waits for the handshake's own statements (the LISTEN replay, the hook's) and reports them. A session begins at
-  `ready`, with the result true and `error()` neutral, whatever its handshake failed; the link's install sets no result,
-  as in 3.3.0, so an `await()` with nothing queued made during a later handshake reports the earlier drain's failure if
-  no `await()` reported it. `detail::Transaction::calling_back()` and `refuses_await()` are virtual, the `Database`
-  overriding them. Relative to 3.3.0, whose `await()` read its status from the connection's shared `error()` and result
-  when it returned, and reset both after every call -- the awaiting node's too, a block's: a block that failed is never
-  committed (3.3.0, its begin callback having thrown and the block awaited from main, sent COMMIT and then read the
-  freed block, measured by review 66-J; awaited from main and not, the block's callback throwing, a statement failing or
-  a `.then()` throwing, it is rolled back now -- 0 rows on PostgreSQL 18); the status carries the first failure of its
-  window, recorded before the callback that hears it runs (3.3.0 read the last one written: of two statements failing in
-  one window, the second, measured by review 66-J; a failing statement whose callback disconnects reports its ERROR in
-  both); a callback that threw is the status's error on the connection as through a block (3.3.0 reported `unknown
-  error` on the connection, measured by review 66-J); a statement a loss failed is never reported as a success -- a
-  nested `await()` in the loss's turn (a coroutine's flush) made 3.3.0 report one (measured on v3.3.0 by review 66-H);
-  the status carries the loss, not the refusal of a statement the failed one's callback submitted (3.3.0 carried the
-  refusal, measured by review 66-I); an `await()` pumping on a connection that `on_connected`, or `on_down` ending a
-  `connect()`, destroys returns false, and one made through a block outside its callbacks returns the block's outcome
-  (3.3.0 read the freed connection and the freed block: heap-use-after-free, measured by review 66-I); an `await()`
-  under which the session ended leaves the connection's word (3.3.0 left `unknown error`, measured there -- as this one
-  does once the next attempt's link is installed, over a Unix socket with a policy in the loss's own turn); one made in
-  a drain or a hook of an ended session leaves the word the later callbacks and `on_down` read (3.3.0 dropped it, and
-  reset the result the drain had set, so a `.then()` queued behind a fluent `.error()` that awaited ran); one made
-  between two attempts leaves the last attempt's error, which a `disconnect()` there reads (3.3.0 lost it, read); one
-  under a completion callback or a read-dispatch handler that finds work queued is refused (3.3.0 hung there: measured
-  for a live session's success callback, the failure callback of the query in flight at a `disconnect()` and a success
-  callback that disconnects then awaits; read for an `on_notify` that awaits); and a session's start resets `error()` as
-  it does the result (3.3.0 reset neither at `ready`, read), an `await()` across it included. A statement failed since
-  the last `await()` -- through a callback or the coroutine API -- is the connection's word until the next `await()`
-  that resets it, as in 3.3.0. Cases in `tests/system/connection/startup-error.cpp`: a statement the loss failed is
-  never reported as a success (a Unix socket with a reconnection policy, whose next link installs in the loss's turn;
-  its TCP and no-policy twins); a nested `await()` in the loss's turn; a callback's refusal in the loss's turn; the
-  connection destroyed by `on_connected` and by `on_down` under an `await()`; a block awaited outside its callbacks, and
-  one whose statement fails; a failed block -- its callback throwing, a statement failing, a `.then()` throwing -- never
-  committed, awaited from main and not (and on PostgreSQL in `tests/integration/transaction/transaction-advanced.cpp`);
-  a block's status at the loss when a callback pushes on it; a failing statement whose callback disconnects, and two
-  failures in one window; a callback that threw, on the connection and through a block; an `await()` across the
-  session's start; a loss reported once, then put back; a session ending under a top-level `await()` (the loss, a FATAL,
-  a timer's `disconnect()`); an `await()` between two attempts; under a live and under an ended session's completion
-  callback, and under `on_notify`; one in `on_connected` that finds work queued (not refused); one that finds nothing
-  queued; the next empty `await()` and a later `.error()` after a failed one; a session's start after a hook's failed
-  statement; and pins of a failure found at entry with and without work queued, `error()` before the next attempt's
-  link, and a savepoint's recovery.
+  block completes: using or awaiting it after is a dangling reference. A savepoint's `await()` likewise reports its own
+  outcome: rolled back to -- its callback threw, a statement in it failed --, it reports why, and a fluent `.error()`
+  chained in it runs and a `.then()` does not, though the enclosing block goes on and may commit. On the connection it
+  then leaves `error()` and the result: made from the connection's own drain, or from one of its hooks or callbacks
+  while it is not `ready` (a session that ended, or one not begun yet), as it found them; if a session -- a live link,
+  from AuthenticationOk, lost or ended by the client -- ended while it waited, `error()` is the connection's word at
+  return (the loss, the FATAL, the client's end -- or, once a new attempt's link is installed, that attempt's: nothing
+  yet, `unknown error`); if a session began while it waited, `error()` as the connection left it, neutral at `ready`;
+  made while the connection is not `ready`, `error()` and the word kept beside it as found -- the connection's last
+  word, which `disconnect()` and every "once down" reading read; otherwise both reset, as 3.3.0 did. Outside the first
+  case the result is reset: a failure is reported once -- the `status`, what failed in its window or was found
+  unreported with nothing queued; `error()`, the connection's last word; a word put back (`disconnect()` between two
+  attempts) keeps its reported mark. Under a completion callback of the connection, or a handler of its read dispatch
+  (`on_notify`, `on_notice`), where nothing of the connection is sent or read until the handler returns, an `await()`
+  that finds work queued could never return: it is refused at once, its `status` saying why, and cancels nothing -- the
+  work stays queued and runs (under a read-dispatch handler it was already sent): do not submit it again. On the
+  connection during a handshake, an `await()` waits for the handshake's own statements (the LISTEN replay, the hook's)
+  and reports them. A session begins at `ready`, with the result true and `error()` neutral, whatever its handshake
+  failed; the link's install sets no result, as in 3.3.0, so an `await()` with nothing queued made during a later
+  handshake reports the earlier drain's failure if no `await()` reported it. `detail::Transaction::calling_back()` and
+  `refuses_await()` are virtual, the `Database` overriding them. Relative to 3.3.0, whose `await()` read its status from
+  the connection's shared `error()` and result when it returned, and reset both after every call -- the awaiting node's
+  too, a block's: a savepoint that was rolled back to reports why and runs its fluent `.error()`, not its `.then()`
+  (3.3.0, awaited from main, read the freed savepoint, measured by review 66-J; not awaited, it ran the `.then()` and
+  not the `.error()`, read: `on_before_pop()` handed the enclosing block's result to the savepoint itself); a block that
+  failed is never committed (3.3.0, its begin callback having thrown and the block awaited from main, sent COMMIT and
+  then read the freed block, measured by review 66-J; awaited from main and not, the block's callback throwing, a
+  statement failing or a `.then()` throwing, it is rolled back now -- 0 rows on PostgreSQL 18); the status carries the
+  first failure of its window, recorded before the callback that hears it runs (3.3.0 read the last one written: of two
+  statements failing in one window, the second, measured by review 66-J; a failing statement whose callback disconnects
+  reports its ERROR in both); a callback that threw is the status's error on the connection as through a block (3.3.0
+  reported `unknown error` on the connection, measured by review 66-J); a statement a loss failed is never reported as a
+  success -- a nested `await()` in the loss's turn (a coroutine's flush) made 3.3.0 report one (measured on v3.3.0 by
+  review 66-H); the status carries the loss, not the refusal of a statement the failed one's callback submitted (3.3.0
+  carried the refusal, measured by review 66-I); an `await()` pumping on a connection that `on_connected`, or `on_down`
+  ending a `connect()`, destroys returns false, and one made through a block outside its callbacks returns the block's
+  outcome (3.3.0 read the freed connection and the freed block: heap-use-after-free, measured by review 66-I); an
+  `await()` under which the session ended leaves the connection's word (3.3.0 left `unknown error`, measured there -- as
+  this one does once the next attempt's link is installed, over a Unix socket with a policy in the loss's own turn); one
+  made in a drain or a hook of an ended session leaves the word the later callbacks and `on_down` read (3.3.0 dropped
+  it, and reset the result the drain had set, so a `.then()` queued behind a fluent `.error()` that awaited ran); one
+  made between two attempts leaves the last attempt's error, which a `disconnect()` there reads (3.3.0 lost it, read);
+  one under a completion callback or a read-dispatch handler that finds work queued is refused (3.3.0 hung there:
+  measured for a live session's success callback, the failure callback of the query in flight at a `disconnect()` and a
+  success callback that disconnects then awaits; read for an `on_notify` that awaits); and a session's start resets
+  `error()` as it does the result (3.3.0 reset neither at `ready`, read), an `await()` across it included. A statement
+  failed since the last `await()` -- through a callback or the coroutine API -- is the connection's word until the next
+  `await()` that resets it, as in 3.3.0. Cases in `tests/system/connection/startup-error.cpp`: a statement the loss
+  failed is never reported as a success (a Unix socket with a reconnection policy, whose next link installs in the
+  loss's turn; its TCP and no-policy twins); a nested `await()` in the loss's turn; a callback's refusal in the loss's
+  turn; the connection destroyed by `on_connected` and by `on_down` under an `await()`; a block awaited outside its
+  callbacks, and one whose statement fails; a failed block -- its callback throwing, a statement failing, a `.then()`
+  throwing -- never committed, awaited from main and not (and on PostgreSQL in
+  `tests/integration/transaction/transaction-advanced.cpp`); a block's status at the loss when a callback pushes on it;
+  a failing statement whose callback disconnects, and two failures in one window; a callback that threw, on the
+  connection and through a block; a savepoint whose callback threw, awaited and not; an `await()` across the session's
+  start; a loss reported once, then put back; a session ending under a top-level `await()` (the loss, a FATAL, a timer's
+  `disconnect()`); an `await()` between two attempts; under a live and under an ended session's completion callback, and
+  under `on_notify`; one in `on_connected` that finds work queued (not refused); one that finds nothing queued; the next
+  empty `await()` and a later `.error()` after a failed one; a session's start after a hook's failed statement; and pins
+  of a failure found at entry with and without work queued, `error()` before the next attempt's link, and a savepoint's
+  recovery.
 - **A database destroyed with queued work runs none of its callbacks, a fluent `.then()` included (Huly QB-1283).** A
   queued `.then()` of a live session ran its success callback from the destructor of its node, during `~Database`, on a
   connection half destroyed -- nothing had failed its parent --, against the contract stated where a database destroyed
