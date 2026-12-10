@@ -123,7 +123,7 @@ rarely build it by hand — a connection string is parsed into it — but these 
 | `keepalive_probes`   | `int`             | unanswered probes before the socket is considered dead; default 3                                                 |
 | `keepalive_idle`     | `int`             | idle seconds before the first probe; default 60                                                                   |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:148-217 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:148-228 -->
 
 `connect_timeout` is a `qb::duration` (the framework's `std::chrono`-based duration). A non-positive value falls back to
 the 10 s default. It bounds each attempt: the transport connect and, from the StartupMessage on, the whole handshake —
