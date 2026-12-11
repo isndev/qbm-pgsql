@@ -249,7 +249,7 @@ and the client negotiates the upgrade. See [readme/connection.md](./readme/conne
 The same operations are available without coroutines. Callback overloads enqueue work and return immediately; the loop
 runs it. Use `await()` when you need a synchronous drain — common in tests and one-shot init:
 
-<!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:66-71 (execute(...).await()), qbm/pgsql/tests/integration/transaction/transaction-advanced.cpp:174 (begin(cb).await()) -->
+<!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:66-71 (execute(...).await()), qbm/pgsql/tests/integration/transaction/transaction-advanced.cpp:582 (begin(cb).await()) -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -322,7 +322,7 @@ needs:
 #include <qbm/pgsql/pgsql.h>   // brings in <qb/io/async.h> transitively
 ```
 
-`qbm-pgsql` is a **compiled library** (17 translation units), aliased `qbm::pgsql` — static by default, or shared when
+`qbm-pgsql` is a **compiled library** (18 translation units), aliased `qbm::pgsql` — static by default, or shared when
 `BUILD_SHARED_LIBS`/`QB_BUILD_SHARED_LIBS` is on. It is **not** header-only — link it; including the header alone will
 not resolve the protocol, type, and error symbols.
 

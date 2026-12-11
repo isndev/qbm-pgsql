@@ -520,7 +520,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1311-1318,1735-1737`).
+`src/qbm/pgsql/commands.h:1456-1463,1927-1929`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -602,7 +602,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:1886-1925,1933-1950,2807-2823,3585-3594)_
+_(src/qbm/pgsql/pgsql.h:2632-2671,2679-2696,3863-3879,4947-4956)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -657,7 +657,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:3914-3925`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5298-5309`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

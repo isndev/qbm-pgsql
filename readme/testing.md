@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-102,104-181 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-193 -->
 
 ### How a missing server is handled
 
@@ -52,7 +52,7 @@ Each integration fixture connects in `SetUp()` and skips when the connect fails.
 up?" probe; the skip is per fixture.
 
 ```cpp
-// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:62-67
+// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:147-152
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
@@ -110,7 +110,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
 `if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:108,179-181 -->).
+OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,191-193 -->).
 
 ## Configuring the server
 
@@ -158,7 +158,7 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 
 `connection-ssl` connects over `QB_PG_SSL_DSN` and skips when TLS cannot complete, again only if you have not set the
 variable yourself — the gate is the `ssl_dsn_pinned()` helper keyed on the `QB_PG_SSL_DSN` environment variable: when it
-is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-57,81-90 -->). On a build without OpenSSL the suite is not
+is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-95 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
 `connection-ssl`'s two fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest
