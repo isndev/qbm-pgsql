@@ -156,7 +156,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst`, `AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen`,
   `ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTheRule`, `AStreamsOwnBlockEndsByTheServersWord`,
   `AnAbandonedBlockSurvivesEveryTeardownOrder`; on PostgreSQL itself
-  (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (100
+  (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (20
   rounds a row: the other unit waiting, retrying, beside a stream, and a control),
   `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN).
 - **The server's error that ended a session is the connection's error, every attempt says how it ended, and a run

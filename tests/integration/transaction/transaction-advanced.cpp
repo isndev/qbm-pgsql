@@ -990,8 +990,9 @@ TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction)
           Row{"query_stream's own block, the other unit waits", true, true, false},
           Row{"control: a COMMIT that succeeds", false, false, false}}) {
         SCOPED_TRACE(row.name);
-        int kept = 0, rounds = 0, a_failed = 0, b_failed = 0;
-        for (int round = 0; round < 100; ++round) {
+        constexpr int kRounds = 20; // a round costs up to a second and a half under a sanitizer
+        int           kept = 0, rounds = 0, a_failed = 0, b_failed = 0;
+        for (int round = 0; round < kRounds; ++round) {
             std::string a = "<not answered>", b = "<not answered>";
             bool        body_ran = false, a_done = false, b_done = false;
             if (row.stream)
@@ -1011,9 +1012,9 @@ TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction)
             ASSERT_TRUE(run("DELETE FROM qb_unit_b"));
             ASSERT_FALSE(db_->in_transaction()) << "round " << round << ": a block was left open";
         }
-        EXPECT_EQ(rounds, 100);
-        EXPECT_EQ(a_failed, row.fails ? 100 : 0);
-        EXPECT_EQ(b_failed, 100);
+        EXPECT_EQ(rounds, kRounds);
+        EXPECT_EQ(a_failed, row.fails ? kRounds : 0);
+        EXPECT_EQ(b_failed, kRounds);
         EXPECT_EQ(kept, 0) << "a transaction told it failed and rolled back left a row committed";
     }
     (void) run("DROP TABLE IF EXISTS qb_unit_child, qb_unit_parent, qb_unit_b");
