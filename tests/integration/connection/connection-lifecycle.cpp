@@ -111,7 +111,7 @@ TEST_F(ConnectionLifecycle, HandshakeUsesScramSha256WithMutualAuth) {
     // A reconnect must renegotiate from scratch, not inherit the previous session's verdict.
     db_->disconnect();
     db_->prepare_reconnect();
-    EXPECT_FALSE(db_->scram_authenticated()) << "the SCRAM verdict must be per-session; prepare_reconnect() left it set";
+    EXPECT_FALSE(db_->scram_authenticated()) << "the SCRAM verdict must be per-session; it survived disconnect() and prepare_reconnect()";
     ASSERT_TRUE(qb::io::async::run_sync(db_->connect(dsn_tcp_string())));
     EXPECT_TRUE(db_->scram_authenticated()) << "the re-handshake did not run SCRAM";
 }
