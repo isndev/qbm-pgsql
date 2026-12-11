@@ -8360,6 +8360,89 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
     }
 }
 
+namespace startup_error_test {
+/// A unit of work whose body runs `insert(1)` -- the link ends under it -- then waits, its frame alive, until `go` or its
+/// deadline: what it is told goes to `verdict` ("timeout_error" when the deadline destroyed its frame).
+qb::io::async::task<void>
+unit_across_a_link(qb::pg::tcp::database &db, bool const &go, std::chrono::milliseconds deadline, std::shared_ptr<std::atomic<bool>> frame_gone,
+                   std::string &verdict, bool &done) {
+    struct mark {
+        std::shared_ptr<std::atomic<bool>> gone;
+        ~mark() {
+            *gone = true;
+        }
+    };
+    try {
+        auto r = co_await qb::io::async::with_deadline(
+            qb::pg::with_transaction(db,
+                                     [&go, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                         mark m{frame_gone};
+                                         (void) co_await tr.execute(insert(1));
+                                         while (!go)
+                                             co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                     }),
+            std::chrono::steady_clock::now() + deadline);
+        verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    } catch (qb::io::async::timeout_error const &) {
+        verdict = "timeout_error";
+    }
+    done = true;
+}
+} // namespace startup_error_test
+
+// A unit's block never crosses a link. The link is lost with the block open, the connection connects again, and a second
+// unit begins its own block on the new session; then the first unit's body returns, or its frame is destroyed. The first
+// unit sends nothing on the new session -- no COMMIT, no ROLLBACK into the block the second unit holds open -- and a body
+// that returns is told its session is gone: the new session's server reads the second unit's statements alone (Huly
+// QB-1283).
+TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
+    for (const bool destroyed : {false, true}) {
+        SCOPED_TRACE(destroyed ? "the first unit's frame destroyed after the reconnection" : "the first unit's body returns after it");
+        TxResponder first_link([](std::string const &text, int) {
+            Wish w;
+            w.close = text == "INSERT INTO T VALUES (1)"; // the link ends, the block open
+            return w;
+        });
+        TxResponder second_link([](std::string const &text, int) {
+            Wish w;
+            w.hold = text == "INSERT INTO T VALUES (2)"; // the second unit's block stays open until release()
+            return w;
+        });
+        ASSERT_TRUE(first_link.listening() && second_link.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
+        bool        go = false, first_done = false, second_done = false, second_ran = false;
+        std::string first = "<not told>", second = "<not told>";
+        auto        gone = std::make_shared<std::atomic<bool>>(false);
+        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, destroyed ? 2000ms : 20000ms, gone, first, first_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s))
+            << "the premise: the link lost";
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second_link.dsn()))) << db.error().what();
+        qb::io::async::coro_scheduler().spawn(unit_of_work(db, insert(2), second, second_ran, second_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&second_link] { return second_link.read().find("INSERT") != std::string::npos; }, 5s));
+        ASSERT_FALSE(first_done) << "the premise: the first unit outlives the reconnection";
+        if (destroyed) // the deadline destroys the first unit's frame while the second unit's block is open
+            ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
+        else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
+            go = true;
+        qb::pg::test::pump_for(50ms);
+        second_link.release(); // what the first unit queued would leave now, inside the second unit's block
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return first_done && second_done; }, 5s));
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&] { return first_link.ended() && second_link.ended(); }, 5s);
+        first_link.join();
+        second_link.join();
+        EXPECT_TRUE(gone->load()) << "the first unit's frame was not destroyed";
+        EXPECT_EQ(first_link.read(), "BEGIN | INSERT INTO T VALUES (1)");
+        EXPECT_EQ(second_link.read(), "BEGIN | INSERT INTO T VALUES (2) | COMMIT") << "the first unit sent on the new session";
+        EXPECT_EQ(second, "ok");
+        if (destroyed)
+            EXPECT_EQ(first, "timeout_error");
+        else
+            EXPECT_NE(first.find("connection is not established"), std::string::npos) << first;
+    }
+}
+
 // A server that holds the ReadyForQuery of a failed COMMIT: the wrapper waits for it as every statement waits for its
 // answer -- here until the caller's deadline ends the wrapper. Once the answer comes, the connection ends the block by
 // the rule: still open and failed ('E', a COMMIT an ERROR pre-empted) it is rolled back; ended ('I', a COMMIT that ran
