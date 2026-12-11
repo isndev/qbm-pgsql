@@ -322,6 +322,30 @@ constexpr auto kLastLookDeadline = 2s;
 /// (a plain connect()'s 10 s), so a client thread that starts late never ends the play before it began.
 constexpr auto kFirstAcceptWait = 10s;
 
+/// How much slower a sanitizer built into this binary runs a case whose units spin the loop against the responder's
+/// thread. Measured on AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock, four rows, on this suite's Mac up to a load
+/// average of 38: Release 0.24-0.55 s, AddressSanitizer 3.7-9.1 s, ThreadSanitizer 8.0-12.6 s -- a row up to 0.14 s,
+/// 2.3 s and 3.2 s. gcc and MSVC say which sanitizer is built in with `__SANITIZE_*__`, clang with `__has_feature`.
+#if defined(__SANITIZE_THREAD__)
+constexpr int kSanitizerSlowdown = 10;
+#elif defined(__SANITIZE_ADDRESS__)
+constexpr int kSanitizerSlowdown = 8;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr int kSanitizerSlowdown = 10;
+#elif __has_feature(address_sanitizer)
+constexpr int kSanitizerSlowdown = 8;
+#else
+constexpr int kSanitizerSlowdown = 1;
+#endif
+#else
+constexpr int kSanitizerSlowdown = 1;
+#endif
+/// How long a case waits for the responder's answer and for the units it spawned to be told theirs: the suite's 5 s
+/// (`pump_until`'s own), times that slowdown -- a bound fifteen times a row's measured cost or more in every build, never
+/// a duration: the wait ends as soon as they are told.
+constexpr auto kAnswerWait = 5s * kSanitizerSlowdown;
+
 /// A loopback listener and the thread that plays the server: one connection per script, in order. The first connection
 /// is waited for `kFirstAcceptWait`; a later one that does not come within `later_accept_wait` ends the play
 /// (`scripted()` false) -- a case that expects no second connection bounds that wait short.
@@ -8106,11 +8130,11 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
             qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, body_ran, a_done));
             qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done));
             if (split) {
-                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, kAnswerWait));
                 qb::pg::test::pump_for(20ms);
                 s.backend.release(); // the failed COMMIT's ReadyForQuery
             }
-            ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, kAnswerWait));
             qb::pg::test::pump_for(20ms);
             EXPECT_EQ(a, "40001");
             EXPECT_EQ(b, "ok");
