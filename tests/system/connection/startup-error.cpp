@@ -8443,6 +8443,88 @@ TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
     }
 }
 
+// What was a session's ends with it: its transaction status and the record of a unit's block. A unit's block is open,
+// a statement of the connection's callbacks runs in it, and the session ends under that statement -- the link lost, or
+// disconnect() --, then nothing connects again, or an attempt follows that the server refuses after AuthenticationOk.
+// From the statement's own error callback on, in_transaction() reads false; a new unit is told the connection is not
+// established -- never that a transaction block is open --, and the unit whose block it was is told its session is gone.
+// Then the connection connects again, and a new unit runs in a block of its own (Huly QB-1283).
+TEST(PgsqlStartupError, WhatWasASessionsEndsWithIt) {
+    enum class End { lost, disconnected, lost_then_refused };
+    for (const End end : {End::lost, End::disconnected, End::lost_then_refused}) {
+        SCOPED_TRACE(end == End::lost ? "the link lost" : end == End::disconnected ? "disconnect()" : "the link lost, then an attempt refused");
+        TxResponder            first_link([end](std::string const &text, int) {
+            Wish w;
+            if (text == "INSERT INTO T VALUES (9)") {
+                w.close = end != End::disconnected; // the session ends under the statement, the block open
+                w.hold  = end == End::disconnected; // held: disconnect() ends the session under it
+            }
+            return w;
+        });
+        std::optional<Backend> refusing; // made only where it is used: an unused one waits for its first connection
+        if (end == End::lost_then_refused)
+            refusing.emplace(std::vector<Script>{kTooManyForRole}, 1s);
+        TxResponder next_link;
+        ASSERT_TRUE(first_link.listening() && (!refusing || refusing->listening()) && next_link.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
+        bool        go = false, first_done = false;
+        std::string first = "<not told>";
+        auto        gone  = std::make_shared<std::atomic<bool>>(false);
+        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, 20000ms, gone, first, first_done));
+        ASSERT_TRUE(
+            qb::pg::test::pump_until([&first_link] { return first_link.read().find("INSERT INTO T VALUES (1)") != std::string::npos; }, 5s));
+        qb::pg::test::pump_for(50ms); // the unit's INSERT answered: its block open, nothing of it in flight
+        const bool in_block           = db.in_transaction();
+        int        told_in_callback   = 0;
+        bool       in_block_when_told = true;
+        db.execute(
+            "INSERT INTO T VALUES (9)", [](qb::pg::detail::Transaction &) {},
+            [&db, &told_in_callback, &in_block_when_told](qb::pg::error::db_error const &) {
+                ++told_in_callback;
+                in_block_when_told = db.in_transaction();
+            });
+        ASSERT_TRUE(
+            qb::pg::test::pump_until([&first_link] { return first_link.read().find("INSERT INTO T VALUES (9)") != std::string::npos; }, 5s));
+        if (end == End::disconnected) {
+            db.disconnect();
+            first_link.release();
+        }
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s)) << "the premise: no link";
+        bool refused = false;
+        if (end == End::lost_then_refused)
+            refused = !qb::io::async::run_sync(db.connect(refusing->dsn()));
+        const bool in_transaction_after = db.in_transaction();
+        auto       second               = qb::io::async::run_sync(qb::pg::with_transaction(
+            db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(2)); }));
+        go                              = true;
+        ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
+        const bool again               = qb::io::async::run_sync(db.connect(next_link.dsn()));
+        auto       third               = qb::io::async::run_sync(qb::pg::with_transaction(
+            db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(3)); }));
+        const bool in_transaction_last = db.in_transaction();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&] { return first_link.ended() && next_link.ended(); }, 5s);
+        first_link.join();
+        next_link.join();
+        EXPECT_TRUE(in_block) << "the premise: the unit's block open on the session";
+        if (end == End::lost_then_refused) {
+            EXPECT_TRUE(refused) << "the premise: the server refused the attempt";
+        }
+        EXPECT_EQ(told_in_callback, 1) << "the premise: the statement in flight was told the session's end";
+        EXPECT_FALSE(in_block_when_told) << "the statement's error callback read the block of a session that had ended";
+        EXPECT_FALSE(in_transaction_after) << "no session: in_transaction() reads the block of a session that ended";
+        ASSERT_FALSE(second.ok());
+        EXPECT_NE(std::string{second.error().what()}.find("connection is not established"), std::string::npos) << second.error().what();
+        EXPECT_EQ(std::string{second.error().what()}.find("transaction block"), std::string::npos) << second.error().what();
+        EXPECT_NE(first.find("connection is not established"), std::string::npos) << first;
+        EXPECT_TRUE(again) << db.error().what();
+        EXPECT_TRUE(third.ok()) << (third.ok() ? "" : third.error().what());
+        EXPECT_EQ(next_link.read(), "BEGIN | INSERT INTO T VALUES (3) | COMMIT") << "the new unit's own block";
+        EXPECT_FALSE(in_transaction_last);
+    }
+}
+
 // A server that holds the ReadyForQuery of a failed COMMIT: the wrapper waits for it as every statement waits for its
 // answer -- here until the caller's deadline ends the wrapper. Once the answer comes, the connection ends the block by
 // the rule: still open and failed ('E', a COMMIT an ERROR pre-empted) it is rolled back; ended ('I', a COMMIT that ran

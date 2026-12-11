@@ -77,7 +77,6 @@
  *
  * @see qb::pg::detail::Database
  * @see qb::pg::detail::Transaction
- *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
@@ -86,6 +85,7 @@
 #pragma once
 
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <chrono>
 #include <coroutine>
@@ -1074,9 +1074,12 @@ private:
     }
 
     /// A session's end fails every node still queued: recorded, as the connection says its word, in EVERY await() frame
-    /// open on the connection -- the root's and every node's -- that holds none (Huly QB-1283).
+    /// open on the connection -- the root's and every node's -- that holds none (Huly QB-1283). What was the session's
+    /// ends here, before any callback of the user runs: its transaction status, and the record of a unit's block.
     void
     note_session_end_() {
+        _txn_status = 'I';
+        let_go_block_();
         for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
             if (!frame->failed) {
                 frame->failed = true;
@@ -1540,8 +1543,8 @@ private:
         this->reset_for_reconnect();
         storage_.clear();
         server_params_.clear();
-        let_go_block_();
-        _txn_status            = 'I';
+        // No status and no block's record of an earlier session: its end cleared them (note_session_end_()).
+        assert(_txn_status == 'I' && !_block); // a check of that invariant, not a barrier: the session's end is the barrier
         _end_error_owed        = false;
         serverPid_             = 0;
         serverSecret_          = 0;
@@ -2339,7 +2342,7 @@ private:
         drain_counter counter{*this};
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
-        let_go_block_(); // the session ended: the block it watched is lost, before what waits for it is drained
+        // The block a unit watched was let go at the session's end (note_session_end_()), before what waits for it runs.
         root_transaction()->fail_all_pending(err, &counter);
         restore_error_(); // nor what the last one did
         _query_sent = false;
@@ -4710,8 +4713,8 @@ public:
 
     /**
      * @brief Whether the backend session is currently inside a transaction block.
-     * @return true if the last ReadyForQuery reported `T` (in a block) or `E` (failed
-     *         block); false when idle (`I`). Reflects real server state.
+     * @return true if the session's last ReadyForQuery reported `T` (in a block) or `E` (failed
+     *         block); false when idle (`I`), and when no session runs: its end ended its block.
      */
     [[nodiscard]] bool
     in_transaction() const noexcept override {
@@ -5639,9 +5642,9 @@ public:
         server_params_.clear(); // server ParameterStatus is per-backend; drop the stale cache
         // P7: prepared statements are per-backend: a fresh backend does not know a cached name.
         storage_.clear();
-        // P9: transaction status is per-session.
-        _txn_status = 'I';
-        let_go_block_();
+        // No session: its end cleared the transaction status and let the block's record go (note_session_end_()).
+        assert(_txn_status == 'I');
+        assert(!_block); // checks of that invariant, not barriers: the session's end is the barrier
         // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
         _scram_pending         = false;
         _scram_server_verified = false;

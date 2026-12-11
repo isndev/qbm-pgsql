@@ -159,6 +159,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (20
   rounds a row: the other unit waiting, retrying, beside a stream, and a control),
   `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN).
+- **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
+  ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
+  --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in
+  a transaction block, where it had no session at all. 3.3.0, run on PostgreSQL 18.7, does the same: a block open, the
+  server ends the session, `in_transaction()` reads true and the next unit is told it would nest. Now a session's end --
+  the link's loss, `disconnect()` -- ends what was the session's, its transaction status and the record of a unit's
+  block, before any callback of the application runs: from the error callback of the statement the session ended under
+  on, `in_transaction()` reads false, and a new unit is told the connection is not established. Case
+  (`tests/system/connection/startup-error.cpp`): `WhatWasASessionsEndsWithIt`.
 - **The server's error that ended a session is the connection's error, every attempt says how it ended, and a run
   that spends its policy says why its last attempt failed (Huly QB-1283).** A server that fails a session's startup
   sends a FATAL and closes the link. When the FATAL comes after AuthenticationOk, the session was live: 53300 for a
