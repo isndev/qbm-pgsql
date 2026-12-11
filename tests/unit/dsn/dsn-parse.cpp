@@ -38,7 +38,7 @@ parse(std::string const &dsn) {
 }
 
 /// A positional aggregate initialisation of the fields 3.3.0 had, as 3.3.0 allowed it: the two options are APPENDED after
-/// them, so it compiles as it did and gives each field what it gave (review 66-M d7). At namespace scope: a field
+/// them, so it compiles as it did and gives each field what it gave. At namespace scope: a field
 /// inserted or moved before `keepalive_idle` is a compile error of this file.
 const connection_options kAsIn330{
     dbalias{std::string{"primary"}}, "tcp",    "127.0.0.1:5432", "shop",       "bob", "pw", std::chrono::seconds(5),
@@ -250,7 +250,7 @@ TEST(DsnParse, TheParametersAfterTheDatabaseCarryTheOptions) {
 }
 
 /// Anything else after the database is refused, naming it: a string that seems to carry an option is never accepted and
-/// ignored (3.3.0 accepted and ignored every character there: review 66-M d2, its T3).
+/// ignored (3.3.0 accepted and ignored every character there).
 TEST(DsnParse, AnyOtherTextAfterTheDatabaseIsRefusedNamingIt) {
     struct Row {
         char const *tail, *named;

@@ -147,7 +147,7 @@ Transaction::fail(error::db_error const &err) {
         node->_error    = err;
         node->_reported = false; // a new word: no await() reported it
     }
-    note_failure_up_(err); // every node it fails -- a block's abort mark --, before what it refuses is told (review 66-L m2)
+    note_failure_up_(err); // every node it fails -- a block's abort mark --, before what it refuses is told
 }
 
 Transaction::error_snapshot
@@ -286,7 +286,7 @@ Transaction::query_failed(error::db_error const &why) {
 
 void
 Transaction::tell_kept_(Transaction *kept, bool savepoint) {
-    if (kept == nullptr || discarded_()) // ~Database: none of the destroyed connection's callbacks runs (review 66-L m3)
+    if (kept == nullptr || discarded_()) // ~Database: none of the destroyed connection's callbacks runs
         return;
     Transaction *root = this;
     while (root->_parent != nullptr)
@@ -308,7 +308,7 @@ Transaction::fail_queued(error::db_error const &why, drained_query_observer *obs
     // As the drain does: the queues swapped out first, a throwing callback contained; what a callback queues here
     // meanwhile is failed in turn -- never sent, never left without an outcome.
     // A callback told "not sent" that queues on this node again is told again at once, for as long as it does: never
-    // sent, never left without an outcome -- and logged once past a bound of generations (review 66-L d6).
+    // sent, never left without an outcome -- and logged once past a bound of generations.
     constexpr unsigned warn_after = 1000;
     unsigned           generation = 0;
     while (!_queries.empty() || !_sub_commands.empty()) {

@@ -112,7 +112,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   behaviours that differ from 3.3.0 (Huly QB-1283).** Relative to 3.3.0: any text after the database in a connection
   string is refused, naming it -- but white space, and the parameter list of `channel_binding`, `require_auth`
   and `ssl_verify` (3.3.0 accepted and ignored every character there: a string carrying `?channel_binding=require`
-  parsed with the default, measured by review 66-M); `connect()` with options -- a struct or a string -- on a ready
+  parsed with the default, measured); `connect()` with options -- a struct or a string -- on a ready
   connection answers `true` only when the session was made under equal options, else `false` at once, the session left
   as it is and the field that differs logged (3.3.0 answered `true` and kept the session's options, `ssl_verify`
   included); SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused whatever else is offered, libpq's rule -- a
@@ -195,7 +195,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   never one more attempt (it threw, and a run tried again what can never succeed), as a build without OpenSSL asked
   for SCRAM is -- that build now naming the SASL mechanisms the server offered, an OAUTHBEARER list refused in the
   same words as with OpenSSL --; so is SCRAM-SHA-256-PLUS offered alone on a cleartext link, which the client answered
-  with SCRAM-SHA-256, a mechanism the server had not offered (since review 66-M, any -PLUS offer on a link that is not
+  with SCRAM-SHA-256, a mechanism the server had not offered (now any -PLUS offer on a link that is not
   TLS is refused, libpq's rule: ### Changed); and so is SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point
   hash, with SCRAM-SHA-256 beside it or alone: "the server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point
   hash, and this link gives none: no server certificate, a certificate whose signature has no digest of its own (Ed25519
@@ -615,45 +615,45 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   3.3.0, whose `await()` read its status from the connection's shared `error()` and result when it returned, and reset
   both after every call -- the awaiting node's too, a block's: a commit on a failed transaction now reports the failure
   (3.3.0 answered ok: `co_await db.commit()` after a failed statement, and `with_transaction` whose body did not look at
-  a failed Reply, PostgreSQL having rolled back and kept 0 rows, measured by review 66-K; a prepared COMMIT or END
+  a failed Reply, PostgreSQL having rolled back and kept 0 rows, measured; a prepared COMMIT or END
   executed by name, measured here on PostgreSQL 18; a COMMIT behind a comment, an empty statement or a form feed, and
-  PREPARE TRANSACTION, measured by review 66-L; a `with_transaction` body whose own commit was answered ROLLBACK,
-  measured by review 66-L, where `with_transaction` then sent a COMMIT of its own to an idle session); every statement
+  PREPARE TRANSACTION, measured; a `with_transaction` body whose own commit was answered ROLLBACK,
+  measured, where `with_transaction` then sent a COMMIT of its own to an idle session); every statement
   has one outcome (3.3.0 dropped one queued on a failed block, or under a statement's callback after one that failed,
-  with neither callback, measured by review 66-K, and a coroutine awaiting it was never resumed, measured here); a
+  with neither callback, measured, and a coroutine awaiting it was never resumed, measured here); a
   callback that throws sends nothing it queued, at every level (3.3.0 sent its first statement after the throw -- a
-  begin or a savepoint callback's, then rolled back, measured by review 66-K; a top-level statement's success
-  callback's, measured by review 66-L); a statement a failed node refuses is a completed query, told to
+  begin or a savepoint callback's, then rolled back, measured; a top-level statement's success
+  callback's, measured); a statement a failed node refuses is a completed query, told to
   `on_query_complete` and counted by `stats()`; a callback told "not sent" that queues again on the same failed handle
   is told again (3.3.0 dropped the first retry untold); `prepare_reconnect()` begins a new attempt with nothing owed:
   the next `await()` reads ok (3.3.0 reported the old session's failure as FAILED `unknown error`, read); the
   transaction status is the server's word at a statement's ReadyForQuery but for a statement that ran and is its
   string's first (3.3.0 read it at the ReadyForQuery alone): an ERROR answering a statement that would end the block
   leaves it as it was until then, and START TRANSACTION starts a block as BEGIN does (`C:START TRANSACTION`, PostgreSQL
-  18.7, measured by review 66-M); after a failed COMMIT, `with_transaction` and a stream's own block send ROLLBACK only
+  18.7, measured); after a failed COMMIT, `with_transaction` and a stream's own block send ROLLBACK only
   when that COMMIT's ReadyForQuery left the block open (3.3.0, read, sent it after any failed COMMIT: after a COMMIT
   that ran and failed, that ROLLBACK ended the transaction another unit of work had begun on the connection, whose
   statements then ran alone while it was told "rolled back"); a body that ended its block itself is told how that block
   ended (3.3.0 sent a COMMIT of its own after it and reported success); a wrapper whose frame is destroyed while its
   block is open leaves no block open (3.3.0, read, left it open: every later
   `with_transaction` on the connection was refused); a savepoint's
-  error callback that throws rolls the block back and the link goes on (3.3.0 ended the link, measured by review 66-K);
+  error callback that throws rolls the block back and the link goes on (3.3.0 ended the link, measured);
   a savepoint that was rolled back to reports why and runs its fluent `.error()`, not its `.then()` (3.3.0, awaited from
-  main, read the freed savepoint, measured by review 66-J; not awaited, it ran the `.then()` and not the `.error()`,
-  measured by review 66-K: `on_before_pop()` handed the enclosing block's result to the savepoint itself); a block that
+  main, read the freed savepoint, measured; not awaited, it ran the `.then()` and not the `.error()`,
+  measured: `on_before_pop()` handed the enclosing block's result to the savepoint itself); a block that
   failed is never committed (3.3.0, its begin callback having thrown and the block awaited from main, sent COMMIT and
-  then read the freed block, measured by review 66-J; awaited from main and not, the block's callback throwing, a
+  then read the freed block, measured; awaited from main and not, the block's callback throwing, a
   statement failing or a `.then()` throwing, it is rolled back now -- 0 rows on PostgreSQL 18); the status carries the
   first failure of its window, recorded before the callback that hears it runs (3.3.0 read the last one written: of two
-  statements failing in one window, the second, measured by review 66-J; a failing statement whose callback disconnects
+  statements failing in one window, the second, measured; a failing statement whose callback disconnects
   reports its ERROR in both, a block's statement awaited on the connection included); a callback that threw is the
-  status's error on the connection as through a block (3.3.0 reported `unknown error` on the connection, measured by
-  review 66-J); a statement a loss failed is never reported as a success -- a nested `await()` in the loss's turn (a
-  coroutine's flush) made 3.3.0 report one (measured on v3.3.0 by review 66-H); the status carries the loss, not the
-  refusal of a statement the failed one's callback submitted (3.3.0 carried the refusal, measured by review 66-I); an
+  status's error on the connection as through a block (3.3.0 reported `unknown error` on the connection,
+  measured); a statement a loss failed is never reported as a success -- a nested `await()` in the loss's turn (a
+  coroutine's flush) made 3.3.0 report one (measured on v3.3.0); the status carries the loss, not the
+  refusal of a statement the failed one's callback submitted (3.3.0 carried the refusal, measured); an
   `await()` pumping on a connection that `on_connected`, or `on_down` ending a `connect()`, destroys returns false, and
   one made through a block outside its callbacks returns the block's outcome (3.3.0 read the freed connection and the
-  freed block: heap-use-after-free, measured by review 66-I); an `await()` under which the session ended leaves the
+  freed block: heap-use-after-free, measured); an `await()` under which the session ended leaves the
   connection's word (3.3.0 left `unknown error`, measured there -- as this one does once the next attempt's link is
   installed, over a Unix socket with a policy in the loss's own turn); one made in a drain or a hook of an ended session
   leaves the word the later callbacks and `on_down` read (3.3.0 dropped it, and reset the result the drain had set, so a

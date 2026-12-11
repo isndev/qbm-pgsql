@@ -463,7 +463,7 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class Query final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -492,7 +492,7 @@ public:
                     _on_success(*this);
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -517,7 +517,7 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class ResultQuery final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -570,7 +570,7 @@ public:
                     _parent->results() = std::move(_results);
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -788,7 +788,7 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class Prepare final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -819,7 +819,7 @@ public:
                     _on_success(*this, _query_storage.push(std::move(_query)));
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -857,7 +857,7 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class ExecutePrepared final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -889,7 +889,7 @@ public:
                     _on_success(*this);
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -915,7 +915,7 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class QueryPrepared final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -951,7 +951,7 @@ public:
                     _parent->results() = std::move(_results);
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -1679,7 +1679,7 @@ Transaction::execute(std::string_view query_name, QueryParams &&params) {
 /** One queued command owns both phases of an inline unnamed query. */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class InlineQuery final : public Transaction {
-    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued (review 66-L d4).
+    /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
     failed_block() const noexcept override {
         return !_result;
@@ -1722,7 +1722,7 @@ public:
                             } catch (std::exception const &e) {
                                 _result = false;
                                 note_failure_(
-                                    error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                                    error::client_error{e.what()}); // why, on this node too: what it queued is refused with that error
                                 _on_error((error::db_error) error::client_error{e.what()});
                                 if (_parent)
                                     _parent->on_sub_command_failed(error::client_error{e.what()});
@@ -1736,7 +1736,7 @@ public:
                         })));
                 } catch (std::exception const &e) {
                     _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it (review 66-L d4)
+                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
                     _on_error((error::db_error) error::client_error{e.what()});
                     if (_parent)
                         _parent->on_sub_command_failed(error::client_error{e.what()});

@@ -121,7 +121,7 @@ other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string 
 } // namespace transaction_advanced_test
 
 /**
- * @brief A block that FAILED is never committed, awaited from main or not (Huly QB-1283, review 66-J M1).
+ * @brief A block that FAILED is never committed, awaited from main or not (Huly QB-1283).
  *
  * Its begin callback throws after queuing two INSERTs, or one of its statements fails, or a `.then()` chained in it
  * throws: each awaited through the block from main -- outside every callback of the connection -- and not. An await()
@@ -176,11 +176,11 @@ TEST_F(AdvancedTransactionTest, AFailedBlockIsNeverCommittedAwaitedOrNot) {
 
 /**
  * @brief A COMMIT that PostgreSQL answers with ROLLBACK is a failure: nothing of the transaction is kept, and the
- *        caller is told so (Huly QB-1283, review 66-K m5).
+ *        caller is told so (Huly QB-1283).
  *
  * `co_await db.commit()` after a failed statement, and `with_transaction` whose body does not look at a failed Reply,
  * answered ok while PostgreSQL rolled the transaction back (3.3.0 the same). Now: 25P02, and 0 rows. So does a prepared
- * COMMIT or END executed by name (the fourteenth pass; ok on cdb1d6e). Twin: a body that throws `transaction_abort`
+ * COMMIT or END executed by name (ok on cdb1d6e). Twin: a body that throws `transaction_abort`
  * (failure, 0 rows) and a good body (ok, its rows).
  */
 TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
@@ -232,7 +232,7 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
         EXPECT_EQ(rows(), 0);
     }
     for (char const *word : {"COMMIT", "END"}) {
-        SCOPED_TRACE(std::string{"a prepared "} + word + " executed by name after a failed statement (the fourteenth pass)");
+        SCOPED_TRACE(std::string{"a prepared "} + word + " executed by name after a failed statement");
         ASSERT_TRUE(clear());
         const std::string name = std::string{"m5_prepared_"} + word;
         ASSERT_TRUE(db_->prepare(name, word, type_oid_sequence{}, discard_prepare, discard_error).await());
@@ -278,7 +278,7 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
 
 /**
  * @brief Every door a COMMIT can go through, in a failed and a good transaction, on PostgreSQL itself: what the client
- *        reports, what the table keeps, whether the block is still open (Huly QB-1283, review 66-L Q1).
+ *        reports, what the table keeps, whether the block is still open (Huly QB-1283).
  *
  * A failed transaction is never reported committed (a comment, an empty statement or a form feed before the COMMIT,
  * PREPARE TRANSACTION: ok on 9b6b9e5); a committed one is never reported failed (a string that later rolls back: 25P02
@@ -286,7 +286,7 @@ TEST_F(AdvancedTransactionTest, ACommitAnsweredRollbackIsAFailure) {
  * block stays OPEN and failed. PREPARE TRANSACTION in a good transaction, on both server configurations: prepared
  * transactions disabled (`max_prepared_transactions = 0`), 55000, which ends the block; allowed, the PREPARE succeeds --
  * and the prepared transaction is rolled back by its gid on every exit of its door, a failed assertion included, so that
- * no lock outlives the case (review 66-M m5).
+ * no lock outlives the case.
  */
 TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
     struct Door {
@@ -389,7 +389,7 @@ TEST_F(AdvancedTransactionTest, EveryDoorACommitGoesThrough) {
 }
 
 /**
- * @brief with_transaction's six bodies on PostgreSQL itself (review 66-L): a body that ended the block itself owns its
+ * @brief with_transaction's six bodies on PostgreSQL itself: a body that ended the block itself owns its
  *        outcome -- its own COMMIT answered ROLLBACK and ignored is never ok (9b6b9e5: ok); a deliberate ROLLBACK keeps
  *        3.3.0's ok --; nothing of a failed transaction is kept.
  */

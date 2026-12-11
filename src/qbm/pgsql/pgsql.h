@@ -2445,7 +2445,7 @@ private:
                         }
                         + failed->error().what()
                     },
-                    &_refusals); // a completed query: counted, and told to on_query_complete (review 66-L d3)
+                    &_refusals); // a completed query: counted, and told to on_query_complete
                 auto popped = parent->pop_transaction();
                 if (closer != nullptr)
                     closer->keep(std::move(popped)); // alive until its ROLLBACK / ROLLBACK TO is answered
@@ -2460,7 +2460,7 @@ private:
         if (_current_query) {
             if (qb::likely(_current_query->is_valid())) {
                 _query_bound = false;
-                _first_tag   = true; // the next CommandComplete is this query's first (review 66-L M1)
+                _first_tag   = true; // the next CommandComplete is this query's first
                 if (storage_.has_stale()) [[unlikely]] {
                     if (reprepare_before_execute_())
                         return true;
@@ -2523,7 +2523,7 @@ private:
                 if (!_session_live)
                     return false;
                 // A node that failed inside the pop of one of its children (a `.then()` that threw) takes a failed
-                // node's own step, at once: what it queued is refused, a block kept (review 66-L m2).
+                // node's own step, at once: what it queued is refused, a block kept.
                 if (next_cmd->result() || next_cmd->failed_block())
                     break;
                 next_cmd = next_cmd->parent();
@@ -2877,7 +2877,7 @@ public:
                 refuse_auth_without_ssl(("SASL mechanism " + offered).c_str());
 #else
                 // SCRAM-SHA-256-PLUS offered on a link that is not TLS: refused, whatever else is offered -- libpq's rule (a
-                // proxy may have stripped the encryption); 3.3.0 answered SCRAM-SHA-256 with `n,,` (review 66-M d5).
+                // proxy may have stripped the encryption); 3.3.0 answered SCRAM-SHA-256 with `n,,`.
                 if constexpr (!std::remove_cvref_t<typename QB_IO_::transport_io_type>::is_secure()) {
                     if (offers_plus) {
                         QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS on a connection that is not TLS");
@@ -3222,7 +3222,7 @@ public:
         if (cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
         // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
-        // string answers for itself (review 66-L M1). A statement that RAN and ended the block -- the first of its string
+        // string answers for itself. A statement that RAN and ended the block -- the first of its string
         // -- ends it here, not one message late; a COMMIT, END or PREPARE TRANSACTION answered ROLLBACK -- the transaction
         // had failed and PostgreSQL rolled it back -- is a failure, never a success (pgx's ErrTxCommitRollback, pgjdbc's
         // raiseExceptionOnSilentRollback). BEGIN and START TRANSACTION start one (Huly QB-1283).
@@ -3309,7 +3309,7 @@ public:
         // PostgreSQL's own rule: an ERROR inside a transaction block fails it. An ERROR that answers a statement which
         // would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed: one that ran ended the
         // block, rolled back (a deferred constraint: Z:I), one that did not run left it open and failed (a syntax error:
-        // Z:E) -- the status stays as it was until the ReadyForQuery says which (Huly QB-1283, review 66-M m1).
+        // Z:E) -- the status stays as it was until the ReadyForQuery says which (Huly QB-1283).
         if (_block) [[unlikely]]
             _block->error = err;
         if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
@@ -4149,7 +4149,7 @@ public:
     }
 
     /// The first field in which `opts` differs from the options the session was made under -- every field but the alias,
-    /// a label -- or null (review 66-M d6).
+    /// a label -- or null.
     [[nodiscard]] char const *
     options_differ_(connection_options const &opts) const noexcept {
         auto const &now = conn_opts_;
@@ -4187,7 +4187,7 @@ public:
     }
 
     /// A connect form with options on a READY connection: `true` only when the session was made under equal options;
-    /// else refused, logged naming what differs -- never a silent `true` (review 66-M d6).
+    /// else refused, logged naming what differs -- never a silent `true`.
     [[nodiscard]] connect_awaiter
     connect_ready_(connection_options const &opts) {
         connect_awaiter awaiter{*this};
@@ -4268,7 +4268,7 @@ public:
     }
 
     /** @brief `connect_with_retry(policy)` under `opts`: the struct defines the run's options, as a string does --
-     *         a run can be required to bind, or restricted to a method, without a DSN (review 66-M m3). They change
+     *         a run can be required to bind, or restricted to a method, without a DSN. They change
      *         only while idle or down; on a ready connection, `true` only when the session was made under equal options,
      *         else `false`, logged naming the field that differs. */
     qb::io::async::task<bool>
@@ -4476,8 +4476,8 @@ public:
 
     /**
      * @brief The adoption under `opts`: the struct defines this connection's options, as the DSN does for
-     *        `connect(dsn, raw_io)` -- an adopted transport can be required to bind, or restricted to a method
-     *        (review 66-M m3). Everything else is `connect(dsn, raw_io)`'s.
+     *        `connect(dsn, raw_io)` -- an adopted transport can be required to bind, or restricted to a method.
+     *        Everything else is `connect(dsn, raw_io)`'s.
      */
     [[nodiscard]] connect_awaiter
     connect(connection_options opts, typename QB_IO_::transport_io_type &&raw_io) {

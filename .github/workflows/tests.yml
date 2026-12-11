@@ -33,7 +33,7 @@
 #   * qbm-pgsql-test-integration-connection-ssl  (whole binary: its fixture SetUp prints the
 #     daemon-unreachable sentinel, so ctest marks it Skipped)
 #   * qbm-pgsql-test-integration-listen-notify   (its SslListenNotify cases take a plain
-#     GTEST_SKIP, never the sentinel, since QB-1283 round 59: the binary PASSES, its non-TLS
+#     GTEST_SKIP, never the sentinel, since QB-1283: the binary PASSES, its non-TLS
 #     NOTIFY cases run, and its TLS cases are skipped inside it -- a skip ctest does not count)
 # -- while ctest still exits 0 and prints `100% tests passed`. A service container cannot be
 # used because the server needs a certificate that has to exist BEFORE it starts, and services

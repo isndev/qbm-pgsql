@@ -330,7 +330,7 @@ struct connect_string_parser {
                             opts.database.swap(current);
                             state = done;
                             // What follows the database: its parameters, then white space -- never text accepted and
-                            // ignored, as it was through 3.3.0 (Huly QB-1283, review 66-M d2).
+                            // ignored, as it was through 3.3.0 (Huly QB-1283).
                             apply_parameters(opts, std::string_view{literal}.substr(static_cast<std::size_t>(p - literal.begin()) + 1));
                             return opts;
                         } else {

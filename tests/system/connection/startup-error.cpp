@@ -50,7 +50,7 @@
  *    FATAL -- 57P05 sent unprompted, or 57P01 answering the query in flight -- then closes: error() keeps the FATAL in
  *    on_disconnected and once down, the query it answered failed with it. A peer that sends a FATAL and goes on (a
  *    ReadyForQuery after it: not PostgreSQL): that FATAL ended nothing, its later loss reads as the loss.
- *  - review 62: the startup's ReadyForQuery and a FATAL in one read, no hook, nothing listened -- the backend closing
+ *  - the startup's ReadyForQuery and a FATAL in one read, no hook, nothing listened -- the backend closing
  *    the link after it or holding it --: the attempt is over (connect() false, on_connected never fires, the FATAL its
  *    error), no hook runs over it, and a run of two such attempts carries it; a ready session's FATAL (57P05), then a
  *    root await() before the loss: the FATAL kept in on_disconnected, once down and in the await()'s status, the awaited
@@ -60,13 +60,13 @@
  *    ready session and under the hook: the link ends, `protocol`; a policy of zero attempts armed, a ready link lost:
  *    the run's error says why the session ended; disconnect() before AuthenticationOk: "database disconnected by
  *    client". The backend waits for a case's first connection as long as the client's own deadline.
- *  - review 63: disconnect() leaves error() reading "database disconnected by client" from a completion callback as
+ *  - disconnect() leaves error() reading "database disconnected by client" from a completion callback as
  *    outside one -- the error callback of a query the server failed (42P01), of the client's own refusal, a success
  *    callback after an earlier query failed --, unless the server's FATAL had already ended the session: a ready
  *    session's 57P05 read, then disconnect() outside any callback, and disconnect() from the error callback of the query
  *    a 57P01 answered, keep the FATAL (down_reason `user`); on a connection already down (a ready link the peer
  *    closed), disconnect() ends no session: error() keeps the loss.
- *  - review 64-A, round 66 (P1): no link is installed and no session started while a completion callback of the
+ *  - no link is installed and no session started while a completion callback of the
  *    connection runs, whoever called it -- a connect() awaited under the client's own refusal callback after its
  *    disconnect() (false at the attempt's deadline, no StartupMessage sent; begun and not awaited, it completes once
  *    the callback returned), an adoption, the attempt of a run whose link was lost under the callback, a connect()
@@ -78,15 +78,15 @@
  *    queue does not advance under a completion callback (a ReadyForQuery no query asked for, read under the refusal's
  *    callback and under a then() run from its call), and the answer of the query in flight, read under a drained
  *    callback of disconnect(), finds no command.
- *  - round 66 (m1): the error a callback was handed is a value of its own -- the client's refusal and the fluent
+ *  - the error a callback was handed is a value of its own -- the client's refusal and the fluent
  *    `.error()` handed error() itself, which the callback's disconnect() rewrote under it.
- *  - round 66 (P2): SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash -- a server certificate
+ *  - SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash -- a server certificate
  *    whose signature digest cannot be computed, made here; the premise asserted: a peer certificate, an empty hash --
  *    is a refusal, with SCRAM-SHA-256 beside it or alone, on a transport the test negotiated and on the client's own
  *    default link, and behind an Ed25519 certificate -- a signature with no digest of its own, for which no end-point
  *    hash is defined: the cause an operator meets with nobody in the way; the rows around it: "p=tls-server-end-point"
  *    on a link that gives the hash, "y" where the server offers no -PLUS, "n" on a cleartext link.
- *  - round 66 (d1, d2, review 64-A d8): "by client" is the last word of a disconnect() once its drain is over -- a
+ *  - "by client" is the last word of a disconnect() once its drain is over -- a
  *    drained failure callback that submits again (from an error callback of the read dispatch, outside any callback),
  *    a fluent `.then()` that disconnects then throws --, and the server's FATAL read under a callback stays through
  *    that drain; a disconnect() while a secure database's transport is being made reads "by client" -- on a first
@@ -94,11 +94,11 @@
  *    run it keeps the last attempt's error (an attempt the server failed, an attempt that never had a link); a
  *    disconnect() from a fluent `.then()` / `.error()` callback and from the handshake hook follows the rule, and from
  *    the hook after a FATAL answered its query it keeps the FATAL.
- *  - round 66 (the run's back-off): what supersedes a run that waits between two attempts lets that wait go -- a
+ *  - the run's back-off: what supersedes a run that waits between two attempts lets that wait go -- a
  *    disconnect() (connect_with_retry() answers at the caller's next pass; a reconnection run leaves no coroutine
  *    parked), the connection's destruction --, and a run whose awaiting coroutine is destroyed while it waits leaves
  *    the connection by itself.
- *  - round 66, review 66-A: a disconnect() names its cause before it fails anything -- a link the peer closes under
+ *  - a disconnect() names its cause before it fails anything -- a link the peer closes under
  *    one of its failure callbacks is the client's end, a connect() begun under one comes up when the disconnect() is
  *    over --; a lost link has the last word after its own drain (the server's FATAL, the loss), except where a
  *    connect() began or a reconnection run wrote error(); a connect() superseded while its transport is being made
@@ -1196,8 +1196,8 @@ failing_query_hook(qb::pg::handshake_session &hs) {
 }
 
 #ifndef _WIN32
-/// A Unix-domain listener that plays the server, as `Backend` does on loopback TCP: one connection per script (review
-/// 66-H's witness helper). The socket lives in the temporary directory and is removed with the backend.
+/// A Unix-domain listener that plays the server, as `Backend` does on loopback TCP: one connection per script.
+/// The socket lives in the temporary directory and is removed with the backend.
 class UdsBackend {
 public:
     explicit UdsBackend(std::vector<Script> scripts)
@@ -1357,7 +1357,7 @@ coroutine_then_await(qb::pg::tcp::database &db, std::shared_ptr<Inner> in) {
     in->inner_ok = static_cast<bool>(own);
 }
 
-/// Review 66-I M1: an await() made from main -- outside every callback -- while the handshake hook's statement is queued;
+/// An await() made from main -- outside every callback -- while the handshake hook's statement is queued;
 /// on_connected, or on_down ending the connect() (the backend closes the link under that statement), then runs inside
 /// its pump. `destroy`: that hook destroys the connection, as the texts allow.
 enum class DestroyIn { on_connected, on_down };
@@ -1409,7 +1409,7 @@ await_while_a_hook_destroys(DestroyIn where, bool destroy) {
     return seen;
 }
 
-/// Review 66-I m5: a block's await() made from main, outside the block's callbacks: the block's node is popped and
+/// A block's await() made from main, outside the block's callbacks: the block's node is popped and
 /// destroyed by its own completion inside that await()'s pump. `fail`: the block's second statement fails (42703).
 struct BlockSeen {
     bool        ok = false;
@@ -1453,7 +1453,7 @@ await_a_block_outside_its_callbacks(bool through_block, bool fail) {
     return seen;
 }
 
-/// Review 66-J's responder: plays the server for one connection, answering each simple query by a rule on its text,
+/// A responder: plays the server for one connection, answering each simple query by a rule on its text,
 /// recording every text it read (COMMIT, ROLLBACK, SAVEPOINT, RELEASE read in upper case), and can hold an answer until
 /// the case calls release() (5 s at most).
 struct Answer {
@@ -1631,7 +1631,7 @@ shown(qb::pg::detail::Transaction::status &st) {
     return std::string(static_cast<bool>(st) ? "ok" : "FAILED") + " code='" + st.error().code + "' '" + st.error().what() + "'";
 }
 
-/// Review 66-J M1: a block that FAILED -- its begin callback threw after queuing two statements, or one of its
+/// A block that FAILED -- its begin callback threw after queuing two statements, or one of its
 /// statements fails, or a `.then()` chained in it throws --, awaited from main outside its callbacks (`await_it`) or
 /// not. What the backend read, the block's status, what the block's error callback heard.
 enum class BlockFails { begin_callback_throws, a_statement_fails, a_then_throws };
@@ -1685,7 +1685,7 @@ a_failed_block(BlockFails how, bool await_it) {
     return seen;
 }
 
-/// Review 66-K's responder: answers each simple query -- and each prepared statement executed (Parse / Describe / Bind /
+/// TxResponder: answers each simple query -- and each prepared statement executed (Parse / Describe / Bind /
 /// Execute / Sync) -- as PostgreSQL's transaction state does -- BEGIN opens a block, a failure in it fails the block,
 /// every later statement there answers 25P02 until COMMIT (answered ROLLBACK) or ROLLBACK; savepoints and ROLLBACK TO /
 /// RELEASE are kept -- and records every text it ran (upper case). A case asks,
@@ -2070,7 +2070,7 @@ enum class Ask { sasl_plus_and_plain, sasl_plain, sasl_plus, cleartext, md5, tru
 /// A backend on one link -- TLS with the given certificate, or cleartext -- that asks for ONE authentication method and
 /// records what the client answers: its SASL mechanism and gs2 header, its password message; or that the client
 /// answers nothing (it closes); or that it never connected. `trust`: AuthenticationOk and ReadyForQuery, then it waits for
-/// the client's close (channel_binding / require_auth, the sixteenth pass).
+/// the client's close (channel_binding / require_auth).
 class AuthBackend {
 public:
     AuthBackend(Ask ask, std::optional<qb::io::ssl::Context> tls)
@@ -2308,7 +2308,7 @@ TEST(PgsqlStartupError, ARefusalIsDownRefusedWithTheServersError) {
     EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
 }
 
-// Review 60 m1: a server error the hook went on after ended nothing -- the link's loss later in that handshake is the
+// A server error the hook went on after ended nothing -- the link's loss later in that handshake is the
 // connection's error, never the tolerated 42P01.
 TEST(PgsqlStartupError, AnErrorTheHookWentOnAfterIsNotTheConnectionsError) {
     Backend backend(
@@ -2349,7 +2349,7 @@ TEST(PgsqlStartupError, AFatalAnsweringTheHooksQueryIsTheConnectionsError) {
     EXPECT_EQ(o.reason, qb::io::down_reason::peer);
 }
 
-// Review 61 m1: a hook whose LAST query the server answers FATAL, and which returns true whatever the reply says: the
+// A hook whose LAST query the server answers FATAL, and which returns true whatever the reply says: the
 // loop delivers the hook's resumption before it reads the server's close, so the hook's verdict came first and the
 // session the server had ended became ready (connect() true, on_connected fired). The FATAL ends the attempt whatever
 // the hook says: connect() false, the FATAL error()'s.
@@ -2404,7 +2404,7 @@ TEST(PgsqlStartupError, ARunOfAttemptsEndedByTheHooksFatalCarriesIt) {
     EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
 }
 
-// The pilot's decision 1: a run that spends its policy keeps its words and its class, and says why the last attempt
+// A run that spends its policy keeps its words and its class, and says why the last attempt
 // failed -- here the 53300 of a role at its connection limit, which each attempt read.
 TEST(PgsqlStartupError, ASpentRunCarriesTheLastAttemptsServerError) {
     std::vector<std::string> between;
@@ -2418,7 +2418,7 @@ TEST(PgsqlStartupError, ASpentRunCarriesTheLastAttemptsServerError) {
     EXPECT_EQ(between, (std::vector<std::string>{"too many connections for role \"test\" (SQLSTATE 53300)"}));
 }
 
-// Review 61 d2: attempts the backend closed before answering the StartupMessage (the session never live) end with the
+// Attempts the backend closed before answering the StartupMessage (the session never live) end with the
 // loss's words -- every attempt names its cause; the run's error carries it.
 TEST(PgsqlStartupError, ASpentRunWhoseAttemptsTheBackendClosedCarriesTheLoss) {
     std::vector<std::string> between;
@@ -2430,7 +2430,7 @@ TEST(PgsqlStartupError, ASpentRunWhoseAttemptsTheBackendClosedCarriesTheLoss) {
     EXPECT_FALSE(o.from_server);
 }
 
-// Review 61 d2: a policy of zero attempts makes none -- its error is the words alone, never an older lifecycle's error
+// A policy of zero attempts makes none -- its error is the words alone, never an older lifecycle's error
 // named as its "last attempt".
 TEST(PgsqlStartupError, ARunOfZeroAttemptsSaysItsWordsAlone) {
     Backend backend({kTooManyForRole});
@@ -2461,7 +2461,7 @@ TEST(PgsqlStartupError, AnAttemptsErrorIsNotTheEarlierAttemptsFatal) {
     EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: database disconnected");
 }
 
-// Review 61 d2 (a): the backend closes the link before any answer (a proxy with no backend, a service that is not
+// The backend closes the link before any answer (a proxy with no backend, a service that is not
 // PostgreSQL): connect() is false with the loss's words, never the reset text.
 TEST(PgsqlStartupError, ALinkLostBeforeAnyAnswerReadsAsTheLoss) {
     const auto o = connect_through({});
@@ -2472,7 +2472,7 @@ TEST(PgsqlStartupError, ALinkLostBeforeAnyAnswerReadsAsTheLoss) {
     EXPECT_EQ(o.reason, qb::io::down_reason::peer);
 }
 
-// Review 61 d2 (b): bytes the protocol refuses before AuthenticationOk (a message length below 4): the same words, the
+// Bytes the protocol refuses before AuthenticationOk (a message length below 4): the same words, the
 // loss's reason protocol.
 TEST(PgsqlStartupError, BytesTheProtocolRefusesBeforeAuthenticationReadAsTheLoss) {
     const auto o = connect_through({say({'R', 0, 0, 0, 2}), read_until_closed()});
@@ -2483,7 +2483,7 @@ TEST(PgsqlStartupError, BytesTheProtocolRefusesBeforeAuthenticationReadAsTheLoss
     EXPECT_EQ(o.reason, qb::io::down_reason::protocol);
 }
 
-// Review 61 d2 (c): an authentication request the client does not implement (AuthenticationGSS, code 7) can never
+// An authentication request the client does not implement (AuthenticationGSS, code 7) can never
 // succeed: a refusal naming it, after ONE startup -- a run of two never tries again (the second connection, which must
 // not come, is waited for 1 s; the first as long as the client's own deadline).
 TEST(PgsqlStartupError, AnAuthenticationTheClientDoesNotImplementIsARefusal) {
@@ -2498,7 +2498,7 @@ TEST(PgsqlStartupError, AnAuthenticationTheClientDoesNotImplementIsARefusal) {
 }
 
 // The same for a SASL mechanism other than SCRAM-SHA-256 (the client used to answer SCRAM-SHA-256 anyway) -- in a build
-// with OpenSSL and in one without it alike (review 62 d2: a build without it named SCRAM-SHA-256 for this list).
+// with OpenSSL and in one without it alike (a build without it once named SCRAM-SHA-256 for this list).
 TEST(PgsqlStartupError, ASaslMechanismTheClientDoesNotImplementIsARefusal) {
     const auto o = connect_through({say(authentication_sasl({"OAUTHBEARER"})), read_until_closed()});
     ASSERT_EQ(o.startups, 1);
@@ -2509,7 +2509,7 @@ TEST(PgsqlStartupError, ASaslMechanismTheClientDoesNotImplementIsARefusal) {
 }
 
 #ifndef QB_HAS_SSL
-// Review 62 d2: a build without OpenSSL refuses SCRAM, naming the mechanisms the server offered as the build with it does.
+// A build without OpenSSL refuses SCRAM, naming the mechanisms the server offered as the build with it does.
 TEST(PgsqlStartupError, AScramListIsNamedByABuildWithoutOpenSsl) {
     const auto o = connect_through({say(authentication_sasl({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"})), read_until_closed()});
     ASSERT_EQ(o.startups, 1);
@@ -2522,9 +2522,9 @@ TEST(PgsqlStartupError, AScramListIsNamedByABuildWithoutOpenSsl) {
 #endif // !QB_HAS_SSL
 
 #ifdef QB_HAS_SSL
-// Review 62 d2: SCRAM-SHA-256-PLUS offered ALONE on a link that gives no channel binding (this cleartext one) can never
-// succeed: a refusal naming why, never an answer naming SCRAM-SHA-256, which the server did not offer -- since review 66-M
-// d5, libpq's words for any -PLUS offer on a link that is not TLS.
+// SCRAM-SHA-256-PLUS offered ALONE on a link that gives no channel binding (this cleartext one) can never
+// succeed: a refusal naming why, never an answer naming SCRAM-SHA-256, which the server did not offer -- with
+// libpq's words for any -PLUS offer on a link that is not TLS.
 TEST(PgsqlStartupError, ScramPlusAloneWithNoChannelBindingIsARefusal) {
     const auto o = connect_through({say(authentication_sasl({"SCRAM-SHA-256-PLUS"})), read_until_closed()});
     ASSERT_EQ(o.startups, 1);
@@ -2535,7 +2535,7 @@ TEST(PgsqlStartupError, ScramPlusAloneWithNoChannelBindingIsARefusal) {
                       "have stripped the encryption)");
 }
 
-// Review 61 d2 (d): a throw of the authentication's answer -- a SCRAM server nonce that does not extend the client's --
+// A throw of the authentication's answer -- a SCRAM server nonce that does not extend the client's --
 // is named in error(), never the reset text.
 TEST(PgsqlStartupError, WhatTheAuthenticationsAnswerThrewIsTheAttemptsError) {
     const auto o = connect_through(
@@ -2549,7 +2549,7 @@ TEST(PgsqlStartupError, WhatTheAuthenticationsAnswerThrewIsTheAttemptsError) {
 }
 #endif // QB_HAS_SSL
 
-// The pilot's decision 2: the LISTEN replay the server fails ends the attempt with ITS error, kept through the link's
+// The LISTEN replay the server fails ends the attempt with ITS error, kept through the link's
 // loss the client causes then (finish_attempt_), and carried by the error of the run that spends its policy.
 TEST(PgsqlStartupError, AFailedListenReplayIsTheAttemptsError) {
     const Script failed_replay = {say(authentication_ok()),
@@ -2606,7 +2606,7 @@ TEST(PgsqlStartupError, AFatalAnsweringTheListenReplayIsTheAttemptsError) {
     EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
 }
 
-// Review 61 m1, after the replay: the replay answered (CommandComplete, ReadyForQuery), then a FATAL in the same read,
+// After the replay: the replay answered (CommandComplete, ReadyForQuery), then a FATAL in the same read,
 // the backend holding the link -- the handshake resumes from the replay's answer with the session already ended: the
 // attempt is over (the client closes the link), never ready; the run of one attempt carries the FATAL.
 TEST(PgsqlStartupError, AFatalAfterTheReplaysAnswerEndsTheAttempt) {
@@ -2664,7 +2664,7 @@ TEST(PgsqlStartupError, AReadyLinksLossIsTheConnectionsError) {
     EXPECT_EQ(o.reason, qb::io::down_reason::peer);
 }
 
-// Review 61 m2 (the pilot's decision 3): a READY session the server ends with a FATAL -- 57P05, idle_session_timeout,
+// A READY session the server ends with a FATAL -- 57P05, idle_session_timeout,
 // sent unprompted, no query in flight -- then closes: error() keeps the FATAL with its fields in on_disconnected and
 // once down (no policy), never `database disconnected`.
 TEST(PgsqlStartupError, AFatalThatEndsAReadySessionIsTheConnectionsError) {
@@ -2734,7 +2734,7 @@ TEST(PgsqlStartupError, AFatalThePeerWentOnAfterEndsNothing) {
     EXPECT_FALSE(o.from_server);
 }
 
-// Review 62 m1: the startup's ReadyForQuery and a FATAL in ONE read -- a server stopped (57P01) as the session came up --,
+// The startup's ReadyForQuery and a FATAL in ONE read -- a server stopped (57P01) as the session came up --,
 // no hook, nothing listened. The handshake resumes from the ReadyForQuery with the FATAL already read: it became ready
 // over a session the server had ended (connect() true, on_connected fired). The attempt is over: connect() false, the
 // FATAL its error. The backend closes the link after the FATAL, as PostgreSQL does.
@@ -2787,7 +2787,7 @@ TEST(PgsqlStartupError, ARunOfAttemptsEndedByTheStartupsFatalCarriesIt) {
     EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: " + kAdminError);
 }
 
-// Review 62 d1: a ready session the server ended with a FATAL (57P05, unprompted), then a root await() before the link's
+// A ready session the server ended with a FATAL (57P05, unprompted), then a root await() before the link's
 // loss -- await() resets error() on entry. The FATAL was kept in error() alone, which await() reset: the loss read the
 // placeholder `unknown error` in on_disconnected, once down and in the await()'s status. The FATAL is kept apart: the
 // loss leaves it in error() whatever reset it. The awaited query, sent on the ended session, fails with the drain's
@@ -2817,7 +2817,7 @@ TEST(PgsqlStartupError, AReadySessionsFatalSurvivesAnAwaitBeforeTheLoss) {
     EXPECT_EQ(o.code, "57P05") << "error() once down read " << o.what; // the session ended under the await(): its word stays
 }
 
-// Review 62 d1, the branch a callback holds: a ready link lost while a completion callback runs -- the client's own
+// The branch a callback holds: a ready link lost while a completion callback runs -- the client's own
 // refusal of a statement it does not know, called back from execute() itself, whose callback runs the loop -- defers
 // the drain until the callback returns; error() read the refusal it held, never the loss. The loss is the connection's
 // error there as everywhere: on_disconnected reads it.
@@ -2844,7 +2844,7 @@ TEST(PgsqlStartupError, AReadyLinksLossUnderACallbackIsTheConnectionsError) {
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
 }
 
-// Review 62 d2: an authentication request once the startup is settled -- on a ready session -- is a protocol violation:
+// An authentication request once the startup is settled -- on a ready session -- is a protocol violation:
 // the link ends (`protocol`), never a refusal written over a session that goes on (the client answered nothing, and the
 // session went on until the backend gave up).
 TEST(PgsqlStartupError, AnAuthenticationRequestOnAReadySessionEndsTheLink) {
@@ -2877,7 +2877,7 @@ TEST(PgsqlStartupError, AnAuthenticationRequestUnderTheHookEndsTheAttempt) {
     EXPECT_EQ(o.what, "database disconnected");
 }
 
-// Review 62 d3: a policy of zero attempts ARMED, a ready link lost -- the run makes none, and its error says why the
+// A policy of zero attempts ARMED, a ready link lost -- the run makes none, and its error says why the
 // session ended, never the words alone (which read as if nothing had happened), never "the last attempt".
 TEST(PgsqlStartupError, AnArmedRunOfZeroAttemptsKeepsWhyTheSessionEnded) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}});
@@ -2899,7 +2899,7 @@ TEST(PgsqlStartupError, AnArmedRunOfZeroAttemptsKeepsWhyTheSessionEnded) {
     EXPECT_TRUE(between.empty());
 }
 
-// Review 62 d3: disconnect() during a handshake before AuthenticationOk ends it as after it: error() reads
+// disconnect() during a handshake before AuthenticationOk ends it as after it: error() reads
 // "database disconnected by client", never the words of a loss the peer caused.
 TEST(PgsqlStartupError, ADisconnectBeforeAuthenticationIsTheClients) {
     Backend backend({{read_until_closed()}});
@@ -2917,7 +2917,7 @@ TEST(PgsqlStartupError, ADisconnectBeforeAuthenticationIsTheClients) {
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Review 63 m1 (a), the pilot's rule: a ready session the server ended with a FATAL (57P05, unprompted), read before
+// A ready session the server ended with a FATAL (57P05, unprompted), read before
 // the server's close, then disconnect() outside any callback -- the server ended the session first: error() keeps the
 // FATAL, in on_disconnected and once down; the down reason is the client's, `user`.
 TEST(PgsqlStartupError, ADisconnectAfterAReadySessionsFatalKeepsTheFatal) {
@@ -2945,7 +2945,7 @@ TEST(PgsqlStartupError, ADisconnectAfterAReadySessionsFatalKeepsTheFatal) {
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Review 63 m1 (a), from a callback: disconnect() in the error callback of the query a FATAL (57P01) answered -- the
+// From a callback: disconnect() in the error callback of the query a FATAL (57P01) answered -- the
 // FATAL ended the session before the callback ran: error() keeps it, on_disconnected too; the down reason is `user`.
 TEST(PgsqlStartupError, ADisconnectFromTheCallbackOfAQueryAFatalAnsweredKeepsTheFatal) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), say(fatal("57P01", kAdminText)), read_until_closed()}});
@@ -2972,8 +2972,8 @@ TEST(PgsqlStartupError, ADisconnectFromTheCallbackOfAQueryAFatalAnsweredKeepsThe
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Review 63 m1 (b): disconnect() in the error callback of a query the server failed (42P01, the session going on --
-// a ReadyForQuery after it): the session's end is the client's, never that query's error. Before round 65 error() kept
+// disconnect() in the error callback of a query the server failed (42P01, the session going on --
+// a ReadyForQuery after it): the session's end is the client's, never that query's error. Before this rule error() kept
 // the 42P01: the callback's disconnect() deferred its drain and wrote nothing, and the link's loss kept it as its own.
 TEST(PgsqlStartupError, ADisconnectFromTheErrorCallbackOfAFailedQueryIsTheClients) {
     Backend backend(
@@ -3049,7 +3049,7 @@ TEST(PgsqlStartupError, ADisconnectFromASuccessCallbackAfterAFailedQueryIsTheCli
         "SELECT 0",
         [&answered, &held_before, &db](qb::pg::transaction &, qb::pg::results) {
             answered    = true;
-            held_before = db.error().code; // review 64-A d8: what error() held when the success callback ran
+            held_before = db.error().code; // what error() held when the success callback ran
             db.disconnect();
         },
         qb::pg::discard_error);
@@ -3086,7 +3086,7 @@ TEST(PgsqlStartupError, ADisconnectWithNoSessionToEndKeepsTheError) {
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
 }
 
-// Round 66, P1 (review 64-A o1, run by the pilot under AddressSanitizer; the last release has it too): the client's refusal of
+// Under AddressSanitizer (the last release has it too): the client's refusal of
 // an unknown statement is called back from execute() itself, outside the read dispatch, so its disconnect() completes
 // the teardown inside the call and nothing was owed any more: a connect() awaited under that callback installed its
 // link at once, and the new session's first ReadyForQuery popped the Transaction that owns the callback -- its closure
@@ -3199,7 +3199,7 @@ TEST(PgsqlStartupError, AnAdoptionAwaitedUnderTheRefusalsCallbackAfterItsDisconn
     EXPECT_EQ(backend.unstarted(), 1) << "the adopted transport was not closed unstarted";
 }
 
-// The first of the two other shapes review 64-A traced to the same gate, run: no disconnect() at all -- that callback
+// The first of the two other shapes traced to the same gate, run: no disconnect() at all -- that callback
 // runs the loop, the link is lost under it and a policy is armed: the run's first attempt installed its link under the
 // callback (the same use-after-free). It waits for the callback's return as a connect()'s attempt does.
 TEST(PgsqlStartupError, ARunsAttemptWaitsForTheCallbackItsLinkWasLostUnder) {
@@ -3631,9 +3631,9 @@ TEST(PgsqlStartupError, TheAnswerOfTheQueryInFlightReadUnderADrainedCallbackOfAD
     EXPECT_TRUE(backend.scripted());
 }
 
-// Round 66, m1 (review 64-A m1, run by the pilot): the error the client's own refusal hands its callback was the
-// connection's error() itself -- a reference to it --, which a disconnect() made by that callback rewrites since round
-// 65: the callback's own argument read "database disconnected by client" after it, and a what() pointer taken before
+// The error the client's own refusal hands its callback was the
+// connection's error() itself -- a reference to it --, which a disconnect() made by that callback rewrote at the
+// time: the callback's own argument read "database disconnected by client" after it, and a what() pointer taken before
 // it pointed at storage the assignment had released. The callback is handed a value that is not error().
 TEST(PgsqlStartupError, TheRefusalsCallbackKeepsTheErrorItWasHandedThroughItsDisconnect) {
     Backend backend({kHeldSession});
@@ -3665,7 +3665,7 @@ TEST(PgsqlStartupError, TheRefusalsCallbackKeepsTheErrorItWasHandedThroughItsDis
 
 // The same for the fluent `.error()` of the connection -- the documented handler of a failed chain, called with the
 // root's error(): the 42P01 the server sent read no SQLSTATE and no server fields after the callback's disconnect().
-// And review 64-A d8: a disconnect() made from a fluent `.error()` callback follows the rule -- error() and
+// And a disconnect() made from a fluent `.error()` callback follows the rule -- error() and
 // on_disconnected read the client's end.
 TEST(PgsqlStartupError, TheFluentErrorCallbackKeepsTheErrorItWasHandedThroughItsDisconnect) {
     Backend backend(
@@ -3708,7 +3708,7 @@ TEST(PgsqlStartupError, TheFluentErrorCallbackKeepsTheErrorItWasHandedThroughIts
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Round 66, d1 (review 64-A d1, run by the pilot): "by client" was not the last word of a disconnect() whose drain
+// "By client" was not the last word of a disconnect() whose drain
 // runs a failure callback that submits again -- the refused push wrote the connection's error after the client's end:
 // error() and on_disconnected read "connection is not established; query rejected (the handle is disconnected)". Once
 // disconnect()'s teardown and its drains are over, error() reads the client's end. Here the first query's error
@@ -3767,7 +3767,7 @@ TEST(PgsqlStartupError, ADisconnectWhoseErrorCallbackSubmitsAgainIsTheClients) {
 }
 
 // And a fluent `.then()` callback that disconnects, then throws: what it threw was written up to the connection after
-// the client's end. (Review 64-A d8: a disconnect() made from a fluent `.then()` callback.)
+// the client's end. (A disconnect() made from a fluent `.then()` callback.)
 TEST(PgsqlStartupError, ADisconnectFromAThenCallbackThatThrowsIsTheClients) {
     Backend backend({kAnsweringSession});
     ASSERT_TRUE(backend.listening());
@@ -3791,7 +3791,7 @@ TEST(PgsqlStartupError, ADisconnectFromAThenCallbackThatThrowsIsTheClients) {
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Review 64-A d8: a disconnect() made from a fluent `.then()` callback that returns: the rule holds -- the client's end
+// A disconnect() made from a fluent `.then()` callback that returns: the rule holds -- the client's end
 // in error() under the callback, in on_disconnected and once down.
 TEST(PgsqlStartupError, ADisconnectFromAThenCallbackIsTheClients) {
     Backend backend({kAnsweringSession});
@@ -3854,7 +3854,7 @@ TEST(PgsqlStartupError, ADrainedCallbackThatSubmitsAgainDoesNotTakeTheServersFat
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
 }
 
-// Round 66, d2 (review 64-A d2): "a run between two attempts" -- no session, no link, the last attempt's error in
+// "A run between two attempts" -- no session, no link, the last attempt's error in
 // error() -- keeps that error through disconnect(), as before: the client ended no session there.
 TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsKeepsTheLastAttemptsError) {
     Backend backend({kTooManyForRole}, 100ms);
@@ -5843,7 +5843,7 @@ TEST(PgsqlStartupError, AnAwaitInOnConnectedThatFindsWorkQueuedIsNotRefused) {
 // reset the result and error() before the await() read them: the statement the loss failed was reported as a SUCCESS.
 // Twins: the same over TCP (the connect completes on a later turn) and over the Unix socket with no policy. error()
 // after the await() is the connection's word at return: the loss -- or, a new attempt installed meanwhile, that
-// attempt's (review 66-H M1).
+// attempt's.
 TEST(PgsqlStartupError, AStatementTheLossFailedIsNeverReportedAsSuccess) {
 #ifndef _WIN32
     {
@@ -5931,7 +5931,7 @@ TEST(PgsqlStartupError, ANestedAwaitOnALiveSessionLeavesTheOuterAwaitItsFailure)
 // ran inside the pump of an await() made from main and destroyed it; the await() read and wrote the freed connection
 // (heap-use-after-free, v3.3.0 the same; the tenth pass's frame unlink wrote into it too). The destruction now tells the
 // await()'s frame, tested after each turn of its pump: it returns at once, false, reading nothing of the connection.
-// Twin: the hook does not destroy (review 66-I M1).
+// Twin: the hook does not destroy.
 TEST(PgsqlStartupError, AnAwaitSurvivesOnConnectedDestroyingTheConnection) {
     {
         SCOPED_TRACE("on_connected destroys the connection");
@@ -5951,7 +5951,7 @@ TEST(PgsqlStartupError, AnAwaitSurvivesOnConnectedDestroyingTheConnection) {
 }
 
 // The same through on_down ending a connect() that did not reach ready: the backend closes the link under the hook's
-// statement, the attempt fails, and on_down destroys the connection inside the await()'s pump (review 66-I M1).
+// statement, the attempt fails, and on_down destroys the connection inside the await()'s pump.
 TEST(PgsqlStartupError, AnAwaitSurvivesOnDownDestroyingTheConnection) {
     {
         SCOPED_TRACE("on_down destroys the connection");
@@ -5974,8 +5974,8 @@ TEST(PgsqlStartupError, AnAwaitSurvivesOnDownDestroyingTheConnection) {
 // block's node is popped and destroyed by its completion inside that pump: the await() read the freed node
 // (heap-use-after-free, v3.3.0 the same). The node's destruction tells the frame: the await() returns the block's outcome
 // -- the first failure of its subtree, the failing statement's error, which the block records when its child fails; or
-// success -- and reads nothing of it again. Twin: the same awaited on the connection (review 66-I m5; the pilot's
-// decision (2) on the eleventh pass: never the block node's own neutral text).
+// success -- and reads nothing of it again. Twin: the same awaited on the connection (never the
+// block node's own neutral text).
 TEST(PgsqlStartupError, AnAwaitThroughABlockOutsideItsCallbacksReturnsTheBlocksOutcome) {
     {
         SCOPED_TRACE("through the block");
@@ -6005,7 +6005,7 @@ TEST(PgsqlStartupError, AnAwaitThroughABlockOutsideItsCallbacksReturnsTheBlocksO
 // A session that BEGINS while an await() waits wins over "not ready at entry": an await() made from main during a
 // handshake whose hook tolerated an ERROR (42P01, then the connection's word) left that ERROR in error() once the
 // session was ready inside its pump -- written back over the session's neutral start ("a session begins at ready ...
-// error() neutral, whatever its handshake failed"). Twin: no await() during the handshake (review 66-I m1).
+// error() neutral, whatever its handshake failed"). Twin: no await() during the handshake.
 TEST(PgsqlStartupError, AnAwaitAcrossTheSessionsStartLeavesErrorNeutral) {
     for (const bool await_it : {true, false}) {
         SCOPED_TRACE(await_it ? "an await() during the handshake" : "no await() during the handshake");
@@ -6038,8 +6038,8 @@ TEST(PgsqlStartupError, AnAwaitAcrossTheSessionsStartLeavesErrorNeutral) {
 
 // The reported mark travels with its word: an await() reported the loss; a statement submitted then was refused (the
 // loss kept beside error()); an empty await() reported the refusal; disconnect() put the loss back -- and the mark was
-// cleared with it, so the next empty await() reported the loss a second time, nothing having failed since (review 66-I
-// m2; 88a98f7 and v3.3.0 reported success).
+// cleared with it, so the next empty await() reported the loss a second time, nothing having failed since (88a98f7
+// and v3.3.0 reported success).
 TEST(PgsqlStartupError, ALossReportedOnceIsNotReportedAgainWhenPutBack) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}, {read_until_closed()}});
     ASSERT_TRUE(backend.listening());
@@ -6065,7 +6065,7 @@ TEST(PgsqlStartupError, ALossReportedOnceIsNotReportedAgainWhenPutBack) {
 // A frame keeps the FIRST failure of its window, the cause, and a session's end is recorded when the connection says
 // its word, before any callback of the user runs: the in-flight statement's error callback, run by the loss, submitted
 // again -- refused --, and the await()'s status carried that refusal instead of the loss that failed the awaited
-// statement (review 66-I m3; v3.3.0 the same). Twin: the callback submits nothing.
+// statement. Twin: the callback submits nothing.
 TEST(PgsqlStartupError, ACallbacksRefusalDoesNotReplaceTheLossInTheStatus) {
     for (const bool push : {true, false}) {
         SCOPED_TRACE(push ? "the error callback submits again" : "the error callback submits nothing");
@@ -6091,7 +6091,7 @@ TEST(PgsqlStartupError, ACallbacksRefusalDoesNotReplaceTheLossInTheStatus) {
     }
 }
 
-// Pins of what the texts now say, as 3.3.0 did (review 66-I m4, d1, d2). An await() reports the failures of its own
+// Pins of what the texts now say, as 3.3.0 did. An await() reports the failures of its own
 // window; a failure found unreported at entry is reported by an await() that finds nothing queued -- with work queued it
 // stays error()'s word and that await() reports its own window.
 TEST(PgsqlStartupError, AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued) {
@@ -6128,7 +6128,7 @@ TEST(PgsqlStartupError, AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQ
 }
 
 // error() becomes the new attempt's once its link is INSTALLED; until then it is the loss: over TCP the run's first
-// attempt has begun when the await() returns (`reconnecting`), its link not installed yet (review 66-I d1).
+// attempt has begun when the await() returns (`reconnecting`), its link not installed yet.
 TEST(PgsqlStartupError, ErrorIsTheLossUntilTheNewAttemptsLinkIsInstalled) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query()}, {read_until_closed()}});
     ASSERT_TRUE(backend.listening());
@@ -6146,7 +6146,7 @@ TEST(PgsqlStartupError, ErrorIsTheLossUntilTheNewAttemptsLinkIsInstalled) {
 }
 
 // "Never a success for a failure recorded on the awaiting node" -- a statement a savepoint recovered is not one: its
-// failure callback ran, the savepoint rolled back and released, and the await() reports success (review 66-I d2).
+// failure callback ran, the savepoint rolled back and released, and the await() reports success.
 TEST(PgsqlStartupError, AStatementASavepointRecoveredLeavesTheAwaitASuccess) {
     auto ok_rfq = [](char const *tag) {
         return say(together({command_complete(tag), ready_for_query()}));
@@ -6182,7 +6182,7 @@ TEST(PgsqlStartupError, AStatementASavepointRecoveredLeavesTheAwaitASuccess) {
 // statements, awaited from main, had its result reset by the await(): its statements all ran and it was COMMITTED (the
 // backend read BEGIN | INSERT 1 | INSERT 2 | COMMIT; live PostgreSQL kept 2 rows), its status success. Each way a block
 // fails -- its callback throws, a statement fails, a `.then()` chained in it throws --, awaited from main and not: the
-// backend reads ROLLBACK and never COMMIT, the awaited block's status says why (review 66-J M1).
+// backend reads ROLLBACK and never COMMIT, the awaited block's status says why.
 TEST(PgsqlStartupError, AFailedBlockIsNeverCommittedAwaitedOrNot) {
     struct Row {
         BlockFails  how;
@@ -6210,7 +6210,7 @@ TEST(PgsqlStartupError, AFailedBlockIsNeverCommittedAwaitedOrNot) {
 // A session's end is recorded, as the connection says its word, on EVERY await() frame open on the connection -- a
 // block's too --, before any callback of the user runs: through a block awaited outside its callbacks, the in-flight
 // statement's error callback pushed on the block -- refused -- and the block's status carried that refusal instead of
-// the loss (review 66-J m1). Twin: the callback pushes nothing.
+// the loss. Twin: the callback pushes nothing.
 TEST(PgsqlStartupError, ABlocksStatusCarriesTheLossNotACallbacksRefusal) {
     for (const bool push : {true, false}) {
         SCOPED_TRACE(push ? "the statement's error callback pushes on the block" : "it pushes nothing");
@@ -6293,7 +6293,7 @@ TEST(PgsqlStartupError, ABlocksStatusCarriesTheLossNotACallbacksRefusal) {
 // A failing statement's error is recorded BEFORE its callback runs, on the connection too: its error callback called
 // disconnect(), whose client's end was recorded first, and the status said `database disconnected by client` instead of
 // the ERROR that failed the awaited statement (3.3.0 said the ERROR). And the first failure of a window is its cause:
-// two statements failing in one window, the status carries the first (3.3.0: the last) (review 66-J m2).
+// two statements failing in one window, the status carries the first (3.3.0: the last).
 TEST(PgsqlStartupError, AFailingStatementsErrorIsRecordedBeforeItsCallback) {
     {
         SCOPED_TRACE("the failing statement's callback disconnects");
@@ -6331,7 +6331,7 @@ TEST(PgsqlStartupError, AFailingStatementsErrorIsRecordedBeforeItsCallback) {
 
 // A statement whose SUCCESS callback throws: its error is recorded on the connection's frames as through a block -- the
 // same text both ways. On the connection the status carried the connection's word (neutral, `unknown error`); through a
-// block, the client error (review 66-J d4).
+// block, the client error.
 TEST(PgsqlStartupError, AThrowingSuccessCallbacksErrorIsTheStatusOnTheConnectionAndThroughABlock) {
     for (const bool through_block : {false, true}) {
         SCOPED_TRACE(through_block ? "through a block" : "on the connection");
@@ -6383,9 +6383,9 @@ TEST(PgsqlStartupError, AThrowingSuccessCallbacksErrorIsTheStatusOnTheConnection
 // reported ok, and a fluent `.error()` chained in it did not run while a `.then()` did -- on_before_pop() hands the
 // enclosing block the cleanup's result (true), and that true was what the savepoint's frame and its fluent children read
 // as it went. Now its await() reports the throw, its `.error()` runs and its `.then()` does not, as for a block; what the
-// backend reads is unchanged (review 66-J J13; the pilot's decision (2) on the twelfth pass).
+// backend reads is unchanged.
 TEST(PgsqlStartupError, ASavepointWhoseCallbackThrewReportsItsFailure) {
-    // It sends nothing it queued (review 66-K d4): the held query is its ROLLBACK TO, and its EndSavePoint keeps it alive
+    // It sends nothing it queued: the held query is its ROLLBACK TO, and its EndSavePoint keeps it alive
     // until that is answered -- awaited from main meanwhile, it reports the throw.
     for (const bool await_it : {true, false}) {
         SCOPED_TRACE(await_it ? "the savepoint awaited from main" : "not awaited");
@@ -6445,13 +6445,13 @@ TEST(PgsqlStartupError, ASavepointWhoseCallbackThrewReportsItsFailure) {
     }
 }
 
-// The cause travels with the failure, to every node it fails (review 66-K m1-m4): a failing statement's error is
+// The cause travels with the failure, to every node it fails: a failing statement's error is
 // recorded, before its callback runs, on the statement and on every node above it up to the root or to the first
 // savepoint (which may recover it), and a node below the root keeps it in its error(); a begin callback's throw tells the
-// connection too. m1: a block's failing statement whose error callback disconnects, the block awaited ON THE CONNECTION,
-// reported `database disconnected by client` (3.3.0: the statement's ERROR). m2: a failing statement one callback deep
-// -- queued from a statement's success callback -- left the awaited block or savepoint `unknown error`. m3: a begin
-// callback's throw, or a block statement's success callback's, awaited on the connection: `unknown error`. m4: a fluent
+// connection too. (1) A block's failing statement whose error callback disconnects, the block awaited ON THE CONNECTION,
+// reported `database disconnected by client` (3.3.0: the statement's ERROR). (2) A failing statement one callback deep
+// -- queued from a statement's success callback -- left the awaited block or savepoint `unknown error`. (3) A begin
+// callback's throw, or a block statement's success callback's, awaited on the connection: `unknown error`. (4) A fluent
 // `.error()` in a block or a savepoint rolled back to was handed `unknown error`.
 TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
     using Tx     = qb::pg::detail::Transaction;
@@ -6459,7 +6459,7 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
         return std::string{st.error().code};
     };
     {
-        SCOPED_TRACE("m1: a block's failing statement disconnects in its error callback, awaited on the connection");
+        SCOPED_TRACE("(1) a block's failing statement disconnects in its error callback, awaited on the connection");
         TxSession s;
         auto      st =
             s.db.begin([&](Tx &tr) { tr.execute(kBad, qb::pg::discard_query, [&](qb::pg::error::db_error const &) { s.db.disconnect(); }); },
@@ -6470,7 +6470,7 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
     }
     for (const bool through_savepoint : {false, true})
         for (const bool deep : {true, false}) {
-            SCOPED_TRACE(std::string{"m2: "} + (deep ? "one callback deep" : "direct")
+            SCOPED_TRACE(std::string{"(2) "} + (deep ? "one callback deep" : "direct")
                          + (through_savepoint ? ", the savepoint awaited" : ", the block awaited"));
             TxSession s([through_savepoint](std::string const &, int index) {
                 Wish w;
@@ -6510,7 +6510,7 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
             EXPECT_EQ(code_of(st), "42703") << shown(st);
         }
     {
-        SCOPED_TRACE("m3: the begin callback threw and the block's error callback disconnects, awaited on the connection");
+        SCOPED_TRACE("(3) the begin callback threw and the block's error callback disconnects, awaited on the connection");
         TxSession s;
         auto      st = s.db.begin([](Tx &) { throw std::runtime_error("the callback threw"); },
                                   [&s](qb::pg::error::db_error const &) { s.db.disconnect(); })
@@ -6520,9 +6520,9 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
             << "the throw is told before the block's error callback runs: " << shown(st);
     }
     for (const int where : {1, 2, 0}) {
-        SCOPED_TRACE(where == 1   ? "m3: the begin callback threw, awaited on the connection"
-                     : where == 2 ? "m3: a block statement's success callback threw, awaited on the connection"
-                                  : "m3: a top-level statement's success callback threw (the twin)");
+        SCOPED_TRACE(where == 1   ? "(3) the begin callback threw, awaited on the connection"
+                     : where == 2 ? "(3) a block statement's success callback threw, awaited on the connection"
+                                  : "(3) a top-level statement's success callback threw (the twin)");
         TxSession s;
         auto      thrower = [](Tx &) {
             throw std::runtime_error("the callback threw");
@@ -6540,10 +6540,10 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
         EXPECT_EQ(std::string{st.error().what()}, "the callback threw") << shown(st);
     }
     for (const int where : {1, 2, 0, 3}) {
-        SCOPED_TRACE(where == 1   ? "m4: a fluent .error() in a block"
-                     : where == 2 ? "m4: in a savepoint rolled back to"
-                     : where == 0 ? "m4: on the connection (the twin)"
-                                  : "m4: in a savepoint whose callback threw (the twin)");
+        SCOPED_TRACE(where == 1   ? "(4) a fluent .error() in a block"
+                     : where == 2 ? "(4) in a savepoint rolled back to"
+                     : where == 0 ? "(4) on the connection (the twin)"
+                                  : "(4) in a savepoint whose callback threw (the twin)");
         TxSession   s;
         std::string handed = "<never ran>";
         auto        fluent = [&handed](qb::pg::error::db_error const &e) {
@@ -6580,8 +6580,8 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
 // Every statement has ONE outcome: a statement queued on a block that has failed was dropped with neither callback --
 // one its failing statement's error callback queued, one queued after the failing one -- and a coroutine that awaited a
 // statement of that block was never resumed (3.3.0 the same). Not sent, each is told now, a client error naming the
-// block's failure; the coroutine resumes with it. Twin: the block does not fail -- everything is sent and succeeds
-// (review 66-K d2). The coroutine, told, tries again on the block while its ROLLBACK is in flight (the block's End keeps
+// block's failure; the coroutine resumes with it. Twin: the block does not fail -- everything is sent and succeeds.
+// The coroutine, told, tries again on the block while its ROLLBACK is in flight (the block's End keeps
 // it alive until then): told again, never left waiting. The same with no block: a statement queued from a top-level
 // statement's callback after one that failed was dropped untold; it is told now.
 TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
@@ -6629,7 +6629,7 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
             EXPECT_TRUE(qb::pg::test::pump_until([&] { return awaited->resumed_again; }, 3s))
                 << "its retry on the failed block was never resumed";
             EXPECT_NE(awaited->again.find("not sent: the block it was queued in has ended, rolled back"), std::string::npos)
-                << "told when its closing node went, the block ended (review 66-L d5): " << awaited->again;
+                << "told when its closing node went, the block ended: " << awaited->again;
             EXPECT_EQ(read, "BEGIN | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK") << "nothing queued on the failed block was sent";
         } else {
             EXPECT_EQ(ok3, "ok");
@@ -6656,16 +6656,16 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
     }
 }
 
-// No failure without its cause (review 66-K d1, d3). d1: an await() opened between a statement's ERROR and its
+// No failure without its cause. (1) An await() opened between a statement's ERROR and its
 // ReadyForQuery -- two reads, main pumping by itself between them -- reported FAILED `unknown error`: its entry reset the
-// connection's word and the pop failed the node again with no cause. d3: `db.await()` after a failed block's own await()
+// connection's word and the pop failed the node again with no cause. (2) `db.await()` after a failed block's own await()
 // reported `unknown error` (the ROLLBACK's node popped false with no cause). Both report the statement's cause now.
 TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
     using Tx = qb::pg::detail::Transaction;
     for (const int who : {0, 1, 2}) {
-        SCOPED_TRACE(who == 0   ? "d1: the connection, a block's statement"
-                     : who == 1 ? "d1: the block"
-                                : "d1: the connection, a top-level statement");
+        SCOPED_TRACE(who == 0   ? "(1) the connection, a block's statement"
+                     : who == 1 ? "(1) the block"
+                                : "(1) the connection, a top-level statement");
         TxSession s([](std::string const &text, int) {
             Wish w;
             w.split = text.find("BAD") != std::string::npos;
@@ -6692,7 +6692,7 @@ TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
         EXPECT_EQ(std::string{st.error().code}, "42703") << shown(st);
     }
     {
-        SCOPED_TRACE("d3: db.await() after the failed block's own await()");
+        SCOPED_TRACE("(2) db.await() after the failed block's own await()");
         TxSession s([](std::string const &, int index) {
             Wish w;
             w.hold = index == 1;
@@ -6716,8 +6716,8 @@ TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
 }
 
 // A failed block's ROLLBACK, heard by an await() on the connection after the block's (or a savepoint's) own await(),
-// reports the block's cause -- review 66-K's 17 awaited matrix runs that end in ROLLBACK, each `FAILED unknown error` on
-// the connection (d3), at three entry points. The block's own await() reports the same cause. `begin_cb_throws` sends nothing it queued (d4):
+// reports the block's cause -- 17 awaited runs of a matrix that end in ROLLBACK, each `FAILED unknown error` on
+// the connection, at three entry points. The block's own await() reports the same cause. `begin_cb_throws` sends nothing it queued:
 // the hold catches its ROLLBACK, while its End keeps the block alive.
 TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnection) {
     using Tx = qb::pg::detail::Transaction;
@@ -6838,8 +6838,8 @@ TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnectio
         {"sp_recovered_then_block_stmt_fails", Through::savepoint, "\"bad_col2\"", sp_recovered_then_block_stmt_fails},
     };
     // When the connection's await() opens: at once (the ROLLBACK still queued), once the backend has read the end word
-    // (as review 66-K's matrix did), or once the ROLLBACK was answered and the block's error callback told -- nothing
-    // queued at entry: a throw leaves the connection no word, and the cause found is reported (the fourteenth pass).
+    // (as a matrix run did), or once the ROLLBACK was answered and the block's error callback told -- nothing
+    // queued at entry: a throw leaves the connection no word, and the cause found is reported.
     enum class Entry { at_once, end_word_read, drained };
     for (auto const &run : runs)
         for (const Entry entry : {Entry::at_once, Entry::end_word_read, Entry::drained}) {
@@ -6895,7 +6895,7 @@ TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnectio
 
 // A savepoint's error callback that throws -- told of a RECOVERED savepoint -- is contained as a block's other callbacks
 // are: the enclosing block is aborted (ROLLBACK), its cause the throw, and the link goes on. It ended the link (the reads
-// stopped at RELEASE; 3.3.0 the same) (review 66-K d6).
+// stopped at RELEASE; 3.3.0 the same).
 TEST(PgsqlStartupError, ASavepointsErrorCallbackThatThrowsAbortsTheBlockNotTheLink) {
     using Tx = qb::pg::detail::Transaction;
     TxSession   s;
@@ -6923,7 +6923,7 @@ TEST(PgsqlStartupError, ASavepointsErrorCallbackThatThrowsAbortsTheBlockNotTheLi
 // A begin callback that throws after queuing a statement: nothing is on the wire before its throw (measured: the bytes
 // queued for the server do not grow inside the callback) -- the queue went on after it and SENT that statement into a
 // block that had already failed, then rolled it back (3.3.0 the same). The statement is not sent now: it is told, with
-// the throw (review 66-K d4).
+// the throw.
 TEST(PgsqlStartupError, ABeginCallbackThatThrowsSendsNothingItQueued) {
     using Tx = qb::pg::detail::Transaction;
     TxSession     s;
@@ -6949,7 +6949,7 @@ TEST(PgsqlStartupError, ABeginCallbackThatThrowsSendsNothingItQueued) {
 // (pgx's ErrTxCommitRollback, pgjdbc's raiseExceptionOnSilentRollback). `co_await db.commit()` after a failed statement
 // answered ok (3.3.0 the same), and `with_transaction` whose body did not look at a failed Reply answered ok while
 // nothing was kept; the callback block's own COMMIT, and `execute("COMMIT")`, alike. with_transaction sends ROLLBACK, not
-// COMMIT, when the block reads failed at the body's end (review 66-K m5).
+// COMMIT, when the block reads failed at the body's end.
 TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     using Tx = qb::pg::detail::Transaction;
     {
@@ -7039,7 +7039,7 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
 // The cause an await() finds when nothing was queued at its entry and error() holds none (a throw leaves the connection
 // no word) is the first that reached the connection since its result was last made true -- reported by that await()
 // ONCE, never told to a later failure, never over a cause error() holds, forgotten when a session begins or the result
-// is made true (the fourteenth pass; review 66-K d3, its drained entry). error() reads as before in every scope.
+// is made true. error() reads as before in every scope.
 TEST(PgsqlStartupError, AFoundCauseIsReportedOnceAndNeverForALaterFailure) {
     using Tx = qb::pg::detail::Transaction;
     {
@@ -7108,7 +7108,7 @@ TEST(PgsqlStartupError, AFoundCauseIsReportedOnceAndNeverForALaterFailure) {
 
 // A statement that must run after a failure is queued on the CONNECTION: one queued on the failed statement's node --
 // the handle of the callback it was queued from -- or on the failed block is not sent and is told so (3.3.0 dropped it
-// untold; nothing changes on the wire), one queued on the connection runs after it (the fourteenth pass; d2 outside
+// untold; nothing changes on the wire), one queued on the connection runs after it (outside
 // blocks).
 TEST(PgsqlStartupError, AStatementThatMustRunAfterAFailureIsQueuedOnTheConnection) {
     using Tx = qb::pg::detail::Transaction;
@@ -7150,7 +7150,7 @@ TEST(PgsqlStartupError, AStatementThatMustRunAfterAFailureIsQueuedOnTheConnectio
 
 // A COMMIT or an END executed as a PREPARED statement, answered ROLLBACK, is the same failure (25P02) as through the
 // simple protocol: the statement's SQL is read from the statement cache, where it is while it executes. On cdb1d6e
-// (and 979ed77) both answered ok, live too (the fourteenth pass; m5's reach). Twin: a prepared COMMIT of a good block.
+// (and 979ed77) both answered ok, live too. Twin: a prepared COMMIT of a good block.
 TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailureThroughAPreparedStatement) {
     for (char const *word : {"COMMIT", "END"}) {
         for (const bool fail : {true, false}) {
@@ -7176,7 +7176,7 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailureThroughAPreparedStateme
 }
 
 // A query stream's shared block ends with commit(): a COMMIT answered ROLLBACK there is the stream's failure (25P02),
-// never its success -- inherited from the thirteenth pass's rule (a pin on cdb1d6e; 979ed77 answered ok). Twin: the
+// never its success -- an inherited rule (a pin on cdb1d6e; 979ed77 answered ok). Twin: the
 // COMMIT answered COMMIT.
 TEST(PgsqlStartupError, AStreamsSharedBlockCommitAnsweredRollbackIsAFailure) {
     for (const bool rolled_back : {true, false}) {
@@ -7203,7 +7203,7 @@ TEST(PgsqlStartupError, AStreamsSharedBlockCommitAnsweredRollbackIsAFailure) {
 
 // The session ends while a failed block's ROLLBACK is in flight: a statement queued meanwhile on the kept block is told
 // what every other statement of that drain is told -- the connection's word --, one rule for one event; on cdb1d6e it
-// was told "not sent: the block it was queued in had failed" when its closing node went (the fourteenth pass).
+// was told "not sent: the block it was queued in had failed" when its closing node went.
 TEST(PgsqlStartupError, AStatementQueuedOnAKeptBlockIsToldTheDrainsWord) {
     using Tx = qb::pg::detail::Transaction;
     TxSession   s([](std::string const &text, int index) {
@@ -7231,7 +7231,7 @@ TEST(PgsqlStartupError, AStatementQueuedOnAKeptBlockIsToldTheDrainsWord) {
     EXPECT_EQ(awaited->again.find("not sent"), std::string::npos) << awaited->again;
 }
 
-// Review 66-L M1: only a query's FIRST CommandComplete can be its COMMIT's. A string whose first statement is COMMIT /
+// Only a query's FIRST CommandComplete can be its COMMIT's. A string whose first statement is COMMIT /
 // END and which later rolls back -- a ROLLBACK, a ROLLBACK TO SAVEPOINT, an ABORT -- committed: it was told FAILED
 // (25P02 "nothing of it was committed") on 9b6b9e5 (59849f3's rule read every tag). In a failed transaction the
 // COMMIT's own answer is the string's: 25P02, and what follows the COMMIT in the string ran after it.
@@ -7262,9 +7262,9 @@ TEST(PgsqlStartupError, ACommittedTransactionIsNeverToldFailedByALaterStatements
     }
 }
 
-// Review 66-L m2: a block or a savepoint failed by a `.then()` that threw -- inside the pop of one of its children -- takes
+// A block or a savepoint failed by a `.then()` that threw -- inside the pop of one of its children -- takes
 // a failed node's own step at once: the connection's await() reports THE THROW (9b6b9e5: the refusal of the next
-// statement, where 3.3.0 and pass 12 read the throw), the refused statement is told "the block it was queued in", and the
+// statement, where 3.3.0 and an earlier fix read the throw), the refused statement is told "the block it was queued in", and the
 // block is KEPT until its ROLLBACK is answered (9b6b9e5: freed, a use-after-free awaited from main). The same under a
 // top-level statement's handle, and through a savepoint (its ROLLBACK TO).
 TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
@@ -7404,7 +7404,7 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
     }
 }
 
-// Review 66-L m3: a database destroyed while a block is kept runs NONE of its callbacks -- what was queued on the kept
+// A database destroyed while a block is kept runs NONE of its callbacks -- what was queued on the kept
 // block included (9b6b9e5: its error callback ran inside ~Database, and a coroutine parked on it was resumed); an
 // await() of the kept block under which a timer destroys the connection returns at once.
 TEST(PgsqlStartupError, ADatabaseDestroyedWhileABlockIsKeptRunsNoneOfItsCallbacks) {
@@ -7492,7 +7492,7 @@ TEST(PgsqlStartupError, ADatabaseDestroyedWhileABlockIsKeptRunsNoneOfItsCallback
     }
 }
 
-// Review 66-L m4 on the fake backend: a COMMIT behind a comment, an empty statement or a form feed, and PREPARE TRANSACTION,
+// On the fake backend: a COMMIT behind a comment, an empty statement or a form feed, and PREPARE TRANSACTION,
 // answered ROLLBACK, are the same failure (25P02); answered COMMIT / PREPARE TRANSACTION, a success. 9b6b9e5 read the
 // first word after blanks only (ok for all five), and no PREPARE TRANSACTION.
 TEST(PgsqlStartupError, ACommitBehindACommentOrAPrepareTransactionAnsweredRollbackIsAFailure) {
@@ -7518,10 +7518,10 @@ TEST(PgsqlStartupError, ACommitBehindACommentOrAPrepareTransactionAnsweredRollba
     }
 }
 
-// Review 66-L m4: a with_transaction body that ENDED the block itself owns its outcome. Its own commit() answered
+// A with_transaction body that ENDED the block itself owns its outcome. Its own commit() answered
 // ROLLBACK, ignored: with_transaction never answers ok (9b6b9e5: ok, then a COMMIT of its own to an idle session, a 25P01
 // warning); a body that commits or rolls back deliberately keeps 3.3.0's result (ok); nothing more is sent after the
-// body's own end. Twin: a body that swallows a failure and leaves the block open is rolled back (pass 13).
+// body's own end. Twin: a body that swallows a failure and leaves the block open is rolled back.
 TEST(PgsqlStartupError, AWithTransactionWhoseBodyEndedTheBlockOwnsItsOutcome) {
     using Tx = qb::pg::detail::Transaction;
     enum class Body { commits_after_a_failure, rolls_back_after_a_failure, commits_a_good_block, swallows_a_failure };
@@ -7555,7 +7555,7 @@ TEST(PgsqlStartupError, AWithTransactionWhoseBodyEndedTheBlockOwnsItsOutcome) {
     }
 }
 
-// Review 66-L d2: the transaction status is known at the ERROR, not one message late -- with_transaction sends ROLLBACK,
+// The transaction status is known at the ERROR, not one message late -- with_transaction sends ROLLBACK,
 // never COMMIT, whatever the read boundary (9b6b9e5: the ERROR and its ReadyForQuery in two reads, the body resumed on the
 // stale `T`, COMMIT then ROLLBACK); and in_transaction() says "over" once a COMMIT answered ROLLBACK has ended it, before
 // its ReadyForQuery is read.
@@ -7610,7 +7610,7 @@ TEST(PgsqlStartupError, TheTransactionStatusIsKnownAtTheAnswerNotOneMessageLate)
     }
 }
 
-// Review 66-L d3: a statement a failed node refuses is a COMPLETED query -- on_query_complete told, stats() counting it
+// A statement a failed node refuses is a COMPLETED query -- on_query_complete told, stats() counting it
 // (9b6b9e5: neither); the twin, at a drain, already counted the kept block's.
 TEST(PgsqlStartupError, AStatementAFailedNodeRefusesIsACompletedQuery) {
     using Tx = qb::pg::detail::Transaction;
@@ -7638,7 +7638,7 @@ TEST(PgsqlStartupError, AStatementAFailedNodeRefusesIsACompletedQuery) {
     EXPECT_NE(hooked.find("INSERT INTO t VALUES (4):failed"), std::string::npos) << hooked;
 }
 
-// Review 66-L d4: a callback that throws sends NOTHING it queued, at every level. A top-level statement's success callback
+// A callback that throws sends NOTHING it queued, at every level. A top-level statement's success callback
 // queued two statements then threw: 9b6b9e5 SENT the first after the throw (3.3.0 the same) and refused the second with
 // `unknown error`; now neither is sent and both are told, the throw as the cause. Twin: in a block.
 TEST(PgsqlStartupError, ACallbackThatThrowsSendsNothingItQueuedAtAnyLevel) {
@@ -7674,7 +7674,7 @@ TEST(PgsqlStartupError, ACallbackThatThrowsSendsNothingItQueuedAtAnyLevel) {
     }
 }
 
-// Review 66-L d5: the refusal told while the failed block is kept ("... had failed") and the one told when its closing
+// The refusal told while the failed block is kept ("... had failed") and the one told when its closing
 // node goes ("... has ended, rolled back") read differently: after the second, the handle is gone. A statement first
 // queued on an already-kept block is told the second (measured).
 TEST(PgsqlStartupError, ARefusalSaysWhetherItsBlockHasEnded) {
@@ -7701,7 +7701,7 @@ TEST(PgsqlStartupError, ARefusalSaysWhetherItsBlockHasEnded) {
     EXPECT_EQ(later, "not sent: the block it was queued in has ended, rolled back -- the begin callback threw");
 }
 
-// Review 66-L d6: an error callback that queues again on its failed block each time it is told is told again at once, for
+// An error callback that queues again on its failed block each time it is told is told again at once, for
 // as long as it does -- never sent (3.3.0 dropped the first retry untold); bounded here at 1500 generations, past the 1000
 // after which the module logs one warning.
 TEST(PgsqlStartupError, AnErrorCallbackThatQueuesAgainOnItsFailedBlockIsToldEachTime) {
@@ -7729,7 +7729,7 @@ TEST(PgsqlStartupError, AnErrorCallbackThatQueuesAgainOnItsFailedBlockIsToldEach
     EXPECT_EQ(s.backend.read(), "BEGIN | ROLLBACK");
 }
 
-// Review 66-L d7: the found cause goes where error() is reset for a new attempt (prepare_reconnect(), a new link): never
+// The found cause goes where error() is reset for a new attempt (prepare_reconnect(), a new link): never
 // read after a disconnect(). G0 reported once; G1 error()'s cause over it; G2 the client's end; G3 after
 // prepare_reconnect(), a new attempt owes nothing: ok (9b6b9e5: `boom`; 1ba1d75: FAILED `unknown error`, 3.3.0 the
 // same); G4 a later success does not make the result true: still reported, once.
@@ -7773,7 +7773,7 @@ TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
         } else if (then_what == 2) {
             EXPECT_NE(what.find("disconnected"), std::string::npos) << what;
         } else {
-            EXPECT_TRUE(first) << "the old session's failure, owed by a new attempt: " << shown(first); // the sixteenth pass
+            EXPECT_TRUE(first) << "the old session's failure, owed by a new attempt: " << shown(first);
         }
         auto second = s.db.await();
         if (then_what != 2 && then_what != 3) {
@@ -7782,7 +7782,7 @@ TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
     }
 }
 
-// Review 66-L H (a pin): two failures with distinct SQLSTATEs, a savepoint recovering the first -- the savepoint's
+// A pin: two failures with distinct SQLSTATEs, a savepoint recovering the first -- the savepoint's
 // fluent `.error()` is handed 23505, the block and the connection report 22012, and the statement queued after the block's
 // failing one is told the block's.
 TEST(PgsqlStartupError, ASavepointRecoversOneFailureTheBlockFailsWithAnother) {
@@ -7824,7 +7824,7 @@ TEST(PgsqlStartupError, ASavepointRecoversOneFailureTheBlockFailsWithAnother) {
     EXPECT_EQ(e4, "not sent: the block it was queued in had failed -- forced by the case");
 }
 
-// Review 66-L I and J3 (pins): a kept block awaited from main with a statement queued on it, the session lost under its
+// Pins: a kept block awaited from main with a statement queued on it, the session lost under its
 // ROLLBACK -- the block reports its throw, the statement is told the connection's word; nested, a savepoint kept, its
 // ROLLBACK TO failing, the block kept in turn -- every statement told, none sent.
 TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
@@ -7909,7 +7909,7 @@ TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
 }
 
 // prepare_reconnect() begins a new attempt with nothing owed: the old session's statements were each told their outcome
-// when it ended; the root's result is made true where error() is reset for it (the sixteenth pass). Every reader of the
+// when it ended; the root's result is made true where error() is reset for it. Every reader of the
 // root's result between prepare_reconnect() and the next ready: an await() opened after it (before connect()), result(),
 // the new handshake's hook (an await() and result() made there) under connect() and under a run (connect_with_retry()),
 // the connect() or the run that waits for the attempt, an await() after ready. Twin: without prepare_reconnect(),
@@ -7971,7 +7971,7 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
     }
 }
 
-// channel_binding's default is `prefer` in every build (review 66-M d7: no build-dependent initialiser in the public
+// channel_binding's default is `prefer` in every build (no build-dependent initialiser in the public
 // header; without TLS it binds nothing). In a build without TLS `require` cannot be met: connect() refuses it naming the
 // build, before anything is sent. With TLS, `require` on tcp::database is refused before anything is sent too (this
 // client's choice: libpq's documentation does not say when it fails there).
@@ -7999,7 +7999,7 @@ TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
 // with_transaction sends ROLLBACK after a failed COMMIT whose ReadyForQuery left the block open: a COMMIT an ERROR
 // pre-empted (57014 here, as a cancel read before the command runs) leaves the block open and failed (Z:E), the ERROR
 // and its ReadyForQuery in one read and in two. The session is idle after it and the next with_transaction
-// runs (review 66-M m1, its T1).
+// runs.
 TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpen) {
     for (const bool split : {false, true}) {
         SCOPED_TRACE(split ? "the ERROR and its ReadyForQuery in two reads" : "in one read");
@@ -8527,9 +8527,9 @@ TEST(PgsqlStartupError, AStreamsOwnBlockEndsByTheServersWord) {
 }
 
 // An ERROR that answers a statement which would end the block is not guessed: one that did not run -- a syntax error in
-// the COMMIT text: PostgreSQL 18.7 answers E:42601 | Z:E (review 66-M M13) -- leaves the block open and failed; one that
-// ran -- a deferred constraint at COMMIT: E:23503 | Z:I (M8b) -- ended it, rolled back. Inside the error callback, the
-// ReadyForQuery not read yet, the status is the one before (in a block, nothing failed: review 66-M T2); after it, the
+// the COMMIT text: PostgreSQL 18.7 answers E:42601 | Z:E -- leaves the block open and failed; one that
+// ran -- a deferred constraint at COMMIT: E:23503 | Z:I -- ended it, rolled back. Inside the error callback, the
+// ReadyForQuery not read yet, the status is the one before (in a block, nothing failed); after it, the
 // server's word.
 TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusToItsReadyForQuery) {
     for (const bool ran : {false, true}) {
@@ -8567,8 +8567,8 @@ TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusTo
 }
 
 // A statement queued on a kept SAVEPOINT -- a savepoint whose callback threw, its ROLLBACK TO in flight -- is told its
-// savepoint was rolled back, never that the block "has ended, rolled back": the block goes on and commits what it did
-// (review 66-M m2, its T4).
+// savepoint was rolled back, never that the block "has ended, rolled back": the block goes on and
+// commits what it did.
 TEST(PgsqlStartupError, AStatementQueuedOnAKeptSavepointIsToldTheSavepointWasRolledBack) {
     TxSession                    s([](std::string const &text, int) {
         Wish w;
@@ -8605,7 +8605,7 @@ TEST(PgsqlStartupError, AStatementQueuedOnAKeptSavepointIsToldTheSavepointWasRol
 }
 
 // START TRANSACTION starts a block for the client's own reading as BEGIN does -- PostgreSQL 18.7 answers its own tag,
-// C:START TRANSACTION (review 66-M M9, d3): last_transaction_failed() is cleared by it, and an ERROR later in the same
+// C:START TRANSACTION: last_transaction_failed() is cleared by it, and an ERROR later in the same
 // string is read at that ERROR -- the block failed (Z:E) --, not one message late.
 TEST(PgsqlStartupError, StartTransactionStartsABlockForTheClientsReading) {
     TxSession s;
@@ -8630,13 +8630,13 @@ TEST(PgsqlStartupError, StartTransactionStartsABlockForTheClientsReading) {
 }
 
 #ifdef QB_HAS_SSL
-// channel_binding, on libpq's model (the sixteenth pass, part B): every cell of {disable, prefer, require} x {the server
+// channel_binding, on libpq's model: every cell of {disable, prefer, require} x {the server
 // offers SCRAM-SHA-256-PLUS and SCRAM-SHA-256, SCRAM-SHA-256 alone, -PLUS alone, a cleartext password, MD5, trust} x
 // {TLS with an end-point hash, TLS without one (an Ed25519 certificate), a cleartext link}: what the client answers --
 // the SASL mechanism and its gs2 header, the password --, or the refusal, before which NOTHING was answered (the
 // backend received no password message, no SASL response); on a cleartext link channel_binding=require is refused
 // before anything is sent (the backend never sees a connection), and SCRAM-SHA-256-PLUS offered there is refused whatever
-// else is offered (libpq's rule, review 66-M d5; 3.3.0 answered `n,,` beside SCRAM-SHA-256).
+// else is offered (libpq's rule; 3.3.0 answered `n,,` beside SCRAM-SHA-256).
 TEST(PgsqlStartupError, ChannelBindingEveryCell) {
     struct Expect {
         std::string mechanism, gs2, refused; ///< refused: a fragment of the error, empty when the client answers
@@ -8655,7 +8655,7 @@ TEST(PgsqlStartupError, ChannelBindingEveryCell) {
                        ? Expect{"", "", std::string{"channel_binding=require: the server asked for "} + (ask == Ask::md5 ? "md5" : "password")}
                        : Expect{};
         const bool plus = ask != Ask::sasl_plain, plain = ask != Ask::sasl_plus;
-        if (!tls && plus) // libpq's rule: -PLUS offered on a link that is not TLS, whatever else is offered (review 66-M d5)
+        if (!tls && plus) // libpq's rule: -PLUS offered on a link that is not TLS, whatever else is offered
             return {"", "", "the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS"};
         if (cb == "disable")
             return plain ? Expect{"SCRAM-SHA-256", "n,,", ""}
@@ -8709,7 +8709,7 @@ TEST(PgsqlStartupError, ChannelBindingEveryCell) {
             }
 }
 
-// require_auth, on libpq's model (the sixteenth pass, part B): a list of the methods the client accepts, or of their
+// require_auth, on libpq's model: a list of the methods the client accepts, or of their
 // negations, against each request -- a request outside it is refused BEFORE the client answers it (no password message,
 // no SASL response reached the backend); the trust server is `none`. Invalid values are refused at connect(), before
 // anything is sent, naming the option and the value: an unknown method, a mixed list, a repeated method, and an unknown
@@ -8791,8 +8791,8 @@ TEST(PgsqlStartupError, RequireAuthAgainstEachRequest) {
     }
 }
 
-// Each connect form's argument defines the options of THAT connection, a conninfo string's model (review 66-M m3, its
-// W9): on one database, after connect(options) with require_auth=scram-sha-256 -- a cleartext request refused, nothing
+// Each connect form's argument defines the options of THAT connection, a conninfo string's model:
+// on one database, after connect(options) with require_auth=scram-sha-256 -- a cleartext request refused, nothing
 // sent --, a DSN without the parameters connects with the defaults (the password is answered) and the same DSN with them
 // refuses and sends nothing; the same for the adoption; and the forms with options an adoption and a run did not have --
 // connect(options, raw_io), connect_with_retry(options, policy) -- require what they are given, without a DSN. Each form
@@ -8868,8 +8868,8 @@ TEST(PgsqlStartupError, EachConnectFormDefinesItsConnectionsOptions) {
 }
 
 // connect() with options on a READY connection answers true only when the session was made under equal options; else
-// false at once, the session left as it is -- never a silent true (3.3.0 answered true, `ssl_verify` included: review
-// 66-M d6). The forms without options answer true, as before.
+// false at once, the session left as it is -- never a silent true (3.3.0 answered true, `ssl_verify`
+// included). The forms without options answer true, as before.
 TEST(PgsqlStartupError, ConnectOnAReadySessionAnswersTrueOnlyUnderEqualOptions) {
     AuthBackend backend(Ask::trust, std::nullopt);
     ASSERT_TRUE(backend.listening());
@@ -9081,7 +9081,7 @@ recording_hook(qb::pg::tcp::database *db, std::vector<std::string> *said) {
 
 } // namespace startup_error_test
 
-// The root's kept cause lives exactly as long as the false result it explains (the sixteenth pass): a reconnection run's
+// The root's kept cause lives exactly as long as the false result it explains: a reconnection run's
 // new link resets error() and keeps the result, and the cause with it. The empty await() in its handshake hook, after a
 // lost session whose failure nobody awaited, reports that loss in its own words, `database disconnected` (9b6b9e5 the
 // same; 1ba1d75 and 44caece: FAILED `unknown error`, the install forgot the cause). The first connect's hook: ok; an
@@ -9112,7 +9112,7 @@ TEST(PgsqlStartupError, ARunsNewLinkKeepsTheCauseOfTheLossItOwes) {
 // An await() made while the connection is not ready leaves error() and the word kept beside it as found: the caller's
 // own flush between two attempts reset it, and the disconnect() that ended the run then found no error of its own and
 // read "by client" instead of the last attempt's error. Its status reports the attempt's failure once: a second empty
-// await() reports success, error() still holding the word (review 66-H m2).
+// await() reports success, error() still holding the word.
 TEST(PgsqlStartupError, AnAwaitBetweenTwoAttemptsLeavesTheLastAttemptsError) {
     Backend backend({kTooManyForRole}, 100ms);
     ASSERT_TRUE(backend.listening());
@@ -9139,8 +9139,8 @@ TEST(PgsqlStartupError, AnAwaitBetweenTwoAttemptsLeavesTheLastAttemptsError) {
 
 // A nested await() in the loss's turn -- a coroutine of the same program, resumed by the drain, flushing with an empty
 // await() -- reset the root's result and error() before the outer await() read them: the outer one reported SUCCESS for
-// the statement the loss failed (3.3.0 the same). Its record keeps the failure. Twin: the coroutine without its flush
-// (review 66-H m3).
+// the statement the loss failed (3.3.0 the same). Its record keeps the failure. Twin: the coroutine without its
+// flush.
 TEST(PgsqlStartupError, ANestedAwaitInTheLossTurnLeavesTheOuterAwaitItsFailure) {
     for (const bool flush : {true, false}) {
         SCOPED_TRACE(flush ? "the coroutine flushes with an empty await()" : "the coroutine does not flush");
@@ -9493,7 +9493,7 @@ TEST(PgsqlStartupError, AnAdoptionSupersededBeforeItRunsClosesItsTransport) {
     EXPECT_EQ(backend.unstarted(), 1);
 }
 
-// Review 64-A d8: a disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
+// A disconnect() made by the handshake hook once its query was answered (`handshaking`, a live session,
 // the hook resumed from the scheduler: outside any callback) -- the client's end, connect() false, never ready.
 TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {
     Backend backend({kAnsweringSession});
@@ -9519,10 +9519,10 @@ TEST(PgsqlStartupError, ADisconnectFromTheHookAfterItsQueryIsTheClients) {
 }
 
 #ifdef QB_HAS_SSL
-// Round 66, P2 (the pilot's decision, review 64-A m2; it reverses round 65's answer): SCRAM-SHA-256-PLUS and
+// SCRAM-SHA-256-PLUS and
 // SCRAM-SHA-256 offered on a TLS link that gives the client no end-point hash. Who decides that the hash is empty is the
 // peer -- here a certificate whose signature digest cannot be computed, which anyone who answers the TLS handshake of a
-// client that does not verify can present, relaying a real server's list as it is. Round 65 answered SCRAM-SHA-256 with
+// client that does not verify can present, relaying a real server's list as it is. Before the fix it answered SCRAM-SHA-256 with
 // the gs2 flag "n", which a server accepts: the relayed exchange completed unbound, where the "y" of the last release
 // was refused by PostgreSQL (28000). The client refuses: it answers no mechanism, and the connection is down with
 // handshake_refused.
@@ -9606,7 +9606,7 @@ TEST(PgsqlStartupError, ScramPlusOnTheDefaultTlsLinkWithNoEndPointHashIsARefusal
     EXPECT_EQ(std::string{db.error().what()}, kNoEndPointHash);
 }
 
-// Round 66, d2 (review 64-A d2): disconnect() while the transport is being made -- here the TLS negotiation of a secure
+// disconnect() while the transport is being made -- here the TLS negotiation of a secure
 // database, its SSLRequest read and never answered: no session and no link yet, and error() held no error of its own,
 // so the connection went down with `user` and "unknown error". It reads the client's end. And the connect() that
 // awaits that attempt is answered at the caller's next pass: it was answered when the connector reported -- when the
@@ -9748,7 +9748,7 @@ TEST(PgsqlStartupError, ScramOnATlsLinkWhoseServerOffersNoPlusSaysItCouldBind) {
 }
 
 // A cleartext link, SCRAM-SHA-256 offered: "n" -- no binding applies there; the one link that says it. (-PLUS offered
-// beside it on a link that is not TLS is refused since review 66-M d5, libpq's rule: ChannelBindingEveryCell.)
+// beside it on a link that is not TLS is refused, libpq's rule: ChannelBindingEveryCell.)
 TEST(PgsqlStartupError, ScramOnACleartextLinkSaysItDoesNotBind) {
     Backend backend({{say(authentication_sasl({"SCRAM-SHA-256"})), read_message('p')}});
     ASSERT_TRUE(backend.listening());
