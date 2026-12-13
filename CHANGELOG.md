@@ -92,9 +92,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A connection string's characters, and a connect form given one it refuses (Huly QB-1283).** Relative to 3.3.0: a
   `=` in the user and the password is sent as written (3.3.0 dropped it: a password that ends in `=` was not the one
-  sent); a `=` anywhere else before the `]` but the alias' is refused, naming the place (3.3.0 dropped it); a `?`
-  inside the brackets, or a `?` list with no `[database]`, is refused, naming the place (3.3.0 kept the first in the
-  database's name and ignored the second); white space before the `]` is stripped, as through 3.3.0, and is now
+  sent); a socket's path keeps its `=` (3.3.0 dropped it: `socket:///tmp/a=b/...` named `/tmp/ab/...`); a `=`
+  anywhere else before the `]` but the alias' -- the host and port included, with or without credentials before them
+  -- is refused, naming the place (3.3.0 dropped it: `tcp://h=1:5432[db]` named the host `h1`); a `?` in the host and
+  port, with or without credentials, or inside the brackets is refused, naming the place (3.3.0 kept it in the
+  address or in the database's name, and the address dropped what followed it); a host with no `[database]` after it,
+  or a `[database]` with no `]`, is refused (3.3.0 dropped the host, or the database's name, and accepted the string);
+  white space before the `]` is stripped, as through 3.3.0, and is now
   documented, with every character a string cannot carry (it has no escaping; the struct's fields carry any byte).
   `connect(dsn)`, `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once for a string
   they refuse, never throwing (3.3.0, read, let the parser's exception out of each while the connection was idle or
@@ -104,8 +108,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   call what it answers: one made while another connection, handshake or run is in progress answers `false`, even when
   it is awaited after that handshake made the session ready (3.3.0, read, answered `true` there, under the other
   call's options); on a ready connection, "equal options" compares `require_auth` as the list it parses to. Cases:
-  `AnEqualsSignInTheUserAndThePasswordIsKept`, `AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused`
-  (`tests/unit/dsn/dsn-parse.cpp`), `AConnectFormAnswersFalseForAStringItRefuses`,
+  `AnEqualsSignInTheUserAndThePasswordIsKept`, `AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused`,
+  `WhatTheHostCarriesIsAppliedOrRefused` (`tests/unit/dsn/dsn-parse.cpp`), `AConnectFormAnswersFalseForAStringItRefuses`,
   `ConnectDecidesAtItsCallWhatItsAwaiterAnswers`, `EqualOptionsCompareRequireAuthAsTheListItParsesTo`.
 
 - **A connection string, `connect()` on a ready connection, and SCRAM-SHA-256-PLUS on a link that is not TLS: three

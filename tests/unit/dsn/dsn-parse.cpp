@@ -195,12 +195,39 @@ TEST(DsnParse, AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused) {
          {Row{"tcp://u:p@h=x:5432[db]", "a '=' in the host and port"}, Row{"a=b=tcp://u:p@h:5432[db]", "a '=' after the alias's"},
           Row{"tcp://u:p@h:5432[d=b]", "a '=' inside [database]"},
           Row{"tcp://u:p@h:5432[db?channel_binding=require]", "a '?' inside [database]"},
-          Row{"tcp://u:p@h:5432?channel_binding=require", "a '?' list after the host, with no [database]"},
-          Row{"tcp://u:p@h:5432/db?channel_binding=require", "a '?' list after the host, with no [database]"},
-          Row{"tcp://h:5432?channel_binding=require", "a '?' list after the host, with no [database]"}}) {
+          Row{"tcp://u:p@h:5432?channel_binding=require", "a '?' list in the host and port"},
+          Row{"tcp://u:p@h:5432/db?channel_binding=require", "a '?' list in the host and port"},
+          Row{"tcp://h:5432?channel_binding=require", "a '?' list in the host and port"}}) {
         const std::string got = refusal_of(row.dsn);
         EXPECT_NE(got.find(row.words), std::string::npos) << row.dsn << " -> " << got;
     }
+}
+
+/// A string with no credentials reads its host and port where a user and a password would be: a `?` list or a `=` there
+/// -- applied by none of the fields, dropped by the address -- is refused as it is after an `@`; a socket's path keeps
+/// its `=`. A host with no [database] after it, or a [database] with no `]`, is refused: through 3.3.0 the host and the
+/// database's name were dropped, the string accepted (Huly QB-1283).
+TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
+    struct Row {
+        char const *dsn, *words;
+    };
+    for (auto const &row :
+         {Row{"tcp://h:5432?channel_binding=require[db]", "a '?' list in the host and port"},
+          Row{"tcp://h?channel_binding=require:5432[db]", "a '?' list in the host and port"},
+          Row{"tcp://h:5432?x[db]", "a '?' list in the host and port"},
+          Row{"tcp://u:p@h:5432?channel_binding=require[db]", "a '?' list in the host and port"},
+          Row{"socket:///tmp/.s.PGSQL.5432?require_auth=none[db]", "a '?' list in the host and port"},
+          Row{"tcp://h=1:5432[db]", "a '=' in the host and port"}, Row{"tcp://h:54=32[db]", "a '=' in the host and port"},
+          Row{"tcp://u:p@h:5432", "a host with no [database] after it"}, Row{"tcp://h:5432", "a host with no [database] after it"},
+          Row{"tcp://u:p@h:5432[db", "a [database] with no ']'"}}) {
+        const std::string got = refusal_of(row.dsn);
+        EXPECT_NE(got.find(row.words), std::string::npos) << row.dsn << " -> " << got;
+    }
+    const auto path = parse("socket:///tmp/a=b/.s.PGSQL.5432[db]");
+    EXPECT_EQ(path.uri, "/tmp/a=b/.s.PGSQL.5432") << "a socket's path keeps its '='";
+    const auto empty = parse("tcp://u:p@[db]");
+    EXPECT_EQ(empty.uri, "");
+    EXPECT_EQ(empty.database, "db");
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +437,7 @@ TEST(DbAliasLiteral, ProducesDbaliasFromStringLiteral) {
 }
 
 // ---------------------------------------------------------------------------
-// DSN parser rare default branches (common.cpp:273/288/306/319).
+// DSN parser rare default branches (common.cpp:299/317/337/350).
 // ---------------------------------------------------------------------------
 
 /// A ']' encountered outside the database state is treated as a literal token byte
@@ -432,12 +459,12 @@ TEST(DsnParse, AtSignInUrlIsLiteral) {
 
 // ---------------------------------------------------------------------------
 // Delimiter push_back arms taken while past their primary split (common.cpp
-// 209 / 226 / 244): a ':' at state url, and a second '@' / '[' after the first
+// 299 / 317 / 337): a ':' at state url, and a second '@' / '[' after the first
 // consumed one, are all retained as literal token bytes, not state transitions.
 // ---------------------------------------------------------------------------
 
 /// A ':' seen while parsing the host (state == url, after `user@`) is a literal token
-/// byte (common.cpp:271 `case url:` push_back), not a user/password split.
+/// byte (common.cpp:299 `case url:` push_back), not a user/password split.
 TEST(DsnParse, ColonInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a:b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -446,7 +473,7 @@ TEST(DsnParse, ColonInUrlStateIsLiteral) {
 }
 
 /// A second '@' (the first already split user/url, so state == url) hits the '@' default
-/// arm (common.cpp:288) and is kept verbatim in the uri token.
+/// arm (common.cpp:317) and is kept verbatim in the uri token.
 TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a@b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -455,7 +482,7 @@ TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
 }
 
 /// A '[' seen while already parsing the database (state == database, after the first '['
-/// opened it) hits the '[' default arm (common.cpp:306) and is a literal byte.
+/// opened it) hits the '[' default arm (common.cpp:337) and is a literal byte.
 TEST(DsnParse, OpenBracketInDatabaseStateIsLiteral) {
     const auto opts = parse("tcp://u@host[d[b]");
     EXPECT_EQ(opts.uri, "host");

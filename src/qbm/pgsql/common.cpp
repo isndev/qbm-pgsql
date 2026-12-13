@@ -237,6 +237,17 @@ struct connect_string_parser {
         }
     }
 
+    /// The host and port, read before the `[`: a `?` list there would be dropped, as a `=` would in a host name -- refused,
+    /// naming the place; a path (a socket's, which begins with '/') keeps its `=` (Huly QB-1283).
+    static void
+    refuse_in_host(std::string const &host) {
+        if (host.find('?') != std::string::npos)
+            throw std::runtime_error("invalid connection string: a '?' list in the host and port -- parameters go after the ']'");
+        if (host.find('=') != std::string::npos && host.rfind('/', 0) != 0)
+            throw std::runtime_error("invalid connection string: a '=' in the host and port -- a '=' is kept only in the user, the "
+                                     "password and a socket's path");
+    }
+
     connection_options
     operator()(std::string const &literal) {
         std::string        current;
@@ -270,8 +281,8 @@ struct connect_string_parser {
                         // Parameters are read after the `]` only: anywhere else they would be accepted and ignored.
                         throw std::runtime_error(state == database
                                                      ? "invalid connection string: a '?' inside [database] -- parameters go after the ']'"
-                                                     : "invalid connection string: a '?' list after the host, with no [database] -- "
-                                                       "parameters go after the ']'");
+                                                     : "invalid connection string: a '?' list in the host and port -- parameters go after "
+                                                       "the ']'");
                     } else if (*p == ':') {
                         // current string is a scheme or a user or host
                         switch (state) {
@@ -310,6 +321,7 @@ struct connect_string_parser {
                         switch (state) {
                             case user:
                             case url:
+                                refuse_in_host(current);
                                 opts.uri.swap(current);
                                 state = database;
                                 break;
@@ -318,6 +330,7 @@ struct connect_string_parser {
                                 opts.uri.push_back(':');
                                 opts.uri += current;
                                 current.clear();
+                                refuse_in_host(opts.uri);
                                 state = database;
                                 break;
                             default:
@@ -346,10 +359,15 @@ struct connect_string_parser {
                 }
             }
         }
-        // The string ended before an `@` or a `[`: what was read last is the host, never a password, and a `?` list in it
-        // would be ignored -- refused (Huly QB-1283).
-        if ((state == user || state == password) && current.find('?') != std::string::npos)
-            throw std::runtime_error("invalid connection string: a '?' list after the host, with no [database] -- parameters go after the ']'");
+        // The string ended before its `]`. A host read and no [database] after it, or a [database] with no `]`: what was
+        // read would be dropped -- refused, as a '?' list there is (Huly QB-1283).
+        if (state == database)
+            throw std::runtime_error("invalid connection string: a [database] with no ']'");
+        if (state == user || state == password || state == url) {
+            refuse_in_host(state == password ? opts.user + ":" + current : current);
+            if (!current.empty() || state == password)
+                throw std::runtime_error("invalid connection string: a host with no [database] after it -- host:port[database]");
+        }
         return opts;
     }
 };

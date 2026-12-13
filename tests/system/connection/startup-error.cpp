@@ -9040,7 +9040,7 @@ TEST(PgsqlStartupError, AConnectFormAnswersFalseForAStringItRefuses) {
         EXPECT_FALSE(qb::io::async::run_sync(db.connect(bad)));
         EXPECT_NE(std::string{db.error().what()}.find("unknown parameter \"bogus\""), std::string::npos) << db.error().what();
         EXPECT_FALSE(qb::io::async::run_sync(db.connect_with_retry("tcp://u:p@127.0.0.1:1?channel_binding=require", qb::pg::RetryPolicy{})));
-        EXPECT_NE(std::string{db.error().what()}.find("with no [database]"), std::string::npos) << db.error().what();
+        EXPECT_NE(std::string{db.error().what()}.find("a '?' list in the host and port"), std::string::npos) << db.error().what();
         qb::io::tcp::socket raw;
         ASSERT_EQ(raw.connect_v4("127.0.0.1", static_cast<std::uint16_t>(std::stoi(backend.dsn().substr(backend.dsn().rfind(':') + 1)))), 0);
         EXPECT_FALSE(qb::io::async::run_sync(db.connect(bad, std::move(raw))));

@@ -267,8 +267,9 @@ struct connection_options {
      * `full`); then white space only. Every other field keeps its default. An unknown name, a value that is not one, a
      * name given twice, or any other text after the database is refused: a string that seems to carry an option is
      * never accepted and ignored (3.3.0 accepted and ignored any text there) (Huly QB-1283). A `=` in the user and the
-     * password is sent as written; elsewhere before the `]` it ends the optional alias or is refused, as a `?` inside the
-     * brackets or a `?` list with no [database] is. White space before the `]` is stripped, as through 3.3.0. A string has
+     * password is sent as written, a socket's path keeps its own; elsewhere before the `]` it ends the optional alias or
+     * is refused, as a `?` in the host and port or inside the brackets is, and a host with no [database] after it, or a
+     * [database] with no `]`. White space before the `]` is stripped, as through 3.3.0. A string has
      * no escaping: the user cannot carry `:`, `@`, `[`; the password `@`, `[`; the database `]`, `=`, `?`; none white
      * space -- the struct's fields carry any byte.
      *

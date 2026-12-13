@@ -429,7 +429,7 @@ on the fluent path.
 
 ## Isolation and transaction modes
 
-<!-- src: src/qbm/pgsql/common.h:291-359, src/qbm/pgsql/common.cpp:100-129 -->
+<!-- src: src/qbm/pgsql/common.h:292-360, src/qbm/pgsql/common.cpp:100-129 -->
 
 `qb::pg::transaction_mode` selects the isolation level and access flags rendered into the `BEGIN` statement:
 
