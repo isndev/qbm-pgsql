@@ -1723,6 +1723,8 @@ struct Wish {
     std::string force_error_code     = {}; ///< the first statement answers an ERROR with this code, whatever the state says
     /// That ERROR ends the block (a COMMIT that ran and failed: Z:I).
     bool error_ends_block = false;
+    /// A FETCH answered with one row (a column `g`, the value 1), as a cursor's batch.
+    bool one_row = false;
 };
 
 class TxResponder {
@@ -1979,6 +1981,28 @@ private:
                                                                                   : "column \"bad_col\" does not exist";
                     } else if (starts("INSERT")) {
                         tag = "INSERT 0 1";
+                    } else if (w.one_row && starts("FETCH")) {
+                        auto put_i16 = [](std::vector<std::uint8_t> &b, std::uint16_t v) {
+                            b.push_back(static_cast<std::uint8_t>(v >> 8));
+                            b.push_back(static_cast<std::uint8_t>(v & 0xff));
+                        };
+                        std::vector<std::uint8_t> description, row;
+                        put_i16(description, 1);
+                        description.push_back('g');
+                        description.push_back(0);
+                        put_i32(description, 0);
+                        put_i16(description, 0);
+                        put_i32(description, 23); // int4
+                        put_i16(description, 4);
+                        put_i32(description, 0xFFFFFFFFu);
+                        put_i16(description, 0);
+                        put_i16(row, 1);
+                        put_i32(row, 1);
+                        row.push_back('1');
+                        const auto d = backend_msg('T', description), r = backend_msg('D', row);
+                        answers.insert(answers.end(), d.begin(), d.end());
+                        answers.insert(answers.end(), r.begin(), r.end());
+                        tag = "FETCH 1";
                     }
                     if (!code.empty() && in_txn)
                         failed = true;
@@ -9996,6 +10020,167 @@ TEST(PgsqlStartupError, PrepareReconnectBetweenTwoAttemptsOfARunDoesNothing) {
     EXPECT_FALSE(o.connected);
     EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
     EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: too many connections for role \"test\" (SQLSTATE 53300)");
+}
+
+namespace startup_error_test {
+/// One query_stream on `db`; what it was told -- "ok", its failure, or what its row callback threw.
+qb::io::async::task<void>
+one_stream(qb::pg::tcp::database &db, bool throws, std::function<void()> on_begin, std::shared_ptr<std::string> told) {
+    if (on_begin)
+        on_begin();
+    try {
+        auto r = co_await db.query_stream("SELECT g", 10, [throws](auto const &) {
+            if (throws)
+                throw std::runtime_error("the row callback refused");
+        });
+        *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    } catch (std::exception const &e) {
+        *told = std::string{"threw: "} + e.what();
+    }
+}
+
+/// The second stream: begun once `go()` reads true, `turns` scheduler turns later.
+qb::io::async::task<void>
+one_stream_when(qb::pg::tcp::database &db, std::function<bool()> go, int turns, std::shared_ptr<std::string> told) {
+    while (!go())
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    for (int i = 0; i < turns; ++i)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    auto r = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+
+/// The first word of each statement the server read, in order.
+std::string
+first_words(std::string const &reads) {
+    std::string out;
+    std::size_t from = 0;
+    while (from <= reads.size()) {
+        const auto to   = std::min(reads.find(" | ", from), reads.size());
+        const auto text = reads.substr(from, to - from);
+        out += (out.empty() ? "" : " ") + text.substr(0, text.find(' '));
+        from = to + 3;
+    }
+    return out;
+}
+} // namespace startup_error_test
+
+// A stream begun while the last stream out of the streams' block is ending it waits for that end, and runs in a block
+// of its own, which it ends; begun while the first still holds its seat, it joins that block. Begun at the ending stream's sync point -- 0 to 4
+// scheduler turns after its CLOSE was answered --, its BEGIN went out before that COMMIT, landed in the block being ended, and the COMMIT ended
+// it under the new stream; begun while that COMMIT was in flight, it opened a block whose record the ending stream let go as its own: both
+// streams were told ok, the second block stayed open, and every statement after it ran in a block nobody ended. The first stream's row callback
+// threw: its block is rolled back, whatever stream begins during its end (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamBegunWhileTheStreamsBlockEndsHasABlockOfItsOwn) {
+    struct Row {
+        std::string name;
+        int         turns;        ///< after the first stream's CLOSE was answered; -1: once its COMMIT is read, held
+        bool        first_throws; ///< the first stream's row callback throws: its block is rolled back
+    };
+    std::vector<Row> rows;
+    for (int turns = 0; turns <= 4; ++turns)
+        rows.push_back({std::to_string(turns) + " turn(s) after the first stream's CLOSE was answered", turns, false});
+    rows.push_back({"while the first stream's COMMIT is in flight", -1, false});
+    rows.push_back({"the first stream's row callback threw; the second begun at its sync point", 0, true});
+    rows.push_back({"the first stream's row callback threw; the second begun 1 turn later", 1, true});
+    for (auto const &row : rows) {
+        SCOPED_TRACE(row.name);
+        auto      commits = std::make_shared<int>(0), fetches = std::make_shared<int>(0);
+        const int hold_commit = row.turns < 0 ? 1 : 0;
+        TxSession s([commits, fetches, hold_commit, throws = row.first_throws](std::string const &text, int) {
+            Wish w;
+            if (text == "COMMIT" && ++*commits == hold_commit)
+                w.hold = true; // the first stream's COMMIT, held until the second stream has begun
+            if (text.rfind("FETCH", 0) == 0 && ++*fetches == 1)
+                w.one_row = throws;
+            return w;
+        });
+        auto      close_done = std::make_shared<bool>(false);
+        s.db.on_query_complete([close_done](qb::pg::query_info const &info) {
+            if (info.sql.rfind("CLOSE", 0) == 0)
+                *close_done = true;
+        });
+        auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(one_stream(s.db, row.first_throws, {}, first));
+        std::function<bool()> go = row.turns < 0 ? std::function<bool()>{[&s] { return s.backend.read().find("COMMIT") != std::string::npos; }}
+                                                 : std::function<bool()>{[close_done] { return *close_done; }};
+        qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, go, std::max(row.turns, 0), second));
+        if (row.turns < 0) {
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+            qb::pg::test::pump_for(20ms); // the second stream begins while the COMMIT is held
+            s.backend.release();
+        }
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        s.db.on_query_complete(nullptr);
+        EXPECT_EQ(*first, row.first_throws ? "threw: the row callback refused" : "ok");
+        EXPECT_EQ(*second, "ok");
+        EXPECT_FALSE(s.db.in_transaction()) << "a block of the streams was left open";
+        ASSERT_TRUE(s.db.execute(insert(9), qb::pg::discard_query, qb::pg::discard_error).await()) << "a statement after both";
+        // Begun while the first stream still held its seat (its CLOSE answered, the stream not resumed yet), the second joins
+        // its block, which the last one out ends; begun once that block is being ended, it has a block of its own.
+        const std::string reads = first_words(s.backend.read()), end = row.first_throws ? "ROLLBACK" : "COMMIT";
+        const std::string joined = "BEGIN DECLARE FETCH CLOSE DECLARE FETCH CLOSE " + end + " INSERT";
+        const std::string own    = "BEGIN DECLARE FETCH CLOSE " + end + " BEGIN DECLARE FETCH CLOSE COMMIT INSERT";
+        EXPECT_TRUE(reads == joined || reads == own) << s.backend.read();
+    }
+}
+
+namespace startup_error_test {
+/// One query_stream raced against a trigger that fires `turns` scheduler turns after `*go` reads true: the trigger
+/// winning, the stream's frame is destroyed where it waits, as a caller's deadline or a lost when_any destroys it.
+qb::io::async::task<void>
+raced_stream(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+qb::io::async::task<void>
+race_trigger(std::shared_ptr<bool> go, int turns) {
+    while (!*go)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    for (int i = 0; i < turns; ++i)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+}
+qb::io::async::task<void>
+one_stream_raced(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::io::async::when_any(raced_stream(db, told), race_trigger(std::move(go), turns));
+    if (r.index == 1)
+        *told = "destroyed where it waited";
+}
+} // namespace startup_error_test
+
+// A stream whose frame is destroyed while it ends the streams' block -- a lost when_any, as a caller's deadline would,
+// while it waits for the server's word on that block behind a statement of the application's -- leaves the block to the
+// connection, which rolls it back. A stream begun meanwhile waits for that end: its BEGIN follows the ROLLBACK, never
+// lands in the block being rolled back (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamThatWaitsForAnAbandonedStreamsBlockBeginsAfterItsEnd) {
+    auto      closes = std::make_shared<int>(0);
+    TxSession s([closes](std::string const &text, int) {
+        Wish w;
+        // The first stream's CLOSE, then the application's statement queued behind it: both held, so that the stream waits
+        // at its sync point behind that statement when its frame is destroyed.
+        w.hold = (text.rfind("CLOSE", 0) == 0 && ++*closes == 1) || text == "SELECT 'GUEST'"; // read in capitals
+        return w;
+    });
+    auto      go    = std::make_shared<bool>(false);
+    auto      first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 3, first));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("CLOSE") != std::string::npos; }, 5s));
+    s.db.execute("SELECT 'guest'", qb::pg::discard_query, qb::pg::discard_error); // queued behind the CLOSE
+    s.backend.release();                                                          // the CLOSE answered
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("'GUEST'") != std::string::npos; }, 5s)) << s.backend.read();
+    // The CLOSE was answered before the server read the statement behind it: the first stream, resumed one turn after
+    // that answer, waits at its sync point. Three turns later its frame is destroyed there.
+    *go = true;
+    qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, std::function<bool()>{[] { return true; }}, 0, second));
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    EXPECT_EQ(*first, "destroyed where it waited") << "the first stream ended before its frame was destroyed";
+    s.backend.release(); // the application's statement answered
+    ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*second, "ok");
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH CLOSE SELECT ROLLBACK BEGIN DECLARE FETCH CLOSE COMMIT") << s.backend.read();
 }
 
 int

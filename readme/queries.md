@@ -291,15 +291,16 @@ only for that call — copy out anything you keep.
 **Overlapping streams share the self-opened block.** Each stream names its own cursor (`qb_stream_cursor_<n>`, from a
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
-**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. Sharing
-one block also means a *server* error in one stream aborts it for the others that overlap it. A caller-opened
-transaction is never joined and never ended by `query_stream`.
+**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. A
+stream started while that block is being ended waits for its end, then opens a block of its own. Sharing one block also
+means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
+joined and never ended by `query_stream`.
 
 > **Do not start a stream while your own `begin()` is still in flight.** A caller-opened transaction is recognised as
 > caller-owned only once its `BEGIN` has **completed** — `in_transaction()` mirrors the last `ReadyForQuery`. Started
 > before that, the stream reads the session as idle and opens (and later ends) a block of its own. `co_await` the
 > `begin()` first.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5036-5178,5050-5077,5079-5082,5141-5170,4713-4721 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5036-5189,5058-5085,5087-5090,5149-5181,4713-4721 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction) -->
 
 ---
 

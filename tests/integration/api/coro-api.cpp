@@ -36,6 +36,7 @@
 #include <qb/io/async/coroutine.h>
 #include <qb/io/async/coroutine/utils.h>
 #include "../../shared/pg_integration_fixture.hpp"
+#include "../../shared/pg_pump.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
 
@@ -1613,4 +1614,65 @@ TEST_F(PgsqlCoroApiTest, TheDumpSaysACoroutineWaitsOnAConnectThenAQuery) {
     ASSERT_TRUE(done && observed) << "the client or the observer never finished";
     EXPECT_EQ(on_connect, "pgsql connect");
     EXPECT_EQ(on_query, "pgsql");
+}
+
+namespace coro_api_test {
+/// One query_stream; what it was told.
+qb::io::async::task<void>
+one_stream(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [](auto const &) {});
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+
+/// The second stream: begun once `*go` reads true, `turns` scheduler turns later.
+qb::io::async::task<void>
+one_stream_after(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told) {
+    while (!*go)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    for (int i = 0; i < turns; ++i)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [](auto const &) {});
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace coro_api_test
+
+// A stream begun as the previous stream's block is being ended -- 0 to 4 scheduler turns after the first stream's CLOSE
+// was answered, 30 rounds each, on PostgreSQL itself -- runs in a block of its own, which is ended: both streams are
+// told ok, no block is left open, and a row the application inserts after them is kept. Begun 1 turn after, the second
+// stream failed "DECLARE CURSOR can only be used in transaction blocks"; 2 to 4 turns after, both were told ok and the
+// second block was left open -- the row inserted after them went with it (Huly QB-1283).
+TEST_F(PgsqlCoroApiTest, AStreamBegunAsThePreviousStreamsBlockEndsHasABlockOfItsOwn) {
+    auto close_done = std::make_shared<bool>(false);
+    db_->on_query_complete([close_done](qb::pg::query_info const &info) {
+        if (info.sql.rfind("CLOSE", 0) == 0)
+            *close_done = true;
+    });
+    int key = 0;
+    for (const int turns : {0, 1, 2, 3, 4}) {
+        SCOPED_TRACE(std::to_string(turns) + " turn(s) after the first stream's CLOSE was answered");
+        int both_ok = 0, left_open = 0, rows_lost = 0;
+        for (int round = 0; round < 30; ++round) {
+            *close_done = false;
+            auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+            qb::io::async::coro_scheduler().spawn(coro_api_test::one_stream(*db_, first));
+            qb::io::async::coro_scheduler().spawn(coro_api_test::one_stream_after(*db_, close_done, turns, second));
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, std::chrono::seconds(10)))
+                << "round " << round;
+            both_ok += *first == "ok" && *second == "ok";
+            left_open += db_->in_transaction();
+            const std::string row =
+                std::string("INSERT INTO ") + std::string(kCoroApiTable) + " (v) VALUES ('after-" + std::to_string(++key) + "')";
+            ASSERT_TRUE(db_->execute(row, qb::pg::discard_query, qb::pg::discard_error).await());
+            (void) db_->execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await(); // a block left open would take the row
+            auto kept = db_->execute(std::string("SELECT count(*)::int FROM ") + std::string(kCoroApiTable) + " WHERE v = 'after-"
+                                         + std::to_string(key) + "'",
+                                     qb::pg::discard_query, qb::pg::discard_error)
+                            .await();
+            rows_lost += !kept || kept.results()[0][0].as<int>() != 1;
+        }
+        EXPECT_EQ(both_ok, 30);
+        EXPECT_EQ(left_open, 0) << "a block of the streams was left open";
+        EXPECT_EQ(rows_lost, 0) << "a row inserted after both streams went with a block nobody ended";
+    }
+    db_->on_query_complete(nullptr);
 }

@@ -657,7 +657,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5301-5312`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5312-5323`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
