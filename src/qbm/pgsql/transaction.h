@@ -451,7 +451,7 @@ public:
 
     /**
      * @brief Whether the last transaction block a statement ended had FAILED -- a COMMIT answered ROLLBACK, a COMMIT that
-     *        failed --: each statement that ends a block sets it, a BEGIN clears it (Huly QB-1283).
+     *        failed --: each statement that ends a block sets it; a BEGIN and a session's end clear it (Huly QB-1283).
      */
     [[nodiscard]] virtual bool
     last_transaction_failed() const noexcept {

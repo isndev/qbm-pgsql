@@ -85,7 +85,6 @@
 #pragma once
 
 #include <atomic>
-#include <cassert>
 #include <cctype>
 #include <chrono>
 #include <coroutine>
@@ -1075,10 +1074,12 @@ private:
 
     /// A session's end fails every node still queued: recorded, as the connection says its word, in EVERY await() frame
     /// open on the connection -- the root's and every node's -- that holds none (Huly QB-1283). What was the session's
-    /// ends here, before any callback of the user runs: its transaction status, and the record of a unit's block.
+    /// ends here, before any callback of the user runs: its transaction status, the mark of its last block's failure
+    /// (last_transaction_failed()), and the record of a unit's block.
     void
     note_session_end_() {
-        _txn_status = 'I';
+        _txn_status      = 'I';
+        _last_txn_failed = false;
         let_go_block_();
         for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
             if (!frame->failed) {
@@ -1543,8 +1544,11 @@ private:
         this->reset_for_reconnect();
         storage_.clear();
         server_params_.clear();
-        // No status and no block's record of an earlier session: its end cleared them (note_session_end_()).
-        assert(_txn_status == 'I' && !_block); // a check of that invariant, not a barrier: the session's end is the barrier
+        // No status, no mark of a failed block and no block's record of an earlier session: its end cleared them
+        // (note_session_end_()), and a link starts from none all the same, as through 3.3.0 (Huly QB-1283).
+        _txn_status      = 'I';
+        _last_txn_failed = false;
+        let_go_block_();
         _end_error_owed        = false;
         serverPid_             = 0;
         serverSecret_          = 0;
@@ -3222,7 +3226,9 @@ public:
         command_complete cmpl;
         msg.read(cmpl.command_tag);
         QB_LOG_DEBUG("[pgsql] Command complete (" << cmpl.command_tag << ")");
-        if (cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
+        // What a tag writes of the session -- its transaction status, the mark of its last block, a raw LISTEN -- is written
+        // while the session is live only, as the ReadyForQuery's status is (Huly QB-1283).
+        if (_session_live && cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
         // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
         // string answers for itself. A statement that RAN and ended the block -- the first of its string
@@ -3232,7 +3238,8 @@ public:
         const bool first_tag = std::exchange(_first_tag, false);
         if (_block) [[unlikely]]
             block_tag_(cmpl.command_tag);
-        if ((cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") || cmpl.command_tag == "START TRANSACTION") [[unlikely]] {
+        if (_session_live && ((cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") || cmpl.command_tag == "START TRANSACTION"))
+            [[unlikely]] {
             if (_current_command)
                 _current_command->on_block_begin_(_txn_status == 'I');
             _txn_status      = 'T';
@@ -3291,14 +3298,6 @@ public:
 
         if (startup_pending_()) [[unlikely]] {
             on_startup_error_(err);
-            return;
-        }
-        // Read once the session is over, with no query in flight -- the answer to a query a disconnect() already
-        // failed, read under a drained callback that runs the loop --: not the connection's word, which is the
-        // session's end (Huly QB-1283). Logged above, nothing written.
-        if (!_session_live && !_current_query) [[unlikely]] {
-            QB_LOG_DEBUG("[pgsql] an error read after the session ended, with no query in flight: "
-                         "not taken as the connection's");
             return;
         }
         if (_session_live && is_fatal_(err)) [[unlikely]] {
@@ -4728,7 +4727,8 @@ public:
     }
 
     /// Whether the last transaction block a statement ended had failed (a COMMIT answered ROLLBACK, a COMMIT that failed):
-    /// each statement that ends a block sets it -- false for a COMMIT, a ROLLBACK accepted --, a BEGIN clears it (QB-1283).
+    /// each statement that ends a block sets it -- false for a COMMIT, a ROLLBACK accepted --, a BEGIN and a session's end
+    /// clear it (QB-1283).
     [[nodiscard]] bool
     last_transaction_failed() const noexcept override {
         return _last_txn_failed;
@@ -5430,6 +5430,13 @@ public:
         const auto outer    = std::exchange(_dispatching, dispatch_state::on);
         auto       dispatch = qb::scope_guard([this, outer] { _dispatching = outer; });
         _stats.bytes_received += static_cast<std::uint64_t>(msg->buffer_size());
+        // The session is over -- its end recorded (note_session_end_()) -- and its link not dropped yet: disconnect() fails
+        // the work in flight before it drops the link, and a failure callback that runs the loop reads what the server
+        // still sends. Nothing of it is the session's, nor the connection's word: read, and dropped (Huly QB-1283).
+        if (!_session_live && !startup_pending_()) [[unlikely]] {
+            QB_LOG_DEBUG("[pgsql] a message read after the session ended: dropped");
+            return;
+        }
         const auto it = routes_.find(msg->tag());
         if (qb::likely(it != routes_.end()))
             (this->*(it->second))(*msg);
@@ -5642,9 +5649,11 @@ public:
         server_params_.clear(); // server ParameterStatus is per-backend; drop the stale cache
         // P7: prepared statements are per-backend: a fresh backend does not know a cached name.
         storage_.clear();
-        // No session: its end cleared the transaction status and let the block's record go (note_session_end_()).
-        assert(_txn_status == 'I');
-        assert(!_block); // checks of that invariant, not barriers: the session's end is the barrier
+        // No session: its end cleared the transaction status, the mark of a failed block and the block's record
+        // (note_session_end_()); the next attempt starts from none all the same, as through 3.3.0 (Huly QB-1283).
+        _txn_status      = 'I';
+        _last_txn_failed = false;
+        let_go_block_();
         // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
         _scram_pending         = false;
         _scram_server_verified = false;

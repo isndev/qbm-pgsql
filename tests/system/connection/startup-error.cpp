@@ -9871,6 +9871,106 @@ TEST(PgsqlStartupError, ScramOnACleartextLinkSaysItDoesNotBind) {
 }
 #endif // QB_HAS_SSL
 
+namespace startup_error_test {
+/// A ParameterStatus: the parameter and its value.
+std::vector<std::uint8_t>
+parameter_status(std::string const &key, std::string const &value) {
+    std::vector<std::uint8_t> body(key.begin(), key.end());
+    body.push_back(0);
+    body.insert(body.end(), value.begin(), value.end());
+    body.push_back(0);
+    return backend_msg('S', body);
+}
+
+/// A unit of work of one statement begun now; what it is told (its answer's text, "ok" once it committed).
+qb::io::async::task<void>
+one_statement_unit(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(
+        db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute("SELECT 1"); });
+    *told = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace startup_error_test
+
+// What the server answers after the client's disconnect() ended the session -- read under the failure callback of the
+// query in flight, a callback that runs the loop, the link not dropped yet -- is no longer the session's: a BEGIN's
+// answer opens no block on a connection that has no session, a SET's ParameterStatus is not recorded. Applied, the
+// BEGIN's `C:BEGIN | Z:T` left the connection in a transaction block with no session: in_transaction() true under the
+// callback and once disconnect() returned, a unit begun then refused as nested (Huly QB-1283).
+TEST(PgsqlStartupError, AnAnswerReadAfterTheSessionsEndIsNotTheSessions) {
+    for (const bool begin : {true, false}) {
+        SCOPED_TRACE(begin ? "a BEGIN's answer" : "a SET's ParameterStatus");
+        Backend backend(
+            {{say(authentication_ok()), say(ready_for_query()), read_query(), until_released(),
+              say(begin ? together({command_complete("BEGIN"), backend_msg('Z', {'T'})})
+                        : together({parameter_status("application_name", "after-the-end"), command_complete("SET"), ready_for_query()})),
+              read_until_closed()},
+             {say(authentication_ok()), say(parameter_status("application_name", "next")), say(ready_for_query()), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        bool                       called = false, read_under = false, in_block_under = true;
+        std::optional<std::string> parameter_under;
+        std::uint64_t              bytes_before = 0;
+        db.execute(begin ? "BEGIN" : "SET application_name = 'after-the-end'", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            called       = true;
+            bytes_before = db.stats().bytes_received;
+            backend.release();
+            // A callback that runs the loop: the server's answer is read under it, the link still open.
+            read_under     = qb::pg::test::pump_until([&] { return db.stats().bytes_received > bytes_before; }, 5s);
+            in_block_under = db.in_transaction();
+            if (const auto v = db.parameter_status("application_name"))
+                parameter_under = std::string{*v};
+        });
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the statement never left";
+        db.disconnect();
+        ASSERT_TRUE(called) << "the statement in flight was not failed by disconnect()";
+        ASSERT_TRUE(read_under) << "the server's answer was not read under the failure callback: the case tests nothing";
+        EXPECT_FALSE(in_block_under) << "in_transaction() under the callback, the session over";
+        EXPECT_FALSE(db.in_transaction()) << "in_transaction() once disconnect() returned";
+        EXPECT_NE(parameter_under, std::optional<std::string>{"after-the-end"}) << "a ParameterStatus of a session that was over";
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(one_statement_unit(db, told));
+        EXPECT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
+        EXPECT_EQ(told->find("already in a transaction block"), std::string::npos) << "a unit begun with no session: " << *told;
+        db.prepare_reconnect();
+        EXPECT_FALSE(db.in_transaction()) << "after prepare_reconnect()";
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+        EXPECT_FALSE(db.in_transaction()) << "the next session";
+        EXPECT_EQ(db.parameter_status("application_name"), std::optional<std::string_view>{"next"});
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    }
+}
+
+// last_transaction_failed() is the session's word on the last block a statement ended: a session's end -- the client's
+// disconnect(), the link lost -- ends it with the session, as it ends the transaction status. Kept, a COMMIT answered
+// ROLLBACK of a session that was over still read "failed" on a connection that had no session (Huly QB-1283).
+TEST(PgsqlStartupError, TheLastBlocksFailureIsTheSessions) {
+    for (const bool lost : {false, true}) {
+        SCOPED_TRACE(lost ? "the link lost" : "disconnect()");
+        Backend backend(
+            {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("ROLLBACK"), ready_for_query()})),
+              lost ? until_released() : read_until_closed()},
+             {say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        auto st = db.execute("COMMIT", qb::pg::discard_query, qb::pg::discard_error).await();
+        ASSERT_FALSE(st) << "the premise: a COMMIT answered ROLLBACK is a failure";
+        ASSERT_TRUE(db.last_transaction_failed()) << "the premise: the session's last block failed";
+        if (lost) {
+            backend.release();
+            ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 10s));
+        } else
+            db.disconnect();
+        EXPECT_FALSE(db.last_transaction_failed()) << "the session is over";
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+        EXPECT_FALSE(db.last_transaction_failed()) << "the next session, which ended no block";
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    }
+}
+
 int
 main(int argc, char **argv) {
     qb::io::async::init();
