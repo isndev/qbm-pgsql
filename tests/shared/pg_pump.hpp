@@ -32,10 +32,34 @@
 
 #include <chrono>
 #include <thread>
+#include <gtest/gtest.h>
 #include <qb/io/async.h>
 #include <qb/system/time.h>
 
 namespace qb::pg::test {
+
+/**
+ * @brief A case that fails fatally ends the coroutines it spawned before its locals die (Huly QB-1283).
+ * @details An `ASSERT_*` that fails returns from the case's body: a unit it spawned, still suspended, would read that
+ * dead body when the next case pumps the loop. gtest calls this listener at the failure, inside the body, its locals
+ * alive: the thread's scheduler then destroys every coroutine it owns (`recycle()` -- a no-op when the failure is
+ * raised inside one of its own coroutines). One mechanism for every case of a binary that includes this header.
+ */
+class units_end_at_a_fatal_failure : public ::testing::EmptyTestEventListener {
+public:
+    void
+    OnTestPartResult(::testing::TestPartResult const &result) override {
+        if (result.fatally_failed())
+            qb::io::async::coro_scheduler().recycle();
+    }
+};
+
+/// The listener, appended to gtest's once per binary, before main() runs a case.
+inline units_end_at_a_fatal_failure *const units_end_at_a_fatal_failure_listener = [] {
+    auto *listener = new units_end_at_a_fatal_failure;
+    ::testing::UnitTest::GetInstance()->listeners().Append(listener);
+    return listener;
+}();
 
 /**
  * @brief Pump the current thread's io loop until @p predicate holds or @p deadline elapses.

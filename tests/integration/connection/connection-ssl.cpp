@@ -84,10 +84,10 @@ protected:
         if (!ssl_connect(*probe)) {
             if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
                 FAIL() << qb::pg::test::pg_lost(*probe, dsn_ssl_string());
-            if (!ssl_dsn_pinned())
+            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
                 GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
                              << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset; skipping. Set QB_PG_SSL_DSN to enforce TLS coverage. -- "
+                                "unset, or no server at its address; skipping. Set QB_PG_SSL_DSN to enforce TLS coverage. -- "
                              << qb::pg::test::pg_connect_error(*probe);
             else
                 FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
@@ -432,10 +432,10 @@ protected:
             if (lost)
                 FAIL() << "postgres at " << dsn_ssl_string() << ", which a TLS connection of this process reached before, "
                        << "refused this one: the client's connect failed -- " << why;
-            if (!ssl_dsn_pinned())
+            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
                 GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
                              << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset; skipping SSL workload. Set QB_PG_SSL_DSN to enforce. -- "
+                                "unset, or no server at its address; skipping SSL workload. Set QB_PG_SSL_DSN to enforce. -- "
                              << why;
             else
                 FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << why;

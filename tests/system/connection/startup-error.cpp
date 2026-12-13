@@ -145,8 +145,10 @@
 
 #include <qbm/pgsql/pgsql.h>
 
+#include <gtest/gtest-spi.h>
 #include "../../shared/pg_fake_backend.h"
 #include "../../shared/pg_fake_tls.h"
+#include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
 
 using namespace std::chrono_literals;
@@ -322,10 +324,12 @@ constexpr auto kLastLookDeadline = 2s;
 /// (a plain connect()'s 10 s), so a client thread that starts late never ends the play before it began.
 constexpr auto kFirstAcceptWait = 10s;
 
-/// How much slower a sanitizer built into this binary runs a case whose units spin the loop against the responder's
-/// thread. Measured on AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock, four rows, on this suite's Mac up to a load
-/// average of 38: Release 0.24-0.55 s, AddressSanitizer 3.7-9.1 s, ThreadSanitizer 8.0-12.6 s -- a row up to 0.14 s,
-/// 2.3 s and 3.2 s. gcc and MSVC say which sanitizer is built in with `__SANITIZE_*__`, clang with `__has_feature`.
+/// The factor a case's waits are scaled by, by the sanitizer built into this binary: not its slowdown, a floor with its
+/// margin. Measured on AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock, four rows, on an arm64 macOS machine up to a
+/// load average of 38: Release 0.24-0.55 s, AddressSanitizer 3.7-9.1 s, ThreadSanitizer 8.0-12.6 s -- the slowest row
+/// 0.14 s, 2.3 s and 3.2 s: the sanitizers run such a case about 16 and 23 times slower. With these factors a wait's
+/// bound (`kAnswerWait`: 5 s, 40 s, 50 s) is 35, 17 and 15 times that slowest row. gcc and MSVC say which sanitizer is
+/// built in with `__SANITIZE_*__`, clang with `__has_feature`.
 #if defined(__SANITIZE_THREAD__)
 constexpr int kSanitizerSlowdown = 10;
 #elif defined(__SANITIZE_ADDRESS__)
@@ -342,8 +346,8 @@ constexpr int kSanitizerSlowdown = 1;
 constexpr int kSanitizerSlowdown = 1;
 #endif
 /// How long a case waits for the responder's answer and for the units it spawned to be told theirs: the suite's 5 s
-/// (`pump_until`'s own), times that slowdown -- a bound fifteen times a row's measured cost or more in every build, never
-/// a duration: the wait ends as soon as they are told.
+/// (`pump_until`'s own), times that factor -- a bound, never a duration: the wait ends as soon as they are told. The
+/// binary's ctest TIMEOUT leaves room for such waits (tests/CMakeLists.txt).
 constexpr auto kAnswerWait = 5s * kSanitizerSlowdown;
 
 /// A loopback listener and the thread that plays the server: one connection per script, in order. The first connection
@@ -2354,6 +2358,68 @@ TEST(PgsqlStartupError, ARefusalIsDownRefusedWithTheServersError) {
     EXPECT_FALSE(o.connected);
     EXPECT_EQ(o.code, "28P01") << o.what;
     EXPECT_EQ(o.reason, qb::io::down_reason::handshake_refused);
+}
+
+namespace startup_error_test {
+/// What the suite's rule on a failed connect does in a fixture's SetUp: gtest's results, intercepted into `results`.
+void
+rule_on(qb::pg::tcp::database &db, std::string const &dsn, ::testing::TestPartResultArray &results) {
+    ::testing::ScopedFakeTestPartResultReporter reporter(::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD, &results);
+    [&db, &dsn] {
+        QB_PG_DAEMON_UNREACHABLE(db, dsn);
+    }();
+}
+} // namespace startup_error_test
+
+// The suite's one rule on a connect that failed (tests/shared/pg_integration_fixture.hpp): a connect the network refused
+// is a skip -- the daemon is not there --; one the server answered with an error is a failure, as is one that fails
+// once a connection of the process reached that address (Huly QB-1283).
+TEST(PgsqlStartupError, TheSuitesRuleSkipsOnlyAConnectTheNetworkRefused) {
+    std::string refused;
+    {
+        qb::io::tcp::listener closed;
+        ASSERT_EQ(closed.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+        refused = "tcp://test:test@127.0.0.1:" + std::to_string(closed.local_endpoint().port()) + "[test]";
+    } // closed with its scope: nothing listens there now, the network refuses a connect
+    {
+        SCOPED_TRACE("the network refused the connect");
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(refused)));
+        EXPECT_TRUE(qb::pg::test::pg_network_refused(refused));
+        ::testing::TestPartResultArray results;
+        rule_on(db, refused, results);
+        ASSERT_EQ(results.size(), 1);
+        EXPECT_TRUE(results.GetTestPartResult(0).skipped()) << results.GetTestPartResult(0).message();
+        EXPECT_NE(std::string{results.GetTestPartResult(0).message()}.find(qb::pg::test::kDaemonUnreachableSentinel), std::string::npos);
+    }
+    {
+        SCOPED_TRACE("the server answered with an error");
+        Backend backend({{say(fatal("28P01", "password authentication failed for user \"test\""))}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        EXPECT_FALSE(qb::pg::test::pg_network_refused(backend.dsn())) << "a server listens there";
+        ::testing::TestPartResultArray results;
+        rule_on(db, backend.dsn(), results);
+        ASSERT_EQ(results.size(), 1);
+        EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed()) << results.GetTestPartResult(0).message();
+        EXPECT_NE(std::string{results.GetTestPartResult(0).message()}.find("28P01"), std::string::npos)
+            << results.GetTestPartResult(0).message();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("refused once a connection of the process reached that address");
+        qb::pg::test::pg_note_reached(refused);
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(refused)));
+        ::testing::TestPartResultArray results;
+        rule_on(db, refused, results);
+        ASSERT_EQ(results.size(), 1);
+        EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed()) << results.GetTestPartResult(0).message();
+        qb::pg::test::pg_reached_dsns().erase(refused);
+    }
 }
 
 // A server error the hook went on after ended nothing -- the link's loss later in that handshake is the
@@ -8277,6 +8343,26 @@ TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted
 // A unit of work whose frame is destroyed in the middle of its body -- the caller's deadline fell, a when_any lost --
 // leaves its block to the connection, which ends it by the unit's own rule: once every statement queued before has had
 // its ReadyForQuery, ROLLBACK if that block is still open. The next with_transaction on the connection runs.
+namespace startup_error_test {
+/// Completes once `fact()` holds, read every scheduler turn. Raced against a unit (when_any), it destroys the unit's frame
+/// at that fact, where a caller's deadline would: a fact, never a duration that a slow build could reach before the
+/// case's window opens, or a fast one after it closes.
+qb::io::async::task<void>
+when_fact(std::function<bool()> fact) {
+    while (!fact())
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+}
+
+/// What a unit raced against when_fact() was told: "destroyed where it waited" when the fact came first.
+std::string
+told_of(qb::io::async::when_any_result const &r) {
+    if (r.index == 1)
+        return "destroyed where it waited";
+    auto reply = r.get<qb::pg::Reply<void>>();
+    return reply.ok() ? std::string{"ok"} : std::string{reply.error().code};
+}
+} // namespace startup_error_test
+
 TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) {
     TxSession   s([](std::string const &text, int) {
         Wish w;
@@ -8285,23 +8371,20 @@ TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) 
     });
     std::string first      = "<not answered>";
     bool        first_done = false;
+    // The frame is destroyed once the server has read the held INSERT: the unit waits there, its block open.
     qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
-        try {
-            auto r = co_await qb::io::async::with_deadline(
-                qb::pg::with_transaction(session.db,
-                                         [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
-                                             (void) co_await tr.execute(insert(1));
-                                             (void) co_await tr.execute(insert(2));
-                                         }),
-                std::chrono::steady_clock::now() + 200ms);
-            out = r.ok() ? std::string{"ok"} : std::string{r.error().code};
-        } catch (qb::io::async::timeout_error const &) {
-            out = "timeout_error";
-        }
+        auto r = co_await qb::io::async::when_any(
+            qb::pg::with_transaction(session.db,
+                                     [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                         (void) co_await tr.execute(insert(1));
+                                         (void) co_await tr.execute(insert(2));
+                                     }),
+            when_fact([&session] { return session.backend.read().find("INSERT INTO T VALUES (1)") != std::string::npos; }));
+        out = told_of(r);
         fin = true;
     }(s, first, first_done));
-    ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
-    EXPECT_EQ(first, "timeout_error");
+    ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
+    EXPECT_EQ(first, "destroyed where it waited");
     s.backend.release();
     std::string second     = "<not answered>";
     bool        second_ran = false, second_done = false;
@@ -8316,32 +8399,67 @@ TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) 
 }
 
 namespace startup_error_test {
-/// A unit of work whose body runs `first` -- unless empty --, then waits, its frame alive, until `stop`: what destroys
-/// that frame is the case's. `frame_gone` is set when the body's frame is destroyed.
+/// A unit of work whose body runs `first` -- unless empty --, then waits, its frame alive: the case destroys that frame by
+/// setting `destroy` -- a fact of its own order --, or its thread's end does. `frame_gone` is set when the body's frame is
+/// destroyed.
 qb::io::async::task<void>
-waiting_unit(qb::pg::tcp::database &db, std::string first, bool const &stop, std::shared_ptr<std::atomic<bool>> frame_gone, bool &done) {
+waiting_unit(qb::pg::tcp::database &db, std::string first, bool const &destroy, std::shared_ptr<std::atomic<bool>> frame_gone, bool &done) {
     struct mark {
         std::shared_ptr<std::atomic<bool>> gone;
         ~mark() {
             *gone = true;
         }
     };
-    try {
-        (void) co_await qb::io::async::with_deadline(
-            qb::pg::with_transaction(db,
-                                     [first, &stop, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
-                                         mark m{frame_gone};
-                                         if (!first.empty())
-                                             (void) co_await tr.execute(first);
-                                         while (!stop)
-                                             co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
-                                     }),
-            std::chrono::steady_clock::now() + 400ms);
-    } catch (qb::io::async::timeout_error const &) {
-    }
+    (void) co_await qb::io::async::when_any(
+        qb::pg::with_transaction(db,
+                                 [first, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                     mark m{frame_gone};
+                                     if (!first.empty())
+                                         (void) co_await tr.execute(first);
+                                     for (;;)
+                                         co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                 }),
+        when_fact([&destroy] { return destroy; }));
     done = true;
 }
 } // namespace startup_error_test
+
+// A case that fails fatally ends the coroutines it spawned before its locals die: the listener the shared pump header
+// installs is in gtest's list, and a fatal failure -- not a non-fatal one -- destroys a unit waiting at a held statement,
+// its block left to the connection's rule; the connection goes on (Huly QB-1283).
+TEST(PgsqlStartupError, AFatalFailureEndsTheCasesUnitsBeforeItsLocalsDie) {
+    auto &listeners = ::testing::UnitTest::GetInstance()->listeners();
+    auto *installed = listeners.Release(qb::pg::test::units_end_at_a_fatal_failure_listener);
+    EXPECT_EQ(installed, qb::pg::test::units_end_at_a_fatal_failure_listener) << "the listener is not in gtest's list";
+    if (installed != nullptr)
+        listeners.Append(installed);
+    TxSession s([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "INSERT INTO T VALUES (1)";
+        return w;
+    });
+    auto      gone  = std::make_shared<std::atomic<bool>>(false);
+    bool      never = false, done = false;
+    qb::io::async::coro_scheduler().spawn(waiting_unit(s.db, insert(1), never, gone, done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("INSERT") != std::string::npos; }, kAnswerWait));
+    qb::pg::test::units_end_at_a_fatal_failure_listener->OnTestPartResult(
+        ::testing::TestPartResult(::testing::TestPartResult::kNonFatalFailure, __FILE__, __LINE__, "a non-fatal failure"));
+    EXPECT_FALSE(gone->load()) << "a non-fatal failure ended the case's units";
+    qb::pg::test::units_end_at_a_fatal_failure_listener->OnTestPartResult(
+        ::testing::TestPartResult(::testing::TestPartResult::kFatalFailure, __FILE__, __LINE__, "a fatal failure"));
+    EXPECT_TRUE(gone->load()) << "a fatal failure left the case's unit suspended";
+    EXPECT_FALSE(done) << "the unit was resumed rather than destroyed";
+    s.backend.release();
+    std::string next      = "<not answered>";
+    bool        next_done = false;
+    const bool  go        = true;
+    qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), go, false, next, next_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&next_done] { return next_done; }, kAnswerWait));
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(next, "ok");
+    EXPECT_EQ(s.backend.read(),
+              "BEGIN | INSERT INTO T VALUES (1) | ROLLBACK | BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT");
+}
 
 // A unit of work's frame destroyed while its block is open, in every order with the connection's own end: the frame
 // destroyed AFTER the connection is destroyed, after its thread's loop is gone, after the link is lost, after
@@ -8368,13 +8486,14 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
         if (o == order::loop_gone) {
             // A thread of its own: its connection, its loop and its scheduler end with it, the unit still waiting. What
             // the unit reads outlives that thread: its loop runs once more as it is torn down.
-            bool        thread_stop = false, thread_done = false;
-            std::thread worker([&backend, gone, &thread_stop, &thread_done] {
+            bool        never = false, thread_done = false;
+            std::thread worker([&backend, gone, &never, &thread_done] {
                 qb::pg::tcp::database db;
                 if (!qb::io::async::run_sync(db.connect(backend.dsn())))
                     return;
-                qb::io::async::coro_scheduler().spawn(waiting_unit(db, insert(1), thread_stop, gone, thread_done));
-                qb::pg::test::pump_for(100ms);
+                qb::io::async::coro_scheduler().spawn(waiting_unit(db, insert(1), never, gone, thread_done));
+                // The unit waits at its INSERT, its block open, when the thread ends.
+                (void) qb::pg::test::pump_until([&backend] { return backend.read().find("INSERT") != std::string::npos; }, kAnswerWait);
             });
             worker.join();
             backend.release();
@@ -8386,11 +8505,12 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
         }
         auto db = std::make_unique<qb::pg::tcp::database>();
         ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
-        bool stop = false, done = false;
-        qb::io::async::coro_scheduler().spawn(waiting_unit(*db, insert(1), stop, gone, done));
+        bool destroy = false, done = false;
+        qb::io::async::coro_scheduler().spawn(waiting_unit(*db, insert(1), destroy, gone, done));
         ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("INSERT") != std::string::npos; }, 5s));
         if (before) {
-            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s)); // the deadline: the frame is gone first
+            destroy = true; // the frame is gone first, waiting at the held INSERT
+            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
             if (o == order::abandoned_then_destroyed)
                 db.reset();
             backend.release(); // abandoned_then_lost: the server closes the link instead of answering
@@ -8399,7 +8519,8 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
                 db.reset();
             else if (o == order::disconnected)
                 db->disconnect();
-            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s)); // the deadline: the frame goes after
+            destroy = true; // the frame goes after the connection's end
+            ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
         }
         qb::pg::test::pump_for(50ms);
         db.reset();
@@ -8594,21 +8715,17 @@ TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTh
         });
         std::string first      = "<not answered>";
         bool        first_done = false;
+        // The frame is destroyed once the server has read the COMMIT, whose ReadyForQuery it holds.
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
-            try {
-                auto r = co_await qb::io::async::with_deadline(
-                    qb::pg::with_transaction(
-                        session.db,
-                        [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); }),
-                    std::chrono::steady_clock::now() + 300ms);
-                out = r.ok() ? std::string{"ok"} : std::string{r.error().code};
-            } catch (qb::io::async::timeout_error const &) {
-                out = "timeout_error";
-            }
+            auto r = co_await qb::io::async::when_any(
+                qb::pg::with_transaction(
+                    session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); }),
+                when_fact([&session] { return session.backend.read().find("COMMIT") != std::string::npos; }));
+            out = told_of(r);
             fin = true;
         }(s, first, first_done));
-        ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
-        EXPECT_EQ(first, "timeout_error") << "the wrapper ended before the held answer came";
+        ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
+        EXPECT_EQ(first, "destroyed where it waited") << "the wrapper ended before the held answer came";
         s.backend.release();
         std::string second      = "<not answered>";
         bool        second_done = false;

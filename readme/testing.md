@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-193 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-206 -->
 
 ### How a missing server is handled
 
@@ -52,7 +52,7 @@ Each integration fixture connects in `SetUp()` and skips when the connect fails.
 up?" probe; the skip is per fixture.
 
 ```cpp
-// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:147-152
+// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:181-186
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
@@ -60,16 +60,19 @@ void SetUp() override {
 }
 ```
 
-Because the skip lives in the fixture, every test in that suite reports as *skipped* (not failed) when the server is
-down, and the message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its
-`down_reason()` and `error()`, with the SQLSTATE of an error the server sent: a connection refused, a time-out, an
-authentication method the build cannot answer (no OpenSSL: neither MD5 nor SCRAM), a wrong password, a missing
-database, a role's connection limit (53300). A green CTest run on a host with no database therefore proves only that
-the unit suites and the build are sound — it does not prove the integration paths. The sentinel marks the whole binary
-Skipped, a failing case beside it included, so only the fixtures print it, and only for a daemon the PROCESS never
-reached: `pg_try_connect()` notes every DSN a connection reached, and `QB_PG_DAEMON_UNREACHABLE` makes a fixture that
-cannot reach one of them a failure with the client's error (the daemon went away mid-binary, or refuses this
-connection). A second connection that does not connect after the fixture's did is a failure with its own message. A
+One rule decides what a failed connect is: a connect the network refused -- nothing accepts a TCP connection at the
+DSN's address within 2 s, or no socket file is at its path (`pg_network_refused()`) -- says the server is down, and
+every test in that suite reports as *skipped* (not failed); a connect the server answered with an error -- a wrong
+password, a missing database, a role's connection limit (53300): it carries the server's fields
+(`pg_server_answered()`) -- is a failure. The message carries the DSN and the client's own error (`pg_unreachable()`,
+`pg_connect_error()`) -- its `down_reason()` and `error()`, with the SQLSTATE of an error the server sent; a build that
+cannot answer the server's authentication method (no OpenSSL: neither MD5 nor SCRAM) skips, naming it. A green CTest
+run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
+the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 53
+registered, 34 executed, 19 skipped (macOS arm64, a build with OpenSSL). The sentinel marks the whole binary Skipped, a
+failing case beside it included, so only the fixtures print it, and only for a daemon the PROCESS never reached:
+`pg_try_connect()` notes every DSN a connection reached, and `QB_PG_DAEMON_UNREACHABLE` makes a fixture that cannot
+reach one of them a failure with the client's error (the daemon went away mid-binary, or refuses this connection). A second connection that does not connect after the fixture's did is a failure with its own message. A
 fixture that derives from `PgIntegrationTest` returns from its own `SetUp` on `IsSkipped() || HasFatalFailure()` after
 calling the base's: `FAIL()` returned from the base's `SetUp` alone. A `TearDown` that issues a statement skips it on
 the same condition: a base `SetUp` that failed never connected.
@@ -110,7 +113,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
 `if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,191-193 -->).
+OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,204-206 -->).
 
 ## Configuring the server
 
@@ -158,7 +161,8 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 
 `connection-ssl` connects over `QB_PG_SSL_DSN` and skips when TLS cannot complete, again only if you have not set the
 variable yourself — the gate is the `ssl_dsn_pinned()` helper keyed on the `QB_PG_SSL_DSN` environment variable: when it
-is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-95 -->). On a build without OpenSSL the suite is not
+is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure unless the network refused its
+address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-95 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
 `connection-ssl`'s two fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest

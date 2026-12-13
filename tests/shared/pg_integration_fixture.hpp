@@ -26,10 +26,13 @@
 #define QBM_PGSQL_TESTS_SHARED_PG_INTEGRATION_FIXTURE_HPP
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
 #include <qb/io/async.h>
+#include <qb/io/tcp/socket.h>
 #include <qb/io/reconnect.h>
 #include <qbm/pgsql/pgsql.h>
 #include "test_config.hpp"
@@ -95,6 +98,32 @@ pg_connect_error(Db const &db) {
     return why;
 }
 
+/**
+ * @brief The suite's one rule on a connect that failed (Huly QB-1283): a connect REFUSED BY THE NETWORK -- nothing
+ * accepts a TCP connection at @p dsn's address within 2 s (refused, unreachable, no answer), or no socket file is at its
+ * path -- says the daemon is not there: a skip. A connect the server answered with an error -- a wrong password, a
+ * missing database, a role's connection limit (pg_server_answered()) -- is a failure.
+ */
+[[nodiscard]] inline bool
+pg_network_refused(std::string const &dsn) {
+    try {
+        const auto opts = qb::pg::connection_options::parse(dsn);
+        if (opts.schema == "socket")
+            return !std::filesystem::exists(opts.uri);
+        qb::io::tcp::socket probe;
+        return probe.connect(qb::io::uri{"tcp://" + opts.uri}, std::chrono::seconds(2)) != 0;
+    } catch (...) {
+        return false; // a string the client refuses is the suite's failure, never an absent daemon
+    }
+}
+
+/// Whether the server answered @p db's connect with an error: it carries the server's fields (pg_network_refused()).
+template <typename Db>
+[[nodiscard]] bool
+pg_server_answered(Db const &db) {
+    return db.error().server_fields() != nullptr;
+}
+
 /// What a fixture whose first connection to @p dsn failed prints after @ref kDaemonUnreachableSentinel: the DSN and
 /// the client's own error.
 template <typename Db>
@@ -103,11 +132,14 @@ pg_unreachable(Db const &db, std::string const &dsn = dsn_tcp_string()) {
     return " (postgres at " + dsn + ": the client's connect failed -- " + pg_connect_error(db) + ")";
 }
 
-/// What a fixture whose connection to @p dsn failed after a connection of this process reached it says in its failure.
+/// What a fixture whose connection to @p dsn failed while the server was there -- a connection of this process reached
+/// it before, or the server answered this one with an error -- says in its failure.
 template <typename Db>
 [[nodiscard]] std::string
 pg_lost(Db const &db, std::string const &dsn = dsn_tcp_string()) {
-    const std::string said = ", which a connection of this process reached before, refused this one: the client's connect failed -- ";
+    const std::string said = pg_reached_before(dsn)
+                                 ? ", which a connection of this process reached before, refused this one: the client's connect failed -- "
+                                 : " answered the client's connect with an error: ";
     return "postgres at " + dsn + said + pg_connect_error(db);
 }
 
@@ -115,13 +147,15 @@ pg_lost(Db const &db, std::string const &dsn = dsn_tcp_string()) {
 
 /**
  * In a fixture's `SetUp` (GTEST_SKIP and FAIL return from the function they are written in): @p db did not connect to
- * @p dsn. The sentinel -- the binary's daemon is unreachable, the binary Skipped -- only while no connection of this
- * process reached that DSN; once one did, a FAILURE with the client's error (the daemon went away mid-binary, or it
- * refuses this connection: a role's connection limit), which the sentinel would hide.
+ * @p dsn. The suite's one rule (pg_network_refused()): the sentinel -- the binary's daemon is unreachable, the binary
+ * Skipped -- while no connection of this process reached that DSN and the server did not answer with an error; a
+ * FAILURE with the client's error where the server answered with one (a wrong password, a missing database, a role's
+ * connection limit) or once a connection of this process reached the DSN (the daemon went away mid-binary): the
+ * sentinel would hide both (Huly QB-1283).
  */
 #define QB_PG_DAEMON_UNREACHABLE(db, dsn)                                                                          \
     do {                                                                                                           \
-        if (::qb::pg::test::pg_reached_before(dsn))                                                                \
+        if (::qb::pg::test::pg_reached_before(dsn) || ::qb::pg::test::pg_server_answered(db))                      \
             FAIL() << ::qb::pg::test::pg_lost((db), (dsn));                                                        \
         GTEST_SKIP() << ::qb::pg::test::kDaemonUnreachableSentinel << ::qb::pg::test::pg_unreachable((db), (dsn)); \
     } while (0)

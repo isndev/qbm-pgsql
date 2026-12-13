@@ -1221,8 +1221,8 @@ protected:
             // a TLS connection of this process reached that DSN, a failure.
             if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
                 FAIL() << qb::pg::test::pg_lost(*pub_, dsn_ssl_string());
-            if (!ssl_dsn_pinned())
-                GTEST_SKIP() << "TLS postgres at " << dsn_ssl_string() << " not reached and QB_PG_SSL_DSN unset -- "
+            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
+                GTEST_SKIP() << "TLS postgres at " << dsn_ssl_string() << " not reached (QB_PG_SSL_DSN unset, or no server at its address) -- "
                              << qb::pg::test::pg_connect_error(*pub_);
             else
                 FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
