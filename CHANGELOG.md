@@ -141,10 +141,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   same connection before that coroutine resumed had that transaction ended by the ROLLBACK: its statements then ran
   alone, each committed, while it was told "failed, rolled back" (PostgreSQL 18.7, a deferred foreign key: the other
   unit's first row committed in 99 rounds of 100 for a unit that waits for the connection to leave the block, 100 of
-  100 for one that retries when refused). A body that ended its block with a COMMIT the server failed was reported
-  committed when the ERROR and its ReadyForQuery came in two reads (106 rounds of 300); a wrapper destroyed in the
-  middle of its body -- a caller's deadline -- left its block open on the connection, every later `with_transaction`
-  refused. 3.3.0, read, has all three. Now the unit's BEGIN arms a record of the block it opens -- only a BEGIN that
+  100 for one that retries when refused); a wrapper destroyed in the middle of its body -- a caller's deadline -- left
+  its block open on the connection, every later `with_transaction` refused. 3.3.0, read, has both. Now the unit's BEGIN arms a record of the block it opens -- only a BEGIN that
   OPENED it; a unit begun while another unit's BEGIN is queued, or a block is open, is refused at its entry and sends
   nothing (3.3.0, run on PostgreSQL 18.7, sent its BEGIN -- its mode and its statement timeout with it -- into the other
   unit's block and ran its body there: a READ ONLY unit begun beside a unit that inserts made that unit's INSERT fail,
@@ -668,7 +666,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   when that COMMIT's ReadyForQuery left the block open (3.3.0, read, sent it after any failed COMMIT: after a COMMIT
   that ran and failed, that ROLLBACK ended the transaction another unit of work had begun on the connection, whose
   statements then ran alone while it was told "rolled back"); a body that ended its block itself is told how that block
-  ended (3.3.0 sent a COMMIT of its own after it and reported success); a wrapper whose frame is destroyed while its
+  ended, and a block plain SQL opened after it is ended by what the unit answers (3.3.0 sent a COMMIT of its own after
+  it and reported success, whatever that COMMIT met); a wrapper whose frame is destroyed while its
   block is open leaves no block open (3.3.0, read, left it open: every later
   `with_transaction` on the connection was refused); a savepoint's
   error callback that throws rolls the block back and the link goes on (3.3.0 ended the link, measured);

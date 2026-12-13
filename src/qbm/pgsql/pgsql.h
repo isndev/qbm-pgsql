@@ -4887,8 +4887,8 @@ public:
      * trusted, so it is `true` exactly when a real SCRAM exchange completed *and* the peer
      * proved it knew the password.
      *
-     * Read-only; per connection. Reset by `prepare_reconnect()` and re-established by the next
-     * handshake, so it always describes the CURRENT session, never a previous one.
+     * Read-only; per connection. Reset by `prepare_reconnect()`, and set again by the next
+     * handshake whose server signature verifies.
      */
     [[nodiscard]] bool
     scram_authenticated() const noexcept {
