@@ -106,6 +106,13 @@ body_ended_failure(block_watch const &watch) {
     return watch.error ? *watch.error : failed_transaction_error();
 }
 
+/// A block open on the connection that no unit and no stream owns: one plain SQL opened -- a body's `COMMIT; BEGIN`, or
+/// a statement of another coroutine on the same connection (Huly QB-1283).
+[[nodiscard]] inline bool
+plain_block_open(Transaction const &tr) noexcept {
+    return tr.in_transaction() && !tr.block_owned();
+}
+
 /**
  * @brief Shared implementation: BEGIN, the body, then what the server said of THIS block decides (Huly QB-1283).
  * @details The unit's BEGIN arms the record of the block it opens (block_watch); every decision after the body, after
@@ -170,14 +177,31 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // Every statement queued before this point has had its ReadyForQuery: the record says where THIS block stands.
     (void) co_await sync_point(tr);
     if (which != Catch::none) {
-        if (watch.live()) // never a ROLLBACK to a block the body already ended: another unit's may be open by now
+        // Never a ROLLBACK to a block a unit or a stream owns: another unit's may be open by now. Its own block, or one
+        // plain SQL left open after the body ended it, is rolled back, as through 3.3.0.
+        if (watch.live() || plain_block_open(tr))
             (void) co_await tr.rollback();
         if (which == Catch::transaction_abort)
             co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
         std::rethrow_exception(rethrow_ex);
     }
     if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
-        if (auto failure = body_ended_failure(watch))
+        auto failure = body_ended_failure(watch);
+        // A block open now that plain SQL opened -- the body's `COMMIT; BEGIN`, or another coroutine's -- is ended by what
+        // the unit answers, never left open: COMMIT when it answers success, as through 3.3.0 a unit committed what was
+        // open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK when it answers a failure -- what
+        // a caller retries is never half committed. A block a unit or a stream opened is its owner's, never ended here.
+        if (plain_block_open(tr)) {
+            if (failure) {
+                (void) co_await tr.rollback();
+            } else if (auto c = co_await tr.commit(); !c.ok()) {
+                (void) co_await sync_point(tr);
+                if (plain_block_open(tr))
+                    (void) co_await tr.rollback();
+                failure = c.error();
+            }
+        }
+        if (failure)
             co_return ::qb::pg::Reply<T>::failure(std::move(*failure));
         co_return succeed();
     }
@@ -205,10 +229,18 @@ namespace qb::pg {
  *
  * On success the body’s `task<T>` result is wrapped in `Reply<T>::success`. Every decision is taken on the record of
  * the block ITS BEGIN opened, once every statement queued before has had its ReadyForQuery: open and sound, COMMIT;
- * open and failed, or `transaction_abort` / an exception from the body, ROLLBACK; ended by the body, nothing is sent and
- * its value is the success unless the block ended against the statement meant to end it; a failed COMMIT is followed by
- * ROLLBACK only when its ReadyForQuery left the block open (`E`). A frame destroyed while its block is open leaves that
- * block to the connection, which rolls it back by the same rule (Huly QB-1283).
+ * open and failed, or `transaction_abort` / an exception from the body, ROLLBACK; ended by the body, nothing is sent for
+ * it and its value is the success unless the block ended against the statement meant to end it; a failed COMMIT is
+ * followed by ROLLBACK only when its ReadyForQuery left the block open (`E`). A frame destroyed while its block is open
+ * leaves that block to the connection, which rolls it back by the same rule. Refused at its entry -- nothing sent --
+ * while a block is open or another unit's BEGIN is queued (Huly QB-1283).
+ *
+ * A connection has one transaction: statements another coroutine sends on it while the unit runs are inside the unit's
+ * block, and a COMMIT, a ROLLBACK or a BEGIN sent from anywhere on it ends or opens the block for everyone. A block
+ * plain SQL left open on the connection -- the body's `COMMIT; BEGIN; ...` -- is ended by what the unit answers: COMMIT
+ * when it answers success (that COMMIT's failure is the unit's), ROLLBACK when it answers a failure. A block a stream or
+ * another unit opened is its owner's, never ended here. A unit that must be isolated has a connection of its own;
+ * `COMMIT AND CHAIN` commits and goes on inside the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an

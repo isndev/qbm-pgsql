@@ -146,11 +146,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   middle of its body -- a caller's deadline -- left its block open on the connection, every later `with_transaction`
   refused. 3.3.0, read, has all three. Now the unit's BEGIN arms a record of the block it opens -- only a BEGIN that
   OPENED it; a unit begun while another unit's BEGIN is queued, or a block is open, is refused at its entry and sends
-  nothing (3.3.0, run, sent its BEGIN -- its mode and its statement timeout with it -- into the other unit's block, ran
-  its body there and told it success) --; the connection updates that record at the messages of the statements that run in the block, and lets it go where the block ends; every decision is taken at a
-  sync point -- once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT
-  if open and sound, ROLLBACK if failed, nothing if the body ended it (its outcome: success for a COMMIT, a ROLLBACK,
-  a PREPARE TRANSACTION the server accepted, the server's error for one answered against it); after a failed COMMIT,
+  nothing (3.3.0, run on PostgreSQL 18.7, sent its BEGIN -- its mode and its statement timeout with it -- into the other
+  unit's block and ran its body there: a READ ONLY unit begun beside a unit that inserts made that unit's INSERT fail,
+  25006, and both were told success, the row not committed) --; the connection updates that record at the messages of
+  the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
+  once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT if open and
+  sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION
+  the server accepted, the server's error for one answered against it), and a block plain SQL opened after it is ended
+  by what the unit answers (next entry); after a failed COMMIT,
   ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT
   an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A frame destroyed while
   its block is open leaves that block to the connection, which ends it by the same rule. A statement outside a wrapper
@@ -158,13 +161,29 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
   `ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit`, `TwoWithTransactionsBegunInOneDrainRunOneAtATime`,
-  `ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst`, `AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen`,
+  `AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen`,
   `ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTheRule`, `AStreamsOwnBlockEndsByTheServersWord`,
   `AnAbandonedBlockSurvivesEveryTeardownOrder`; on PostgreSQL itself
   (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (20
   rounds a row: the other unit waiting, retrying, beside a stream, and a control),
   `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN),
   `ARefusedUnitSendsNothingIntoAnotherUnitsBlock`.
+- **A COMMIT that fails in a unit's body is the unit's failure, and nothing the body did after it is committed (Huly
+  QB-1283).** In 3.3.0 a body whose own `COMMIT` failed -- a deferred constraint, `E:23503 | Z:I` -- was told
+  success, its rows not committed; and a body that went on to open a block of its own by plain SQL (`COMMIT; BEGIN;
+  ...`) had that block committed by the unit's final COMMIT while being told success (PostgreSQL 18.7, run). Now the unit answers the
+  server's error, and it ends the block plain SQL left open on its connection by what it answers: COMMIT when it answers
+  success, as 3.3.0 did -- that COMMIT's failure is then the unit's --, ROLLBACK when it answers a failure -- its own
+  block's failed end, an exception, `transaction_abort` --: a unit told it failed has committed nothing a caller would
+  do again by retrying it. Cases (`tests/integration/transaction/transaction-advanced.cpp`):
+  `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
+  `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;
+  `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` (`tests/system/connection/startup-error.cpp`).
+- **A unit of work no longer ends a stream's transaction (Huly QB-1283).** In 3.3.0 a unit whose body ended its block,
+  then began a `query_stream` it did not wait for, committed at its end the block that stream had opened: the stream
+  failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another
+  unit opened is its owner's: a unit never ends it, and the stream ends it. Case:
+  `AStreamsBlockABodyLeavesOpenIsTheStreams` (`tests/integration/transaction/transaction-advanced.cpp`).
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
   ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
   --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in

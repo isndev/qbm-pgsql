@@ -8253,8 +8253,9 @@ TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
 }
 
 // A body that ends its block and begins another in one string (`COMMIT; BEGIN`): its block ended there, committed --
-// its outcome --, and the block it then began is its own business: nothing is sent for it.
-TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst) {
+// its outcome --, and the block it then began, which plain SQL opened, is committed when the body returns, as through
+// 3.3.0: the unit never answers with a block left open (Huly QB-1283).
+TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted) {
     TxSession   s;
     std::string out  = "<not answered>";
     bool        done = false;
@@ -8269,8 +8270,8 @@ TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherIsToldTheFirst) {
     ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
     qb::pg::test::pump_for(20ms);
     EXPECT_EQ(out, "ok");
-    EXPECT_TRUE(s.db.in_transaction()) << "the block the body began is the body's";
-    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT; BEGIN");
+    EXPECT_FALSE(s.db.in_transaction()) << "the unit answered with the block its body began left open";
+    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT; BEGIN | COMMIT");
 }
 
 // A unit of work whose frame is destroyed in the middle of its body -- the caller's deadline fell, a when_any lost --

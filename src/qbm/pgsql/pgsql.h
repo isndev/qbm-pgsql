@@ -4746,6 +4746,11 @@ public:
         return _block_begins_queued != 0;
     }
 
+    [[nodiscard]] bool
+    block_owned() const noexcept override {
+        return _block != nullptr && _block->live();
+    }
+
     /// The record of the block a unit of work opened, kept while that block is open (block_watch) (Huly QB-1283).
     void
     watch_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {

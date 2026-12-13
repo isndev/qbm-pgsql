@@ -30,6 +30,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
 #include "../../shared/test_config.hpp"
@@ -1209,4 +1210,255 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoAnotherUnitsBlock) {
     EXPECT_EQ(insert_told, "ok");
     EXPECT_EQ(a, "ok");
     EXPECT_FALSE(db_->in_transaction());
+}
+
+// ---------------------------------------------------------------------------
+// What a unit does with the one transaction its connection has (Huly QB-1283)
+// ---------------------------------------------------------------------------
+
+namespace transaction_advanced_test {
+/// A body of statements, each awaited, their failures not looked at; a throw at its end when `throws`.
+qb::io::async::task<void>
+statements_unit(qb::pg::tcp::database &db, std::vector<std::string> body, bool throws, std::string &told, bool &done) {
+    try {
+        auto r = co_await qb::pg::with_transaction(db, [body, throws](Transaction &tr) -> qb::io::async::task<void> {
+            for (auto const &sql : body)
+                (void) co_await tr.execute(sql);
+            if (throws)
+                throw std::runtime_error("the body threw");
+        });
+        told   = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    } catch (std::exception const &e) {
+        told = std::string{"rethrown: "} + e.what();
+    }
+    done = true;
+}
+
+/// A body of two INSERTs with a statement of another coroutine, on the same connection, sent between them; a throw at
+/// its end when `throws`.
+qb::io::async::task<void>
+unit_with_another_between(qb::pg::tcp::database &db, std::string other, bool throws, std::string &told, bool &done) {
+    try {
+        auto r = co_await qb::pg::with_transaction(db, [&db, other, throws](Transaction &tr) -> qb::io::async::task<void> {
+            (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('u1')");
+            db.execute(other, discard_query, discard_error); // another coroutine's, queued on the connection
+            (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('u2')");
+            if (throws)
+                throw std::runtime_error("the body threw");
+        });
+        told   = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    } catch (std::exception const &e) {
+        told = std::string{"rethrown: "} + e.what();
+    }
+    done = true;
+}
+
+/// A stream of 50 rows fetched one at a time; what it is told.
+qb::io::async::task<void>
+a_stream(qb::pg::tcp::database &db, std::string &told, bool &done) {
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 50) g", 1, [](auto const &) {});
+    told   = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    done   = true;
+}
+
+/// A body that ends its block, then begins a stream it does not await and returns with that stream's block open.
+qb::io::async::task<void>
+unit_leaving_a_stream(qb::pg::tcp::database &db, std::string &stream_told, bool &stream_done, std::string &told, bool &stream_open_at_answer,
+                      bool &done) {
+    auto r = co_await qb::pg::with_transaction(db, [&db, &stream_told, &stream_done](Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('u1')");
+        (void) co_await tr.execute("COMMIT");
+        qb::io::async::coro_scheduler().spawn(a_stream(db, stream_told, stream_done));
+        (void) co_await tr.execute("SELECT 1"); // one round trip: the stream's BEGIN is queued before the body returns
+    });
+    stream_open_at_answer = !stream_done;
+    told                  = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    done                  = true;
+}
+
+/// What a unit run on a second connection's view reads: the table's rows of `value`.
+long
+rows_seen(qb::pg::tcp::database &other, std::string const &value) {
+    long n = -1;
+    (void) other
+        .execute(
+            "SELECT count(*)::int FROM test_advanced_transactions WHERE value = '" + value + "'",
+            [&n](Transaction &, qb::pg::results r) { n = r.empty() ? -2 : r[0][0].template as<int>(); }, discard_error)
+        .await();
+    return n;
+}
+
+/// The next unit on the connection: what it is told.
+std::string
+next_unit(qb::pg::tcp::database &db) {
+    std::string told = "<not told>";
+    bool        done = false;
+    qb::io::async::coro_scheduler().spawn(
+        statements_unit(db, {"INSERT INTO test_advanced_transactions (value) VALUES ('next')"}, false, told, done));
+    (void) qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10));
+    return told;
+}
+
+/// Runs `unit` to its answer, pumping.
+template <typename Start>
+void
+run_unit(Start start, bool &done) {
+    start();
+    ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+    qb::pg::test::pump_for(std::chrono::milliseconds(20));
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A connection has one transaction: a body that ends its block and begins another by plain SQL has that one
+ *        committed when it returns, as through 3.3.0, never left open (Huly QB-1283).
+ */
+TEST_F(AdvancedTransactionTest, AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn) {
+    using namespace transaction_advanced_test;
+    qb::pg::tcp::database other;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(other)) << qb::pg::test::pg_connect_error(other);
+    std::string told = "<not told>";
+    bool        done = false;
+    run_unit(
+        [&] {
+            qb::io::async::coro_scheduler().spawn(statements_unit(*db_,
+                                                                  {"INSERT INTO test_advanced_transactions (value) VALUES ('u1')", "COMMIT",
+                                                                   "BEGIN", "INSERT INTO test_advanced_transactions (value) VALUES ('u2')"},
+                                                                  false, told, done));
+        },
+        done);
+    EXPECT_EQ(told, "ok");
+    EXPECT_FALSE(db_->in_transaction()) << "the unit answered with the block its body began left open";
+    EXPECT_EQ(rows_seen(other, "u1"), 1);
+    EXPECT_EQ(rows_seen(other, "u2"), 1) << "the block the body began was not committed";
+    EXPECT_EQ(next_unit(*db_), "ok");
+    other.disconnect();
+}
+
+/// A body that ends its block, begins another by plain SQL, then throws: that block is rolled back, as through 3.3.0,
+/// and the exception reaches the caller (Huly QB-1283).
+TEST_F(AdvancedTransactionTest, AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn) {
+    using namespace transaction_advanced_test;
+    qb::pg::tcp::database other;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(other)) << qb::pg::test::pg_connect_error(other);
+    std::string told = "<not told>";
+    bool        done = false;
+    run_unit(
+        [&] {
+            qb::io::async::coro_scheduler().spawn(statements_unit(*db_,
+                                                                  {"INSERT INTO test_advanced_transactions (value) VALUES ('u1')", "COMMIT",
+                                                                   "BEGIN", "INSERT INTO test_advanced_transactions (value) VALUES ('u2')"},
+                                                                  true, told, done));
+        },
+        done);
+    EXPECT_EQ(told, "rethrown: the body threw");
+    EXPECT_FALSE(db_->in_transaction()) << "the block the body began was left open";
+    EXPECT_EQ(rows_seen(other, "u1"), 1);
+    EXPECT_EQ(rows_seen(other, "u2"), 0);
+    EXPECT_EQ(next_unit(*db_), "ok");
+    other.disconnect();
+}
+
+/// A COMMIT of the body that fails -- a deferred constraint -- is the unit's failure, with the server's error: 3.3.0 told
+/// it success, nothing committed. A block the body began after it is rolled back: the unit answers a failure, and what a
+/// caller retries is never half committed. A block the body began after a COMMIT that succeeded, whose COMMIT at the
+/// unit's end fails, is that failure (Huly QB-1283).
+TEST_F(AdvancedTransactionTest, ABodysCommitThatFailsIsTheUnitsFailure) {
+    using namespace transaction_advanced_test;
+    qb::pg::tcp::database other;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(other)) << qb::pg::test::pg_connect_error(other);
+    ASSERT_TRUE(db_->execute("DROP TABLE IF EXISTS test_advanced_children, test_advanced_parents", discard_query, discard_error).await());
+    ASSERT_TRUE(db_->execute("CREATE TABLE test_advanced_parents (id INTEGER PRIMARY KEY)", discard_query, discard_error).await());
+    ASSERT_TRUE(db_->execute("CREATE TABLE test_advanced_children (pid INTEGER REFERENCES test_advanced_parents (id) DEFERRABLE "
+                             "INITIALLY DEFERRED)",
+                             discard_query, discard_error)
+                    .await());
+    const std::string u1     = "INSERT INTO test_advanced_transactions (value) VALUES ('u1')";
+    const std::string u2     = "INSERT INTO test_advanced_transactions (value) VALUES ('u2')";
+    const std::string orphan = "INSERT INTO test_advanced_children VALUES (999)";
+    struct Row {
+        char const              *what;
+        std::vector<std::string> body;
+        long                     u1, u2;
+    };
+    for (auto const &row :
+         {Row{"the body's COMMIT fails", {u1, orphan, "COMMIT"}, 0, 0},
+          Row{"the body's COMMIT fails, then it begins another block: rolled back", {u1, orphan, "COMMIT", "BEGIN", u2}, 0, 0},
+          Row{"the body's COMMIT succeeds; the block it then begins fails at the unit's COMMIT", {u1, "COMMIT", "BEGIN", u2, orphan}, 1, 0}}) {
+        SCOPED_TRACE(row.what);
+        (void) db_->execute("DELETE FROM test_advanced_transactions WHERE value IN ('u1', 'u2', 'next')", discard_query, discard_error).await();
+        std::string told = "<not told>";
+        bool        done = false;
+        run_unit([&] { qb::io::async::coro_scheduler().spawn(statements_unit(*db_, row.body, false, told, done)); }, done);
+        EXPECT_EQ(told, "23503") << "the unit was not told the COMMIT's failure";
+        EXPECT_FALSE(db_->in_transaction());
+        EXPECT_EQ(rows_seen(other, "u1"), row.u1);
+        EXPECT_EQ(rows_seen(other, "u2"), row.u2) << "a unit that answers a failure committed what its body did";
+        EXPECT_EQ(next_unit(*db_), "ok");
+    }
+    (void) db_->execute("DROP TABLE IF EXISTS test_advanced_children, test_advanced_parents", discard_query, discard_error).await();
+    other.disconnect();
+}
+
+/**
+ * @brief What sharing a connection does, pinned: a statement another coroutine sends on the connection while a unit
+ *        runs is inside the unit's block -- committed with it, rolled back with it --, and a transaction-control
+ *        statement of another coroutine ends the block for the unit too (Huly QB-1283).
+ * @details Not a guarantee of isolation: there is none between coroutines that share a connection, through 3.3.0 and
+ *          since. A unit that must be isolated has a connection of its own.
+ */
+TEST_F(AdvancedTransactionTest, AStatementOfAnotherCoroutineOnTheConnectionRunsInTheUnitsBlock) {
+    using namespace transaction_advanced_test;
+    qb::pg::tcp::database other;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(other)) << qb::pg::test::pg_connect_error(other);
+    struct Row {
+        char const *what, *between;
+        bool        throws;
+        long        u1, o5, u2;
+        char const *told;
+    };
+    for (auto const &row :
+         {Row{"another coroutine's INSERT between: committed with the unit", "INSERT INTO test_advanced_transactions (value) VALUES ('o5')",
+              false, 1, 1, 1, "ok"},
+          Row{"another coroutine's INSERT between: rolled back with the unit", "INSERT INTO test_advanced_transactions (value) VALUES ('o5')",
+              true, 0, 0, 0, "rethrown: the body threw"},
+          Row{"another coroutine's COMMIT between: the unit's first row committed by it", "COMMIT", false, 1, 0, 1, "ok"}}) {
+        SCOPED_TRACE(row.what);
+        (void) db_->execute("DELETE FROM test_advanced_transactions WHERE value IN ('u1', 'u2', 'o5', 'next')", discard_query, discard_error)
+            .await();
+        std::string told = "<not told>";
+        bool        done = false;
+        run_unit([&] { qb::io::async::coro_scheduler().spawn(unit_with_another_between(*db_, row.between, row.throws, told, done)); }, done);
+        EXPECT_EQ(told, row.told);
+        EXPECT_FALSE(db_->in_transaction());
+        EXPECT_EQ(rows_seen(other, "u1"), row.u1);
+        EXPECT_EQ(rows_seen(other, "o5"), row.o5);
+        EXPECT_EQ(rows_seen(other, "u2"), row.u2);
+    }
+    other.disconnect();
+}
+
+/// A block a stream opened is the stream's: a unit whose body ended its own block and began a stream it did not await
+/// leaves that block to the stream, which ends it. Through 3.3.0 the unit's COMMIT ended it under the stream, whose
+/// cursor then failed (Huly QB-1283).
+TEST_F(AdvancedTransactionTest, AStreamsBlockABodyLeavesOpenIsTheStreams) {
+    using namespace transaction_advanced_test;
+    qb::pg::tcp::database other;
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(other)) << qb::pg::test::pg_connect_error(other);
+    std::string told = "<not told>", stream_told = "<not told>";
+    bool        done = false, stream_done = false, stream_open_at_answer = false;
+    run_unit(
+        [&] {
+            qb::io::async::coro_scheduler().spawn(unit_leaving_a_stream(*db_, stream_told, stream_done, told, stream_open_at_answer, done));
+        },
+        done);
+    ASSERT_TRUE(qb::pg::test::pump_until([&stream_done] { return stream_done; }, std::chrono::seconds(10)));
+    qb::pg::test::pump_for(std::chrono::milliseconds(20));
+    EXPECT_TRUE(stream_open_at_answer) << "the stream had ended when the unit answered: the case did not reach its window";
+    EXPECT_EQ(told, "ok");
+    EXPECT_EQ(stream_told, "ok") << "the unit ended the stream's block";
+    EXPECT_FALSE(db_->in_transaction());
+    EXPECT_EQ(rows_seen(other, "u1"), 1);
+    EXPECT_EQ(next_unit(*db_), "ok");
+    other.disconnect();
 }

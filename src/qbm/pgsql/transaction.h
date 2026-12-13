@@ -487,6 +487,14 @@ public:
         return p != nullptr && p->block_begin_queued();
     }
 
+    /// Whether the block in progress on the connection has an owner -- a unit or a stream that opened it and ends it --,
+    /// rather than plain SQL (Huly QB-1283).
+    [[nodiscard]] virtual bool
+    block_owned() const noexcept {
+        const Transaction *p = parent();
+        return p != nullptr && p->block_owned();
+    }
+
     /// The owner of `watch` is gone while its block may be open: the root ends it by the owner's own rule -- a sync point,
     /// then ROLLBACK only if the block is still open there (Huly QB-1283). A node forwards it up.
     virtual void
