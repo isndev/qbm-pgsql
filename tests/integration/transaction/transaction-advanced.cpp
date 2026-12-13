@@ -1066,3 +1066,99 @@ TEST_F(AdvancedTransactionTest, ABodyThatEndsItsBlockIsToldHowItEnded) {
     EXPECT_FALSE(run("INSERT INTO qb_body_parent VALUES (3)")) << "the chained transaction was not committed";
     (void) run("DROP TABLE IF EXISTS qb_body_child, qb_body_parent");
 }
+
+namespace transaction_advanced_test {
+/// What the connection reads around a prepare_reconnect() made inside a block.
+struct Reading {
+    bool                     in_block = false;
+    qb::io::connection_state state    = qb::io::connection_state::idle;
+    int                      pid      = 0;
+    std::string              error;
+};
+
+inline Reading
+reading_of(qb::pg::tcp::database &db) {
+    return Reading{db.in_transaction(), db.state(), db.backend_pid(), db.error().what()};
+}
+
+/// A unit of work whose body calls prepare_reconnect() between its two statements; its with_transaction's verdict, "ok"
+/// once it committed.
+qb::io::async::task<std::string>
+unit_calling_prepare_reconnect(qb::pg::tcp::database &db, Reading &before, Reading &after) {
+    auto r = co_await qb::pg::with_transaction(db, [&db, &before, &after](Transaction &tr) -> qb::io::async::task<void> {
+        auto one = co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('reconnect-in-body-1')");
+        if (!one.ok())
+            throw qb::pg::transaction_abort{one.error()};
+        before = reading_of(db);
+        db.prepare_reconnect();
+        after    = reading_of(db);
+        auto two = co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('reconnect-in-body-2')");
+        if (!two.ok())
+            throw qb::pg::transaction_abort{two.error()};
+    });
+    co_return r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief prepare_reconnect() inside a unit's open block does nothing, in every build: the block goes on and commits
+ *        (Huly QB-1283).
+ *
+ * It is for a connection with no session: its guards make it do nothing while a session is ready, and under a completion
+ * callback of the connection; past them, it resets what a session leaves -- the transaction status, the block's record.
+ * Called inside a block -- from a with_transaction body between its two statements, and from a statement's callback in a
+ * fluent block -- it leaves the connection as it was: in the block, ready, the same backend, error() unchanged; the block
+ * then commits, its rows read back. Its resets moved above the guards, in_transaction() reads false inside the block.
+ */
+TEST_F(AdvancedTransactionTest, PrepareReconnectInsideAUnitsBlockDoesNothing) {
+    using namespace transaction_advanced_test;
+    auto rows = [this](std::string const &like) {
+        auto c =
+            db_->execute("SELECT count(*)::int FROM test_advanced_transactions WHERE value LIKE '" + like + "'", discard_query, discard_error)
+                .await();
+        return c ? c.results()[0][0].as<int>() : -1;
+    };
+    const int pid = db_->backend_pid();
+    ASSERT_NE(pid, 0) << "the session has no backend";
+
+    // From the body of a unit of work, between its two statements.
+    Reading    before, after;
+    const auto verdict = qb::io::async::run_sync(unit_calling_prepare_reconnect(*db_, before, after));
+    EXPECT_TRUE(before.in_block) << "the call was not made inside the block: the case tests nothing";
+    EXPECT_TRUE(after.in_block) << "prepare_reconnect() ended the block's status";
+    EXPECT_EQ(after.state, qb::io::connection_state::ready) << "prepare_reconnect() left the session";
+    EXPECT_EQ(after.pid, pid) << "prepare_reconnect() forgot the session's backend";
+    EXPECT_EQ(after.error, before.error) << "prepare_reconnect() reset error() inside the block";
+    EXPECT_EQ(verdict, "ok") << "the block did not commit";
+    EXPECT_EQ(rows("reconnect-in-body-%"), 2) << "the block's rows were not committed";
+
+    // From a statement's callback, inside a fluent block.
+    Reading before_cb, after_cb;
+    bool    called = false, failed = false;
+    db_->begin(
+        [&](Transaction &t) {
+            t.execute(
+                "INSERT INTO test_advanced_transactions (value) VALUES ('reconnect-in-callback-1')",
+                [&](Transaction &, results) {
+                    called    = true;
+                    before_cb = reading_of(*db_);
+                    db_->prepare_reconnect();
+                    after_cb = reading_of(*db_);
+                },
+                [&failed](error::db_error const &) { failed = true; });
+            t.execute("INSERT INTO test_advanced_transactions (value) VALUES ('reconnect-in-callback-2')", discard_query,
+                      [&failed](error::db_error const &) { failed = true; });
+        },
+        [&failed](error::db_error const &) { failed = true; });
+    (void) db_->await(); // the two statements and the COMMIT
+    ASSERT_TRUE(called) << "the statement's callback never ran";
+    EXPECT_FALSE(failed) << "the block failed";
+    EXPECT_TRUE(before_cb.in_block) << "the callback did not run inside the block: the case tests nothing";
+    EXPECT_TRUE(after_cb.in_block) << "prepare_reconnect() ended the block's status";
+    EXPECT_EQ(after_cb.state, qb::io::connection_state::ready) << "prepare_reconnect() left the session";
+    EXPECT_EQ(after_cb.pid, pid) << "prepare_reconnect() forgot the session's backend";
+    EXPECT_EQ(after_cb.error, before_cb.error) << "prepare_reconnect() reset error() under the callback";
+    EXPECT_FALSE(db_->in_transaction()) << "the block was not ended";
+    EXPECT_EQ(rows("reconnect-in-callback-%"), 2) << "the block's rows were not committed";
+    EXPECT_EQ(db_->backend_pid(), pid) << "the session is not the one the block ran in";
+}

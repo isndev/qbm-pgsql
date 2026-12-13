@@ -9971,6 +9971,33 @@ TEST(PgsqlStartupError, TheLastBlocksFailureIsTheSessions) {
     }
 }
 
+// prepare_reconnect() between two attempts of a run does nothing: the run owns the connection. No session, no link and
+// no callback of the connection on the stack there -- the run's state is what says so. Ran whole, it reset error(), the
+// last attempt's, under the run. The run then makes its second attempt and is spent as if the call had not been made.
+TEST(PgsqlStartupError, PrepareReconnectBetweenTwoAttemptsOfARunDoesNothing) {
+    Backend backend({kTooManyForRole, kTooManyForRole});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database    db;
+    std::vector<std::string> between;
+    auto                     said   = std::make_shared<Said>();
+    auto                     policy = two_attempts(db, between).with_initial_delay(500ms);
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, backend.dsn(), std::move(policy), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the run is not between two attempts";
+    const std::string before = db.error().what();
+    ASSERT_EQ(std::string{db.error().code}, "53300") << "error() is not the first attempt's: the case tests nothing";
+    db.prepare_reconnect();
+    EXPECT_EQ(db.state(), qb::io::connection_state::connecting) << "prepare_reconnect() moved the run";
+    EXPECT_EQ(std::string{db.error().what()}, before) << "prepare_reconnect() reset error() between two attempts";
+    EXPECT_EQ(std::string{db.error().code}, "53300");
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the run never answered";
+    const auto o = outcome_of(backend, db, said->ok);
+    EXPECT_EQ(o.startups, 2) << "the run did not make its second attempt";
+    EXPECT_FALSE(o.connected);
+    EXPECT_EQ(o.reason, qb::io::down_reason::retries_exhausted);
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: too many connections for role \"test\" (SQLSTATE 53300)");
+}
+
 int
 main(int argc, char **argv) {
     qb::io::async::init();
