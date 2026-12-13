@@ -328,7 +328,7 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:115-193, tests/integration/api/coro-api.cpp:314-351 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:116-195, tests/integration/api/coro-api.cpp:314-351 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown
@@ -372,7 +372,7 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:118-123,127-128, src/qbm/pgsql/transaction.h:436-439 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:119-124,128-129, src/qbm/pgsql/transaction.h:436-439 -->
 
 ---
 

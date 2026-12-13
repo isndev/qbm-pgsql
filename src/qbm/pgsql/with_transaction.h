@@ -23,6 +23,7 @@
 #include <qb/io/async/coroutine.h>
 #include <qb/utility/compat.h>
 
+#include "./commands.h" // pg_not_connected_error(), begin_watched(), block_owner, sync_point()
 #include "./common.h"
 #include "./pg_reply.h"
 #include "./transaction.h"
@@ -157,9 +158,10 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         rethrow_ex = std::current_exception();
     }
     auto succeed = [&value]() {
-        if constexpr (std::is_void_v<T>)
+        if constexpr (std::is_void_v<T>) {
+            (void) value; // a capture a void body does not read: clang -Wunused-lambda-capture
             return ::qb::pg::Reply<void>::success();
-        else
+        } else
             return ::qb::pg::Reply<T>::success(std::move(*value));
     };
 
