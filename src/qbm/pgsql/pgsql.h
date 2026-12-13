@@ -2206,6 +2206,7 @@ private:
     bool         _ready_for_query           = false;   ///< Flag indicating if ready for next query
     bool         _first_tag                 = true;    ///< No CommandComplete of the query in flight was read yet
     bool         _last_txn_failed           = false;   ///< The last block a statement ended had failed (last_transaction_failed())
+    unsigned     _block_begins_queued       = 0;       ///< The units' BEGINs queued and not answered (block_begin_queued())
     unsigned     _completion_callback_depth = 0;       ///< Keep a callback's Transaction owner alive until it returns
     unsigned     _drain_depth               = 0;       ///< fail_all_pending_counted() on the stack: it runs failure callbacks
     enum class DeferredDisconnect { none, client, transport };
@@ -4732,6 +4733,17 @@ public:
     [[nodiscard]] bool
     last_transaction_failed() const noexcept override {
         return _last_txn_failed;
+    }
+
+    /// The BEGINs of units queued and not answered (BlockBegin) (Huly QB-1283).
+    void
+    note_block_begin_(int delta) noexcept override {
+        _block_begins_queued = static_cast<unsigned>(static_cast<int>(_block_begins_queued) + delta);
+    }
+
+    [[nodiscard]] bool
+    block_begin_queued() const noexcept override {
+        return _block_begins_queued != 0;
     }
 
     /// The record of the block a unit of work opened, kept while that block is open (block_watch) (Huly QB-1283).

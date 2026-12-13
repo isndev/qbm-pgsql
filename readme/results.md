@@ -15,7 +15,7 @@ mismatches), [transaction.md](./transaction.md) (the `status` / `await()` path).
 
 ## Summary
 
-A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6232-6238`) for the result-set class, which
+A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6244-6250`) for the result-set class, which
 is defined as `qb::pg::resultset` (`resultset.h:104`). The form `detail::resultset` resolves to the same type via a
 `using namespace qb::pg;` directive (`pgsql.h:432`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
 `results` is the recommended public name. You reach a result set through three paths:
@@ -55,7 +55,7 @@ qb::pg::results owned = borrowed.deep_snapshot();   // safe to keep after the ca
 
 The coroutine path does this for you: a successful `co_await` delivers `rs.deep_snapshot()`, so the `Reply<resultset>`
 owns a deep copy and stays valid after the transaction's transient buffers are reused (
-`src/qbm/pgsql/commands.h:1646,1674,1776`).
+`src/qbm/pgsql/commands.h:1651,1679,1781`).
 
 ### `operator bool` reflects rows, not DML success
 
@@ -124,10 +124,10 @@ The `result` here is borrowing. If you need the rows after this lambda returns, 
 ### From `await()` (blocking)
 
 For a blocking drain, pass the discard sentinels and call `await()`. The returned `status` is convertible to `bool`;
-`status.results()` returns the result set for that drain (`transaction.h:1147`).
+`status.results()` returns the result set for that drain (`transaction.h:1163`).
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1146-1149,1167 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1162-1165,1183 -->
 #include <qbm/pgsql/pgsql.h>
 
 auto st = db.execute("SELECT 1 AS x", qb::pg::discard_query, qb::pg::discard_error).await();
@@ -139,7 +139,7 @@ if (st) {
 
 `status::operator bool` is truthy only when the batch drained with no failed sub-result and
 `_error.sqlstate == sqlstate::unknown_code` (the success sentinel) — always test it before calling `results()` (
-`transaction.h:1136-1139`).
+`transaction.h:1152-1155`).
 
 ---
 

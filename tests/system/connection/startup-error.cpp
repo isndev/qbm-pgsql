@@ -8233,9 +8233,10 @@ TEST(PgsqlStartupError, ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUni
     }
 }
 
-// Two units of work begun in one drain: both pass the entry test -- no BEGIN answered yet --, and the second's BEGIN
-// finds the first's block open (PostgreSQL's 25001: the BEGIN changes nothing). That block is not the second's: it is
-// refused, "already in a transaction block", its body never runs and it sends nothing more; the first commits its own.
+// Two units of work begun in one drain: the first's BEGIN is queued, not answered yet. The second is refused at its
+// entry, "already in a transaction block": it sends nothing -- through 3.3.0 and since, its BEGIN, its mode and its
+// statement timeout with it, ran in the first's block before it was refused --, its body never runs; the first commits
+// its own (Huly QB-1283).
 TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
     TxSession   s;
     std::string a = "<not answered>", b = "<not answered>";
@@ -8248,7 +8249,7 @@ TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
     EXPECT_TRUE(a_ran);
     EXPECT_NE(b, "ok") << "the second unit ran in the first's block";
     EXPECT_FALSE(b_ran) << "the second unit's body ran in a block that is not its own";
-    EXPECT_EQ(s.backend.read(), "BEGIN | BEGIN | INSERT INTO T VALUES (1) | COMMIT");
+    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT") << "the refused unit sent something";
 }
 
 // A body that ends its block and begins another in one string (`COMMIT; BEGIN`): its block ended there, committed --

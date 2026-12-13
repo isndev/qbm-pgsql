@@ -713,6 +713,7 @@ public:
         : Transaction(parent)
         , _watch(std::move(watch))
         , _complete(std::move(complete)) {
+        note_block_begin_(+1); // queued: until it is answered or dropped, another unit is refused at its entry
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
             [this](auto const &err) {
@@ -721,6 +722,10 @@ public:
                 if (_parent)
                     _parent->on_sub_command_failed(err);
             })));
+    }
+
+    ~BlockBegin() {
+        note_block_begin_(-1);
     }
 
     void

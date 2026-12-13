@@ -120,7 +120,9 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // BEGIN while already in a block warns 25001 and flattens the nesting — the inner scope's
     // COMMIT/ROLLBACK would end the OUTER transaction and the other scope's writes would run
     // outside any transaction (silent lost isolation). Reject it loudly; use SAVEPOINTs to nest.
-    if (tr.in_transaction())
+    // Nor while another unit's BEGIN is queued and not answered yet: it opens a block this unit would land in -- its
+    // BEGIN, with its mode and its statement timeout, run in the other's block before it is refused (Huly QB-1283).
+    if (tr.in_transaction() || tr.block_begin_queued())
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
     block_owner  owner{std::make_shared<block_watch>()};
     block_watch &watch = *owner.watch;

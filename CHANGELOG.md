@@ -145,8 +145,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   committed when the ERROR and its ReadyForQuery came in two reads (106 rounds of 300); a wrapper destroyed in the
   middle of its body -- a caller's deadline -- left its block open on the connection, every later `with_transaction`
   refused. 3.3.0, read, has all three. Now the unit's BEGIN arms a record of the block it opens -- only a BEGIN that
-  OPENED it: one that finds a block open is refused, its body never run --; the connection updates that record at the
-  messages of the statements that run in the block, and lets it go where the block ends; every decision is taken at a
+  OPENED it; a unit begun while another unit's BEGIN is queued, or a block is open, is refused at its entry and sends
+  nothing (3.3.0, run, sent its BEGIN -- its mode and its statement timeout with it -- into the other unit's block, ran
+  its body there and told it success) --; the connection updates that record at the messages of the statements that run in the block, and lets it go where the block ends; every decision is taken at a
   sync point -- once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT
   if open and sound, ROLLBACK if failed, nothing if the body ended it (its outcome: success for a COMMIT, a ROLLBACK,
   a PREPARE TRANSACTION the server accepted, the server's error for one answered against it); after a failed COMMIT,
@@ -162,7 +163,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AnAbandonedBlockSurvivesEveryTeardownOrder`; on PostgreSQL itself
   (`tests/integration/transaction/transaction-advanced.cpp`): `AFailedCommitThatRanEndsNoOtherUnitsTransaction` (20
   rounds a row: the other unit waiting, retrying, beside a stream, and a control),
-  `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN).
+  `ABodyThatEndsItsBlockIsToldHowItEnded` (300 rounds, a dry run, COMMIT AND CHAIN),
+  `ARefusedUnitSendsNothingIntoAnotherUnitsBlock`.
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
   ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
   --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in

@@ -471,6 +471,22 @@ public:
             _parent->watch_block_(watch);
     }
 
+    /// A unit's BEGIN -- a with_transaction's, a query_stream's own -- is queued on the connection (+1), or answered or
+    /// dropped (-1): the root counts them, so that a unit that begins meanwhile is refused before it sends anything
+    /// (Huly QB-1283). A node forwards it up.
+    virtual void
+    note_block_begin_(int delta) noexcept {
+        if (_parent != nullptr)
+            _parent->note_block_begin_(delta);
+    }
+
+    /// Whether a unit's BEGIN is queued on the connection and not answered yet (note_block_begin_()).
+    [[nodiscard]] virtual bool
+    block_begin_queued() const noexcept {
+        const Transaction *p = parent();
+        return p != nullptr && p->block_begin_queued();
+    }
+
     /// The owner of `watch` is gone while its block may be open: the root ends it by the owner's own rule -- a sync point,
     /// then ROLLBACK only if the block is still open there (Huly QB-1283). A node forwards it up.
     virtual void

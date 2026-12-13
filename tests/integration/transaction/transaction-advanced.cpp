@@ -1162,3 +1162,51 @@ TEST_F(AdvancedTransactionTest, PrepareReconnectInsideAUnitsBlockDoesNothing) {
     EXPECT_EQ(rows("reconnect-in-callback-%"), 2) << "the block's rows were not committed";
     EXPECT_EQ(db_->backend_pid(), pid) << "the session is not the one the block ran in";
 }
+
+namespace transaction_advanced_test {
+/// A read-write unit: what `transaction_read_only` reads in its block, what its INSERT is told, its verdict.
+qb::io::async::task<void>
+read_write_unit(qb::pg::tcp::database &db, std::string &read_only, std::string &insert_told, std::string &verdict, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, [&read_only, &insert_told](Transaction &tr) -> qb::io::async::task<void> {
+        auto ro     = co_await tr.execute("SHOW transaction_read_only");
+        read_only   = ro.ok() && !ro.result().empty() ? ro.result()[0][0].template as<std::string>() : std::string{"?"};
+        auto i      = co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('read-write-unit')");
+        insert_told = i.ok() ? std::string{"ok"} : std::string{i.error().code};
+        if (!i.ok())
+            throw qb::pg::transaction_abort{i.error()};
+    });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
+    done    = true;
+}
+
+/// A READ ONLY unit of one statement; its verdict.
+qb::io::async::task<void>
+read_only_unit(qb::pg::tcp::database &db, std::string &verdict, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, qb::pg::transaction_mode{qb::pg::isolation_level::read_committed, true},
+                                                [](Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute("SELECT 1"); });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    done    = true;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A unit refused because another unit's block is open or being opened sends nothing (Huly QB-1283).
+ *
+ * Two units begun in one pass, the second READ ONLY: the first's BEGIN is queued, not answered. The second is refused
+ * at its entry; its BEGIN, sent before, ran in the first's block with its mode -- PostgreSQL 18.7 applies the options of
+ * a BEGIN that finds a block open --, and the first unit's INSERT failed "cannot execute INSERT in a read-only
+ * transaction" (25006).
+ */
+TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoAnotherUnitsBlock) {
+    using namespace transaction_advanced_test;
+    std::string read_only = "?", insert_told = "<not run>", a = "<not answered>", b = "<not answered>";
+    bool        a_done = false, b_done = false;
+    qb::io::async::coro_scheduler().spawn(read_write_unit(*db_, read_only, insert_told, a, a_done));
+    qb::io::async::coro_scheduler().spawn(read_only_unit(*db_, b, b_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, std::chrono::seconds(10)));
+    EXPECT_NE(b.find("already in a transaction block"), std::string::npos) << "the second unit: " << b;
+    EXPECT_EQ(read_only, "off") << "the first unit's block runs under the mode of the second's BEGIN";
+    EXPECT_EQ(insert_told, "ok");
+    EXPECT_EQ(a, "ok");
+    EXPECT_FALSE(db_->in_transaction());
+}
