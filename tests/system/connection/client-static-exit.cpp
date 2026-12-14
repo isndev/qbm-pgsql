@@ -190,6 +190,10 @@ protected:
     SetUp() override {
         Base::SetUp();
 #ifdef QB_STATIC_EXIT_DAEMON
+        // The suite's one rule (pg_network_refused()): a skip only where the network refused the connection; a server
+        // that answered and a connect that failed anyway -- its error, the client's own verdict -- is a failure.
+        if (!daemon_serves() && !qb::pg::test::pg_network_refused(qb::pg::test::dsn_tcp_string()))
+            FAIL() << "postgres at " << qb::pg::test::dsn_tcp_string() << " answered, and the connect failed: " << g_daemon_unserved;
         if (!daemon_serves())
             GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " (postgres at " << qb::pg::test::dsn_tcp_string() << ": "
                          << g_daemon_unserved << ")";

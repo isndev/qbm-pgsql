@@ -52,7 +52,7 @@ Each integration fixture connects in `SetUp()` and skips when the connect fails.
 up?" probe; the skip is per fixture.
 
 ```cpp
-// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:181-186
+// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:190-195
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
@@ -62,11 +62,12 @@ void SetUp() override {
 
 One rule decides what a failed connect is: a connect the network refused -- nothing accepts a TCP connection at the
 DSN's address within 2 s, or no socket file is at its path (`pg_network_refused()`) -- says the server is down, and
-every test in that suite reports as *skipped* (not failed); a connect the server answered with an error -- a wrong
-password, a missing database, a role's connection limit (53300): it carries the server's fields
-(`pg_server_answered()`) -- is a failure. The message carries the DSN and the client's own error (`pg_unreachable()`,
-`pg_connect_error()`) -- its `down_reason()` and `error()`, with the SQLSTATE of an error the server sent; a build that
-cannot answer the server's authentication method (no OpenSSL: neither MD5 nor SCRAM) skips, naming it. A green CTest
+every test in that suite reports as *skipped* (not failed); every other failed connect is a failure: the server's
+error (a wrong password, a missing database, a role's connection limit: it carries the server's fields), or a sound
+server the client refuses by its own verdict (`require_auth`, `channel_binding`). A build that cannot answer the
+server's authentication (no OpenSSL: neither MD5 nor SCRAM) skips, naming it (`pg_build_cannot_answer()`). The
+message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
+and `error()`, with the SQLSTATE of an error the server sent. A green CTest
 run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
 the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 53
 registered, 34 executed, 19 skipped (macOS arm64, a build with OpenSSL). The sentinel marks the whole binary Skipped, a

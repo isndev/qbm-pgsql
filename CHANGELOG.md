@@ -53,7 +53,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   asks LeakSanitizer. The 26 cases pass on the code as it was: no product line changes. The peer is a scripted
   backend, so the binary needs no daemon; `qbm-pgsql-test-integration-client-static-exit` is the same source with the
   relay in front of the live PostgreSQL, registered where the build has OpenSSL (without it the module answers
-  neither MD5 nor SCRAM) and skipped, not failed, when no connection to the daemon becomes ready. The contract is stated where it lives -- a database destroyed is not
+  neither MD5 nor SCRAM) and skipped, not failed, only where the network refuses the connection to the daemon -- a
+  daemon that answers and a connect that fails anyway is a failure. The contract is stated where it lives -- a database
+  destroyed is not
   disconnected: the queries in flight and queued are discarded with it and none of their callbacks runs -- in
   `readme/connection.md` and the `llm/` reference.
 

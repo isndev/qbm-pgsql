@@ -101,8 +101,9 @@ pg_connect_error(Db const &db) {
 /**
  * @brief The suite's one rule on a connect that failed (Huly QB-1283): a connect REFUSED BY THE NETWORK -- nothing
  * accepts a TCP connection at @p dsn's address within 2 s (refused, unreachable, no answer), or no socket file is at its
- * path -- says the daemon is not there: a skip. A connect the server answered with an error -- a wrong password, a
- * missing database, a role's connection limit (pg_server_answered()) -- is a failure.
+ * path -- says the daemon is not there: a skip. Any other failed connect is a failure: the server's error (a wrong
+ * password, a missing database, a role's connection limit), or a sound server the client refuses -- but a build that
+ * cannot answer the server's authentication (pg_build_cannot_answer()).
  */
 [[nodiscard]] inline bool
 pg_network_refused(std::string const &dsn) {
@@ -117,11 +118,18 @@ pg_network_refused(std::string const &dsn) {
     }
 }
 
-/// Whether the server answered @p db's connect with an error: it carries the server's fields (pg_network_refused()).
+/// Whether this build cannot answer the authentication the server asked for -- a build without OpenSSL, a server that
+/// asks for SCRAM or MD5: the build's capability, not the client's verdict on a sound server, and the one skip besides
+/// the network's refusal (pg_network_refused()).
 template <typename Db>
 [[nodiscard]] bool
-pg_server_answered(Db const &db) {
-    return db.error().server_fields() != nullptr;
+pg_build_cannot_answer(Db const &db) {
+#ifndef QB_HAS_SSL
+    return std::string{db.error().what()}.find("which this build cannot perform") != std::string::npos;
+#else
+    (void) db;
+    return false;
+#endif
 }
 
 /// What a fixture whose first connection to @p dsn failed prints after @ref kDaemonUnreachableSentinel: the DSN and
@@ -147,15 +155,16 @@ pg_lost(Db const &db, std::string const &dsn = dsn_tcp_string()) {
 
 /**
  * In a fixture's `SetUp` (GTEST_SKIP and FAIL return from the function they are written in): @p db did not connect to
- * @p dsn. The suite's one rule (pg_network_refused()): the sentinel -- the binary's daemon is unreachable, the binary
- * Skipped -- while no connection of this process reached that DSN and the server did not answer with an error; a
- * FAILURE with the client's error where the server answered with one (a wrong password, a missing database, a role's
- * connection limit) or once a connection of this process reached the DSN (the daemon went away mid-binary): the
- * sentinel would hide both (Huly QB-1283).
+ * @p dsn. The suite's one rule: the sentinel -- the binary's daemon is unreachable, the binary Skipped -- only where the
+ * network refused the connection (pg_network_refused()) and no connection of this process reached that DSN, or where
+ * this build cannot answer the authentication the server asked for (pg_build_cannot_answer()); every other failed
+ * connect is a FAILURE with the client's error -- a server's error, a sound server the client refuses (its own verdict:
+ * `require_auth`, `channel_binding`), a daemon that went away mid-binary: the sentinel would hide each (Huly QB-1283).
  */
 #define QB_PG_DAEMON_UNREACHABLE(db, dsn)                                                                          \
     do {                                                                                                           \
-        if (::qb::pg::test::pg_reached_before(dsn) || ::qb::pg::test::pg_server_answered(db))                      \
+        if (::qb::pg::test::pg_reached_before(dsn)                                                                 \
+            || !(::qb::pg::test::pg_network_refused(dsn) || ::qb::pg::test::pg_build_cannot_answer(db)))           \
             FAIL() << ::qb::pg::test::pg_lost((db), (dsn));                                                        \
         GTEST_SKIP() << ::qb::pg::test::kDaemonUnreachableSentinel << ::qb::pg::test::pg_unreachable((db), (dsn)); \
     } while (0)

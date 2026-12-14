@@ -2372,8 +2372,9 @@ rule_on(qb::pg::tcp::database &db, std::string const &dsn, ::testing::TestPartRe
 } // namespace startup_error_test
 
 // The suite's one rule on a connect that failed (tests/shared/pg_integration_fixture.hpp): a connect the network refused
-// is a skip -- the daemon is not there --; one the server answered with an error is a failure, as is one that fails
-// once a connection of the process reached that address (Huly QB-1283).
+// is a skip -- the daemon is not there --; every other is a failure: one the server answered with an error, one where
+// the client refused a sound server, one that fails once a connection of the process reached that address (Huly
+// QB-1283).
 TEST(PgsqlStartupError, TheSuitesRuleSkipsOnlyAConnectTheNetworkRefused) {
     std::string refused;
     {
@@ -2405,6 +2406,22 @@ TEST(PgsqlStartupError, TheSuitesRuleSkipsOnlyAConnectTheNetworkRefused) {
         EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed()) << results.GetTestPartResult(0).message();
         EXPECT_NE(std::string{results.GetTestPartResult(0).message()}.find("28P01"), std::string::npos)
             << results.GetTestPartResult(0).message();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a sound server the client refuses: its own verdict, never an absent daemon");
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        const std::string     dsn = backend.dsn() + "?require_auth=md5";
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(dsn)));
+        EXPECT_FALSE(qb::pg::test::pg_network_refused(dsn)) << "a server listens there";
+        ::testing::TestPartResultArray results;
+        rule_on(db, dsn, results);
+        ASSERT_EQ(results.size(), 1);
+        EXPECT_TRUE(results.GetTestPartResult(0).fatally_failed()) << results.GetTestPartResult(0).message();
         db.disconnect();
         (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
         backend.join();
