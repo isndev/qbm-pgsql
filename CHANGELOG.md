@@ -98,7 +98,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   port, with or without credentials, or inside the brackets is refused, naming the place (3.3.0 kept it in the
   address or in the database's name, and the address dropped what followed it); a host with no `[database]` after it,
   or a `[database]` with no `]`, is refused (3.3.0 dropped the host, or the database's name, and accepted the string);
-  white space before the `]` is stripped, as through 3.3.0, and is now
+  a socket's path keeps its `=` after credentials too; an IPv6 address is written without brackets, its port last
+  (`tcp://u:p@::1:5432[db]`, the form that reached it in 3.3.0 and does now), and `[::1]:5432[db]` is refused, naming
+  that form (3.3.0 read `::1` as the database and connected nowhere); white space before the `]` is stripped, as
+  through 3.3.0, and is now
   documented, with every character a string cannot carry (it has no escaping; the struct's fields carry any byte).
   `connect(dsn)`, `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once for a string
   they refuse, never throwing (3.3.0, read, let the parser's exception out of each while the connection was idle or

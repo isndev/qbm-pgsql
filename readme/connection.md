@@ -165,7 +165,7 @@ attempts (Huly QB-111).
 | `alias=`        | optional leading label, e.g. `readonly=tcp://…`                                       |
 | `scheme`        | `tcp`, `ssl`, or `socket` (used to build the `qb::io::uri`; see the alias note above) |
 | `user:password` | credentials, `@`-separated from the host                                              |
-| `host:port`     | port optional; PostgreSQL default is `5432`                                           |
+| `host:port`     | port optional; PostgreSQL default is `5432`. An IPv6 address is written without brackets and with its port, the last `:` beginning it: `tcp://user:pass@::1:5432[db]` (3.3.0 and since; `[::1]:5432[db]` is refused, naming that form -- 3.3.0 read `::1` as the database; with no port, the address's last group is read as one) |
 | `[database]`    | database name in **square brackets** — this module's convention, not a libpq URI      |
 | `?name=value&…` | after the database, libpq's URI parameters: `channel_binding` (`disable`, `prefer`, `require`), `require_auth` (libpq's list), `ssl_verify` (`none`, `full`); white space may follow. Any other text after the database, an unknown name, a value that is not one or a name given twice is refused, naming it (3.3.0 accepted and ignored any text there) |
 

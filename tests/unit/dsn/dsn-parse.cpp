@@ -205,8 +205,10 @@ TEST(DsnParse, AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused) {
 
 /// A string with no credentials reads its host and port where a user and a password would be: a `?` list or a `=` there
 /// -- applied by none of the fields, dropped by the address -- is refused as it is after an `@`; a socket's path keeps
-/// its `=`. A host with no [database] after it, or a [database] with no `]`, is refused: through 3.3.0 the host and the
-/// database's name were dropped, the string accepted (Huly QB-1283).
+/// its `=`, credentials before it or not. A host with no [database] after it, or a [database] with no `]`, is refused:
+/// through 3.3.0 the host and the database's name were dropped, the string accepted. An IPv6 address is written without
+/// brackets, its port last (3.3.0 and since); in brackets it is refused, naming that form -- 3.3.0 read it as the
+/// database (Huly QB-1283).
 TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
     struct Row {
         char const *dsn, *words;
@@ -219,12 +221,21 @@ TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
           Row{"socket:///tmp/.s.PGSQL.5432?require_auth=none[db]", "a '?' list in the host and port"},
           Row{"tcp://h=1:5432[db]", "a '=' in the host and port"}, Row{"tcp://h:54=32[db]", "a '=' in the host and port"},
           Row{"tcp://u:p@h:5432", "a host with no [database] after it"}, Row{"tcp://h:5432", "a host with no [database] after it"},
-          Row{"tcp://u:p@h:5432[db", "a [database] with no ']'"}}) {
+          Row{"tcp://u:p@h:5432[db", "a [database] with no ']'"},
+          Row{"tcp://u:p@[::1]:5432[db]", "without brackets, its port last: user:password@::1:5432[database]"},
+          Row{"tcp://[::1]:5432[db]", "without brackets, its port last: user:password@::1:5432[database]"}}) {
         const std::string got = refusal_of(row.dsn);
         EXPECT_NE(got.find(row.words), std::string::npos) << row.dsn << " -> " << got;
     }
     const auto path = parse("socket:///tmp/a=b/.s.PGSQL.5432[db]");
     EXPECT_EQ(path.uri, "/tmp/a=b/.s.PGSQL.5432") << "a socket's path keeps its '='";
+    const auto path_after_credentials = parse("socket://u:p@/tmp/a=b/.s.PGSQL.5432[db]");
+    EXPECT_EQ(path_after_credentials.uri, "/tmp/a=b/.s.PGSQL.5432") << "a socket's path keeps its '=' after credentials too";
+    EXPECT_EQ(path_after_credentials.user, "u");
+    EXPECT_EQ(path_after_credentials.password, "p");
+    const auto v6 = parse("tcp://u:p@::1:5432[db]");
+    EXPECT_EQ(v6.uri, "::1:5432") << "the IPv6 form that reaches the address";
+    EXPECT_EQ(v6.database, "db");
     const auto empty = parse("tcp://u:p@[db]");
     EXPECT_EQ(empty.uri, "");
     EXPECT_EQ(empty.database, "db");

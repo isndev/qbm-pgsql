@@ -268,14 +268,14 @@ struct connect_string_parser {
                         if (state == alias) {
                             opts.alias.swap(current);
                             state = schema;
-                        } else if (state == user || state == password) {
-                            current.push_back(*p);
+                        } else if (state == user || state == password || (state == url && current.rfind('/', 0) == 0)) {
+                            current.push_back(*p); // and in a socket's path after credentials, as without them
                         } else {
                             throw std::runtime_error(std::string{"invalid connection string: a '=' "}
                                                      + (state == schema     ? "after the alias's (a second alias?)"
                                                         : state == database ? "inside [database] (parameters go after the ']')"
                                                                             : "in the host and port")
-                                                     + " -- a '=' is kept only in the user and the password");
+                                                     + " -- a '=' is kept only in the user, the password and a socket's path");
                         }
                     } else if (*p == '?' && (state == url || state == database)) {
                         // Parameters are read after the `]` only: anywhere else they would be accepted and ignored.
@@ -340,6 +340,11 @@ struct connect_string_parser {
                     } else if (*p == ']') {
                         // current string is database
                         if (state == database) {
+                            // `[::1]:5432[db]`: an IPv6 address in brackets, read as a database with no host before it.
+                            // The form that reaches it -- through 3.3.0 and since -- has no brackets, its port last.
+                            if (opts.uri.empty() && p + 1 != literal.end() && *(p + 1) == ':')
+                                throw std::runtime_error("invalid connection string: an IPv6 address in brackets -- write it without "
+                                                         "brackets, its port last: user:password@::1:5432[database]");
                             opts.database.swap(current);
                             state = done;
                             // What follows the database: its parameters, then white space -- never text accepted and
