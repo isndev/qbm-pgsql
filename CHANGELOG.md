@@ -175,10 +175,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   QB-1283).** In 3.3.0 a body whose own `COMMIT` failed -- a deferred constraint, `E:23503 | Z:I` -- was told
   success, its rows not committed; and a body that went on to open a block of its own by plain SQL (`COMMIT; BEGIN;
   ...`) had that block committed by the unit's final COMMIT while being told success (PostgreSQL 18.7, run). Now the unit answers the
-  server's error, and it ends the block plain SQL left open on its connection by what it answers: COMMIT when it answers
-  success, as 3.3.0 did -- that COMMIT's failure is then the unit's --, ROLLBACK when it answers a failure -- its own
-  block's failed end, an exception, `transaction_abort` --: a unit told it failed has committed nothing a caller would
-  do again by retrying it. Cases (`tests/integration/transaction/transaction-advanced.cpp`):
+  server's error, and it ends the block plain SQL left open on its own session by what it answers: COMMIT when it
+  answers success, as 3.3.0 did -- that COMMIT's failure is then the unit's --, ROLLBACK when it answers a failure -- its
+  own block's failed end, an exception, `transaction_abort` --: what the unit sends commits nothing of a unit told it
+  failed; a COMMIT its body sent itself stands. On a session it did not begin in -- its link lost, the connection
+  connected again -- a unit sends nothing. Cases (`tests/integration/transaction/transaction-advanced.cpp`):
   `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
   `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;
   `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` (`tests/system/connection/startup-error.cpp`).

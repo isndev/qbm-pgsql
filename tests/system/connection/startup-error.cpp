@@ -8589,56 +8589,157 @@ unit_across_a_link(qb::pg::tcp::database &db, bool const &go, bool const &destro
 }
 } // namespace startup_error_test
 
+namespace startup_error_test {
+/// Another coroutine's block, by plain SQL: BEGIN, `sql`, COMMIT; "ok" when the three succeeded.
+qb::io::async::task<void>
+plain_sql_block(qb::pg::tcp::database &db, std::string sql, std::string &verdict, bool &done) {
+    qb::pg::detail::Transaction &tr = db;
+    auto                         b  = co_await tr.execute("BEGIN");
+    auto                         i  = co_await tr.execute(sql);
+    auto                         c  = co_await tr.execute("COMMIT");
+    verdict                         = b.ok() && i.ok() && c.ok() ? std::string{"ok"} : std::string{"a statement failed"};
+    done                            = true;
+}
+} // namespace startup_error_test
+
 // A unit's block never crosses a link. The link is lost with the block open, the connection connects again, and a second
 // unit begins its own block on the new session; then the first unit's body returns, or its frame is destroyed. The first
 // unit sends nothing on the new session -- no COMMIT, no ROLLBACK into the block the second unit holds open -- and a body
 // that returns is told its session is gone: the new session's server reads the second unit's statements alone (Huly
 // QB-1283).
 TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
-    for (const bool destroyed : {false, true}) {
-        SCOPED_TRACE(destroyed ? "the first unit's frame destroyed after the reconnection" : "the first unit's body returns after it");
-        TxResponder first_link([](std::string const &text, int) {
+    for (const bool plain : {false, true})
+        for (const bool destroyed : {false, true}) {
+            SCOPED_TRACE(
+                std::string{destroyed ? "the first unit's frame destroyed after the reconnection" : "the first unit's body returns after it"}
+                + (plain ? "; the new session's block opened by plain SQL" : "; the new session's block a unit's"));
+            TxResponder first_link([](std::string const &text, int) {
+                Wish w;
+                w.close = text == "INSERT INTO T VALUES (1)"; // the link ends, the block open
+                return w;
+            });
+            TxResponder second_link([](std::string const &text, int) {
+                Wish w;
+                w.hold = text == "INSERT INTO T VALUES (2)"; // the second unit's block stays open until release()
+                return w;
+            });
+            ASSERT_TRUE(first_link.listening() && second_link.listening());
+            qb::pg::tcp::database db;
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
+            bool        go = false, first_done = false, second_done = false, second_ran = false;
+            std::string first = "<not told>", second = "<not told>";
+            auto        gone    = std::make_shared<std::atomic<bool>>(false);
+            bool        destroy = false;
+            qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, destroy, gone, first, first_done));
+            ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s))
+                << "the premise: the link lost";
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(second_link.dsn()))) << db.error().what();
+            if (plain)
+                qb::io::async::coro_scheduler().spawn(plain_sql_block(db, insert(2), second, second_done));
+            else
+                qb::io::async::coro_scheduler().spawn(unit_of_work(db, insert(2), second, second_ran, second_done));
+            ASSERT_TRUE(qb::pg::test::pump_until([&second_link] { return second_link.read().find("INSERT") != std::string::npos; }, 5s));
+            ASSERT_FALSE(first_done) << "the premise: the first unit outlives the reconnection";
+            if (destroyed) { // the first unit's frame destroyed now, the second unit's block open: a fact, not a duration
+                destroy = true;
+                ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
+            } else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
+                go = true;
+            qb::pg::test::pump_for(50ms);
+            second_link.release(); // what the first unit queued would leave now, inside the second unit's block
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return first_done && second_done; }, 5s));
+            db.disconnect();
+            (void) qb::pg::test::pump_until([&] { return first_link.ended() && second_link.ended(); }, 5s);
+            first_link.join();
+            second_link.join();
+            EXPECT_TRUE(gone->load()) << "the first unit's frame was not destroyed";
+            EXPECT_EQ(first_link.read(), "BEGIN | INSERT INTO T VALUES (1)");
+            EXPECT_EQ(second_link.read(), "BEGIN | INSERT INTO T VALUES (2) | COMMIT") << "the first unit sent on the new session";
+            EXPECT_EQ(second, "ok");
+            if (destroyed)
+                EXPECT_EQ(first, "destroyed where it waited");
+            else
+                EXPECT_NE(first.find("connection is not established"), std::string::npos) << first;
+        }
+}
+
+namespace startup_error_test {
+/// A unit whose body runs `statements`, then waits, its frame alive, until `go`; then returns, or aborts.
+qb::io::async::task<void>
+unit_then_wait(qb::pg::tcp::database &db, std::vector<std::string> statements, bool const &go, bool aborts, bool &returned,
+               std::string &verdict, bool &done) {
+    try {
+        auto r = co_await qb::pg::with_transaction(
+            db, [statements, &go, aborts, &returned](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                for (auto const &sql : statements)
+                    (void) co_await tr.execute(sql);
+                while (!go)
+                    co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                returned = true; // the unit's end is queued in this same step, behind what is in flight
+                if (aborts)
+                    throw qb::pg::transaction_abort{qb::pg::error::client_error{"the body's own abort"}};
+            });
+        verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    } catch (std::exception const &e) {
+        verdict = std::string{"threw: "} + e.what();
+    }
+    done = true;
+}
+} // namespace startup_error_test
+
+// A unit acts on its own session only: its link lost under its body, the connection connects again and another
+// coroutine opens a block by plain SQL on the new session; then the first unit's body returns, or aborts. The unit sends
+// nothing on that session -- no COMMIT, no ROLLBACK of the other coroutine's work --, and is told what its own session
+// said: the failure of a block lost with its link, or the success of a block its body committed before the loss (Huly
+// QB-1283).
+TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
+    struct Row {
+        char const              *what;
+        std::vector<std::string> body;
+        std::string              closes_on;
+        bool                     aborts;
+        bool                     succeeds;
+    };
+    for (auto const &row :
+         {Row{"its block lost with the link; the body returns", {insert(1)}, "INSERT INTO T VALUES (1)", false, false},
+          Row{"its block lost with the link; the body aborts", {insert(1)}, "INSERT INTO T VALUES (1)", true, false},
+          Row{"its body committed, then the link lost", {insert(1), "COMMIT", "SELECT 'later'"}, "SELECT 'LATER'", false, true}}) {
+        SCOPED_TRACE(row.what);
+        TxResponder first_link([closes_on = row.closes_on](std::string const &text, int) {
             Wish w;
-            w.close = text == "INSERT INTO T VALUES (1)"; // the link ends, the block open
+            w.close = text == closes_on;
             return w;
         });
         TxResponder second_link([](std::string const &text, int) {
             Wish w;
-            w.hold = text == "INSERT INTO T VALUES (2)"; // the second unit's block stays open until release()
+            w.hold = text == "INSERT INTO T VALUES (2)"; // the other coroutine's block stays open until release()
             return w;
         });
         ASSERT_TRUE(first_link.listening() && second_link.listening());
         qb::pg::tcp::database db;
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
-        bool        go = false, first_done = false, second_done = false, second_ran = false;
-        std::string first = "<not told>", second = "<not told>";
-        auto        gone    = std::make_shared<std::atomic<bool>>(false);
-        bool        destroy = false;
-        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, destroy, gone, first, first_done));
-        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s))
+        bool        go = false, returned = false, first_done = false, other_done = false;
+        std::string first = "<not told>", other = "<not told>";
+        qb::io::async::coro_scheduler().spawn(unit_then_wait(db, row.body, go, row.aborts, returned, first, first_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, kAnswerWait))
             << "the premise: the link lost";
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(second_link.dsn()))) << db.error().what();
-        qb::io::async::coro_scheduler().spawn(unit_of_work(db, insert(2), second, second_ran, second_done));
-        ASSERT_TRUE(qb::pg::test::pump_until([&second_link] { return second_link.read().find("INSERT") != std::string::npos; }, 5s));
-        ASSERT_FALSE(first_done) << "the premise: the first unit outlives the reconnection";
-        if (destroyed) { // the first unit's frame destroyed now, the second unit's block open: a fact, not a duration
-            destroy = true;
-            ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
-        } else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
-            go = true;
-        qb::pg::test::pump_for(50ms);
-        second_link.release(); // what the first unit queued would leave now, inside the second unit's block
-        ASSERT_TRUE(qb::pg::test::pump_until([&] { return first_done && second_done; }, 5s));
+        qb::io::async::coro_scheduler().spawn(plain_sql_block(db, insert(2), other, other_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&second_link] { return second_link.read().find("INSERT") != std::string::npos; }, kAnswerWait));
+        go = true; // the first unit's body ends now, the other coroutine's block open, its statement in flight
+        ASSERT_TRUE(qb::pg::test::pump_until([&returned] { return returned; }, kAnswerWait));
+        second_link.release(); // the unit's end, queued behind that statement, reads the block the other coroutine opened
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return first_done && other_done; }, kAnswerWait));
         db.disconnect();
-        (void) qb::pg::test::pump_until([&] { return first_link.ended() && second_link.ended(); }, 5s);
+        (void) qb::pg::test::pump_until([&] { return first_link.ended() && second_link.ended(); }, kAnswerWait);
         first_link.join();
         second_link.join();
-        EXPECT_TRUE(gone->load()) << "the first unit's frame was not destroyed";
-        EXPECT_EQ(first_link.read(), "BEGIN | INSERT INTO T VALUES (1)");
         EXPECT_EQ(second_link.read(), "BEGIN | INSERT INTO T VALUES (2) | COMMIT") << "the first unit sent on the new session";
-        EXPECT_EQ(second, "ok");
-        if (destroyed)
-            EXPECT_EQ(first, "destroyed where it waited");
+        EXPECT_EQ(other, "ok");
+        if (row.succeeds)
+            EXPECT_EQ(first, "ok");
+        else if (row.aborts)
+            EXPECT_NE(first.find("the body's own abort"), std::string::npos) << first;
         else
             EXPECT_NE(first.find("connection is not established"), std::string::npos) << first;
     }

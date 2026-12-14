@@ -487,6 +487,16 @@ public:
         return p != nullptr && p->block_begin_queued();
     }
 
+    /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
+    /// (Huly QB-1283).
+    [[nodiscard]] std::uint64_t
+    sessions_ended_now() const noexcept {
+        const Transaction *t = this;
+        while (t->parent() != nullptr)
+            t = t->parent();
+        return t->sessions_ended_();
+    }
+
     /// Whether the block in progress on the connection has an owner -- a unit or a stream that opened it and ends it --,
     /// rather than plain SQL (Huly QB-1283).
     [[nodiscard]] virtual bool

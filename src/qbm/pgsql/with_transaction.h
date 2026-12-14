@@ -107,10 +107,11 @@ body_ended_failure(block_watch const &watch) {
 }
 
 /// A block open on the connection that no unit and no stream owns: one plain SQL opened -- a body's `COMMIT; BEGIN`, or
-/// a statement of another coroutine on the same connection (Huly QB-1283).
+/// a statement of another coroutine on the same connection -- on the session `session` counts, the unit's own: a unit
+/// sends nothing on a session it did not begin in (Huly QB-1283).
 [[nodiscard]] inline bool
-plain_block_open(Transaction const &tr) noexcept {
-    return tr.in_transaction() && !tr.block_owned();
+plain_block_open(Transaction const &tr, std::uint64_t session) noexcept {
+    return tr.sessions_ended_now() == session && tr.in_transaction() && !tr.block_owned();
 }
 
 /**
@@ -131,9 +132,10 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // BEGIN, with its mode and its statement timeout, run in the other's block before it is refused (Huly QB-1283).
     if (tr.in_transaction() || tr.block_begin_queued())
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
-    block_owner  owner{std::make_shared<block_watch>()};
-    block_watch &watch = *owner.watch;
-    auto         b     = co_await begin_watched(tr, mode, owner.watch);
+    block_owner         owner{std::make_shared<block_watch>()};
+    block_watch        &watch   = *owner.watch;
+    const std::uint64_t session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
+    auto                b       = co_await begin_watched(tr, mode, owner.watch);
     if (watch.not_opened) // its BEGIN found a block open: another unit's, begun since the test above
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
     if (!b.ok()) {
@@ -179,7 +181,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     if (which != Catch::none) {
         // Never a ROLLBACK to a block a unit or a stream owns: another unit's may be open by now. Its own block, or one
         // plain SQL left open after the body ended it, is rolled back, as through 3.3.0.
-        if (watch.live() || plain_block_open(tr))
+        if (watch.live() || plain_block_open(tr, session))
             (void) co_await tr.rollback();
         if (which == Catch::transaction_abort)
             co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
@@ -187,16 +189,17 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     }
     if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
         auto failure = body_ended_failure(watch);
-        // A block open now that plain SQL opened -- the body's `COMMIT; BEGIN`, or another coroutine's -- is ended by what
-        // the unit answers, never left open: COMMIT when it answers success, as through 3.3.0 a unit committed what was
-        // open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK when it answers a failure -- what
-        // a caller retries is never half committed. A block a unit or a stream opened is its owner's, never ended here.
-        if (plain_block_open(tr)) {
+        // A block open now that plain SQL opened on the unit's own session -- the body's `COMMIT; BEGIN`, or another
+        // coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
+        // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
+        // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
+        // stands. On a session it did not begin in, nothing is sent. A block a unit or a stream opened is its owner's.
+        if (plain_block_open(tr, session)) {
             if (failure) {
                 (void) co_await tr.rollback();
             } else if (auto c = co_await tr.commit(); !c.ok()) {
                 (void) co_await sync_point(tr);
-                if (plain_block_open(tr))
+                if (plain_block_open(tr, session))
                     (void) co_await tr.rollback();
                 failure = c.error();
             }
@@ -237,10 +240,11 @@ namespace qb::pg {
  *
  * A connection has one transaction: statements another coroutine sends on it while the unit runs are inside the unit's
  * block, and a COMMIT, a ROLLBACK or a BEGIN sent from anywhere on it ends or opens the block for everyone. A block
- * plain SQL left open on the connection -- the body's `COMMIT; BEGIN; ...` -- is ended by what the unit answers: COMMIT
- * when it answers success (that COMMIT's failure is the unit's), ROLLBACK when it answers a failure. A block a stream or
- * another unit opened is its owner's, never ended here. A unit that must be isolated has a connection of its own;
- * `COMMIT AND CHAIN` commits and goes on inside the unit.
+ * plain SQL left open on the unit's own session -- the body's `COMMIT; BEGIN; ...` -- is ended by what the unit answers:
+ * COMMIT when it answers success (that COMMIT's failure is the unit's), ROLLBACK when it answers a failure; a COMMIT the
+ * body sent itself stands. On a session it did not begin in -- its link lost and the connection connected again -- the
+ * unit sends nothing. A block a stream or another unit opened is its owner's, never ended here. A unit that must be
+ * isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
