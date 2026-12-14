@@ -1213,20 +1213,22 @@ protected:
 
     void
     SetUp() override {
+        // A plain skip, never the daemon-unreachable sentinel: these cases need a server that serves TLS, the binary's
+        // others a plain PostgreSQL -- the sentinel would mark the whole binary skipped, its passing cases and any failing
+        // one with it. gtest reports the skip; ctest reads the binary's own verdict. They skip by CONFIGURATION, before
+        // any connect: QB_PG_SSL_DSN unset. Set, a connect the network refused skips (the suite's one rule), and every
+        // other failure fails -- the client's own verdict included, as once a TLS connection of this process reached
+        // that DSN (Huly QB-1283).
+        if (!ssl_dsn_pinned())
+            GTEST_SKIP() << "QB_PG_SSL_DSN is unset: these cases need a server that serves TLS, named by it -- skipped before any connect";
         pub_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!qb::pg::test::pg_try_connect(*pub_, dsn_ssl_string())) {
-            // A plain skip, never the daemon-unreachable sentinel: these cases need a server that serves TLS, the
-            // binary's others a plain PostgreSQL -- the sentinel would mark the whole binary skipped, its passing
-            // cases and any failing one with it. gtest reports the skip; ctest reads the binary's own verdict. Once
-            // a TLS connection of this process reached that DSN, a failure.
             if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
                 FAIL() << qb::pg::test::pg_lost(*pub_, dsn_ssl_string());
-            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
-                GTEST_SKIP() << "TLS postgres at " << dsn_ssl_string() << " not reached (QB_PG_SSL_DSN unset, or no server at its address) -- "
+            if (qb::pg::test::pg_network_refused(dsn_ssl_string()))
+                GTEST_SKIP() << "TLS postgres at " << dsn_ssl_string() << ": no server at its address -- "
                              << qb::pg::test::pg_connect_error(*pub_);
-            else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
-                       << qb::pg::test::pg_connect_error(*pub_);
+            FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << qb::pg::test::pg_connect_error(*pub_);
         }
     }
 

@@ -65,8 +65,10 @@ DSN's address within 2 s, or no socket file is at its path (`pg_network_refused(
 every test in that suite reports as *skipped* (not failed); every other failed connect is a failure: the server's
 error (a wrong password, a missing database, a role's connection limit: it carries the server's fields), or a sound
 server the client refuses by its own verdict (`require_auth`, `channel_binding`). A build that cannot answer the
-server's authentication (no OpenSSL: neither MD5 nor SCRAM) skips, naming it (`pg_build_cannot_answer()`). The
-message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
+server's authentication (no OpenSSL: neither MD5 nor SCRAM) skips, naming it (`pg_build_cannot_answer()`). The TLS
+cases (`connection-ssl`, `listen-notify`'s TLS fixture) skip by configuration: with `QB_PG_SSL_DSN` unset they skip
+before any connect, naming the variable; with it set, only a connect the network refused skips. Those are the three
+skips there are. The message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
 and `error()`, with the SQLSTATE of an error the server sent. A green CTest
 run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
 the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 53
@@ -160,10 +162,10 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 
 ### The TLS case
 
-`connection-ssl` connects over `QB_PG_SSL_DSN` and skips when TLS cannot complete, again only if you have not set the
-variable yourself — the gate is the `ssl_dsn_pinned()` helper keyed on the `QB_PG_SSL_DSN` environment variable: when it
-is unset a failed TLS probe skips, and when it is set a failed probe is a hard failure unless the network refused its
-address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-95 -->). On a build without OpenSSL the suite is not
+`connection-ssl` connects over `QB_PG_SSL_DSN`, and skips by configuration -- the gate is the `ssl_dsn_pinned()` helper
+keyed on the `QB_PG_SSL_DSN` environment variable: when it is unset its cases skip before any connect, naming the
+variable; when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
+refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-97 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
 `connection-ssl`'s two fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest

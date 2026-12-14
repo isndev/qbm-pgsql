@@ -78,20 +78,22 @@ protected:
     void
     SetUp() override {
         qb::io::async::init();
+        // The TLS cases skip by CONFIGURATION, before any connect: QB_PG_SSL_DSN unset. Set, a connect the network refused
+        // skips (the suite's one rule), and every other failure fails -- the client's own verdict included (Huly QB-1283).
+        if (!ssl_dsn_pinned())
+            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
+                         << " QB_PG_SSL_DSN is unset: the TLS cases need a server that serves TLS, named by it -- skipped before "
+                            "any connect. Set QB_PG_SSL_DSN to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         // Probe TLS reachability on a throwaway handle so the per-test db_ starts clean.
         auto probe = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*probe)) {
             if (qb::pg::test::pg_reached_before(dsn_ssl_string()))
                 FAIL() << qb::pg::test::pg_lost(*probe, dsn_ssl_string());
-            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
-                GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
-                             << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset, or no server at its address; skipping. Set QB_PG_SSL_DSN to enforce TLS coverage. -- "
+            if (qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
+                GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " no server at the address of QB_PG_SSL_DSN -- "
                              << qb::pg::test::pg_connect_error(*probe);
-            else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- "
-                       << qb::pg::test::pg_connect_error(*probe);
+            FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << qb::pg::test::pg_connect_error(*probe);
         }
         probe->disconnect();
     }
@@ -424,6 +426,10 @@ protected:
     void
     SetUp() override {
         qb::io::async::init();
+        if (!ssl_dsn_pinned()) // by CONFIGURATION, before any connect (Huly QB-1283)
+            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
+                         << " QB_PG_SSL_DSN is unset: the TLS cases need a server that serves TLS, named by it -- skipped before "
+                            "any connect. Set QB_PG_SSL_DSN to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*db_)) {
             const std::string why  = qb::pg::test::pg_connect_error(*db_);
@@ -432,13 +438,9 @@ protected:
             if (lost)
                 FAIL() << "postgres at " << dsn_ssl_string() << ", which a TLS connection of this process reached before, "
                        << "refused this one: the client's connect failed -- " << why;
-            if (!ssl_dsn_pinned() || qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
-                GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
-                             << " TLS connect failed with default DSN and QB_PG_SSL_DSN is "
-                                "unset, or no server at its address; skipping SSL workload. Set QB_PG_SSL_DSN to enforce. -- "
-                             << why;
-            else
-                FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << why;
+            if (qb::pg::test::pg_network_refused(dsn_ssl_string())) // the suite's one rule
+                GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel << " no server at the address of QB_PG_SSL_DSN -- " << why;
+            FAIL() << "QB_PG_SSL_DSN is set but TLS connect failed: " << dsn_ssl_string() << " -- " << why;
         }
     }
 
