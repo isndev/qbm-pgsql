@@ -180,8 +180,10 @@ statement meant to end it (an ERROR, a COMMIT answered ROLLBACK), the failure wi
 of the session, the failure. A block that plain SQL opened on the unit's own session after the body ended its own
 (`COMMIT; BEGIN; ...`) is ended by what the unit answers: COMMIT when it answers success -- that COMMIT's failure is
 then the unit's --, ROLLBACK when it answers a failure, an exception included; a COMMIT the body sent itself stands; on
-a session it did not begin in the unit sends nothing; a block a stream or another unit opened is its owner's, never
-ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
+a session it did not begin in the unit's end sends nothing, while a statement its body sends after the loss goes on the
+connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
+block is open there, a block it opens left open --: the unit's failure then says how many statements its body awaited
+there; a block a stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline
 (`with_deadline()`), which destroys the wrapper. A wrapper -- or the last stream of a block -- whose frame is destroyed
@@ -334,7 +336,7 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:124-224, tests/integration/api/coro-api.cpp:314-351 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:126-257, tests/integration/api/coro-api.cpp:314-351 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown
@@ -377,9 +379,11 @@ it has no effect on autocommit statements run outside a block.
 > are inside the unit's block: committed with it, rolled back with it. A `COMMIT`, a `ROLLBACK` or a `BEGIN` sent from
 > anywhere on that connection ends or opens the block for everyone on it. When a unit answers success, it commits what
 > plain SQL left open on its own session; when it answers a failure, what is open is rolled back -- a COMMIT its body
-> sent itself stands --; on a session it did not begin in it sends nothing. A unit or a stream begun while another
-> block is open or being opened never sends its BEGIN into it: at that BEGIN's turn the server's word says a block is
-> open, and the unit is refused, the stream joins the block. A unit that must be
+> sent itself stands --; on a session it did not begin in its end sends nothing. The body holds the connection's own
+> handle: what it sends after its link was lost goes on the next session, outside the unit -- the first statement on
+> the lost link was answered with the loss, and a body that reads its replies stops there. A unit or a stream begun
+> while another block is open or being opened never sends its BEGIN into it: at that BEGIN's turn the server's word
+> says a block is open, and the unit is refused, the stream joins the block. A unit that must be
 > isolated has a connection of its own. To commit and go on inside a unit, use `COMMIT AND CHAIN`: the block stays the
 > unit's.
 
@@ -388,7 +392,7 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:127-134,139-140, src/qbm/pgsql/transaction.h:436-439 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:129-136,141-142, src/qbm/pgsql/transaction.h:436-439 -->
 
 ---
 

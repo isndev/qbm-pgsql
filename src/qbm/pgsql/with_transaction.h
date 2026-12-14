@@ -14,6 +14,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <concepts>
 #include <exception>
 #include <optional>
@@ -21,6 +22,7 @@
 #include <utility>
 
 #include <qb/io/async/coroutine.h>
+#include <qb/system/cpu.h> // qb::scope_guard
 #include <qb/utility/compat.h>
 
 #include "./commands.h" // pg_not_connected_error(), begin_watched(), block_owner, sync_point()
@@ -154,12 +156,32 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     using held_type = std::conditional_t<std::is_void_v<T>, bool, T>;
     std::optional<held_type> value;
 
+    // The body's frame, tracked while it runs: the statements it awaits on a session this unit did not begin in.
+    struct unit_session {
+        Transaction  *tr;
+        std::uint64_t session;
+    } const here{&tr, session};
+    body_track track;
+    track.ctx       = &here;
+    track.elsewhere = [](void const *ctx) noexcept {
+        auto const *u = static_cast<unit_session const *>(ctx);
+        return u->tr->sessions_ended_now() != u->session;
+    };
+    auto untrack = qb::scope_guard([&track] {
+        auto &tracks = body_tracks();
+        tracks.erase(std::remove(tracks.begin(), tracks.end(), &track), tracks.end());
+    });
     try {
+        auto body = std::invoke(std::forward<F>(f), tr);
+        if constexpr (requires { body.handle().address(); }) {
+            track.frame = body.handle().address();
+            body_tracks().push_back(&track);
+        }
         if constexpr (std::is_void_v<T>) {
-            co_await std::invoke(std::forward<F>(f), tr);
+            co_await std::move(body);
             value.emplace(true);
         } else {
-            value.emplace(co_await std::invoke(std::forward<F>(f), tr));
+            value.emplace(co_await std::move(body));
         }
     } catch (::qb::pg::transaction_abort const &ab) {
         which     = Catch::transaction_abort;
@@ -189,6 +211,17 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     }
     if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
         auto failure = body_ended_failure(watch);
+        // Its block went with its link, and its body went on: what the body sent after the loss went on the connection's
+        // next session like any statement of the connection -- outside this unit, committed alone or inside a block open
+        // there, which this unit does not end. Its failure says so, and how many statements its body awaited there --
+        // those its own frame awaited; a coroutine it called or spawned is not counted --: nothing is sent or refused for
+        // it (Huly QB-1283).
+        if (failure && watch.how == block_watch::end_type::lost && track.sent_elsewhere > 0)
+            failure = error::connection_error{
+                std::string{failure->what()} + "; then its body awaited " + std::to_string(track.sent_elsewhere)
+                + " statement(s) on the connection's next session -- run there outside this unit: committed alone, or inside "
+                  "a block that may be left open there"
+            };
         // A block open now that plain SQL opened on the unit's own session -- the body's `COMMIT; BEGIN`, or another
         // coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
         // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
@@ -243,9 +276,14 @@ namespace qb::pg {
  * plain SQL left open on the unit's own session -- the body's `COMMIT; BEGIN; ...` -- is ended by what the unit answers:
  * COMMIT when it answers success (that COMMIT's failure is the unit's), ROLLBACK when it answers a failure; a COMMIT the
  * body sent itself stands. On a session it did not begin in -- its link lost and the connection connected again -- the
- * unit sends nothing. A block a stream or another unit opened is its owner's, never ended here; and no unit's BEGIN
- * enters a block it did not open: where one is open at its turn, the unit is refused, nothing sent. A unit that must
- * be isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
+ * unit's END sends nothing. Its BODY holds the connection's own handle: a statement it sends after the loss goes on the
+ * connection's next session like any statement of the connection -- outside the unit, committed alone or inside
+ * whatever block is open there; a block it opens there is left open, ended by no unit. The first statement the body
+ * sent on the lost link was answered with the loss: a body that reads its replies stops there. A body that went on is
+ * told so: the unit's failure says how many statements its body awaited on the next session (those its own frame
+ * awaited). A block a stream or another unit opened is its owner's, never ended here; and no unit's BEGIN enters a block
+ * it did not open: where one is open at its turn, the unit is refused, nothing sent. A unit that must be isolated has a
+ * connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
