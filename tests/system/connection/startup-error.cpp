@@ -10290,13 +10290,16 @@ one_stream(qb::pg::tcp::database &db, bool throws, std::function<void()> on_begi
     }
 }
 
-/// The second stream: begun once `go()` reads true, `turns` scheduler turns later.
+/// The second stream: begun once `go()` reads true, `turns` scheduler turns later; `*begun` set as query_stream() is
+/// called -- the stream runs, in that same step, to the wait where it suspends.
 qb::io::async::task<void>
-one_stream_when(qb::pg::tcp::database &db, std::function<bool()> go, int turns, std::shared_ptr<std::string> told) {
+one_stream_when(qb::pg::tcp::database &db, std::function<bool()> go, int turns, std::shared_ptr<std::string> told,
+                std::shared_ptr<bool> begun = std::make_shared<bool>(false)) {
     while (!go())
         co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
     for (int i = 0; i < turns; ++i)
         co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+    *begun = true;
     auto r = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
@@ -10355,10 +10358,12 @@ TEST(PgsqlStartupError, AStreamBegunWhileTheStreamsBlockEndsHasABlockOfItsOwn) {
         qb::io::async::coro_scheduler().spawn(one_stream(s.db, row.first_throws, {}, first));
         std::function<bool()> go = row.turns < 0 ? std::function<bool()>{[&s] { return s.backend.read().find("COMMIT") != std::string::npos; }}
                                                  : std::function<bool()>{[close_done] { return *close_done; }};
-        qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, go, std::max(row.turns, 0), second));
+        auto                  begun = std::make_shared<bool>(false);
+        qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, go, std::max(row.turns, 0), second, begun));
         if (row.turns < 0) {
             ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
-            qb::pg::test::pump_for(20ms); // the second stream begins while the COMMIT is held
+            // The second stream has begun -- it called query_stream() and waits -- while the COMMIT is held: a fact.
+            ASSERT_TRUE(qb::pg::test::pump_until([begun] { return *begun; }, 5s));
             s.backend.release();
         }
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, 5s));
@@ -10373,7 +10378,10 @@ TEST(PgsqlStartupError, AStreamBegunWhileTheStreamsBlockEndsHasABlockOfItsOwn) {
         const std::string reads = first_words(s.backend.read()), end = row.first_throws ? "ROLLBACK" : "COMMIT";
         const std::string joined = "BEGIN DECLARE FETCH CLOSE DECLARE FETCH CLOSE " + end + " INSERT";
         const std::string own    = "BEGIN DECLARE FETCH CLOSE " + end + " BEGIN DECLARE FETCH CLOSE COMMIT INSERT";
-        EXPECT_TRUE(reads == joined || reads == own) << s.backend.read();
+        if (row.turns < 0) // begun while that block was being ended: a block of its own, never the one its COMMIT ends
+            EXPECT_EQ(reads, own) << s.backend.read();
+        else
+            EXPECT_TRUE(reads == joined || reads == own) << s.backend.read();
     }
 }
 
