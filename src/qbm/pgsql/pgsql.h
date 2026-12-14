@@ -1803,9 +1803,10 @@ private:
     }
 
     /// One attempt: the transport, then the handshake on the new link.
-    /// channel_binding and require_auth, validated before anything is sent: a value libpq does not take, a mixed or
-    /// repeated require_auth list, channel_binding=require on a link that is not TLS -- a refusal that names the option
-    /// and its value, terminal like the server's (Huly QB-1283). Kept for the handshake when valid.
+    /// channel_binding, ssl_verify and require_auth, validated before anything is sent: a value libpq does not take, a
+    /// mixed or repeated require_auth list, channel_binding=require or ssl_verify=full on a link that is not TLS -- a
+    /// refusal that names the option and its value, terminal like the server's (Huly QB-1283). Kept for the handshake
+    /// when valid.
     [[nodiscard]] std::optional<error::db_error>
     auth_options_refusal_() {
         switch (conn_opts_.channel_binding) {
@@ -1826,10 +1827,20 @@ private:
                 "channel_binding=require, and this build has no TLS (qb built without OpenSSL): channel binding cannot be met"
             };
 #endif
+        // ssl_verify: applied on a TLS type, refused where it asks for a verification no link of this type makes -- a
+        // cleartext tcp::database, a socket -- as channel_binding=require is: never ignored (Huly QB-1283).
+        if (conn_opts_.ssl_verify != qb::pg::ssl_verify_mode::none && conn_opts_.ssl_verify != qb::pg::ssl_verify_mode::full)
+            return error::connection_error{
+                "invalid ssl_verify value: " + std::to_string(static_cast<int>(conn_opts_.ssl_verify)) + " (none or full)"
+            };
         using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
         if constexpr (!transport_sock::is_secure()) {
             if (_binding == binding_mode::require)
                 return error::connection_error{"channel_binding=require, and this connection is not TLS: channel binding needs a TLS link"};
+            if (conn_opts_.ssl_verify == qb::pg::ssl_verify_mode::full)
+                return error::connection_error{
+                    "ssl_verify=full, and this connection is not TLS: verifying the server needs a TLS type (tcp::ssl::database)"
+                };
         }
         std::string refusal; // the list read by the rules connection_options::parse() applies (Huly QB-1283)
         _auth_accepted = qb::pg::detail::require_auth_methods(conn_opts_.require_auth, refusal);

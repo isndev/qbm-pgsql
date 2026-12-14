@@ -10510,3 +10510,44 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN went into the unit's block: " << s.backend.read();
     EXPECT_FALSE(s.db.in_transaction());
 }
+
+// A TLS option is applied or refused, never ignored. ssl_verify=full asks the server's certificate to be verified; on
+// a type that makes no TLS -- tcp::database, whose link is cleartext, a socket's included -- no link could verify it:
+// refused before any link, naming the TLS type, in the string and on the struct alike, as channel_binding=require is.
+// Through 3.3.0, and on this line before, such a connection came up READY in cleartext, unverified, without a word.
+// `none` is what such a link does (Huly QB-1283).
+TEST(PgsqlStartupError, SslVerifyFullOnATypeThatMakesNoTlsIsRefusedBeforeAnyLink) {
+    for (const bool in_string : {true, false}) {
+        SCOPED_TRACE(in_string ? "?ssl_verify=full in the string" : "ssl_verify = full on the struct");
+        qb::io::tcp::listener listener;
+        ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+        const std::string dsn     = "tcp://test:test@127.0.0.1:" + std::to_string(listener.local_endpoint().port()) + "[test]";
+        auto              options = qb::pg::connection_options::parse(in_string ? dsn + "?ssl_verify=full" : dsn);
+        if (!in_string)
+            options.ssl_verify = qb::pg::ssl_verify_mode::full;
+        ASSERT_EQ(options.ssl_verify, qb::pg::ssl_verify_mode::full);
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+        EXPECT_NE(std::string{db.error().what()}.find("ssl_verify=full, and this connection is not TLS"), std::string::npos)
+            << db.error().what();
+        EXPECT_NE(std::string{db.error().what()}.find("tcp::ssl::database"), std::string::npos) << db.error().what();
+        EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+        EXPECT_LE(qb::io::socket::handle_read_ready(listener.native_handle(), 200ms), 0) << "a link was made";
+        if (in_string) { // connect(dsn), the string form, answers the same
+            qb::pg::tcp::database by_string;
+            EXPECT_FALSE(qb::io::async::run_sync(by_string.connect(dsn + "?ssl_verify=full")));
+            EXPECT_NE(std::string{by_string.error().what()}.find("this connection is not TLS"), std::string::npos);
+        }
+        listener.disconnect();
+    }
+    {
+        SCOPED_TRACE("ssl_verify=none on a cleartext type: what its link does");
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn() + "?ssl_verify=none"))) << db.error().what();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
+}

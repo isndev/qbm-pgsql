@@ -102,8 +102,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   or a `[database]` with no `]`, is refused (3.3.0 dropped the host, or the database's name, and accepted the string);
   a socket's path keeps its `=` after credentials too; an IPv6 address is written without brackets, its port last
   (`tcp://u:p@::1:5432[db]`, the form that reached it in 3.3.0 and does now), and `[::1]:5432[db]` is refused, naming
-  that form (3.3.0 read `::1` as the database and connected nowhere); white space before the `]` is stripped, as
-  through 3.3.0, and is now
+  that form (3.3.0 read `::1` as the database and connected nowhere), as is `[::1][db]`, and one written with no port
+  (`::1[db]`: its last group read as the port, 3.3.0 connected nowhere); a `=` is kept in a socket's path that begins
+  with `/` only; `ssl_verify=full` on a type that makes no TLS (`tcp::database`, a socket) is refused before any link,
+  naming the TLS type, in the string and on the struct alike, as `channel_binding=require` is (before, such a
+  connection came up in cleartext, unverified, without a word); white space before the `]` is stripped, as through
+  3.3.0, and is now
   documented, with every character a string cannot carry (it has no escaping; the struct's fields carry any byte).
   `connect(dsn)`, `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once for a string
   they refuse, never throwing (3.3.0, read, let the parser's exception out of each while the connection was idle or
@@ -770,6 +774,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   of qb-io's own wakers; it was the thread's listener's scheduler, which is the same one on a core -- and dropped
   once it is gone (`qbm-pgsql-test-system-completion-after-loop`, a child process). Requires the qb of the same
   train.
+
+### Security
+
+- **A connection string's `?ssl_verify=full` was not read by 3.3.0 (Huly QB-1283).** 3.3.0 read nothing after the
+  `[database]` of a connection string: every `?name=value` there was dropped, `?ssl_verify=full` included, and a
+  connection made from such a string ran unverified -- a `tcp::ssl::database` encrypted its link and accepted any
+  certificate. Run at v3.3.0 (OpenSSL 4.1.1 and 3.5.10): `connection_options::parse("...[db]?ssl_verify=full")` reads
+  `ssl_verify` as `none`, and a `tcp::ssl::database` connected with it to a server whose certificate no trusted CA
+  signs came up ready and sent the password a cleartext request asked for. 3.4.0 applies each parameter it knows
+  (`channel_binding`, `require_auth`, `ssl_verify`) or refuses the string, naming it. An application of 3.3.0 that
+  meant a string to verify the server sets `connection_options::ssl_verify = ssl_verify_mode::full` on the options
+  instead (3.3.0 applies the struct's field on a TLS type), and checks every connection string written to verify it.
 
 ## [3.3.0] - 2026-10-26
 

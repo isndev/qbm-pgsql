@@ -14,6 +14,7 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Pgsql
  */
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <iostream>
@@ -21,6 +22,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+
+#include <qb/io/system/sys__socket.h>
 
 #include "./common.h"
 
@@ -237,15 +240,43 @@ struct connect_string_parser {
         }
     }
 
+    /// Whether `text` is an IPv6 address as written, its zone (`%en0`) aside.
+    [[nodiscard]] static bool
+    ipv6_literal(std::string text) {
+        if (auto zone = text.find('%'); zone != std::string::npos)
+            text.resize(zone);
+        in6_addr address{};
+        return !text.empty() && qb::io::inet::ip::compat::inet_pton(AF_INET6, text.c_str(), &address) == 1;
+    }
+
+    /// A socket's path, which begins with `/`: the one place before the `[` that keeps a `=` (Huly QB-1283).
+    [[nodiscard]] static bool
+    socket_path(connection_options const &opts, std::string const &text) noexcept {
+        return opts.schema == "socket" && text.rfind('/', 0) == 0;
+    }
+
     /// The host and port, read before the `[`: a `?` list there would be dropped, as a `=` would in a host name -- refused,
-    /// naming the place; a path (a socket's, which begins with '/') keeps its `=` (Huly QB-1283).
+    /// naming the place; a socket's path that begins with `/` keeps its `=`. An IPv6 address is read with its last group
+    /// as the port: one written without a port -- what is left is no address, or no port follows -- is refused, naming
+    /// the form that is read (Huly QB-1283).
     static void
-    refuse_in_host(std::string const &host) {
+    refuse_in_host(connection_options const &opts, std::string const &host) {
         if (host.find('?') != std::string::npos)
             throw std::runtime_error("invalid connection string: a '?' list in the host and port -- parameters go after the ']'");
-        if (host.find('=') != std::string::npos && host.rfind('/', 0) != 0)
+        if (host.find('=') != std::string::npos && !socket_path(opts, host))
             throw std::runtime_error("invalid connection string: a '=' in the host and port -- a '=' is kept only in the user, the "
-                                     "password and a socket's path");
+                                     "password and a socket's path that begins with '/'");
+        if (opts.schema != "socket" && std::count(host.begin(), host.end(), ':') >= 2) {
+            const auto        last    = host.rfind(':');
+            const std::string port    = host.substr(last + 1);
+            const bool        address = ipv6_literal(host.substr(0, last));
+            const bool digits = !port.empty() && port.size() <= 5
+                                && std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; }) && std::stoul(port) >= 1
+                                && std::stoul(port) <= 65535;
+            if (!address || !digits)
+                throw std::runtime_error("invalid connection string: an IPv6 address with no port -- its last group is read as the "
+                                         "port: write the port last, user:password@::1:5432[database]");
+        }
     }
 
     connection_options
@@ -268,14 +299,15 @@ struct connect_string_parser {
                         if (state == alias) {
                             opts.alias.swap(current);
                             state = schema;
-                        } else if (state == user || state == password || (state == url && current.rfind('/', 0) == 0)) {
+                        } else if (state == user || state == password || (state == url && socket_path(opts, current))) {
                             current.push_back(*p); // and in a socket's path after credentials, as without them
                         } else {
                             throw std::runtime_error(std::string{"invalid connection string: a '=' "}
                                                      + (state == schema     ? "after the alias's (a second alias?)"
                                                         : state == database ? "inside [database] (parameters go after the ']')"
                                                                             : "in the host and port")
-                                                     + " -- a '=' is kept only in the user, the password and a socket's path");
+                                                     + " -- a '=' is kept only in the user, the password and a socket's path that "
+                                                       "begins with '/'");
                         }
                     } else if (*p == '?' && (state == url || state == database)) {
                         // Parameters are read after the `]` only: anywhere else they would be accepted and ignored.
@@ -321,7 +353,7 @@ struct connect_string_parser {
                         switch (state) {
                             case user:
                             case url:
-                                refuse_in_host(current);
+                                refuse_in_host(opts, current);
                                 opts.uri.swap(current);
                                 state = database;
                                 break;
@@ -330,7 +362,7 @@ struct connect_string_parser {
                                 opts.uri.push_back(':');
                                 opts.uri += current;
                                 current.clear();
-                                refuse_in_host(opts.uri);
+                                refuse_in_host(opts, opts.uri);
                                 state = database;
                                 break;
                             default:
@@ -340,9 +372,10 @@ struct connect_string_parser {
                     } else if (*p == ']') {
                         // current string is database
                         if (state == database) {
-                            // `[::1]:5432[db]`: an IPv6 address in brackets, read as a database with no host before it.
-                            // The form that reaches it -- through 3.3.0 and since -- has no brackets, its port last.
-                            if (opts.uri.empty() && p + 1 != literal.end() && *(p + 1) == ':')
+                            // `[::1]:5432[db]`, `[::1][db]`: an IPv6 address in brackets, read as a database with no host
+                            // before it. The form that reaches it -- through 3.3.0 and since -- has no brackets, its port
+                            // last. Brackets that hold no address (`[db]:5432`) are the generic refusal's.
+                            if (opts.uri.empty() && ipv6_literal(current))
                                 throw std::runtime_error("invalid connection string: an IPv6 address in brackets -- write it without "
                                                          "brackets, its port last: user:password@::1:5432[database]");
                             opts.database.swap(current);
@@ -369,7 +402,7 @@ struct connect_string_parser {
         if (state == database)
             throw std::runtime_error("invalid connection string: a [database] with no ']'");
         if (state == user || state == password || state == url) {
-            refuse_in_host(state == password ? opts.user + ":" + current : current);
+            refuse_in_host(opts, state == password ? opts.user + ":" + current : current);
             if (!current.empty() || state == password)
                 throw std::runtime_error("invalid connection string: a host with no [database] after it -- host:port[database]");
         }

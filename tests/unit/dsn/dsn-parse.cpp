@@ -208,7 +208,8 @@ TEST(DsnParse, AnEqualsSignOrAParameterListWhereItWouldBeIgnoredIsRefused) {
 /// its `=`, credentials before it or not. A host with no [database] after it, or a [database] with no `]`, is refused:
 /// through 3.3.0 the host and the database's name were dropped, the string accepted. An IPv6 address is written without
 /// brackets, its port last (3.3.0 and since); in brackets it is refused, naming that form -- 3.3.0 read it as the
-/// database (Huly QB-1283).
+/// database --, and so is one with no port, whose last group is read as the port (3.3.0 connected nowhere). The `=` of
+/// a path is kept for a socket's path that begins with '/' only (Huly QB-1283).
 TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
     struct Row {
         char const *dsn, *words;
@@ -219,11 +220,22 @@ TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
           Row{"tcp://h:5432?x[db]", "a '?' list in the host and port"},
           Row{"tcp://u:p@h:5432?channel_binding=require[db]", "a '?' list in the host and port"},
           Row{"socket:///tmp/.s.PGSQL.5432?require_auth=none[db]", "a '?' list in the host and port"},
-          Row{"tcp://h=1:5432[db]", "a '=' in the host and port"}, Row{"tcp://h:54=32[db]", "a '=' in the host and port"},
-          Row{"tcp://u:p@h:5432", "a host with no [database] after it"}, Row{"tcp://h:5432", "a host with no [database] after it"},
+          Row{"tcp://h=1:5432[db]", "a '=' in the host and port"},
+          Row{"tcp://h:54=32[db]", "a '=' in the host and port"},
+          Row{"tcp://u:p@h:5432", "a host with no [database] after it"},
+          Row{"tcp://h:5432", "a host with no [database] after it"},
           Row{"tcp://u:p@h:5432[db", "a [database] with no ']'"},
           Row{"tcp://u:p@[::1]:5432[db]", "without brackets, its port last: user:password@::1:5432[database]"},
-          Row{"tcp://[::1]:5432[db]", "without brackets, its port last: user:password@::1:5432[database]"}}) {
+          Row{"tcp://[::1]:5432[db]", "without brackets, its port last: user:password@::1:5432[database]"},
+          Row{"tcp://u:p@[::1][db]", "an IPv6 address in brackets"},
+          Row{"tcp://u:p@[::1]", "an IPv6 address in brackets"},
+          Row{"tcp://u:p@::1[db]", "an IPv6 address with no port -- its last group is read as the port"},
+          Row{"tcp://::1[db]", "an IPv6 address with no port"},
+          Row{"tcp://u:p@2001:db8::1[db]", "an IPv6 address with no port"},
+          Row{"tcp://u:p@::1:[db]", "an IPv6 address with no port"},
+          Row{"tcp://u:p@/a=b:5432[db]", "a '=' in the host and port"},
+          Row{"tcp:///a=b:5432[db]", "a '=' in the host and port"},
+          Row{"socket://u:p@tmp/a=b/.s.PGSQL.5432[db]", "a socket's path that begins with '/'"}}) {
         const std::string got = refusal_of(row.dsn);
         EXPECT_NE(got.find(row.words), std::string::npos) << row.dsn << " -> " << got;
     }
@@ -236,6 +248,15 @@ TEST(DsnParse, WhatTheHostCarriesIsAppliedOrRefused) {
     const auto v6 = parse("tcp://u:p@::1:5432[db]");
     EXPECT_EQ(v6.uri, "::1:5432") << "the IPv6 form that reaches the address";
     EXPECT_EQ(v6.database, "db");
+    EXPECT_EQ(parse("tcp://u:p@fe80::1%en0:5432[db]").uri, "fe80::1%en0:5432") << "a zone is the address's";
+    EXPECT_EQ(parse("tcp://::1:5432[db]").uri, "::1:5432") << "without credentials, the same";
+    // Brackets that hold no address get the generic refusal, never the IPv6 sentence.
+    for (char const *no_address : {"tcp://u:p@[db]:5432", "tcp://[db]:"}) {
+        const std::string got = refusal_of(no_address);
+        EXPECT_EQ(got.find("IPv6"), std::string::npos) << no_address << " -> " << got;
+        EXPECT_NE(got.find("unexpected text after the database"), std::string::npos) << no_address << " -> " << got;
+    }
+    EXPECT_EQ(parse("tcp://u:p@[my:db]").database, "my:db") << "a database's name that is no address stays one";
     const auto empty = parse("tcp://u:p@[db]");
     EXPECT_EQ(empty.uri, "");
     EXPECT_EQ(empty.database, "db");
