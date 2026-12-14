@@ -8532,10 +8532,11 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
 }
 
 namespace startup_error_test {
-/// A unit of work whose body runs `insert(1)` -- the link ends under it -- then waits, its frame alive, until `go` or its
-/// deadline: what it is told goes to `verdict` ("timeout_error" when the deadline destroyed its frame).
+/// A unit of work whose body runs `insert(1)` -- the link ends under it -- then waits, its frame alive, until `go`; or
+/// until `destroy`, the case's fact, destroys its frame where it waits: what it is told goes to `verdict` ("destroyed
+/// where it waited").
 qb::io::async::task<void>
-unit_across_a_link(qb::pg::tcp::database &db, bool const &go, std::chrono::milliseconds deadline, std::shared_ptr<std::atomic<bool>> frame_gone,
+unit_across_a_link(qb::pg::tcp::database &db, bool const &go, bool const &destroy, std::shared_ptr<std::atomic<bool>> frame_gone,
                    std::string &verdict, bool &done) {
     struct mark {
         std::shared_ptr<std::atomic<bool>> gone;
@@ -8544,16 +8545,26 @@ unit_across_a_link(qb::pg::tcp::database &db, bool const &go, std::chrono::milli
         }
     };
     try {
-        auto r = co_await qb::io::async::with_deadline(
-            qb::pg::with_transaction(db,
-                                     [&go, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
-                                         mark m{frame_gone};
-                                         (void) co_await tr.execute(insert(1));
-                                         while (!go)
-                                             co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
-                                     }),
-            std::chrono::steady_clock::now() + deadline);
-        verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+        // The 20 s bound a hang, never the case's event: a body told to return returns at once -- each of the two cases
+        // that use it took 2.8 s and 1.0 s whole under ThreadSanitizer, the trigger of a destroyed row included: 20 s is
+        // seven times that whole or more, and twenty times the wait it bounds.
+        auto r = co_await qb::io::async::when_any(
+            qb::io::async::with_deadline(
+                qb::pg::with_transaction(db,
+                                         [&go, frame_gone](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                             mark m{frame_gone};
+                                             (void) co_await tr.execute(insert(1));
+                                             while (!go)
+                                                 co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                         }),
+                std::chrono::steady_clock::now() + 20s),
+            when_fact([&destroy] { return destroy; }));
+        if (r.index == 1) {
+            verdict = "destroyed where it waited";
+        } else {
+            auto reply = r.get<qb::pg::Reply<void>>();
+            verdict    = reply.ok() ? std::string{"ok"} : std::string{reply.error().what()};
+        }
     } catch (qb::io::async::timeout_error const &) {
         verdict = "timeout_error";
     }
@@ -8584,17 +8595,19 @@ TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
         bool        go = false, first_done = false, second_done = false, second_ran = false;
         std::string first = "<not told>", second = "<not told>";
-        auto        gone = std::make_shared<std::atomic<bool>>(false);
-        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, destroyed ? 2000ms : 20000ms, gone, first, first_done));
+        auto        gone    = std::make_shared<std::atomic<bool>>(false);
+        bool        destroy = false;
+        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, destroy, gone, first, first_done));
         ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s))
             << "the premise: the link lost";
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(second_link.dsn()))) << db.error().what();
         qb::io::async::coro_scheduler().spawn(unit_of_work(db, insert(2), second, second_ran, second_done));
         ASSERT_TRUE(qb::pg::test::pump_until([&second_link] { return second_link.read().find("INSERT") != std::string::npos; }, 5s));
         ASSERT_FALSE(first_done) << "the premise: the first unit outlives the reconnection";
-        if (destroyed) // the deadline destroys the first unit's frame while the second unit's block is open
-            ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
-        else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
+        if (destroyed) { // the first unit's frame destroyed now, the second unit's block open: a fact, not a duration
+            destroy = true;
+            ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
+        } else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
             go = true;
         qb::pg::test::pump_for(50ms);
         second_link.release(); // what the first unit queued would leave now, inside the second unit's block
@@ -8608,7 +8621,7 @@ TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
         EXPECT_EQ(second_link.read(), "BEGIN | INSERT INTO T VALUES (2) | COMMIT") << "the first unit sent on the new session";
         EXPECT_EQ(second, "ok");
         if (destroyed)
-            EXPECT_EQ(first, "timeout_error");
+            EXPECT_EQ(first, "destroyed where it waited");
         else
             EXPECT_NE(first.find("connection is not established"), std::string::npos) << first;
     }
@@ -8642,7 +8655,8 @@ TEST(PgsqlStartupError, WhatWasASessionsEndsWithIt) {
         bool        go = false, first_done = false;
         std::string first = "<not told>";
         auto        gone  = std::make_shared<std::atomic<bool>>(false);
-        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, 20000ms, gone, first, first_done));
+        const bool  never = false;
+        qb::io::async::coro_scheduler().spawn(unit_across_a_link(db, go, never, gone, first, first_done));
         ASSERT_TRUE(
             qb::pg::test::pump_until([&first_link] { return first_link.read().find("INSERT INTO T VALUES (1)") != std::string::npos; }, 5s));
         qb::pg::test::pump_for(50ms); // the unit's INSERT answered: its block open, nothing of it in flight
