@@ -1212,6 +1212,48 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoAnotherUnitsBlock) {
     EXPECT_FALSE(db_->in_transaction());
 }
 
+namespace transaction_advanced_test {
+/// A read-write block of plain SQL, opened by `begin()` or by a BEGIN in a string: what `transaction_read_only` reads in
+/// it, what its INSERT and its COMMIT are told.
+qb::io::async::task<void>
+plain_read_write_block(qb::pg::tcp::database &db, bool typed, std::string &read_only, std::string &insert_told, std::string &verdict,
+                       bool &done) {
+    Transaction &tr = db;
+    auto         b  = typed ? co_await tr.begin() : co_await tr.execute("BEGIN");
+    auto         ro = co_await tr.execute("SHOW transaction_read_only");
+    read_only       = ro.ok() && !ro.result().empty() ? ro.result()[0][0].template as<std::string>() : std::string{"?"};
+    auto i          = co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('plain-block')");
+    insert_told     = i.ok() ? std::string{"ok"} : std::string{i.error().code};
+    auto c          = co_await tr.execute(i.ok() ? "COMMIT" : "ROLLBACK");
+    verdict         = b.ok() && c.ok() ? std::string{"ok"} : std::string{"failed"};
+    done            = true;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief No unit's BEGIN enters a block plain SQL opened in the same pass (Huly QB-1283).
+ *
+ * A block opened by `begin()`, or by a BEGIN in a string, and a READ ONLY unit begun in the same pass: at the unit's
+ * entry no block is known yet; at its BEGIN's turn the server has said one is open, and that BEGIN -- READ ONLY with it
+ * -- is not sent: the unit is refused, the block keeps its own mode, its INSERT and its COMMIT succeed.
+ */
+TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoABlockPlainSqlOpened) {
+    using namespace transaction_advanced_test;
+    for (const bool typed : {true, false}) {
+        SCOPED_TRACE(typed ? "begin()" : "a BEGIN in a string");
+        std::string read_only = "?", insert_told = "<not run>", a = "<not answered>", b = "<not answered>";
+        bool        a_done = false, b_done = false;
+        qb::io::async::coro_scheduler().spawn(plain_read_write_block(*db_, typed, read_only, insert_told, a, a_done));
+        qb::io::async::coro_scheduler().spawn(read_only_unit(*db_, b, b_done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, std::chrono::seconds(10)));
+        EXPECT_NE(b.find("already in a transaction block"), std::string::npos) << "the unit: " << b;
+        EXPECT_EQ(read_only, "off") << "the block runs under the mode of the unit's BEGIN";
+        EXPECT_EQ(insert_told, "ok");
+        EXPECT_EQ(a, "ok");
+        EXPECT_FALSE(db_->in_transaction());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What a unit does with the one transaction its connection has (Huly QB-1283)
 // ---------------------------------------------------------------------------

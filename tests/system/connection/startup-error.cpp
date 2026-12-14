@@ -10440,3 +10440,65 @@ main(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+namespace startup_error_test {
+/// A block opened by `begin()` -- the typed door, awaited in a coroutine of its own --, then held open.
+qb::io::async::task<void>
+typed_begin(qb::pg::tcp::database &db, bool &begun) {
+    qb::pg::detail::Transaction &tr = db;
+    (void) co_await tr.begin(qb::pg::transaction_mode{qb::pg::isolation_level::read_committed, true});
+    begun = true;
+}
+} // namespace startup_error_test
+
+// No BEGIN of a unit or of a stream reaches the server inside a block it did not open. A block is opened -- by begin()
+// or a BEGIN in a string -- and, in the same pass, before its BEGIN is answered, a unit begins: the unit's entry finds no
+// block yet, but at its BEGIN's turn the server has said a block is open, and that BEGIN -- its mode, its SET LOCAL --
+// is not sent; the unit is refused, its body never runs. The fluent Begin's block is a node of its own, ended by its
+// COMMIT before the unit's turn comes: the unit's BEGIN follows that COMMIT (Huly QB-1283).
+TEST(PgsqlStartupError, NoUnitsBeginEntersABlockOpenedByAnotherDoor) {
+    enum class Door { typed, fluent, string };
+    for (const Door door : {Door::typed, Door::fluent, Door::string}) {
+        SCOPED_TRACE(door == Door::typed ? "begin()" : door == Door::fluent ? "the fluent Begin" : "a BEGIN in a string");
+        TxSession   s;
+        bool        begun = false, ran = false, done = false;
+        std::string unit = "<not told>";
+        if (door == Door::typed)
+            qb::io::async::coro_scheduler().spawn(typed_begin(s.db, begun));
+        else if (door == Door::fluent)
+            s.db.begin([&begun](auto &) { begun = true; }, [](auto const &) {});
+        else
+            s.db.execute("BEGIN", [&begun](qb::pg::detail::Transaction &, qb::pg::results) { begun = true; }, qb::pg::discard_error);
+        qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
+        qb::pg::test::pump_for(20ms);
+        if (door == Door::fluent) {
+            EXPECT_EQ(unit, "ok");
+            EXPECT_EQ(first_words(s.backend.read()), "BEGIN COMMIT BEGIN INSERT COMMIT") << s.backend.read();
+        } else {
+            EXPECT_NE(unit, "ok") << "the unit ran in a block it did not open";
+            EXPECT_FALSE(ran) << "the unit's body ran in a block it did not open";
+            EXPECT_EQ(first_words(s.backend.read()), "BEGIN") << s.backend.read();
+            EXPECT_TRUE(s.db.in_transaction());
+        }
+    }
+}
+
+// The stream's mirror: a unit's BEGIN queued, a stream begun in the same pass finds no block at its entry; at its own
+// BEGIN's turn the unit's block is open, and the stream's BEGIN is not sent: it declares its cursor in that block as in
+// any block it finds open, and closes only its cursor -- the unit ends its own block (Huly QB-1283).
+TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
+    TxSession   s;
+    bool        ran = false, done = false;
+    std::string unit = "<not told>";
+    auto        told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
+    qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *told != "<not told>"; }, kAnswerWait));
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(unit, "ok");
+    EXPECT_EQ(*told, "ok");
+    const std::string words = first_words(s.backend.read());
+    EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN went into the unit's block: " << s.backend.read();
+    EXPECT_FALSE(s.db.in_transaction());
+}

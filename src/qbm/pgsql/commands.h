@@ -728,6 +728,17 @@ public:
         note_block_begin_(-1);
     }
 
+    /// A block is open at this BEGIN's turn: it is not sent; the unit or the stream it is for is told it found one open,
+    /// as a BEGIN the server answered inside a block would have told it -- without entering that block (Huly QB-1283).
+    void
+    begin_not_sent_into_open_block_() override {
+        if (next_query() == nullptr) // its BEGIN was sent and answered: the node leaves, nothing to decide
+            return;
+        (void) pop_query();
+        _watch->not_opened = true;
+        _complete(Reply<resultset>::success(resultset{}));
+    }
+
     void
     on_block_begin_(bool opened) noexcept override {
         if (opened)

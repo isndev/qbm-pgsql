@@ -2460,6 +2460,21 @@ private:
             }
             return _session_live && process_query(parent);
         }
+        // A unit's or a stream's own BEGIN goes on the wire only where no block is open at its turn -- the status of the
+        // last ReadyForQuery, the server's word: a block opened meanwhile by begin(), the fluent Begin or a BEGIN in a
+        // string is never entered by that BEGIN, its mode or its SET LOCAL. The unit is refused, the stream joins the open
+        // block as where it finds one; nothing is sent (Huly QB-1283).
+        // Its node drops that BEGIN and tells its owner, as a completion does: under the callback counter; the node, left
+        // with nothing queued, then leaves its parent as any finished node does.
+        if (_txn_status != 'I' && _current_command->parent() != nullptr) [[unlikely]] {
+            {
+                ++_completion_callback_depth;
+                auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+                _current_command->begin_not_sent_into_open_block_();
+            }
+            if (!_session_live)
+                return false;
+        }
         _current_query = _current_command->next_query();
         // A COPY source/sink is reserved when its coroutine queues SQL, but only
         // the matching query may use it. An older plain COPY can be ahead of it.

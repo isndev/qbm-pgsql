@@ -151,7 +151,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   OPENED it; a unit begun while another unit's BEGIN is queued, or a block is open, is refused at its entry and sends
   nothing (3.3.0, run on PostgreSQL 18.7, sent its BEGIN -- its mode and its statement timeout with it -- into the other
   unit's block and ran its body there: a READ ONLY unit begun beside a unit that inserts made that unit's INSERT fail,
-  25006, and both were told success, the row not committed) --; the connection updates that record at the messages of
+  25006, and both were told success, the row not committed); a block opened after its entry and before its BEGIN's
+  turn -- by `begin()`, a BEGIN in a string, another unit -- is known at that turn by the server's word, the status of
+  the last ReadyForQuery, and the unit's BEGIN is not sent: the unit is refused, and a stream there joins the open
+  block, its own BEGIN not sent either; the order and the number of messages of a program 3.3.0 ran are unchanged
+  where no block is open --; the connection updates that record at the messages of
   the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
   once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT if open and
   sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION

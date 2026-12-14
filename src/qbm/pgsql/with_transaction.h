@@ -243,8 +243,9 @@ namespace qb::pg {
  * plain SQL left open on the unit's own session -- the body's `COMMIT; BEGIN; ...` -- is ended by what the unit answers:
  * COMMIT when it answers success (that COMMIT's failure is the unit's), ROLLBACK when it answers a failure; a COMMIT the
  * body sent itself stands. On a session it did not begin in -- its link lost and the connection connected again -- the
- * unit sends nothing. A block a stream or another unit opened is its owner's, never ended here. A unit that must be
- * isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
+ * unit sends nothing. A block a stream or another unit opened is its owner's, never ended here; and no unit's BEGIN
+ * enters a block it did not open: where one is open at its turn, the unit is refused, nothing sent. A unit that must
+ * be isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an

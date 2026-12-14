@@ -459,6 +459,12 @@ public:
         return p != nullptr && p->last_transaction_failed();
     }
 
+    /// At its turn, a block being open on the connection (the status of the last ReadyForQuery): a node whose BEGIN must
+    /// not enter a block it did not open -- a unit's, a stream's own -- drops that BEGIN, never sent, and tells its owner
+    /// (Huly QB-1283). Any other node sends what it queued.
+    virtual void
+    begin_not_sent_into_open_block_() {}
+
     /// The BEGIN this node sent was answered BEGIN; `opened`: no block was open before it. The root calls it on the node
     /// whose statement is in flight; the node of a unit that watches the block it opens overrides it (Huly QB-1283).
     virtual void
