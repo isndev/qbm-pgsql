@@ -42,6 +42,10 @@ namespace qb::pg::test {
 /// Exact phrase CTest's SKIP_REGULAR_EXPRESSION matches (set by `REQUIRES live`) to mark a
 /// daemon-down binary as Skipped. Keep in sync with qb/cmake/qbFunctions.cmake.
 inline constexpr const char *kDaemonUnreachableSentinel = "QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE";
+/// The phrase a binary whose cases need a configuration prints when that configuration is absent -- QB_PG_SSL_DSN not
+/// set for the TLS cases --: CTest reports it Skipped too (tests/CMakeLists.txt adds it to that binary's skip regex), and
+/// it says no daemon is unreachable (Huly QB-1283).
+inline constexpr const char *kNotConfiguredSentinel = "QBM_INTEGRATION_SKIP_NOT_CONFIGURED";
 
 /**
  * @brief The DSNs a connection of this process reached (its `connect()` became ready), process-wide. A fixture that

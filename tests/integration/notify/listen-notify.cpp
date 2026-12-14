@@ -1220,7 +1220,7 @@ protected:
         // other failure fails -- the client's own verdict included, as once a TLS connection of this process reached
         // that DSN (Huly QB-1283).
         if (!ssl_dsn_pinned())
-            GTEST_SKIP() << "QB_PG_SSL_DSN is unset: these cases need a server that serves TLS, named by it -- skipped before any connect";
+            GTEST_SKIP() << "QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect";
         pub_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!qb::pg::test::pg_try_connect(*pub_, dsn_ssl_string())) {
             if (qb::pg::test::pg_reached_before(dsn_ssl_string()))

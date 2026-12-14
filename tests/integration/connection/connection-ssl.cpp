@@ -81,9 +81,9 @@ protected:
         // The TLS cases skip by CONFIGURATION, before any connect: QB_PG_SSL_DSN unset. Set, a connect the network refused
         // skips (the suite's one rule), and every other failure fails -- the client's own verdict included (Huly QB-1283).
         if (!ssl_dsn_pinned())
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
-                         << " QB_PG_SSL_DSN is unset: the TLS cases need a server that serves TLS, named by it -- skipped before "
-                            "any connect. Set QB_PG_SSL_DSN to run them.";
+            GTEST_SKIP() << qb::pg::test::kNotConfiguredSentinel
+                         << " QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
+                            "a server that serves TLS to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         // Probe TLS reachability on a throwaway handle so the per-test db_ starts clean.
         auto probe = std::make_unique<qb::pg::tcp::ssl::database>();
@@ -427,9 +427,9 @@ protected:
     SetUp() override {
         qb::io::async::init();
         if (!ssl_dsn_pinned()) // by CONFIGURATION, before any connect (Huly QB-1283)
-            GTEST_SKIP() << qb::pg::test::kDaemonUnreachableSentinel
-                         << " QB_PG_SSL_DSN is unset: the TLS cases need a server that serves TLS, named by it -- skipped before "
-                            "any connect. Set QB_PG_SSL_DSN to run them.";
+            GTEST_SKIP() << qb::pg::test::kNotConfiguredSentinel
+                         << " QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
+                            "a server that serves TLS to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*db_)) {
             const std::string why  = qb::pg::test::pg_connect_error(*db_);

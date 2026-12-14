@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-206 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-212 -->
 
 ### How a missing server is handled
 
@@ -52,7 +52,7 @@ Each integration fixture connects in `SetUp()` and skips when the connect fails.
 up?" probe; the skip is per fixture.
 
 ```cpp
-// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:190-195
+// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:194-199
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
@@ -66,9 +66,11 @@ every test in that suite reports as *skipped* (not failed); every other failed c
 error (a wrong password, a missing database, a role's connection limit: it carries the server's fields), or a sound
 server the client refuses by its own verdict (`require_auth`, `channel_binding`). A build that cannot answer the
 server's authentication (no OpenSSL: neither MD5 nor SCRAM) skips, naming it (`pg_build_cannot_answer()`). The TLS
-cases (`connection-ssl`, `listen-notify`'s TLS fixture) skip by configuration: with `QB_PG_SSL_DSN` unset they skip
-before any connect, naming the variable; with it set, only a connect the network refused skips. Those are the three
-skips there are. The message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
+cases (`connection-ssl`, `listen-notify`'s TLS fixture) skip by configuration: with `QB_PG_SSL_DSN` not set they skip
+before any connect, saying so ("the TLS cases are not configured"), never naming a daemon; with it set, only a connect
+the network refused skips. Those are the three skips there are. The three workflows that run the suites with a server
+set `QB_PG_SSL_DSN` -- this repository's `tests.yml`, the superproject's `qbm-tests.yml` and `windows.yml` --, and so
+must a gate that runs them with a server: unset, it would not run the TLS cases. The message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
 and `error()`, with the SQLSTATE of an error the server sent. A green CTest
 run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
 the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 53
@@ -116,7 +118,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
 `if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,204-206 -->).
+OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,204-212 -->).
 
 ## Configuring the server
 
@@ -163,8 +165,9 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 ### The TLS case
 
 `connection-ssl` connects over `QB_PG_SSL_DSN`, and skips by configuration -- the gate is the `ssl_dsn_pinned()` helper
-keyed on the `QB_PG_SSL_DSN` environment variable: when it is unset its cases skip before any connect, naming the
-variable; when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
+keyed on the `QB_PG_SSL_DSN` environment variable: when it is not set its cases skip before any connect, printing their
+own phrase (`QBM_INTEGRATION_SKIP_NOT_CONFIGURED`, which `tests/CMakeLists.txt` adds to that binary's skip regex, so
+CTest still reads it **Skipped**); when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
 refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-97 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
