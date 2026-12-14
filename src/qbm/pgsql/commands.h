@@ -707,12 +707,16 @@ class BlockBegin final : public Transaction {
 
     std::shared_ptr<block_watch>             _watch;
     std::function<void(Reply<resultset> &&)> _complete;
+    bool                                     _stream; ///< a stream's BEGIN, not a unit's
 
 public:
-    BlockBegin(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> watch, std::function<void(Reply<resultset> &&)> complete)
+    BlockBegin(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> watch, std::function<void(Reply<resultset> &&)> complete,
+               bool stream = false)
         : Transaction(parent)
         , _watch(std::move(watch))
-        , _complete(std::move(complete)) {
+        , _complete(std::move(complete))
+        , _stream(stream) {
+        _turn_check = true;
         note_block_begin_(+1); // queued: until it is answered or dropped, another unit is refused at its entry
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
@@ -728,13 +732,22 @@ public:
         note_block_begin_(-1);
     }
 
-    /// A block is open at this BEGIN's turn: it is not sent; the unit or the stream it is for is told it found one open,
-    /// as a BEGIN the server answered inside a block would have told it -- without entering that block (Huly QB-1283).
+    /// A block is open at this BEGIN's turn: it is not sent. A unit is told it found one open, as a BEGIN the server
+    /// answered inside a block would have told it -- and is refused. A stream joins a block it may outlive -- one plain
+    /// SQL opened --, and is refused where that block is a unit's, whose end would close its cursor under it: begun in
+    /// that unit's body it would have found the block open at its entry and queued no BEGIN (Huly QB-1283).
     void
-    begin_not_sent_into_open_block_() override {
-        if (next_query() == nullptr) // its BEGIN was sent and answered: the node leaves, nothing to decide
+    at_its_turn_(bool block_open) override {
+        if (!block_open || next_query() == nullptr) // no block open, or its BEGIN sent and answered: nothing to decide
             return;
         (void) pop_query();
+        if (_stream && unit_block_open_now()) {
+            _watch->refused = true;
+            _complete(Reply<resultset>::failure(
+                error::client_error{"query_stream: a unit of work's block is open on the connection -- a stream begun outside it is refused, "
+                                    "never joined to a block whose end would close its cursor; begin it in the unit's body, or after it"}));
+            return;
+        }
         _watch->not_opened = true;
         _complete(Reply<resultset>::success(resultset{}));
     }
@@ -1827,16 +1840,69 @@ sync_point(Transaction &tr) {
     }};
 }
 
-/// The unit's BEGIN, which arms `watch` if it opens the block (BlockBegin).
+/// The unit's -- or, `stream`, a stream's -- BEGIN, which arms `watch` if it opens the block (BlockBegin).
 inline pg_reply_awaiter<resultset>
-begin_watched(Transaction &tr, transaction_mode mode, std::shared_ptr<block_watch> watch) {
+begin_watched(Transaction &tr, transaction_mode mode, std::shared_ptr<block_watch> watch, bool stream = false) {
     if (!tr.is_connection_usable())
         return pg_fail<resultset>(pg_not_connected_error());
     std::string sql = "BEGIN ";
     sql += to_string(mode);
     pg_append_set_local_statement_timeout(sql, tr.get_timeout());
-    return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), watch = std::move(watch)](pg_coro_complete<resultset> complete) mutable {
-        tr.push_transaction(std::unique_ptr<Transaction>(new BlockBegin(&tr, std::move(sql), std::move(watch), std::move(complete))));
+    return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), watch = std::move(watch),
+                                        stream](pg_coro_complete<resultset> complete) mutable {
+        tr.push_transaction(std::unique_ptr<Transaction>(new BlockBegin(&tr, std::move(sql), std::move(watch), std::move(complete), stream)));
+    }};
+}
+
+/**
+ * @brief The first statement of a stream that joined the streams' block before its BEGIN was decided -- queued behind
+ *        that BEGIN: where the BEGIN was refused (a unit's block open at its turn), it is not sent either, its stream told
+ *        the same (Huly QB-1283).
+ */
+class GuestStatement final : public Transaction {
+    std::shared_ptr<block_watch>             _opener;
+    std::function<void(Reply<resultset> &&)> _complete;
+
+public:
+    GuestStatement(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> opener,
+                   std::function<void(Reply<resultset> &&)> complete)
+        : Transaction(parent)
+        , _opener(std::move(opener))
+        , _complete(std::move(complete)) {
+        _turn_check = true;
+        push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
+            std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
+            [this](auto const &err) {
+                _result = false;
+                _complete(Reply<resultset>::failure(err));
+                if (_parent)
+                    _parent->on_sub_command_failed(err);
+            })));
+    }
+
+    [[nodiscard]] bool
+    failed_block() const noexcept override {
+        return !_result;
+    }
+
+    void
+    at_its_turn_(bool /*block_open*/) override {
+        if (!_opener->refused || next_query() == nullptr)
+            return;
+        (void) pop_query();
+        _complete(Reply<resultset>::failure(error::client_error{
+            "query_stream: the streams' BEGIN it joined was refused -- a unit of work's block was open on the connection"
+        }));
+    }
+};
+
+/// A statement of a stream that joined the streams' block behind its BEGIN (GuestStatement).
+inline pg_reply_awaiter<resultset>
+guest_execute(Transaction &tr, std::string sql, std::shared_ptr<block_watch> opener) {
+    if (!tr.is_connection_usable())
+        return pg_fail<resultset>(pg_not_connected_error());
+    return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), opener = std::move(opener)](pg_coro_complete<resultset> complete) mutable {
+        tr.push_transaction(std::unique_ptr<Transaction>(new GuestStatement(&tr, std::move(sql), std::move(opener), std::move(complete))));
     }};
 }
 

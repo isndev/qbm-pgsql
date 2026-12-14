@@ -156,10 +156,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   nothing (3.3.0, run on PostgreSQL 18.7, sent its BEGIN -- its mode and its statement timeout with it -- into the other
   unit's block and ran its body there: a READ ONLY unit begun beside a unit that inserts made that unit's INSERT fail,
   25006, and both were told success, the row not committed); a block opened after its entry and before its BEGIN's
-  turn -- by `begin()`, a BEGIN in a string, another unit -- is known at that turn by the server's word, the status of
-  the last ReadyForQuery, and the unit's BEGIN is not sent: the unit is refused, and a stream there joins the open
-  block, its own BEGIN not sent either; the order and the number of messages of a program 3.3.0 ran are unchanged
-  where no block is open --; the connection updates that record at the messages of
+  turn -- by `begin()` or a BEGIN in a string -- is known at that turn by the server's word, the status of the last
+  ReadyForQuery, and the unit's BEGIN is not sent: the unit is refused; a stream there joins a block plain SQL opened,
+  its own BEGIN not sent either, and is refused where the block is a unit's -- that unit's COMMIT would close its cursor
+  under it (PostgreSQL 18.7: "cursor ... does not exist", 34000, after 10 of 50 rows) --, as is a stream that joined
+  its BEGIN; a stream begun in a unit's body finds the block open at its entry and is its guest. The order and the
+  number of messages of a program 3.3.0 ran are unchanged where no block is open --; the connection updates that record at the messages of
   the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
   once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT if open and
   sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION

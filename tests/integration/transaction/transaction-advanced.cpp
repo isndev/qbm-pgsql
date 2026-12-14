@@ -1254,6 +1254,47 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoABlockPlainSqlOpened
     }
 }
 
+namespace transaction_advanced_test {
+/// One query_stream of 50 rows, 10 a batch: what it is told (SQLSTATE and words), how many rows its callback saw.
+qb::io::async::task<void>
+fifty_rows(qb::pg::tcp::database &db, int &rows, std::string &told, bool &done) {
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 50) g", 10, [&rows](auto const &) { ++rows; });
+    told   = r.ok() ? std::string{"ok"} : std::string{r.error().code} + " " + std::string{r.error().what()};
+    done   = true;
+}
+/// A unit of one INSERT: its verdict.
+qb::io::async::task<void>
+one_insert_unit(qb::pg::tcp::database &db, std::string &verdict, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, [](Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('beside-a-stream')");
+    });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    done    = true;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A stream begun beside a unit, in the same pass, is refused, never cut by the unit's end (Huly QB-1283).
+ *
+ * At the stream's entry no block is open; at its BEGIN's turn the unit's is. Joined to it, the stream lost its cursor
+ * when the unit committed: "cursor ... does not exist" (34000) after its first batch of 10 of the 50 rows (PostgreSQL
+ * 18.7). Now its BEGIN is not sent, and it is told why; the unit commits its own.
+ */
+TEST_F(AdvancedTransactionTest, AStreamBesideAUnitIsRefusedNotCutByTheUnitsEnd) {
+    using namespace transaction_advanced_test;
+    std::string unit = "<not told>", stream = "<not told>";
+    bool        unit_done = false, stream_done = false;
+    int         rows = 0;
+    qb::io::async::coro_scheduler().spawn(one_insert_unit(*db_, unit, unit_done));
+    qb::io::async::coro_scheduler().spawn(fifty_rows(*db_, rows, stream, stream_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return unit_done && stream_done; }, std::chrono::seconds(10)));
+    EXPECT_EQ(unit, "ok");
+    EXPECT_NE(stream.find("a unit of work's block is open on the connection"), std::string::npos) << stream;
+    EXPECT_EQ(stream.find("34000"), std::string::npos) << stream;
+    EXPECT_EQ(rows, 0);
+    EXPECT_FALSE(db_->in_transaction());
+}
+
 // ---------------------------------------------------------------------------
 // What a unit does with the one transaction its connection has (Huly QB-1283)
 // ---------------------------------------------------------------------------

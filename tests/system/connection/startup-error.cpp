@@ -120,6 +120,7 @@
 #include <functional>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1839,6 +1840,7 @@ private:
         int                                index  = 0;
         bool                               in_txn = false, failed = false;
         std::vector<std::string>           savepoints;
+        std::set<std::string>              cursors;              // a cursor lives in its block: a COMMIT or a ROLLBACK closes it
         std::map<std::string, std::string> statements;           // the prepared statements, by name
         std::string                        bound;                // the statement the last Bind named
         std::vector<std::uint8_t>          pending;              // the extended protocol's answers, sent at Sync
@@ -1949,6 +1951,7 @@ private:
                                                                                                : "COMMIT";
                         in_txn = failed = false;
                         savepoints.clear();
+                        cursors.clear();
                     } else if (starts("ROLLBACK TO")) {
                         auto it = std::find(savepoints.begin(), savepoints.end(), name_of(statement));
                         if (it == savepoints.end()) {
@@ -1985,6 +1988,21 @@ private:
                                                                                   : "column \"bad_col\" does not exist";
                     } else if (starts("INSERT")) {
                         tag = "INSERT 0 1";
+                    } else if (starts("DECLARE ")) {
+                        const std::string name = statement.substr(8, statement.find(' ', 8) - 8);
+                        if (!in_txn) {
+                            code    = "25P01";
+                            message = "DECLARE CURSOR can only be used in transaction blocks";
+                        } else {
+                            cursors.insert(name);
+                            tag = "DECLARE CURSOR";
+                        }
+                    } else if ((starts("FETCH ") || starts("CLOSE ")) && !cursors.count(statement.substr(statement.rfind(' ') + 1))) {
+                        code    = "34000";
+                        message = "cursor \"" + statement.substr(statement.rfind(' ') + 1) + "\" does not exist";
+                    } else if (starts("CLOSE ")) {
+                        cursors.erase(statement.substr(statement.rfind(' ') + 1));
+                        tag = "CLOSE CURSOR";
                     } else if (w.one_row && starts("FETCH")) {
                         auto put_i16 = [](std::vector<std::uint8_t> &b, std::uint16_t v) {
                             b.push_back(static_cast<std::uint8_t>(v >> 8));
@@ -2010,8 +2028,10 @@ private:
                     }
                     if (!code.empty() && in_txn)
                         failed = true;
-                    if (!code.empty() && w.error_ends_block)
+                    if (!code.empty() && w.error_ends_block) {
                         in_txn = failed = false;
+                        cursors.clear();
+                    }
                     const auto answer = code.empty() ? command_complete(tag) : error_response("ERROR", code, message);
                     answers.insert(answers.end(), answer.begin(), answer.end());
                     first_statement = false;
@@ -8643,9 +8663,11 @@ TEST(PgsqlStartupError, ABlockNeverCrossesALink) {
             if (destroyed) { // the first unit's frame destroyed now, the second unit's block open: a fact, not a duration
                 destroy = true;
                 ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
-            } else // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
+            } else { // the first unit's body returns: what its wrapper queues waits behind the second unit's statement
                 go = true;
-            qb::pg::test::pump_for(50ms);
+                // Its body's frame gone: the wrapper went on in that step, its end queued -- a fact, not a duration.
+                ASSERT_TRUE(qb::pg::test::pump_until([&gone] { return gone->load(); }, kAnswerWait));
+            }
             second_link.release(); // what the first unit queued would leave now, inside the second unit's block
             ASSERT_TRUE(qb::pg::test::pump_until([&] { return first_done && second_done; }, 5s));
             db.disconnect();
@@ -10541,6 +10563,7 @@ TEST(PgsqlStartupError, NoUnitsBeginEntersABlockOpenedByAnotherDoor) {
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
         qb::pg::test::pump_for(20ms);
+        EXPECT_TRUE(begun) << "the premise: the other block's own BEGIN was answered";
         if (door == Door::fluent) {
             EXPECT_EQ(unit, "ok");
             EXPECT_EQ(first_words(s.backend.read()), "BEGIN COMMIT BEGIN INSERT COMMIT") << s.backend.read();
@@ -10553,23 +10576,125 @@ TEST(PgsqlStartupError, NoUnitsBeginEntersABlockOpenedByAnotherDoor) {
     }
 }
 
-// The stream's mirror: a unit's BEGIN queued, a stream begun in the same pass finds no block at its entry; at its own
-// BEGIN's turn the unit's block is open, and the stream's BEGIN is not sent: it declares its cursor in that block as in
-// any block it finds open, and closes only its cursor -- the unit ends its own block (Huly QB-1283).
-TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
+namespace startup_error_test {
+/// A block by `begin()`, then a row; what both were told.
+qb::io::async::task<void>
+typed_block_with_a_row(qb::pg::tcp::database &db, std::string &told, bool &done) {
+    qb::pg::detail::Transaction &tr = db;
+    auto                         b  = co_await tr.begin();
+    auto                         i  = co_await tr.execute(insert(2));
+    told = std::string{b.ok() ? "BEGIN ok" : "BEGIN failed"} + ", " + (i.ok() ? "row ok" : std::string{"row failed: "} + i.error().what());
+    done = true;
+}
+/// A unit whose continuation disconnects the connection in the step it is told.
+qb::io::async::task<void>
+unit_then_disconnect(qb::pg::tcp::database &db, std::string &verdict, bool &body_ran, bool &done) {
+    auto r  = co_await qb::pg::with_transaction(db, [&body_ran](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        body_ran = true;
+        (void) co_await tr.execute(insert(1));
+    });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    db.disconnect();
+    done = true;
+}
+} // namespace startup_error_test
+
+// A unit refused at its BEGIN's turn is told under the connection's completion counter; its owner that disconnects the
+// connection in that very step -- the refusal's continuation -- ends it once the queue's step is over: the other
+// coroutine's row, queued behind, is told it was not sent; nothing is read after the end (run under ASan) (Huly
+// QB-1283).
+TEST(PgsqlStartupError, AUnitRefusedAtItsTurnWhoseOwnerDisconnectsAtOnceLeavesNothingBehind) {
     TxSession   s;
-    bool        ran = false, done = false;
-    std::string unit = "<not told>";
-    auto        told = std::make_shared<std::string>("<not told>");
-    qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
-    qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
-    ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *told != "<not told>"; }, kAnswerWait));
+    bool        a_done = false, u_done = false, ran = false;
+    std::string a = "<not told>", u = "<not told>";
+    qb::io::async::coro_scheduler().spawn(typed_block_with_a_row(s.db, a, a_done));
+    qb::io::async::coro_scheduler().spawn(unit_then_disconnect(s.db, u, ran, u_done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && u_done; }, kAnswerWait));
     qb::pg::test::pump_for(20ms);
-    EXPECT_EQ(unit, "ok");
-    EXPECT_EQ(*told, "ok");
-    const std::string words = first_words(s.backend.read());
-    EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN went into the unit's block: " << s.backend.read();
+    EXPECT_NE(u.find("already in a transaction block"), std::string::npos) << u;
+    EXPECT_FALSE(ran);
+    EXPECT_EQ(a.substr(0, 20), "BEGIN ok, row failed") << a;
+    EXPECT_EQ(s.db.state(), qb::io::connection_state::down);
     EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN") << s.backend.read();
+}
+
+namespace startup_error_test {
+/// A unit whose body runs one query_stream on the unit's own connection: the stream finds the unit's block open at its
+/// entry and is its guest. What the stream and the unit are told.
+qb::io::async::task<void>
+unit_with_a_stream(qb::pg::tcp::database &db, std::string &stream, std::string &unit, bool &done) {
+    auto r = co_await qb::pg::with_transaction(db, [&db, &stream](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute(insert(1));
+        auto s = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
+        stream = s.ok() ? std::string{"ok"} : std::string{s.error().what()};
+    });
+    unit   = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    done   = true;
+}
+} // namespace startup_error_test
+
+// A stream that would join a block whose end would close its cursor is refused. A unit and a stream begun in one pass:
+// at the stream's entry no block is open; at its BEGIN's turn the unit's block is -- and the unit commits it when its
+// body ends, closing every cursor in it (PostgreSQL 18: "cursor ... does not exist", 34000, after the first batch). The
+// stream's BEGIN is not sent, nor the first statement of a stream that joined it: both are refused, told why. A stream
+// begun in the unit's body finds the block open at its entry and is its guest; one beside a block plain SQL opened
+// joins it, as documented: its owner ends it. The scripted server keeps the cursors' fate (Huly QB-1283).
+TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
+    {
+        SCOPED_TRACE("a unit and a stream in one pass");
+        TxSession   s;
+        bool        ran = false, done = false;
+        std::string unit = "<not told>";
+        auto        told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
+        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *told != "<not told>"; }, kAnswerWait));
+        EXPECT_EQ(unit, "ok");
+        EXPECT_NE(told->find("a unit of work's block is open on the connection"), std::string::npos) << *told;
+        EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT") << s.backend.read();
+        EXPECT_FALSE(s.db.in_transaction());
+    }
+    {
+        SCOPED_TRACE("a unit and two streams in one pass: the second joined the first's BEGIN");
+        TxSession   s;
+        bool        ran = false, done = false;
+        std::string unit = "<not told>";
+        auto        a = std::make_shared<std::string>("<not told>"), b = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
+        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, a));
+        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, b));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *a != "<not told>" && *b != "<not told>"; }, kAnswerWait));
+        EXPECT_EQ(unit, "ok");
+        EXPECT_NE(a->find("a unit of work's block is open on the connection"), std::string::npos) << *a;
+        EXPECT_NE(b->find("the streams' BEGIN it joined was refused"), std::string::npos) << *b;
+        EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT") << s.backend.read();
+        EXPECT_FALSE(s.db.in_transaction());
+    }
+    {
+        SCOPED_TRACE("a stream begun in the unit's body: its guest");
+        TxSession   s;
+        bool        done = false;
+        std::string unit = "<not told>", stream = "<not told>";
+        qb::io::async::coro_scheduler().spawn(unit_with_a_stream(s.db, stream, unit, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
+        EXPECT_EQ(stream, "ok");
+        EXPECT_EQ(unit, "ok");
+        EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT DECLARE FETCH CLOSE COMMIT") << s.backend.read();
+    }
+    {
+        SCOPED_TRACE("a block plain SQL opened, and a stream in one pass: it joins, the block's owner ends it");
+        TxSession s;
+        bool      begun = false;
+        auto      told  = std::make_shared<std::string>("<not told>");
+        s.db.execute("BEGIN", [&begun](qb::pg::detail::Transaction &, qb::pg::results) { begun = true; }, qb::pg::discard_error);
+        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>"; }, kAnswerWait));
+        EXPECT_TRUE(begun);
+        EXPECT_EQ(*told, "ok");
+        EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH CLOSE") << s.backend.read();
+        EXPECT_TRUE(s.db.in_transaction()) << "the block plain SQL opened is its owner's to end";
+    }
 }
 
 // A TLS option is applied or refused, never ignored. ssl_verify=full asks the server's certificate to be verified; on

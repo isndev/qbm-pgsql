@@ -521,7 +521,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1472-1479,1943-1945`).
+`src/qbm/pgsql/commands.h:1485-1492,2009-2011`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -603,7 +603,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2666-2705,2713-2730,3892-3908,4993-5002)_
+_(src/qbm/pgsql/pgsql.h:2667-2706,2714-2731,3893-3909,5000-5009)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -614,7 +614,9 @@ Streams a large result through a server-side `CURSOR` (`DECLARE` / `FETCH`
 `batch_size` rows per round trip), invoking `on_row(row)` per row; only one batch
 is ever in memory. When the connection is idle it wraps its own transaction
 (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when already `in_transaction()` it
-declares the cursor in the caller's transaction and just closes the cursor. An
+declares the cursor in the caller's transaction and just closes the cursor -- begun in a unit of work's body, it is
+that block's guest; begun beside a unit whose block is open at its own BEGIN's turn, it is refused (the unit's COMMIT
+would close its cursor). An
 `on_row` exception is rethrown after the cursor is closed (and any self-opened
 transaction rolled back). `batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.
 
@@ -658,7 +660,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5355-5366`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5371-5382`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

@@ -2476,12 +2476,13 @@ private:
         // string is never entered by that BEGIN, its mode or its SET LOCAL. The unit is refused, the stream joins the open
         // block as where it finds one; nothing is sent (Huly QB-1283).
         // Its node drops that BEGIN and tells its owner, as a completion does: under the callback counter; the node, left
-        // with nothing queued, then leaves its parent as any finished node does.
-        if (_txn_status != 'I' && _current_command->parent() != nullptr) [[unlikely]] {
+        // with nothing queued, then leaves its parent as any finished node does. Only such a node -- a flag it carries,
+        // read without a call -- takes this path: every other statement pays the flag's test, no more.
+        if (_current_command->turn_check_()) [[unlikely]] {
             {
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
-                _current_command->begin_not_sent_into_open_block_();
+                _current_command->at_its_turn_(_txn_status != 'I');
             }
             if (!_session_live)
                 return false;
@@ -4777,6 +4778,12 @@ public:
         return _block != nullptr && _block->live();
     }
 
+    /// The block open is a unit's: its record armed, and not the streams' (Huly QB-1283).
+    [[nodiscard]] bool
+    unit_block_open_() const noexcept override {
+        return _block != nullptr && _block->live() && _block != _stream_block;
+    }
+
     /// The record of the block a unit of work opened, kept while that block is open (block_watch) (Huly QB-1283).
     void
     watch_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
@@ -5134,11 +5141,17 @@ public:
         const std::string declare_sql = "DECLARE " + cursor + " CURSOR FOR " + sql;
         const std::string fetch_sql   = "FETCH " + std::to_string(batch_size) + " FROM " + cursor;
         const std::string close_sql   = "CLOSE " + cursor;
+        // The streams' block this stream joined, its BEGIN still queued: the record of that BEGIN (Huly QB-1283).
+        const std::shared_ptr<detail::block_watch> guest_of = registered && !opens_txn && _stream_block
+                                                                      && _stream_block->state == detail::block_watch::state_type::queued
+                                                                      && !_stream_block->not_opened
+                                                                  ? _stream_block
+                                                                  : nullptr;
 
         if (opens_txn) {
             // The record of the block this BEGIN opens: the last stream out decides on it, at a sync point (Huly QB-1283).
             _stream_block = std::make_shared<detail::block_watch>();
-            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block);
+            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block, true);
             if (_stream_block && _stream_block->not_opened)
                 _stream_block.reset(); // its BEGIN found a block open: not the streams' to end
             if (!b.ok()) {
@@ -5154,7 +5167,10 @@ public:
         qb::pg::error::db_error err{"unknown error"};
         std::exception_ptr      user_exc;
 
-        auto declare_reply = co_await this->execute(std::string_view{declare_sql});
+        // A stream that joined behind the streams' BEGIN, not decided yet: its DECLARE is not sent where that BEGIN was
+        // refused at its turn (GuestStatement) (Huly QB-1283).
+        auto declare_reply =
+            guest_of ? co_await detail::guest_execute(*this, declare_sql, guest_of) : co_await this->execute(std::string_view{declare_sql});
         if (declare_reply.ok()) {
             declared = true;
         } else {
