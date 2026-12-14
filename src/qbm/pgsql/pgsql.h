@@ -4778,12 +4778,6 @@ public:
         return _block != nullptr && _block->live();
     }
 
-    /// The block open is a unit's: its record armed, and not the streams' (Huly QB-1283).
-    [[nodiscard]] bool
-    unit_block_open_() const noexcept override {
-        return _block != nullptr && _block->live() && _block != _stream_block;
-    }
-
     /// The record of the block a unit of work opened, kept while that block is open (block_watch) (Huly QB-1283).
     void
     watch_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
@@ -5141,17 +5135,11 @@ public:
         const std::string declare_sql = "DECLARE " + cursor + " CURSOR FOR " + sql;
         const std::string fetch_sql   = "FETCH " + std::to_string(batch_size) + " FROM " + cursor;
         const std::string close_sql   = "CLOSE " + cursor;
-        // The streams' block this stream joined, its BEGIN still queued: the record of that BEGIN (Huly QB-1283).
-        const std::shared_ptr<detail::block_watch> guest_of = registered && !opens_txn && _stream_block
-                                                                      && _stream_block->state == detail::block_watch::state_type::queued
-                                                                      && !_stream_block->not_opened
-                                                                  ? _stream_block
-                                                                  : nullptr;
 
         if (opens_txn) {
             // The record of the block this BEGIN opens: the last stream out decides on it, at a sync point (Huly QB-1283).
             _stream_block = std::make_shared<detail::block_watch>();
-            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block, true);
+            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block);
             if (_stream_block && _stream_block->not_opened)
                 _stream_block.reset(); // its BEGIN found a block open: not the streams' to end
             if (!b.ok()) {
@@ -5166,11 +5154,9 @@ public:
         bool                    declared = false;
         qb::pg::error::db_error err{"unknown error"};
         std::exception_ptr      user_exc;
+        std::uint64_t           delivered = 0; // rows handed to on_row
 
-        // A stream that joined behind the streams' BEGIN, not decided yet: its DECLARE is not sent where that BEGIN was
-        // refused at its turn (GuestStatement) (Huly QB-1283).
-        auto declare_reply =
-            guest_of ? co_await detail::guest_execute(*this, declare_sql, guest_of) : co_await this->execute(std::string_view{declare_sql});
+        auto declare_reply = co_await this->execute(std::string_view{declare_sql});
         if (declare_reply.ok()) {
             declared = true;
         } else {
@@ -5184,13 +5170,28 @@ public:
                 if (!batch.ok()) {
                     err    = batch.error();
                     failed = true;
+                    // A guest -- a stream that found a block open, at its entry or at its BEGIN's turn, and sent no
+                    // BEGIN -- lives as long as that block. Ended under it by its owner's COMMIT or ROLLBACK, its cursor
+                    // went with it: the server's 34000 for that cursor is told as what happened (Huly QB-1283).
+                    if (!_stream_block && err.code == "34000") { // a guest holds no record of the streams' own block
+                        std::string said{err.what()};            // its own cursor: the name as written, the case as the server folds it
+                        for (auto &c : said)
+                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        if (said.find(cursor) != std::string::npos)
+                            err = qb::pg::error::client_error{
+                                "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"" + cursor
+                                + "\" went with it (34000) after " + std::to_string(delivered) + " row(s) delivered"
+                            };
+                    }
                     break;
                 }
                 const auto       &rs = batch.result();
                 const std::size_t n  = rs.size();
                 try {
-                    for (const auto &r : rs)
+                    for (const auto &r : rs) {
                         on_row(r);
+                        ++delivered;
+                    }
                 } catch (...) {
                     user_exc = std::current_exception();
                     failed   = true;

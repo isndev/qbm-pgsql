@@ -131,7 +131,6 @@ struct block_watch {
     end_type                       how        = end_type::none; ///< once ended
     end_type                       noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
     bool                           not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
-    bool                           refused    = false;          ///< a stream's BEGIN not sent: a unit's block was open at its turn
     bool                           abandoned  = false;          ///< its owner is gone: the connection ends the block
     Transaction                   *root       = nullptr;        ///< the connection, while it keeps the record
     std::optional<error::db_error> error{};                     ///< the last error a statement of the block was answered
@@ -233,11 +232,6 @@ protected:
     [[nodiscard]] virtual std::uint64_t
     sessions_ended_() const noexcept {
         return 0;
-    }
-    /// On the ROOT, the Database overrides it: whether the block open on the connection is a unit of work's.
-    [[nodiscard]] virtual bool
-    unit_block_open_() const noexcept {
-        return false;
     }
     /// On the ROOT, the Database overrides it: how many sessions of the connection have begun (reached ready).
     [[nodiscard]] virtual std::uint64_t
@@ -468,8 +462,8 @@ public:
     }
 
     /// At its turn -- `block_open`: the status of the last ReadyForQuery says a block is open --, a node that carries a
-    /// turn check (`turn_check_()`: a unit's or a stream's BEGIN, a stream's first statement in the streams' block)
-    /// decides whether what it queued goes on the wire: dropped, never sent, its owner told (Huly QB-1283).
+    /// turn check (`turn_check_()`: a unit's or a stream's BEGIN) decides whether what it queued goes on the wire:
+    /// dropped, never sent, its owner told (Huly QB-1283).
     virtual void
     at_its_turn_(bool /*block_open*/) {}
 
@@ -477,15 +471,6 @@ public:
     [[nodiscard]] bool
     turn_check_() const noexcept {
         return _turn_check;
-    }
-
-    /// Whether the block open on the connection is a unit of work's (with_transaction()): read on the root.
-    [[nodiscard]] bool
-    unit_block_open_now() const noexcept {
-        const Transaction *t = this;
-        while (t->parent() != nullptr)
-            t = t->parent();
-        return t->unit_block_open_();
     }
 
     /// The BEGIN this node sent was answered BEGIN; `opened`: no block was open before it. The root calls it on the node

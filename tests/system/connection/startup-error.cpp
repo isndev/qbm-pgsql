@@ -10738,45 +10738,78 @@ unit_with_a_stream(qb::pg::tcp::database &db, std::string &stream, std::string &
 }
 } // namespace startup_error_test
 
-// A stream that would join a block whose end would close its cursor is refused. A unit and a stream begun in one pass:
-// at the stream's entry no block is open; at its BEGIN's turn the unit's block is -- and the unit commits it when its
-// body ends, closing every cursor in it (PostgreSQL 18: "cursor ... does not exist", 34000, after the first batch). The
-// stream's BEGIN is not sent, nor the first statement of a stream that joined it: both are refused, told why. A stream
-// begun in the unit's body finds the block open at its entry and is its guest; one beside a block plain SQL opened
-// joins it, as documented: its owner ends it. The scripted server keeps the cursors' fate (Huly QB-1283).
+namespace startup_error_test {
+/// A query_stream of batches of one row (the scripted server answers each FETCH with one row): what it is told, how many
+/// rows its callback saw.
+qb::io::async::task<void>
+stream_of_ones(qb::pg::tcp::database &db, std::shared_ptr<std::string> told, std::shared_ptr<int> rows) {
+    auto r = co_await db.query_stream("SELECT g", 1, [rows](auto const &) { ++*rows; });
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace startup_error_test
+
+// No BEGIN of a stream enters a block it did not open, and a stream that meets an open block -- at its entry or at its
+// BEGIN's turn -- is that block's guest. A unit and a stream begun in one pass: at the stream's entry no block is open;
+// at its BEGIN's turn the unit's block is: that BEGIN is not sent, the stream joins the block, and the unit's COMMIT at
+// its end closes the stream's cursor -- the stream is told so, with the rows it delivered, in place of the server's
+// bare 34000. A stream begun in the unit's body and awaited there ends before the block: unchanged. One beside a block
+// plain SQL opened joins it, its owner ends it. The scripted server keeps the cursors' fate (Huly QB-1283).
 TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
+    static std::string const guest = "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"";
+    auto                     ones  = [](std::string const &text, int) {
+        Wish w;
+        w.one_row = text.rfind("FETCH", 0) == 0;
+        return w;
+    };
     {
-        SCOPED_TRACE("a unit and a stream in one pass");
-        TxSession   s;
+        SCOPED_TRACE("a unit and a stream in one pass: a guest at its BEGIN's turn, told when the unit's COMMIT ends it");
+        TxSession   s(ones);
         bool        ran = false, done = false;
         std::string unit = "<not told>";
         auto        told = std::make_shared<std::string>("<not told>");
+        auto        rows = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
-        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+        qb::io::async::coro_scheduler().spawn(stream_of_ones(s.db, told, rows));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *told != "<not told>"; }, kAnswerWait));
         EXPECT_EQ(unit, "ok");
-        EXPECT_NE(told->find("a unit of work's block is open on the connection"), std::string::npos) << *told;
-        EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT") << s.backend.read();
+        EXPECT_EQ(told->substr(0, guest.size()), guest) << *told;
+        EXPECT_NE(told->find("(34000) after " + std::to_string(*rows) + " row(s) delivered"), std::string::npos) << *told;
+        const std::string words = first_words(s.backend.read());
+        EXPECT_EQ(words.substr(0, 14), "BEGIN INSERT D") << s.backend.read();
+        EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN: " << s.backend.read();
         EXPECT_FALSE(s.db.in_transaction());
     }
     {
-        SCOPED_TRACE("a unit and two streams in one pass: the second joined the first's BEGIN");
-        TxSession   s;
+        SCOPED_TRACE("a unit and two streams in one pass: the second joined the first; both guests, both told");
+        TxSession   s(ones);
         bool        ran = false, done = false;
         std::string unit = "<not told>";
         auto        a = std::make_shared<std::string>("<not told>"), b = std::make_shared<std::string>("<not told>");
+        auto        rows_a = std::make_shared<int>(0), rows_b = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
-        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, a));
-        qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, b));
+        qb::io::async::coro_scheduler().spawn(stream_of_ones(s.db, a, rows_a));
+        qb::io::async::coro_scheduler().spawn(stream_of_ones(s.db, b, rows_b));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *a != "<not told>" && *b != "<not told>"; }, kAnswerWait));
         EXPECT_EQ(unit, "ok");
-        EXPECT_NE(a->find("a unit of work's block is open on the connection"), std::string::npos) << *a;
-        EXPECT_NE(b->find("the streams' BEGIN it joined was refused"), std::string::npos) << *b;
-        EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT") << s.backend.read();
-        EXPECT_FALSE(s.db.in_transaction());
+        EXPECT_EQ(a->substr(0, guest.size()), guest) << *a;
+        EXPECT_EQ(b->substr(0, guest.size()), guest) << *b;
+        const std::string words = first_words(s.backend.read());
+        EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN: " << s.backend.read();
     }
     {
-        SCOPED_TRACE("a stream begun in the unit's body: its guest");
+        SCOPED_TRACE("a stream of its own block, ended under it by another coroutine's COMMIT: no guest, the server's words");
+        TxSession s(ones);
+        auto      told = std::make_shared<std::string>("<not told>");
+        auto      rows = std::make_shared<int>(0);
+        qb::io::async::coro_scheduler().spawn(stream_of_ones(s.db, told, rows));
+        ASSERT_TRUE(qb::pg::test::pump_until([&rows] { return *rows >= 1; }, kAnswerWait));
+        s.db.execute("COMMIT", [](qb::pg::detail::Transaction &, qb::pg::results) {}, qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>"; }, kAnswerWait));
+        EXPECT_EQ(told->find("query_stream: the block this stream was a guest of"), std::string::npos) << *told;
+        EXPECT_NE(told->find("does not exist"), std::string::npos) << *told;
+    }
+    {
+        SCOPED_TRACE("a stream awaited in the unit's body: its guest, unchanged");
         TxSession   s;
         bool        done = false;
         std::string unit = "<not told>", stream = "<not told>";
