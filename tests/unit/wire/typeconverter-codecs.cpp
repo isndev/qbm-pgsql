@@ -33,6 +33,7 @@
 #include <qbm/pgsql/pgsql.h>
 
 #include "../../shared/pg_wire_ground_truth.hpp"
+#include "../../shared/pg_test_main.hpp"
 
 using namespace qb::pg;
 using namespace qb::pg::detail;
@@ -267,5 +268,5 @@ TEST(TypeConverterCodecs, FromBinaryStringReadsValueBytesVerbatimIncludingLeadin
 int
 main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }

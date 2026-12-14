@@ -83,7 +83,7 @@ The `&&` overload (`std::move(reply).result()`) moves the value out; the `&` ove
 `pg_reply.h:83,92`).
 
 ```cpp
-<!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:105-106, :145-146 (co_await query: ok(), then result()) -->
+<!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:106-107, :146-147 (co_await query: ok(), then result()) -->
 #include <qbm/pgsql/pgsql.h>
 
 auto reply = co_await db->query("SELECT id, name FROM users LIMIT 3");
@@ -104,7 +104,7 @@ The success callback receives the result set by value as its second argument. Th
 `error::db_error const&`.
 
 ```cpp
-<!-- src: qbm/pgsql/tests/integration/transaction/transaction-basic.cpp:59-65 -->
+<!-- src: qbm/pgsql/tests/integration/transaction/transaction-basic.cpp:60-66 -->
 #include <qbm/pgsql/pgsql.h>
 
 db.execute(
@@ -276,7 +276,7 @@ A `results::field` is a non-owning view of one cell. Its core members:
 `std::decay_t<T>` (`resultset.h:553-565`):
 
 ```cpp
-<!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:286-291 -->
+<!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:287-292 -->
 qb::pg::smallint s   = result[0][0].as<qb::pg::smallint>();
 qb::pg::integer  i   = result[0][0].as<qb::pg::integer>();
 qb::pg::bigint   b   = result[0][0].as<qb::pg::bigint>();

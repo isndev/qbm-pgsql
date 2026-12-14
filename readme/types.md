@@ -75,7 +75,7 @@ share an identical micros-since-2000 wire layout. <!-- src: src/qbm/pgsql/type_c
 #include <qbm/pgsql/pgsql.h>
 using namespace qb::pg;
 
-// Read a timestamptz column. (src: tests/integration/datatypes/datatypes-roundtrip.cpp:407)
+// Read a timestamptz column. (src: tests/integration/datatypes/datatypes-roundtrip.cpp:408)
 qb::wall_time created = result[0][0].as<qb::wall_time>();
 ```
 
@@ -207,7 +207,7 @@ OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.
 buffer. <!-- src: src/qbm/pgsql/type_converter.h:709-799 -->
 
 ```cpp
-qb::uuid id = result[0][0].as<qb::uuid>(); // src: tests/integration/datatypes/datatypes-roundtrip.cpp:358
+qb::uuid id = result[0][0].as<qb::uuid>(); // src: tests/integration/datatypes/datatypes-roundtrip.cpp:359
 ```
 
 ### Arrays
@@ -316,7 +316,7 @@ only). <!-- src: src/qbm/pgsql/type_mapping.h:171-174; src/qbm/pgsql/type_conver
 #include <qbm/pgsql/pgsql.h>
 using namespace qb::pg;
 
-// src: tests/integration/datatypes/datatypes-roundtrip.cpp:351 (brace-init of oid)
+// src: tests/integration/datatypes/datatypes-roundtrip.cpp:352 (brace-init of oid)
 auto pr = co_await db.prepare(
     "ins",
     "INSERT INTO t (n, label, at) VALUES ($1, $2, $3)",

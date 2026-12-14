@@ -18,6 +18,7 @@
 #include <qb/io/async.h>
 #include <qb/io/async/coroutine/utils.h>
 #include <qbm/pgsql/pgsql.h>
+#include "../../shared/pg_test_main.hpp"
 
 using namespace qb::pg;
 
@@ -61,5 +62,5 @@ int
 main(int argc, char **argv) {
     qb::io::async::init();
     testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }

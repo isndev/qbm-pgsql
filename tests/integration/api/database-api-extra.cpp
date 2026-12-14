@@ -45,6 +45,7 @@
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
+#include "../../shared/pg_test_main.hpp"
 
 using namespace qb::pg;
 using namespace qb::pg::detail;
@@ -529,5 +530,5 @@ int
 main(int argc, char **argv) {
     qb::io::async::init();
     testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }

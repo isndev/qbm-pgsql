@@ -305,7 +305,7 @@ failed statement is the handshake's (Huly QB-1283).
 
 ## The coroutine transaction block
 
-<!-- src: src/qbm/pgsql/commands.h:1872-1950, tests/integration/api/coro-api.cpp:249-273 -->
+<!-- src: src/qbm/pgsql/commands.h:1872-1950, tests/integration/api/coro-api.cpp:250-274 -->
 
 The coroutine path is imperative: `begin` / `execute` / `commit` (or `rollback`) are explicit, and you branch on `ok()`.
 
@@ -336,7 +336,7 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:124-224, tests/integration/api/coro-api.cpp:314-351 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:124-224, tests/integration/api/coro-api.cpp:315-352 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown

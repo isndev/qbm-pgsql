@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-212 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-109,111-206 -->
 
 ### How a missing server is handled
 
@@ -52,7 +52,7 @@ Each integration fixture connects in `SetUp()` and skips when the connect fails.
 up?" probe; the skip is per fixture.
 
 ```cpp
-// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:194-199
+// src: qbm/pgsql/tests/shared/pg_integration_fixture.hpp:190-195
 void SetUp() override {
     db_ = std::make_unique<qb::pg::tcp::database>();
     if (!pg_try_connect(*db_))
@@ -118,7 +118,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
 `if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,204-212 -->).
+OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,204-206 -->).
 
 ## Configuring the server
 
@@ -146,7 +146,7 @@ in [connection.md](./connection.md); the test config only wraps it.
 detects this and skips rather than fail, but only when you have not set `QB_PG_INVALID_DSN` yourself:
 
 ```cpp
-// src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:144-153
+// src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:145-154
 const bool connected = qb::io::async::run_sync(invalid_db->connect(qb::pg::test::dsn_invalid_auth_string()));
 
 if (connected) {
@@ -165,19 +165,17 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 ### The TLS case
 
 `connection-ssl` connects over `QB_PG_SSL_DSN`, and skips by configuration -- the gate is the `ssl_dsn_pinned()` helper
-keyed on the `QB_PG_SSL_DSN` environment variable: when it is not set its cases skip before any connect, printing their
-own phrase (`QBM_INTEGRATION_SKIP_NOT_CONFIGURED`, which `tests/CMakeLists.txt` adds to that binary's skip regex, so
-CTest still reads it **Skipped**); when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
-refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:55-59,83-97 -->). On a build without OpenSSL the suite is not
+keyed on the `QB_PG_SSL_DSN` environment variable: when it is not set its cases skip before any connect, saying so;
+when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
+refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,84-97 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
-`connection-ssl`'s two fixtures print the `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` sentinel when they skip, so CTest
-reports the binary as **Skipped**: every case of it needs TLS, so its daemon is a PostgreSQL that serves TLS. Until 3.0
-they did not, and a run with no reachable PostgreSQL reported `connection-ssl` as **Passed** while every one of its
-cases had skipped internally — the one `REQUIRES live` binary that looked like coverage it had not produced.
-`listen-notify`'s TLS cases skip with a plain `GTEST_SKIP` instead: the binary's other cases need a plain PostgreSQL,
-and the sentinel would have marked it Skipped whole against a server without TLS, its passing cases and any failing
-one with them.
+Every case of `connection-ssl` needs TLS: with `QB_PG_SSL_DSN` not set, or no server serving TLS at it, none runs, and
+qb's test main exits with its no-case-ran code -- the entry's `SKIP_RETURN_CODE` --: CTest reports the binary
+**Skipped**, never Passed. No printed phrase decides an entry's verdict, in this module: CTest's
+`SKIP_REGULAR_EXPRESSION` outranks the exit code, so a binary in which one case printed the phrase read Skipped, a case
+that FAILED beside it too. An entry reads Skipped when no case of it ran, Failed when one failed, Passed otherwise.
+`listen-notify`'s TLS cases skip with a plain `GTEST_SKIP`: the binary's other cases need a plain PostgreSQL.
 
 ## Steps
 

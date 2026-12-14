@@ -203,12 +203,6 @@ qpg_itest(lifecycle-in-query-callback integration/connection/lifecycle-in-query-
 
 if (QB_HAS_SSL)
     qpg_itest(connection-ssl integration/connection/connection-ssl.cpp REQUIRES ssl coroutine EXTRA_LABELS ssl)
-    # Its cases need QB_PG_SSL_DSN: not set, every case skips by configuration and the binary reads Skipped -- by its own
-    # phrase, never the unreachable daemon's (Huly QB-1283).
-    if(TEST qbm-pgsql-test-integration-connection-ssl)
-        set_tests_properties(qbm-pgsql-test-integration-connection-ssl PROPERTIES SKIP_REGULAR_EXPRESSION
-                             "QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE;QBM_INTEGRATION_SKIP_NOT_CONFIGURED")
-    endif()
 endif ()
 
 # -----------------------------------------------------------------------------

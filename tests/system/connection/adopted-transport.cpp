@@ -36,6 +36,7 @@
 
 #include "../../shared/pg_fake_backend.h"
 #include "../../shared/pg_fake_tls.h"
+#include "../../shared/pg_test_main.hpp"
 #ifdef QB_HAS_SSL
 #include "ssl_fixtures.h"
 #endif
@@ -326,5 +327,5 @@ int
 main(int argc, char **argv) {
     qb::io::async::init();
     testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }

@@ -44,6 +44,7 @@
 #include "../../shared/pg_pump.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
+#include "../../shared/pg_test_main.hpp"
 
 using namespace qb::pg;
 using qb::pg::test::dsn_ssl_string;
@@ -81,8 +82,7 @@ protected:
         // The TLS cases skip by CONFIGURATION, before any connect: QB_PG_SSL_DSN unset. Set, a connect the network refused
         // skips (the suite's one rule), and every other failure fails -- the client's own verdict included (Huly QB-1283).
         if (!ssl_dsn_pinned())
-            GTEST_SKIP() << qb::pg::test::kNotConfiguredSentinel
-                         << " QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
+            GTEST_SKIP() << "QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
                             "a server that serves TLS to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         // Probe TLS reachability on a throwaway handle so the per-test db_ starts clean.
@@ -427,8 +427,7 @@ protected:
     SetUp() override {
         qb::io::async::init();
         if (!ssl_dsn_pinned()) // by CONFIGURATION, before any connect (Huly QB-1283)
-            GTEST_SKIP() << qb::pg::test::kNotConfiguredSentinel
-                         << " QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
+            GTEST_SKIP() << "QB_PG_SSL_DSN is not set: the TLS cases are not configured -- skipped before any connect. Set it to "
                             "a server that serves TLS to run them.";
         db_ = std::make_unique<qb::pg::tcp::ssl::database>();
         if (!ssl_connect(*db_)) {
@@ -764,7 +763,7 @@ int
 main(int argc, char **argv) {
     qb::io::async::init();
     testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }
 
 #else // QB_HAS_SSL

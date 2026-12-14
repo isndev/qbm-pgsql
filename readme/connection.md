@@ -50,7 +50,7 @@ if (!qb::io::async::run_sync(db.connect("tcp://user:secret@localhost:5432[mydb]"
 }
 ```
 
-<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:73-77 -->
+<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:74-78 -->
 
 Every `run_sync` on this page is the second case. Inside an actor it blocks the `VirtualCore` instead of your own
 thread, and nothing reports it — [actors.md](./actors.md#bridging-to-synchronous-code) has the mechanism.
@@ -241,7 +241,7 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
 }());
 ```
 
-<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:119-130 -->
+<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:120-131 -->
 
 The awaiter resolves `true` once the connection is **ready** — authentication, the first `ReadyForQuery`, the hook
 installed with `set_handshake()` and the replay of the listened channels all ran — and `false` when the attempt failed,
@@ -606,7 +606,7 @@ client-side ("not registered") until it is prepared again — until Huly QB-1095
 such an `execute(name)` failed on the server with 26000. `prepare_reconnect()` remains available to close the old fd
 before the next `connect()`. Do **not** call it while SQL is still queued on this object — drain or fail the queue
 first.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1551-1610 (install_link_); qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:228-258 (ReconnectWithoutPrepareReconnectIsUsable) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1551-1610 (install_link_); qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:229-259 (ReconnectWithoutPrepareReconnectIsUsable) -->
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5824-5881 (prepare_reconnect) -->
 
 ```cpp
@@ -616,7 +616,7 @@ db.prepare_reconnect();
 ASSERT_TRUE(qb::io::async::run_sync(db.connect(dsn)));
 ```
 
-<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:160-175 -->
+<!-- src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:161-176 -->
 
 The helper is optional for a reused client and unnecessary for a newly constructed client.
 

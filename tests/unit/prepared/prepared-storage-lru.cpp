@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 #include <qbm/pgsql/pgsql.h>
+#include "../../shared/pg_test_main.hpp"
 
 namespace {
 // The fault: once armed, let `allocations_to_pass` allocations through and fail the next one. A countdown, not
@@ -622,5 +623,5 @@ TEST(NameCache, EmptyDescriptionAlwaysMisses) {
 int
 main(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    return qb::pg::test::run_all_tests();
 }

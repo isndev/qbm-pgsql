@@ -197,7 +197,7 @@ the I/O loop.
 
 ### Handle a failed coroutine operation
 
-<!-- src: qbm/pgsql/tests/integration/errors/errors-sqlstate.cpp:146-162 -->
+<!-- src: qbm/pgsql/tests/integration/errors/errors-sqlstate.cpp:147-163 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -228,7 +228,7 @@ default-constructed and meaningless. Read `error()` instead.
 
 ### Handle a failure on the fluent (callback) API
 
-<!-- src: qbm/pgsql/tests/integration/errors/errors-sqlstate.cpp:127-144 -->
+<!-- src: qbm/pgsql/tests/integration/errors/errors-sqlstate.cpp:128-145 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
