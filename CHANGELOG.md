@@ -192,8 +192,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   connected again -- the unit's END sends nothing. Its BODY holds the connection's own handle: a statement it sends
   after the loss goes on the connection's next session like any statement of the connection -- outside the unit,
   committed alone, or inside whatever block is open there, a block it opens there left open, ended by no unit. The first
-  statement the body sent on the lost link was answered with the loss: a body that reads its replies stops there. A unit
-  whose body went on is told so: its failure says how many statements its body awaited on the next session.
+  statement the body sent on the lost link was answered with the loss: a body that reads its replies stops there. The
+  unit's own failure is the loss, whatever its body did after it.
   Cases (`tests/integration/transaction/transaction-advanced.cpp`):
   `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
   `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;

@@ -8717,8 +8717,8 @@ unit_then_wait(qb::pg::tcp::database &db, std::vector<std::string> statements, s
 // on that session -- no COMMIT, no ROLLBACK of the other coroutine's work --, and is told what its own session said: the
 // failure of a block lost with its link, word for word, or the success of a block its body committed before the loss.
 // Or the BODY goes on after the loss: what it sends goes on the next session like any statement of the connection --
-// a row committed alone, a block it opens left open, ended by no unit --, and the unit, told the loss, is told how many
-// statements its body awaited there (Huly QB-1283).
+// a row committed alone, a block it opens left open, ended by no unit --, and the unit is told the loss, word for word
+// (Huly QB-1283).
 TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
     static std::string const lost = "connection is not established; query rejected (the handle is disconnected)";
     struct Row {
@@ -8728,8 +8728,6 @@ TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
         bool                     aborts, other, open_after;
         std::string              second_reads, told;
     };
-    const std::string loss1 = lost + "; then its body awaited 1 statement(s) on the connection's next session";
-    const std::string loss2 = lost + "; then its body awaited 2 statement(s) on the connection's next session";
     for (auto const &row : {
              Row{"its block lost with the link; the body returns",
                  {insert(1)},
@@ -8766,7 +8764,7 @@ TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
                  false,
                  false,
                  "INSERT INTO T VALUES (9)",
-                 loss1},
+                 lost},
              Row{"its block lost with the link; the body begins a block after it",
                  {insert(1)},
                  {"BEGIN", insert(9)},
@@ -8775,7 +8773,7 @@ TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
                  false,
                  true,
                  "BEGIN | INSERT INTO T VALUES (9)",
-                 loss2},
+                 lost},
          }) {
         SCOPED_TRACE(row.what);
         TxResponder first_link([closes_on = row.closes_on](std::string const &text, int) {
@@ -8821,10 +8819,116 @@ TEST(PgsqlStartupError, AUnitSendsNothingOnASessionItDidNotBeginIn) {
         second_link.join();
         EXPECT_EQ(second_link.read(), row.second_reads) << "the first unit sent on the new session";
         EXPECT_EQ(other, "ok");
-        if (row.told == lost || row.told == "ok")
-            EXPECT_EQ(first, row.told) << "a body that sent nothing after the loss: its unit's word unchanged";
-        else
+        if (row.aborts)
             EXPECT_EQ(first.substr(0, row.told.size()), row.told) << first;
+        else
+            EXPECT_EQ(first, row.told) << "the unit's word, whatever its body did after the loss";
+    }
+}
+
+namespace startup_error_test {
+std::string first_words(std::string const &reads); // defined below: the first word of each statement read
+enum class GoingOn { one_after_reconnection, two_while_down, one_on_another_object, a_stream_after_reconnection, a_query_after_reconnection };
+/// A unit whose link is closed under its first statement; then its body goes on as `how` says, once `go` reads true.
+qb::io::async::task<void>
+unit_going_on(qb::pg::tcp::database &db, qb::pg::tcp::database &other, GoingOn how, bool const &go, std::string &body_said,
+              std::string &verdict, bool &done) {
+    auto r = co_await qb::pg::with_transaction(
+        db, [&db, &other, how, &go, &body_said](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+            (void) co_await tr.execute(insert(1)); // the link is closed under it
+            while (!go)
+                co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            auto said = [&body_said](bool ok, std::string const &what) {
+                body_said += (body_said.empty() ? "" : "; ") + (ok ? std::string{"ok"} : what);
+            };
+            switch (how) {
+                case GoingOn::one_after_reconnection: {
+                    auto r1 = co_await tr.execute(insert(9));
+                    said(r1.ok(), r1.ok() ? std::string{} : std::string{r1.error().what()});
+                } break;
+                case GoingOn::two_while_down: {
+                    auto r1 = co_await tr.execute(insert(9));
+                    said(r1.ok(), r1.ok() ? std::string{} : std::string{r1.error().what()});
+                    auto r2 = co_await tr.execute(insert(10));
+                    said(r2.ok(), r2.ok() ? std::string{} : std::string{r2.error().what()});
+                } break;
+                case GoingOn::one_on_another_object: {
+                    qb::pg::detail::Transaction &o  = other;
+                    auto                         r1 = co_await o.execute("INSERT INTO AUDIT VALUES (7)");
+                    said(r1.ok(), r1.ok() ? std::string{} : std::string{r1.error().what()});
+                } break;
+                case GoingOn::a_stream_after_reconnection: {
+                    auto r1 = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
+                    said(r1.ok(), r1.ok() ? std::string{} : std::string{r1.error().what()});
+                } break;
+                case GoingOn::a_query_after_reconnection: {
+                    auto r1 = co_await tr.query("INSERT INTO T VALUES ($1)", 9);
+                    said(r1.ok(), r1.ok() ? std::string{} : std::string{r1.error().what()});
+                } break;
+            }
+        });
+    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    done    = true;
+}
+} // namespace startup_error_test
+
+// What a unit is told after its link was lost does not depend on what its body did after it: the loss, word for word.
+// Its body goes on -- on the next session through execute(), query() or a stream; while the connection is down; on
+// another database object --: each statement goes where any statement of that handle goes, and the unit says nothing
+// of it (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitsFailureAfterItsLinkWasLostIsTheLossWhateverItsBodyDid) {
+    static std::string const lost = "connection is not established; query rejected (the handle is disconnected)";
+    struct Row {
+        char const *what;
+        GoingOn     how;
+        bool        reconnects;
+        std::string second_reads, other_reads, body_said;
+    };
+    for (auto const &row : {
+             Row{"one INSERT after the reconnection", GoingOn::one_after_reconnection, true, "INSERT", "", "ok"},
+             Row{"two INSERTs while the connection is down", GoingOn::two_while_down, false, "", "", lost + "; " + lost},
+             Row{"one INSERT on another database object", GoingOn::one_on_another_object, false, "", "INSERT", "ok"},
+             Row{"a stream after the reconnection", GoingOn::a_stream_after_reconnection, true, "BEGIN DECLARE FETCH CLOSE COMMIT", "", "ok"},
+             Row{"query(sql, 9) after the reconnection", GoingOn::a_query_after_reconnection, true, "INSERT", "", "ok"},
+         }) {
+        SCOPED_TRACE(row.what);
+        TxResponder                first_link([](std::string const &text, int) {
+            Wish w;
+            w.close = text == "INSERT INTO T VALUES (1)";
+            return w;
+        });
+        std::optional<TxResponder> second_link;
+        if (row.reconnects)
+            second_link.emplace();
+        TxResponder other_server;
+        ASSERT_TRUE(first_link.listening() && other_server.listening());
+        qb::pg::tcp::database db, other;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first_link.dsn())));
+        ASSERT_TRUE(qb::io::async::run_sync(other.connect(other_server.dsn())));
+        bool        go = false, done = false;
+        std::string body_said, told  = "<not told>";
+        qb::io::async::coro_scheduler().spawn(unit_going_on(db, other, row.how, go, body_said, told, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, kAnswerWait))
+            << "the premise: the link lost";
+        if (row.reconnects) {
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(second_link->dsn()))) << db.error().what();
+        }
+        go = true;
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
+        EXPECT_EQ(told, lost) << "the unit's word, whatever its body did after the loss";
+        EXPECT_EQ(body_said, row.body_said);
+        db.disconnect();
+        other.disconnect();
+        (void) qb::pg::test::pump_until([&] { return first_link.ended() && other_server.ended() && (!second_link || second_link->ended()); },
+                                        kAnswerWait);
+        first_link.join();
+        EXPECT_EQ(first_link.read(), "BEGIN | INSERT INTO T VALUES (1)");
+        if (second_link) {
+            second_link->join();
+            EXPECT_EQ(first_words(second_link->read()), row.second_reads) << second_link->read();
+        }
+        other_server.join();
+        EXPECT_EQ(first_words(other_server.read()), row.other_reads) << other_server.read();
     }
 }
 

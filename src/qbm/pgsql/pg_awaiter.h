@@ -17,12 +17,10 @@
 #pragma once
 
 #include <coroutine>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
-#include <vector>
 
 #include <qb/io/async.h>
 
@@ -30,22 +28,6 @@
 #include "./pg_reply.h"
 
 namespace qb::pg::detail {
-
-/// A unit of work's body while it runs: its coroutine frame, and how many statements that frame awaited on a session
-/// the unit did not begin in -- sent there like any statement of the connection, outside the unit (Huly QB-1283).
-struct body_track {
-    void const *frame                           = nullptr;
-    bool (*elsewhere)(void const *ctx) noexcept = nullptr; ///< a statement queued now goes on a session the unit did not begin in
-    void const   *ctx                           = nullptr;
-    std::uint64_t sent_elsewhere                = 0;
-};
-
-/// The bodies of the units running on this thread: empty when none runs, every statement's await then pays one test.
-inline std::vector<body_track *> &
-body_tracks() noexcept {
-    thread_local std::vector<body_track *> tracks;
-    return tracks;
-}
 
 /**
  * @brief Completion hook passed into coroutine operations; call exactly once with the outcome.
@@ -135,11 +117,6 @@ public:
                 qb::io::async::resume_via_current(s->h);
         };
         operation_(std::move(done));
-        if (auto &tracks = body_tracks(); !tracks.empty()) [[unlikely]] {
-            for (auto *track : tracks)
-                if (track->frame == handle.address() && track->elsewhere(track->ctx))
-                    ++track->sent_elsewhere;
-        }
     }
 
     /**
