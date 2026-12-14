@@ -10838,7 +10838,8 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
 // a type that makes no TLS -- tcp::database, whose link is cleartext, a socket's included -- no link could verify it:
 // refused before any link, naming the TLS type, in the string and on the struct alike, as channel_binding=require is.
 // Through 3.3.0, and on this line before, such a connection came up READY in cleartext, unverified, without a word.
-// `none` is what such a link does (Huly QB-1283).
+// `none` is what such a link does; a value cast into the enumeration is refused on either type, naming it (Huly
+// QB-1283).
 TEST(PgsqlStartupError, SslVerifyFullOnATypeThatMakesNoTlsIsRefusedBeforeAnyLink) {
     for (const bool in_string : {true, false}) {
         SCOPED_TRACE(in_string ? "?ssl_verify=full in the string" : "ssl_verify = full on the struct");
@@ -10861,6 +10862,33 @@ TEST(PgsqlStartupError, SslVerifyFullOnATypeThatMakesNoTlsIsRefusedBeforeAnyLink
             EXPECT_FALSE(qb::io::async::run_sync(by_string.connect(dsn + "?ssl_verify=full")));
             EXPECT_NE(std::string{by_string.error().what()}.find("this connection is not TLS"), std::string::npos);
         }
+        listener.disconnect();
+    }
+    for (const bool tls : {false, true}) {
+#ifndef QB_HAS_SSL
+        if (tls)
+            continue; // no TLS type in a build without OpenSSL
+#endif
+        SCOPED_TRACE(tls ? "a value cast into ssl_verify_mode, on the TLS type" : "a value cast into ssl_verify_mode, on the cleartext type");
+        qb::io::tcp::listener listener;
+        ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+        auto options =
+            qb::pg::connection_options::parse("tcp://test:test@127.0.0.1:" + std::to_string(listener.local_endpoint().port()) + "[test]");
+        options.ssl_verify = static_cast<qb::pg::ssl_verify_mode>(7);
+        std::string why;
+        if (tls) {
+#ifdef QB_HAS_SSL
+            qb::pg::tcp::ssl::database db;
+            EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+            why = db.error().what();
+#endif
+        } else {
+            qb::pg::tcp::database db;
+            EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+            why = db.error().what();
+        }
+        EXPECT_EQ(why, "invalid ssl_verify value: 7 (none or full)");
+        EXPECT_LE(qb::io::socket::handle_read_ready(listener.native_handle(), 200ms), 0) << "a link was made";
         listener.disconnect();
     }
     {

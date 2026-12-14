@@ -105,8 +105,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   that form (3.3.0 read `::1` as the database and connected nowhere), as is `[::1][db]`, and one written with no port
   (`::1[db]`: its last group read as the port, 3.3.0 connected nowhere); a `=` is kept in a socket's path that begins
   with `/` only; `ssl_verify=full` on a type that makes no TLS (`tcp::database`, a socket) is refused before any link,
-  naming the TLS type, in the string and on the struct alike, as `channel_binding=require` is (before, such a
-  connection came up in cleartext, unverified, without a word); white space before the `]` is stripped, as through
+  naming the TLS type, in the string and on the struct alike, as `channel_binding=require` is (3.3.0 ignored it there:
+  see Security); white space before the `]` is stripped, as through
   3.3.0, and is now
   documented, with every character a string cannot carry (it has no escaping; the struct's fields carry any byte).
   `connect(dsn)`, `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once for a string
@@ -795,6 +795,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`channel_binding`, `require_auth`, `ssl_verify`) or refuses the string, naming it. An application of 3.3.0 that
   meant a string to verify the server sets `connection_options::ssl_verify = ssl_verify_mode::full` on the options
   instead (3.3.0 applies the struct's field on a TLS type), and checks every connection string written to verify it.
+  3.3.0 also ignored that field on a type that makes no TLS: a `tcp::database` given `ssl_verify = full` on its options
+  struct connected in cleartext, unverified, without a word (run at v3.3.0); 3.4.0 refuses it before any link, naming
+  the TLS type.
 
 ## [3.3.0] - 2026-10-26
 

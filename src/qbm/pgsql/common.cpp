@@ -257,8 +257,8 @@ struct connect_string_parser {
 
     /// The host and port, read before the `[`: a `?` list there would be dropped, as a `=` would in a host name -- refused,
     /// naming the place; a socket's path that begins with `/` keeps its `=`. An IPv6 address is read with its last group
-    /// as the port: one written without a port -- what is left is no address, or no port follows -- is refused, naming
-    /// the form that is read (Huly QB-1283).
+    /// as the port: what is left that is no address, or a port that is none (empty, 0, past 65535), is refused, each
+    /// with its own sentence naming the form that is read (Huly QB-1283).
     static void
     refuse_in_host(connection_options const &opts, std::string const &host) {
         if (host.find('?') != std::string::npos)
@@ -273,9 +273,13 @@ struct connect_string_parser {
             const bool digits = !port.empty() && port.size() <= 5
                                 && std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; }) && std::stoul(port) >= 1
                                 && std::stoul(port) <= 65535;
-            if (!address || !digits)
-                throw std::runtime_error("invalid connection string: an IPv6 address with no port -- its last group is read as the "
-                                         "port: write the port last, user:password@::1:5432[database]");
+            if (!address) // `::1[db]`: with its last group read as the port, what is left is no address
+                throw std::runtime_error("invalid connection string: \"" + host.substr(0, last)
+                                         + "\" is no IPv6 address once its last group is read as the port -- an IPv6 address is "
+                                           "written with its port last: user:password@::1:5432[database]");
+            if (!digits)
+                throw std::runtime_error("invalid connection string: an IPv6 address with no valid port (1 to 65535) after its last "
+                                         "':' -- user:password@::1:5432[database]");
         }
     }
 
