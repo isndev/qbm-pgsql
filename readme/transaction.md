@@ -385,8 +385,9 @@ it has no effect on autocommit statements run outside a block.
 > while another block is open or being opened never sends its BEGIN into it: at that BEGIN's turn the server's word
 > says a block is open, and the unit is refused. A stream that finds a block open -- at its entry or at that turn --
 > sends no BEGIN and is that block's guest: it lives as long as the block; ended under it by its owner's COMMIT or
-> ROLLBACK, its cursor goes with it and the stream is told so, with the rows it delivered. A stream awaited in a unit's
-> body ends before the unit's block. A unit that must be
+> ROLLBACK, its cursor goes with it and the stream is told so, with the rows it delivered -- the words are the
+> stream's, the code is the server's, 34000, its severity and fields kept. A stream awaited in a unit's body ends before
+> the unit's block. A unit that must be
 > isolated has a connection of its own. To commit and go on inside a unit, use `COMMIT AND CHAIN`: the block stays the
 > unit's.
 

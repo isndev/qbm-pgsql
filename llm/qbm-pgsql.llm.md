@@ -616,7 +616,8 @@ is ever in memory. When the connection is idle it wraps its own transaction
 (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when already `in_transaction()` it
 declares the cursor in the caller's transaction and just closes the cursor: a stream that finds a block open -- at its
 entry or at its own BEGIN's turn -- sends no BEGIN and is that block's guest, living as long as the block; ended under it
-(its owner's COMMIT or ROLLBACK), its cursor goes with it and the stream's failure says so, with the rows it delivered.
+(its owner's COMMIT or ROLLBACK), its cursor goes with it and the stream's failure says so, with the rows it delivered
+-- its `code` stays the server's, 34000.
 An
 `on_row` exception is rethrown after the cursor is closed (and any self-opened
 transaction rolled back). `batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.

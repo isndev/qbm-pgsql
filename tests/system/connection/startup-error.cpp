@@ -10740,23 +10740,31 @@ unit_with_a_stream(qb::pg::tcp::database &db, std::string &stream, std::string &
 
 namespace startup_error_test {
 /// A query_stream of batches of one row (the scripted server answers each FETCH with one row): what it is told, how many
-/// rows its callback saw.
+/// rows its callback saw. A failure reads `<what()> || <code> <severity> | <the server's own message>`.
 qb::io::async::task<void>
 stream_of_ones(qb::pg::tcp::database &db, std::shared_ptr<std::string> told, std::shared_ptr<int> rows) {
     auto r = co_await db.query_stream("SELECT g", 1, [rows](auto const &) { ++*rows; });
-    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    if (r.ok()) {
+        *told = "ok";
+        co_return;
+    }
+    auto const &e = r.error();
+    *told         = std::string{e.what()} + " || " + e.code + " " + e.severity + " | "
+                    + (e.server_fields() ? e.server_fields()->message : std::string{"<no server fields>"});
 }
 } // namespace startup_error_test
 
 // No BEGIN of a stream enters a block it did not open, and a stream that meets an open block -- at its entry or at its
 // BEGIN's turn -- is that block's guest. A unit and a stream begun in one pass: at the stream's entry no block is open;
 // at its BEGIN's turn the unit's block is: that BEGIN is not sent, the stream joins the block, and the unit's COMMIT at
-// its end closes the stream's cursor -- the stream is told so, with the rows it delivered, in place of the server's
-// bare 34000. A stream begun in the unit's body and awaited there ends before the block: unchanged. One beside a block
-// plain SQL opened joins it, its owner ends it. The scripted server keeps the cursors' fate (Huly QB-1283).
+// its end closes the stream's cursor -- the stream is told so, with the rows it delivered; its failure is the server's
+// 34000, its code, severity and fields kept. A stream begun in the unit's body and awaited there ends before the block: unchanged. One beside a
+// block plain SQL opened joins it, its owner ends it. The scripted server keeps the cursors' fate (Huly QB-1283).
 TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     static std::string const guest = "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"";
-    auto                     ones  = [](std::string const &text, int) {
+    // The value stays the server's: its code, its severity, its own message among its fields.
+    static std::string const server_value = "34000 ERROR | cursor \"QB_STREAM_CURSOR_";
+    auto                     ones         = [](std::string const &text, int) {
         Wish w;
         w.one_row = text.rfind("FETCH", 0) == 0;
         return w;
@@ -10773,7 +10781,7 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return done && *told != "<not told>"; }, kAnswerWait));
         EXPECT_EQ(unit, "ok");
         EXPECT_EQ(told->substr(0, guest.size()), guest) << *told;
-        EXPECT_NE(told->find("(34000) after " + std::to_string(*rows) + " row(s) delivered"), std::string::npos) << *told;
+        EXPECT_NE(told->find("(34000) after " + std::to_string(*rows) + " row(s) delivered || " + server_value), std::string::npos) << *told;
         const std::string words = first_words(s.backend.read());
         EXPECT_EQ(words.substr(0, 14), "BEGIN INSERT D") << s.backend.read();
         EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN: " << s.backend.read();
@@ -10793,6 +10801,8 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
         EXPECT_EQ(unit, "ok");
         EXPECT_EQ(a->substr(0, guest.size()), guest) << *a;
         EXPECT_EQ(b->substr(0, guest.size()), guest) << *b;
+        EXPECT_NE(a->find(" || " + server_value), std::string::npos) << *a;
+        EXPECT_NE(b->find(" || " + server_value), std::string::npos) << *b;
         const std::string words = first_words(s.backend.read());
         EXPECT_EQ(std::count(words.begin(), words.end(), 'B'), 1) << "a second BEGIN: " << s.backend.read();
     }

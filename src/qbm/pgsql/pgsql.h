@@ -5172,13 +5172,13 @@ public:
                     failed = true;
                     // A guest -- a stream that found a block open, at its entry or at its BEGIN's turn, and sent no
                     // BEGIN -- lives as long as that block. Ended under it by its owner's COMMIT or ROLLBACK, its cursor
-                    // went with it: the server's 34000 for that cursor is told as what happened (Huly QB-1283).
+                    // went with it: the value stays the server's 34000, its words say what happened (Huly QB-1283).
                     if (!_stream_block && err.code == "34000") { // a guest holds no record of the streams' own block
                         std::string said{err.what()};            // its own cursor: the name as written, the case as the server folds it
                         for (auto &c : said)
                             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        if (said.find(cursor) != std::string::npos)
-                            err = qb::pg::error::client_error{
+                        if (said.find(cursor) != std::string::npos) // the text only: every member of the value is kept
+                            static_cast<std::runtime_error &>(err) = std::runtime_error{
                                 "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"" + cursor
                                 + "\" went with it (34000) after " + std::to_string(delivered) + " row(s) delivered"
                             };

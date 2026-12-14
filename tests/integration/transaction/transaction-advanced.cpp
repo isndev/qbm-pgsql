@@ -1255,12 +1255,17 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoABlockPlainSqlOpened
 }
 
 namespace transaction_advanced_test {
-/// One query_stream of 50 rows, 10 a batch: what it is told, how many rows its callback saw.
+/// One query_stream of 50 rows, 10 a batch: what it is told, how many rows its callback saw. A failure reads
+/// `<what()> || <code> <severity> | <the server's own message>`.
 qb::io::async::task<void>
 fifty_rows(qb::pg::tcp::database &db, int &rows, std::string &told, bool &done) {
     auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 50) g", 10, [&rows](auto const &) { ++rows; });
-    told   = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
-    done   = true;
+    if (r.ok())
+        told = "ok";
+    else
+        told = std::string{r.error().what()} + " || " + r.error().code + " " + r.error().severity + " | "
+               + (r.error().server_fields() ? r.error().server_fields()->message : std::string{"<no server fields>"});
+    done = true;
 }
 /// A unit of one INSERT and, when `sleeps`, a 0.3 s statement: its verdict.
 qb::io::async::task<void>
@@ -1368,6 +1373,9 @@ TEST_F(AdvancedTransactionTest, AStreamThatMeetsAnOpenBlockIsItsGuestAndIsToldWh
             const std::string told = "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"";
             EXPECT_EQ(stream.substr(0, told.size()), told) << stream << " | sent: " << sent;
             EXPECT_NE(stream.find("went with it (34000) after " + std::to_string(rows) + " row(s) delivered"), std::string::npos) << stream;
+            // the value stays the server's: its code, its severity, its own message among its fields
+            EXPECT_NE(stream.find(" || 34000 ERROR | cursor \"qb_stream_cursor_"), std::string::npos) << stream;
+            EXPECT_NE(stream.find("\" does not exist"), std::string::npos) << stream;
             EXPECT_LT(rows, 50);
         }
         EXPECT_FALSE(db_->in_transaction());

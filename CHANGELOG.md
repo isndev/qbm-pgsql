@@ -160,8 +160,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   ReadyForQuery, and the unit's BEGIN is not sent: the unit is refused; a stream there sends no BEGIN either and is that
   block's guest, as a stream that finds a block open at its entry is -- no BEGIN of a stream enters a block. A guest
   lives as long as the block: ended under it by its owner's COMMIT or ROLLBACK, its cursor goes with it, and the stream
-  is told so, with the rows it delivered, in place of the server's bare "cursor ... does not exist" (34000; PostgreSQL
-  18.7, a stream of 50 rows beside a unit: after 10 rows begun in the unit's pass, after 20 one statement later).
+  is told so, with the rows it delivered, in place of the server's bare "cursor ... does not exist" -- the words only:
+  the code is the server's, 34000, its severity and fields kept (PostgreSQL 18.7, a stream of 50 rows beside a unit:
+  after 10 rows begun in the unit's pass, after 20 one statement later).
   Nothing is refused that 3.3.0 ran; the order and the number of messages of a program 3.3.0 ran are unchanged where
   no block is open --; the connection updates that record at the messages of
   the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
