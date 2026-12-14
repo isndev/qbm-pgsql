@@ -92,6 +92,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A stream whose block ended before it is told so by the client (Huly QB-1283).** `query_stream()`, its DECLARE or
+  FETCH not sent because the client saw the block its cursor lives in end (Fixed), fails with SQLSTATE `34000`, the
+  code 3.3.0's server answered for that cursor (it does not exist), severity `ERROR`, and `what()` the client's sentence:
+  `query_stream: the block of this stream's cursor "<name>" ended before the stream did -- nothing more of the stream
+  was sent; <N> row(s) delivered`. No server field accompanies it -- `server_fields()` is null: the server was sent
+  nothing. 3.3.0 gave the server's `cursor "<name>" does not exist`, with its fields.
+
 - **A connection string's characters, and a connect form given one it refuses (Huly QB-1283).** Relative to 3.3.0: a
   `=` in the user and the password is sent as written (3.3.0 dropped it: a password that ends in `=` was not the one
   sent); a socket's path keeps its `=` (3.3.0 dropped it: `socket:///tmp/a=b/...` named `/tmp/ab/...`); a `=`
@@ -158,13 +165,21 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   25006, and both were told success, the row not committed); a block opened after its entry and before its BEGIN's
   turn -- by `begin()` or a BEGIN in a string -- is known at that turn by the server's word, the status of the last
   ReadyForQuery, and the unit's BEGIN is not sent: the unit is refused; a stream there sends no BEGIN either and is that
-  block's guest, as a stream that finds a block open at its entry is -- no BEGIN of a stream enters a block. A guest
-  lives as long as the block: ended under it by its owner's COMMIT or ROLLBACK, its cursor goes with it, and the stream
-  is told so, with the rows it delivered, in place of the server's bare "cursor ... does not exist" -- the words only:
-  the code is the server's, 34000, its severity and fields kept (PostgreSQL 18.7, a stream of 50 rows beside a unit:
-  after 10 rows begun in the unit's pass, after 20 one statement later).
-  Nothing is refused that 3.3.0 ran; the order and the number of messages of a program 3.3.0 ran are unchanged where
-  no block is open --; the connection updates that record at the messages of
+  block's guest, as a stream that finds a block open at its entry is -- no BEGIN of a stream enters a block, and a
+  stream whose BEGIN found a block open holds no seat among the streams. A stream knows the block its cursor lives in
+  and sends nothing for it once the client has seen that block end: the connection counts every block end it sees -- a
+  COMMIT, ROLLBACK or PREPARE TRANSACTION answered (COMMIT AND CHAIN included; a COMMIT or a PREPARE TRANSACTION wherever
+  in its string), a ReadyForQuery that leaves a block, a session's end --, and a stream's DECLARE, FETCH and CLOSE are
+  sent at their turn only while that count is its block's: a DECLARE or a FETCH not sent fails the stream (see Changed),
+  a CLOSE is dropped. A cursor closed under a stream while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT past its
+  DECLARE) is the server's to tell, its 34000, and no CLOSE follows it. One end is not seen: a ROLLBACK that is not the
+  first statement of its string, another block begun in the same string ("...; ROLLBACK; BEGIN ...": its tag is
+  ROLLBACK TO SAVEPOINT's too) -- the stream's next statement goes to the server, is answered 34000 and fails that
+  block. Before, a stream cut by its block's end sent its next FETCH and its CLOSE: the CLOSE failed inside whatever
+  block came next and aborted it (PostgreSQL 18.7: a second unit of work rolled back, its INSERT 25P02; a stream begun
+  there 25P02, no row; a plain block's COMMIT answered ROLLBACK; run at v3.3.0 too), and a stream whose BEGIN found a
+  block open kept a seat, so the next stream declared its cursor in no block (25P01). Nothing is refused to a stream
+  that 3.3.0 ran; the order and the number of messages of a program 3.3.0 ran are unchanged where no block is open --; the connection updates that record at the messages of
   the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
   once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT if open and
   sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION

@@ -127,13 +127,17 @@ struct block_watch {
     /// How it ended: by a statement the server accepted -- COMMIT, ROLLBACK, PREPARE TRANSACTION --; against the statement
     /// meant to end it -- answered with an ERROR, or a COMMIT answered ROLLBACK --; by the end of the session.
     enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost };
-    state_type                     state      = state_type::queued;
-    end_type                       how        = end_type::none; ///< once ended
-    end_type                       noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
-    bool                           not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
-    bool                           abandoned  = false;          ///< its owner is gone: the connection ends the block
-    Transaction                   *root       = nullptr;        ///< the connection, while it keeps the record
-    std::optional<error::db_error> error{};                     ///< the last error a statement of the block was answered
+    state_type state      = state_type::queued;
+    end_type   how        = end_type::none; ///< once ended
+    end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
+    bool       not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
+    /// The connection's count of block ends (block_ends_now()) at its BEGIN's turn -- for a stream's guest at its entry, then:
+    /// the block it opened, or found open, lives while that count holds. A stream's statements read it at their turn.
+    std::uint64_t                  ends_at_turn = ~std::uint64_t{0};
+    std::uint32_t                  seats        = 0;       ///< the streams holding a seat in the streams' block it records
+    bool                           abandoned    = false;   ///< its owner is gone: the connection ends the block
+    Transaction                   *root         = nullptr; ///< the connection, while it keeps the record
+    std::optional<error::db_error> error{};                ///< the last error a statement of the block was answered
 
     /// Open on the server, sound or failed: the connection keeps it.
     [[nodiscard]] bool
@@ -231,6 +235,11 @@ protected:
     /// On the ROOT, the Database overrides it: how many sessions of the connection have ended.
     [[nodiscard]] virtual std::uint64_t
     sessions_ended_() const noexcept {
+        return 0;
+    }
+    /// On the ROOT, the Database overrides it: how many transaction blocks the connection has seen end.
+    [[nodiscard]] virtual std::uint64_t
+    block_ends_() const noexcept {
         return 0;
     }
     /// On the ROOT, the Database overrides it: how many sessions of the connection have begun (reached ready).
@@ -462,8 +471,8 @@ public:
     }
 
     /// At its turn -- `block_open`: the status of the last ReadyForQuery says a block is open --, a node that carries a
-    /// turn check (`turn_check_()`: a unit's or a stream's BEGIN) decides whether what it queued goes on the wire:
-    /// dropped, never sent, its owner told (Huly QB-1283).
+    /// turn check (`turn_check_()`: a unit's or a stream's BEGIN, a stream's DECLARE, FETCH or CLOSE) decides whether
+    /// what it queued goes on the wire: dropped, never sent, its owner told (Huly QB-1283).
     virtual void
     at_its_turn_(bool /*block_open*/) {}
 
@@ -509,6 +518,16 @@ public:
         while (t->parent() != nullptr)
             t = t->parent();
         return t->sessions_ended_();
+    }
+
+    /// How many transaction blocks the connection has seen end, read on the root: a stream sends nothing for a cursor
+    /// whose block ended (Huly QB-1283).
+    [[nodiscard]] std::uint64_t
+    block_ends_now() const noexcept {
+        const Transaction *t = this;
+        while (t->parent() != nullptr)
+            t = t->parent();
+        return t->block_ends_();
     }
 
     /// Whether the block in progress on the connection has an owner -- a unit or a stream that opened it and ends it --,

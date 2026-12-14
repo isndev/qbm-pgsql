@@ -521,7 +521,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1474-1481,1945-1947`).
+`src/qbm/pgsql/commands.h:1546-1553,2028-2030`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -603,7 +603,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2667-2706,2714-2731,3893-3909,4994-5003)_
+_(src/qbm/pgsql/pgsql.h:2676-2715,2723-2740,3915-3931,5016-5025)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -615,9 +615,11 @@ Streams a large result through a server-side `CURSOR` (`DECLARE` / `FETCH`
 is ever in memory. When the connection is idle it wraps its own transaction
 (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when already `in_transaction()` it
 declares the cursor in the caller's transaction and just closes the cursor: a stream that finds a block open -- at its
-entry or at its own BEGIN's turn -- sends no BEGIN and is that block's guest, living as long as the block; ended under it
-(its owner's COMMIT or ROLLBACK), its cursor goes with it and the stream's failure says so, with the rows it delivered
--- its `code` stays the server's, 34000.
+entry or at its own BEGIN's turn -- sends no BEGIN and is that block's guest (no seat among the streams). Once the
+client has seen its block end (a COMMIT, ROLLBACK, COMMIT AND CHAIN, a session's end), nothing more of the stream is
+sent: it fails with `34000`, `what()` the client's sentence with the rows delivered, `server_fields()` null. A cursor
+closed while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT) is the server's `34000`; no CLOSE follows. Not seen: a
+ROLLBACK that is not its string's first statement with a BEGIN after it.
 An
 `on_row` exception is rethrown after the cursor is closed (and any self-opened
 transaction rolled back). `batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.
@@ -662,7 +664,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5372-5383`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5433-5444`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

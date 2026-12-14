@@ -1255,28 +1255,72 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoABlockPlainSqlOpened
 }
 
 namespace transaction_advanced_test {
-/// One query_stream of 50 rows, 10 a batch: what it is told, how many rows its callback saw. A failure reads
-/// `<what()> || <code> <severity> | <the server's own message>`.
-qb::io::async::task<void>
-fifty_rows(qb::pg::tcp::database &db, int &rows, std::string &told, bool &done) {
-    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 50) g", 10, [&rows](auto const &) { ++rows; });
+/// What a stream, a unit or a statement is told: "ok", or `<what()> || <code> <severity> | <the server's own message>`.
+template <typename R>
+std::string
+told_of(R const &r) {
     if (r.ok())
-        told = "ok";
-    else
-        told = std::string{r.error().what()} + " || " + r.error().code + " " + r.error().severity + " | "
-               + (r.error().server_fields() ? r.error().server_fields()->message : std::string{"<no server fields>"});
+        return "ok";
+    auto const &e = r.error();
+    return std::string{e.what()} + " || " + e.code + " " + e.severity + " | "
+           + (e.server_fields() ? e.server_fields()->message : std::string{"<no server fields>"});
+}
+/// What a stream is told when the client saw its block end: the client's sentence, 34000, no server fields.
+std::string
+seen_end(std::string const &cursor, int rows) {
+    return "query_stream: the block of this stream's cursor \"" + cursor
+           + "\" ended before the stream did -- nothing more of the stream was sent; " + std::to_string(rows)
+           + " row(s) delivered || 34000 ERROR | <no server fields>";
+}
+/// One query_stream of `total` rows, 10 a batch: what it is told, how many rows its callback saw; at its `at`-th row the
+/// callback queues `then` (none when empty).
+qb::io::async::task<void>
+stream_of(qb::pg::tcp::database &db, int total, int &rows, std::string &told, bool &done, int at = 0, std::vector<std::string> then = {}) {
+    auto r =
+        co_await db.query_stream("SELECT g FROM generate_series(1, " + std::to_string(total) + ") g", 10, [&db, &rows, at, then](auto const &) {
+            if (++rows == at)
+                for (auto const &sql : then)
+                    db.execute(sql, qb::pg::discard_query, qb::pg::discard_error);
+        });
+    told = told_of(r);
     done = true;
 }
-/// A unit of one INSERT and, when `sleeps`, a 0.3 s statement: its verdict.
+/// What comes after the unit, in the unit's own coroutine.
+enum class After { nothing, a_second_unit, a_stream, a_plain_block };
+/// A unit of one INSERT and, when `sleeps`, a 0.3 s statement: its verdict; then `then`, told in `next`.
 qb::io::async::task<void>
-insert_unit(qb::pg::tcp::database &db, bool sleeps, std::string &verdict, bool &done) {
+insert_unit(qb::pg::tcp::database &db, bool sleeps, std::string &verdict, bool &done, After then = After::nothing,
+            std::string *next = nullptr) {
     auto r  = co_await qb::pg::with_transaction(db, [sleeps](Transaction &tr) -> qb::io::async::task<void> {
         (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('beside-a-stream')");
         if (sleeps)
             (void) co_await tr.execute("SELECT pg_sleep(0.3)");
     });
-    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
-    done    = true;
+    verdict = told_of(r);
+    switch (then) {
+        case After::nothing:
+            break;
+        case After::a_second_unit: {
+            std::string body = "<not run>";
+            auto        r2   = co_await qb::pg::with_transaction(db, [&body](Transaction &tr) -> qb::io::async::task<void> {
+                body = told_of(co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('next')"));
+            });
+            *next            = "unit " + told_of(r2) + " | its INSERT " + body;
+        } break;
+        case After::a_stream: {
+            int  rows = 0;
+            auto r2   = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [&rows](auto const &) { ++rows; });
+            *next     = "stream " + told_of(r2) + " | rows " + std::to_string(rows);
+        } break;
+        case After::a_plain_block: {
+            Transaction &tr = db;
+            auto         b  = co_await tr.execute("BEGIN");
+            auto         i  = co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('next')");
+            auto         c  = co_await tr.execute("COMMIT");
+            *next           = "BEGIN " + told_of(b) + " | INSERT " + told_of(i) + " | COMMIT " + told_of(c);
+        } break;
+    }
+    done = true;
 }
 /// A unit whose body begins a 50-row stream, awaited there or not.
 qb::io::async::task<void>
@@ -1285,11 +1329,11 @@ unit_with_a_stream(qb::pg::tcp::database &db, bool awaits, int &rows, std::strin
     auto r  = co_await qb::pg::with_transaction(db, [&db, awaits, &rows, &stream, &stream_done](Transaction &tr) -> qb::io::async::task<void> {
         (void) co_await tr.execute("INSERT INTO test_advanced_transactions (value) VALUES ('with-a-stream')");
         if (awaits)
-            co_await fifty_rows(db, rows, stream, stream_done);
+            co_await stream_of(db, 50, rows, stream, stream_done);
         else
-            qb::io::async::coro_scheduler().spawn(fifty_rows(db, rows, stream, stream_done));
+            qb::io::async::coro_scheduler().spawn(stream_of(db, 50, rows, stream, stream_done));
     });
-    verdict = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    verdict = told_of(r);
     done    = true;
 }
 /// A block by plain SQL, its owner committing it 0.1 s after the stream beside it began.
@@ -1304,52 +1348,121 @@ plain_block_then_commit(qb::pg::tcp::database &db, bool const &stream_begun, std
     verdict = b.ok() && c.ok() ? std::string{"ok"} : std::string{"failed"};
     done    = true;
 }
+/// What a statement run now is told: "ok", or `<code> <what()>`.
+std::string
+run_told(qb::pg::tcp::database &db, std::string const &sql) {
+    std::string out = "<not told>";
+    (void) db
+        .execute(
+            sql, [&out](Transaction &, qb::pg::results) { out = "ok"; },
+            [&out](qb::pg::error::db_error const &e) { out = e.code + " " + e.what(); })
+        .await();
+    return out;
+}
+/// Every statement the connection completes, in order: its SQL (or its kind), and whether it failed.
+struct Wire {
+    qb::pg::tcp::database   &db;
+    std::vector<std::string> seen;
+    explicit Wire(qb::pg::tcp::database &d)
+        : db(d) {
+        db.on_query_complete([this](qb::pg::query_info const &info) {
+            std::string sql{info.sql};
+            if (sql.empty())
+                sql = info.kind == qb::pg::query_kind::begin ? "BEGIN" : info.kind == qb::pg::query_kind::commit ? "COMMIT" : "ROLLBACK";
+            seen.push_back(sql.substr(0, 48) + (info.ok ? "" : " [FAILED]"));
+        });
+    }
+    ~Wire() {
+        db.on_query_complete(nullptr);
+    }
+    [[nodiscard]] std::string
+    all() const {
+        std::string w;
+        for (auto const &x : seen)
+            w += (w.empty() ? "" : " | ") + x;
+        return w;
+    }
+    /// The first statement naming `cursor` (its DECLARE): the stream's cursor; empty when none was sent.
+    [[nodiscard]] std::string
+    cursor() const {
+        for (auto const &x : seen)
+            if (x.rfind("DECLARE qb_stream_cursor_", 0) == 0)
+                return x.substr(8, x.find(' ', 8) - 8);
+        return {};
+    }
+    /// How many statements naming `cursor` were completed after the first one starting with `end`.
+    [[nodiscard]] int
+    after(std::string const &end, std::string const &cursor) const {
+        bool past = false;
+        int  n    = 0;
+        for (auto const &x : seen) {
+            if (past && !cursor.empty() && x.find(cursor) != std::string::npos)
+                ++n;
+            if (!past && x.rfind(end, 0) == 0)
+                past = true;
+        }
+        return n;
+    }
+};
 } // namespace transaction_advanced_test
 
 /**
- * @brief A stream that meets an open block is its guest -- at its entry or at its BEGIN's turn -- and, cut by that
- *        block's end, is told why (Huly QB-1283).
+ * @brief A stream sends nothing for a cursor whose block the client has seen end -- a guest at its entry or at its
+ *        BEGIN's turn, of a unit's block or a plain one -- and what comes after it on the connection is untouched
+ *        (Huly QB-1283).
  *
- * A stream that finds a block open sends no BEGIN: it lives as long as that block. Where the block's owner ends it
- * first -- a unit's COMMIT, a plain block's COMMIT --, the stream's cursor goes with it and the server answers its next
- * FETCH "cursor ... does not exist" (34000); the stream's failure says what happened and how many rows it delivered.
- * A stream awaited in its unit's body ends before the unit: unchanged, to its last row. PostgreSQL 18.7.
+ * A stream that finds a block open sends no BEGIN and lives as long as that block. Ended first by its owner, the block
+ * takes the stream's cursor with it: the stream's next FETCH or CLOSE is not sent -- through 3.4.0's previews a CLOSE
+ * went, failed inside whatever block came next and aborted it -- and the stream is told, the client's own observation:
+ * 34000, no server fields, the rows it delivered. A guest at its BEGIN's turn holds no seat among the streams: the next
+ * stream opens a block of its own. A stream awaited in its unit's body ends before the unit: unchanged. PostgreSQL 18.7.
  */
-TEST_F(AdvancedTransactionTest, AStreamThatMeetsAnOpenBlockIsItsGuestAndIsToldWhenTheBlockEndsUnderIt) {
+TEST_F(AdvancedTransactionTest, AStreamSendsNothingForACursorWhoseBlockTheClientHasSeenEnd) {
     using namespace transaction_advanced_test;
     enum class Shape { same_pass, one_statement_later, plain_block, in_a_body_not_awaited, in_a_body_awaited };
-    for (const Shape shape :
-         {Shape::same_pass, Shape::one_statement_later, Shape::plain_block, Shape::in_a_body_not_awaited, Shape::in_a_body_awaited}) {
-        SCOPED_TRACE(shape == Shape::same_pass               ? "a unit and a stream in one pass: a guest at its BEGIN's turn"
-                     : shape == Shape::one_statement_later   ? "a stream begun once the unit's block is open: a guest at its entry"
-                     : shape == Shape::plain_block           ? "a guest of a block plain SQL opened, its owner commits"
-                     : shape == Shape::in_a_body_not_awaited ? "a stream begun in a unit's body, not awaited there"
-                                                             : "a stream awaited in its unit's body");
-        int                      begins = 0;
-        std::vector<std::string> wire;
-        db_->on_query_complete([&begins, &wire](qb::pg::query_info const &info) {
-            std::string sql{info.sql};
-            if (sql.rfind("BEGIN", 0) == 0)
-                ++begins;
-            wire.push_back(sql.substr(0, sql.find(' ')));
-        });
-        std::string owner = "<not told>", stream = "<not told>";
+    struct Row {
+        char const *what;
+        Shape       shape;
+        After       then;
+        char const *next; ///< what comes after is told
+        char const *rows_after;
+    };
+    const Row rows_of[] = {
+        {"a guest at its entry, of a unit's block; then nothing", Shape::one_statement_later, After::nothing, "", "beside-a-stream"},
+        {"a guest at its entry, of a unit's block; then a second unit", Shape::one_statement_later, After::a_second_unit,
+         "unit ok | its INSERT ok", "beside-a-stream,next"},
+        {"a guest at its entry, of a unit's block; then a stream", Shape::one_statement_later, After::a_stream, "stream ok | rows 5",
+         "beside-a-stream"},
+        {"a guest at its entry, of a unit's block; then a plain block", Shape::one_statement_later, After::a_plain_block,
+         "BEGIN ok | INSERT ok | COMMIT ok", "beside-a-stream,next"},
+        {"a guest at its BEGIN's turn (one pass); then a stream", Shape::same_pass, After::a_stream, "stream ok | rows 5", "beside-a-stream"},
+        {"a guest at its BEGIN's turn (one pass); then a second unit", Shape::same_pass, After::a_second_unit, "unit ok | its INSERT ok",
+         "beside-a-stream,next"},
+        {"a guest of a block plain SQL opened, its owner commits", Shape::plain_block, After::nothing, "", ""},
+        {"a stream begun in a unit's body, not awaited there", Shape::in_a_body_not_awaited, After::nothing, "", "with-a-stream"},
+        {"a stream awaited in its unit's body", Shape::in_a_body_awaited, After::nothing, "", "with-a-stream"},
+    };
+    for (auto const &row : rows_of) {
+        SCOPED_TRACE(row.what);
+        ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
+        std::string owner = "<not told>", stream = "<not told>", next = "";
         bool        owner_done = false, stream_done = false, stream_begun = false;
         int         rows = 0;
-        switch (shape) {
+        Wire        wire(*db_);
+        switch (row.shape) {
             case Shape::same_pass:
-                qb::io::async::coro_scheduler().spawn(insert_unit(*db_, false, owner, owner_done));
-                qb::io::async::coro_scheduler().spawn(fifty_rows(*db_, rows, stream, stream_done));
+                qb::io::async::coro_scheduler().spawn(insert_unit(*db_, false, owner, owner_done, row.then, &next));
+                qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, stream_done));
                 break;
             case Shape::one_statement_later:
-                qb::io::async::coro_scheduler().spawn(insert_unit(*db_, true, owner, owner_done));
+                qb::io::async::coro_scheduler().spawn(insert_unit(*db_, true, owner, owner_done, row.then, &next));
                 ASSERT_TRUE(qb::pg::test::pump_until([this] { return db_->in_transaction(); }, std::chrono::seconds(5)));
-                qb::io::async::coro_scheduler().spawn(fifty_rows(*db_, rows, stream, stream_done));
+                qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, stream_done));
                 break;
             case Shape::plain_block:
                 qb::io::async::coro_scheduler().spawn(plain_block_then_commit(*db_, stream_begun, owner, owner_done));
                 ASSERT_TRUE(qb::pg::test::pump_until([this] { return db_->in_transaction(); }, std::chrono::seconds(5)));
-                qb::io::async::coro_scheduler().spawn(fifty_rows(*db_, rows, stream, stream_done));
+                qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, stream_done));
                 stream_begun = true;
                 break;
             case Shape::in_a_body_not_awaited:
@@ -1360,25 +1473,153 @@ TEST_F(AdvancedTransactionTest, AStreamThatMeetsAnOpenBlockIsItsGuestAndIsToldWh
                 break;
         }
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return owner_done && stream_done; }, std::chrono::seconds(10)));
-        db_->on_query_complete(nullptr);
-        std::string sent;
-        for (auto const &w : wire)
-            sent += (sent.empty() ? "" : " ") + w;
-        EXPECT_EQ(owner, "ok");
-        EXPECT_EQ(begins, 1) << "one BEGIN, its owner's: " << sent;
-        if (shape == Shape::in_a_body_awaited) {
+        const std::string sent   = wire.all();
+        const std::string cursor = wire.cursor();
+        EXPECT_EQ(owner, "ok") << sent;
+        EXPECT_EQ(next, row.next) << sent;
+        if (row.shape == Shape::in_a_body_awaited) {
             EXPECT_EQ(stream, "ok");
             EXPECT_EQ(rows, 50);
         } else {
-            const std::string told = "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"";
-            EXPECT_EQ(stream.substr(0, told.size()), told) << stream << " | sent: " << sent;
-            EXPECT_NE(stream.find("went with it (34000) after " + std::to_string(rows) + " row(s) delivered"), std::string::npos) << stream;
-            // the value stays the server's: its code, its severity, its own message among its fields
-            EXPECT_NE(stream.find(" || 34000 ERROR | cursor \"qb_stream_cursor_"), std::string::npos) << stream;
-            EXPECT_NE(stream.find("\" does not exist"), std::string::npos) << stream;
+            EXPECT_EQ(stream, seen_end(cursor, rows)) << sent;
             EXPECT_LT(rows, 50);
+            EXPECT_EQ(wire.after("COMMIT", cursor), 0) << "a statement of the stream after its block's end: " << sent;
+        }
+        EXPECT_EQ(std::count_if(wire.seen.begin(), wire.seen.end(), [](auto const &x) { return x.find("[FAILED]") != std::string::npos; }), 0)
+            << sent;
+        EXPECT_FALSE(db_->in_transaction());
+        std::string table = "<failed>";
+        (void) db_
+            ->execute(
+                "SELECT coalesce(string_agg(value, ',' ORDER BY id), '') FROM test_advanced_transactions",
+                [&table](Transaction &, qb::pg::results r) { table = r[0][0].template as<std::string>(); }, discard_error)
+            .await();
+        EXPECT_EQ(table, row.rows_after) << sent;
+    }
+}
+
+/**
+ * @brief A cursor closed under a stream while its block lives is the server's to tell -- its 34000, its words --, and
+ *        no CLOSE follows it (Huly QB-1283).
+ *
+ * A guest of a plain block with a savepoint; at its 10th row the cursor is taken from it while the block stays open:
+ * `ROLLBACK TO SAVEPOINT` past its DECLARE, or `CLOSE ALL`. Its next FETCH is answered 34000 by the server -- the
+ * stream is told those words, unchanged --, and nothing of the stream is sent after that answer. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, ACursorClosedUnderAStreamWhileItsBlockLivesIsTheServersToTell) {
+    using namespace transaction_advanced_test;
+    for (char const *taking : {"ROLLBACK TO SAVEPOINT stream_sp", "CLOSE ALL"}) {
+        SCOPED_TRACE(taking);
+        ASSERT_EQ(run_told(*db_, "BEGIN"), "ok");
+        ASSERT_EQ(run_told(*db_, "SAVEPOINT stream_sp"), "ok");
+        std::string stream = "<not told>";
+        bool        done   = false;
+        int         rows   = 0;
+        Wire        wire(*db_);
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, done, 10, {taking}));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        const std::string sent   = wire.all();
+        const std::string cursor = wire.cursor();
+        const std::string words  = "cursor \"" + cursor + "\" does not exist";
+        EXPECT_EQ(stream, words + " || 34000 ERROR | " + words) << sent;
+        EXPECT_EQ(rows, 10);
+        EXPECT_EQ(wire.after("FETCH 10 FROM " + cursor + " [FAILED]", cursor), 0) << "a CLOSE after the server's 34000: " << sent;
+        EXPECT_TRUE(db_->in_transaction()) << "the block lives";
+        EXPECT_TRUE(db_->in_failed_transaction()) << "the server's 34000 failed it";
+        EXPECT_EQ(run_told(*db_, "ROLLBACK"), "ok");
+    }
+}
+
+/**
+ * @brief A block ended inside a string is seen -- a COMMIT, a PREPARE TRANSACTION, a COMMIT AND CHAIN, wherever in the
+ *        string; a ROLLBACK that is its first statement --; a ROLLBACK that is not the string's first statement, another
+ *        block begun in the same string, is not, and is said (Huly QB-1283).
+ *
+ * A guest of a plain block; at its 10th row its callback queues a string that ends the block and begins another. Seen,
+ * nothing of the stream is sent after it: the stream is told the client's 34000 and the new block runs untouched. Not
+ * seen -- "...; ROLLBACK; BEGIN": a ROLLBACK's tag is ROLLBACK TO SAVEPOINT's too --, the stream's next FETCH goes to the
+ * server, is answered 34000 in the new block, which it fails (its INSERT 25P02, its COMMIT answered ROLLBACK), and no
+ * CLOSE follows it. A stream begun while its block's COMMIT is queued sends nothing at all. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, ABlockEndedInsideAStringIsSeenUnlessItsEndIsALaterRollback) {
+    using namespace transaction_advanced_test;
+    struct Row {
+        char const              *what;
+        std::vector<std::string> at_row_10;
+        bool                     seen;
+    };
+    const Row rows_of[] = {
+        {"SELECT 1; COMMIT; BEGIN", {"SELECT 1; COMMIT; BEGIN"}, true},
+        {"COMMIT AND CHAIN", {"COMMIT AND CHAIN"}, true},
+        {"ROLLBACK; BEGIN (the ROLLBACK first)", {"ROLLBACK; BEGIN"}, true},
+        {"SELECT 1; ROLLBACK (the block left: its ReadyForQuery)", {"SELECT 1; ROLLBACK", "BEGIN"}, true},
+        {"SELECT 1; ROLLBACK; BEGIN", {"SELECT 1; ROLLBACK; BEGIN"}, false},
+    };
+    for (auto const &row : rows_of) {
+        SCOPED_TRACE(row.what);
+        ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
+        ASSERT_EQ(run_told(*db_, "BEGIN"), "ok");
+        std::string stream = "<not told>";
+        bool        done   = false;
+        int         rows   = 0;
+        Wire        wire(*db_);
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, done, 10, row.at_row_10));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        const std::string insert = run_told(*db_, "INSERT INTO test_advanced_transactions (value) VALUES ('in-the-new-block')");
+        const std::string commit = run_told(*db_, "COMMIT");
+        const std::string sent   = wire.all();
+        const std::string cursor = wire.cursor();
+        EXPECT_EQ(rows, 10);
+        if (row.seen) {
+            EXPECT_EQ(stream, seen_end(cursor, 10)) << sent;
+            EXPECT_EQ(wire.after(row.at_row_10.front(), cursor), 0) << "a statement of the stream after its block's end: " << sent;
+            EXPECT_EQ(insert, "ok");
+            EXPECT_EQ(commit, "ok");
+        } else {
+            const std::string words = "cursor \"" + cursor + "\" does not exist";
+            EXPECT_EQ(stream, words + " || 34000 ERROR | " + words) << sent;
+            EXPECT_EQ(wire.after("FETCH 10 FROM " + cursor + " [FAILED]", cursor), 0) << "a CLOSE after the server's 34000: " << sent;
+            EXPECT_EQ(insert.substr(0, 6), "25P02 ") << insert;
+            EXPECT_EQ(commit.substr(0, 6), "25P02 ") << commit << " -- the new block, failed by the FETCH, answered ROLLBACK";
         }
         EXPECT_FALSE(db_->in_transaction());
+    }
+    {
+        SCOPED_TRACE("a stream begun while its block's COMMIT is queued: a guest at its entry, nothing of it sent");
+        ASSERT_EQ(run_told(*db_, "BEGIN"), "ok");
+        std::string stream = "<not told>";
+        bool        done   = false;
+        int         rows   = 0;
+        Wire        wire(*db_);
+        db_->execute("COMMIT", qb::pg::discard_query, qb::pg::discard_error); // queued: its answer not read yet
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, 50, rows, stream, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        const std::string sent = wire.all();
+        EXPECT_EQ(wire.cursor(), "") << "a DECLARE after its block's end: " << sent;
+        EXPECT_EQ(stream.substr(0, 46), "query_stream: the block of this stream's curso") << stream;
+        EXPECT_NE(stream.find("nothing more of the stream was sent; 0 row(s) delivered || 34000 ERROR | <no server fields>"), std::string::npos)
+            << stream;
+        EXPECT_EQ(sent, "COMMIT") << "nothing of the stream on the wire";
+        EXPECT_FALSE(db_->in_transaction());
+    }
+    {
+        SCOPED_TRACE("a CLOSE after its block ended is dropped: the block that follows is untouched");
+        ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
+        ASSERT_EQ(run_told(*db_, "BEGIN"), "ok");
+        std::string stream = "<not told>";
+        bool        done   = false;
+        int         rows   = 0;
+        Wire        wire(*db_);
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, 5, rows, stream, done, 5, {"COMMIT", "BEGIN"})); // a short batch: CLOSE next
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        const std::string insert = run_told(*db_, "INSERT INTO test_advanced_transactions (value) VALUES ('in-the-new-block')");
+        const std::string commit = run_told(*db_, "COMMIT");
+        const std::string sent   = wire.all();
+        EXPECT_EQ(stream, "ok") << "its rows all delivered, nothing left to close: " << sent;
+        EXPECT_EQ(rows, 5);
+        EXPECT_EQ(wire.after("COMMIT", wire.cursor()), 0) << "a CLOSE after its block's end: " << sent;
+        EXPECT_EQ(insert, "ok");
+        EXPECT_EQ(commit, "ok");
     }
 }
 

@@ -816,6 +816,7 @@ private:
     await_frame               *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
     std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
     std::uint64_t              _ready_times   = 0;                         ///< sessions begun: enter_ready_()
+    std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: block_ends_()
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -1043,6 +1044,12 @@ private:
         return _session_ends;
     }
 
+    /// How many transaction blocks this connection has seen end (`_block_ends`) (Huly QB-1283).
+    [[nodiscard]] std::uint64_t
+    block_ends_() const noexcept override {
+        return _block_ends;
+    }
+
     [[nodiscard]] await_frame **
     await_frames_() noexcept override {
         return &_await_frames;
@@ -1078,6 +1085,7 @@ private:
     /// (last_transaction_failed()), and the record of a unit's block.
     void
     note_session_end_() {
+        ++_block_ends; // whatever block was open ended with the session
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
@@ -1546,6 +1554,7 @@ private:
         server_params_.clear();
         // No status, no mark of a failed block and no block's record of an earlier session: its end cleared them
         // (note_session_end_()), and a link starts from none all the same, as through 3.3.0 (Huly QB-1283).
+        ++_block_ends;
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
@@ -3272,11 +3281,19 @@ public:
                 _current_command->on_block_begin_(_txn_status == 'I');
             _txn_status      = 'T';
             _last_txn_failed = false;
-        } else if (first_tag && _current_query
+        } else if (!first_tag) {
+            // A later statement of its string: a COMMIT or a PREPARE TRANSACTION there can only have ended the block a
+            // stream holds the count of -- outside a block nobody holds one. A ROLLBACK's tag is ROLLBACK TO SAVEPOINT's
+            // too: the one end not seen here ("...; ROLLBACK; BEGIN ..."), its ReadyForQuery reading T (Huly QB-1283).
+            if ((cmpl.command_tag.size() == 6 && cmpl.command_tag == "COMMIT")
+                || (cmpl.command_tag.size() == 19 && cmpl.command_tag == "PREPARE TRANSACTION")) [[unlikely]]
+                ++_block_ends;
+        } else if (_current_query
                    && (cmpl.command_tag == "ROLLBACK" || cmpl.command_tag == "COMMIT" || cmpl.command_tag == "PREPARE TRANSACTION"))
             [[unlikely]] {
             const auto end = ends_transaction_(*_current_query);
             if (end != txn_end::none) {
+                ++_block_ends; // AND CHAIN too: the block ends, another begins (its cursors go with it)
                 _txn_status      = end == txn_end::commit_chain || end == txn_end::rollback_chain ? 'T' : 'I';
                 _last_txn_failed = cmpl.command_tag == "ROLLBACK" && end != txn_end::rollback && end != txn_end::rollback_chain;
                 if (_last_txn_failed) {
@@ -3440,6 +3457,8 @@ public:
     continue_replan_(message &msg) {
         char stat(0);
         msg.read(stat);
+        if (_txn_status != 'I' && stat == 'I') [[unlikely]]
+            ++_block_ends; // a block ended that no tag counted (Huly QB-1283)
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
         if (std::exchange(_end_error_owed, false) && stat == 'I')
@@ -3561,7 +3580,10 @@ public:
             return; // a success callback may have disconnected this session
         char stat(0);
         msg.read(stat);
-        // I = idle, T = in transaction block, E = failed transaction (must ROLLBACK)
+        // I = idle, T = in transaction block, E = failed transaction (must ROLLBACK). A status that leaves a block no tag
+        // counted ended it -- a later statement of a string, a COMMIT that failed (Huly QB-1283).
+        if (_txn_status != 'I' && stat == 'I') [[unlikely]]
+            ++_block_ends;
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
         if (std::exchange(_end_error_owed, false) && stat == 'I')
@@ -5059,9 +5081,16 @@ public:
      * (`BEGIN` … `COMMIT`, or `ROLLBACK` on failure). PostgreSQL has a single transaction per
      * session, so streams that overlap on one connection **share** that self-opened block: the
      * first opens it, the last one to finish ends it, and it is rolled back if any of them
-     * failed (see `_stream_txn_users`). Sharing one block also means a *server* error in one
+     * failed (see `_stream_block`). Sharing one block also means a *server* error in one
      * stream aborts it for the overlapping others. If @p on_row throws, the cursor is closed
      * and the exception is rethrown.
+     *
+     * A stream knows the block its cursor lives in, and sends nothing for it once the
+     * connection has seen that block end: a DECLARE or FETCH not sent fails the stream with
+     * `34000` (no server fields: the client's own observation, with the rows delivered), a
+     * CLOSE is dropped. A cursor closed under it while its block lives is the server's `34000`,
+     * and no CLOSE follows. One end is not seen: a `ROLLBACK` that is not the first statement of
+     * its string, another block begun in the same string (Huly QB-1283).
      *
      * @note A caller-opened transaction is only recognised once its `BEGIN` has completed —
      *       `in_transaction()` mirrors the last ReadyForQuery. Do not start a stream while your
@@ -5070,7 +5099,8 @@ public:
      * @param sql        The query to stream (a `SELECT`, typically).
      * @param batch_size Rows per `FETCH` (clamped to ≥ 1).
      * @param on_row     Invoked per row with a `row` view valid only during the call.
-     * @return `Reply<void>` — `ok()` once the whole result streamed, else the server error.
+     * @return `Reply<void>` — `ok()` once the whole result streamed, else the server error, or
+     *         the client's when the stream's block ended before it.
      *
      * @code
      * std::uint64_t n = 0;
@@ -5096,29 +5126,46 @@ public:
         // second stream starting while the first is still suspended on its own BEGIN reads 'I'
         // (idle) and emits a second BEGIN: PostgreSQL warns 25001 and keeps the one session
         // transaction, then the first stream to reach COMMIT ends it under the other, whose next
-        // FETCH dies with "cursor does not exist". `_stream_txn_users` is the synchronous mirror
-        // of that block (commands are enqueued in co_await order), so a non-zero count means a
-        // BEGIN of ours is already ahead of us in the queue and this stream must only join.
-        const bool caller_owns_txn = _stream_txn_users == 0 && !_stream_txn_closing && in_transaction();
-        const bool opens_txn       = !caller_owns_txn && _stream_txn_users == 0;
-        bool       registered      = !caller_owns_txn; // holds a seat in the self-opened block
-        bool       closing         = false;            // this stream is the one ending that block
-        if (registered) {
-            if (opens_txn)
-                _stream_txn_failed = false;
-            ++_stream_txn_users;
+        // FETCH dies with "cursor does not exist". `_stream_block` is the synchronous mirror of the
+        // streams' own block (commands are enqueued in co_await order): its BEGIN queued, or answered
+        // as opening the block, a stream joins it -- a seat in its record. A record whose BEGIN found a
+        // block open, or whose block the connection has seen end, is no block of the streams: its streams
+        // are guests holding no seat, and a stream begun then opens a block of its own or finds one open
+        // (Huly QB-1283).
+        std::shared_ptr<detail::block_watch> mine;
+        if (_stream_block && !_stream_block->not_opened
+            && (_stream_block->ends_at_turn == ~std::uint64_t{0} || _stream_block->ends_at_turn == block_ends_now()))
+            mine = _stream_block;
+        const bool caller_owns_txn = !mine && in_transaction();
+        const bool opens_txn       = !mine && !caller_owns_txn;
+        if (opens_txn) {
+            _stream_txn_failed = false;
+            _stream_block      = std::make_shared<detail::block_watch>();
+            mine               = _stream_block;
+        }
+        bool registered = mine != nullptr; // holds a seat in the streams' block
+        bool closing    = false;           // this stream is the one ending that block
+        if (registered)
+            ++mine->seats;
+        // The block this stream's cursor lives in, a fact of its own: the streams' block (its count taken at its BEGIN's
+        // turn), or the block found open at this entry (its count now). Each DECLARE, FETCH and CLOSE of the stream goes on
+        // the wire at its turn only while that count holds (detail::stream_statement()) (Huly QB-1283).
+        std::shared_ptr<detail::block_watch> known = mine;
+        if (!known) {
+            known               = std::make_shared<detail::block_watch>();
+            known->ends_at_turn = block_ends_now();
         }
         // Release whatever this stream still holds even if its frame is destroyed mid-co_await
         // (cancellation / task drop — e.g. a when_all branch torn down): a leaked seat would make
         // every later stream believe a block is open and declare its cursor outside one. The
         // normal paths below clear both flags first, leaving this a no-op.
-        auto txn_guard = qb::scope_guard([this, &registered, &closing] {
+        auto txn_guard = qb::scope_guard([this, &mine, &registered, &closing] {
             const bool held = registered || closing;
             if (registered)
-                --_stream_txn_users;
+                --mine->seats;
             // The last seat gone with its block still open -- a frame destroyed while it waits: the connection ends that
             // block by the streams' own rule (end_abandoned_block_()) (Huly QB-1283).
-            if (held && _stream_txn_users == 0 && _stream_block) {
+            if (held && mine->seats == 0 && _stream_block == mine) {
                 auto block       = std::exchange(_stream_block, nullptr);
                 block->abandoned = true;
                 if (block->live() && block->root != nullptr)
@@ -5138,51 +5185,63 @@ public:
 
         if (opens_txn) {
             // The record of the block this BEGIN opens: the last stream out decides on it, at a sync point (Huly QB-1283).
-            _stream_block = std::make_shared<detail::block_watch>();
-            auto b        = co_await detail::begin_watched(*this, transaction_mode{}, _stream_block);
-            if (_stream_block && _stream_block->not_opened)
-                _stream_block.reset(); // its BEGIN found a block open: not the streams' to end
+            auto b = co_await detail::begin_watched(*this, transaction_mode{}, mine);
+            if (mine->not_opened && _stream_block == mine)
+                _stream_block.reset(); // its BEGIN found a block open: its streams are that block's guests, no seat held
             if (!b.ok()) {
                 // Mark the failure for any stream that joined behind us: the block, if its string opened one, is
                 // rolled back -- by the rule, at the last stream's end.
-                _stream_txn_failed = true;
+                if (_stream_block == mine)
+                    _stream_txn_failed = true;
                 co_return qb::pg::Reply<void>::failure(b.error());
             }
         }
 
-        bool                    failed   = false;
-        bool                    declared = false;
+        bool                    failed      = false;
+        bool                    declared    = false;
+        bool                    cursor_gone = false; // a 34000 answered: no CLOSE follows
         qb::pg::error::db_error err{"unknown error"};
         std::exception_ptr      user_exc;
         std::uint64_t           delivered = 0; // rows handed to on_row
+        // A statement of the stream not sent -- the block its cursor lives in ended, as the client saw: the stream is told
+        // so, the client's own observation. Its value answers what 3.3.0's 34000 did (the cursor does not exist): SQLSTATE
+        // 34000, severity ERROR, no server fields -- built as the client's "COMMIT answered ROLLBACK" is (Huly QB-1283).
+        auto not_sent = [&]() {
+            return err.code == "34000" && err.server_fields() == nullptr;
+        };
+        auto told_block_end = [&]() {
+            err = qb::pg::error::db_error{
+                "query_stream: the block of this stream's cursor \"" + cursor
+                    + "\" ended before the stream did -- nothing more of the stream was sent; " + std::to_string(delivered)
+                    + " row(s) delivered",
+                "ERROR",
+                "34000",
+                {}
+            };
+        };
 
-        auto declare_reply = co_await this->execute(std::string_view{declare_sql});
+        auto declare_reply = co_await detail::stream_statement(*this, declare_sql, known);
         if (declare_reply.ok()) {
             declared = true;
         } else {
             err    = declare_reply.error();
             failed = true;
+            if (not_sent())
+                told_block_end();
         }
 
         if (declared) {
             for (;;) {
-                auto batch = co_await this->execute(std::string_view{fetch_sql});
+                auto batch = co_await detail::stream_statement(*this, fetch_sql, known);
                 if (!batch.ok()) {
                     err    = batch.error();
                     failed = true;
-                    // A guest -- a stream that found a block open, at its entry or at its BEGIN's turn, and sent no
-                    // BEGIN -- lives as long as that block. Ended under it by its owner's COMMIT or ROLLBACK, its cursor
-                    // went with it: the value stays the server's 34000, its words say what happened (Huly QB-1283).
-                    if (!_stream_block && err.code == "34000") { // a guest holds no record of the streams' own block
-                        std::string said{err.what()};            // its own cursor: the name as written, the case as the server folds it
-                        for (auto &c : said)
-                            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        if (said.find(cursor) != std::string::npos) // the text only: every member of the value is kept
-                            static_cast<std::runtime_error &>(err) = std::runtime_error{
-                                "query_stream: the block this stream was a guest of ended before the stream did -- its cursor \"" + cursor
-                                + "\" went with it (34000) after " + std::to_string(delivered) + " row(s) delivered"
-                            };
-                    }
+                    // The server's 34000 -- the cursor closed under the stream while its block lives (CLOSE ALL, ROLLBACK TO
+                    // SAVEPOINT past its DECLARE), its words unchanged -- or the block's end the client saw: no CLOSE after
+                    // it (Huly QB-1283).
+                    cursor_gone = err.code == "34000";
+                    if (not_sent())
+                        told_block_end();
                     break;
                 }
                 const auto       &rs = batch.result();
@@ -5199,14 +5258,17 @@ public:
                 if (user_exc || n < batch_size)
                     break; // user threw, or short batch -> cursor exhausted
             }
-            (void) co_await this->execute(std::string_view{close_sql}); // best-effort
+            if (!cursor_gone)
+                (void) co_await detail::stream_statement(*this, close_sql, known); // best-effort; dropped once its block ended
         }
 
         if (registered) {
             registered = false;
-            if (failed)
+            // The streams' block, still theirs to end: its BEGIN opened it, and no stream began a block of its own since.
+            const bool own = !mine->not_opened && _stream_block == mine;
+            if (failed && own)
                 _stream_txn_failed = true;
-            if (--_stream_txn_users == 0) {
+            if (--mine->seats == 0 && own) {
                 // Last one out ends the shared block. The seat is dropped and `_stream_txn_closing` raised in
                 // the same step, and held until that end is answered: a stream starting in that window waits
                 // for it, then opens a block of its own -- never declaring its cursor into a block that is
@@ -5218,24 +5280,23 @@ public:
                 const bool streams_failed = _stream_txn_failed;
                 // Every statement of the streams has had its ReadyForQuery: what the server said of THIS block decides --
                 // open and sound: COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing is sent (Huly QB-1283).
-                if (auto block = _stream_block) {
-                    (void) co_await detail::sync_point(*this);
-                    if (block->state == detail::block_watch::state_type::failed || (block->live() && streams_failed)) {
-                        (void) co_await this->rollback();
-                    } else if (block->live()) {
-                        auto c = co_await this->commit();
-                        if (!c.ok()) {
-                            failed = true;
-                            err    = c.error();
-                            // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
-                            (void) co_await detail::sync_point(*this);
-                            if (block->live())
-                                (void) co_await this->rollback();
-                        }
+                auto block = mine;
+                (void) co_await detail::sync_point(*this);
+                if (block->state == detail::block_watch::state_type::failed || (block->live() && streams_failed)) {
+                    (void) co_await this->rollback();
+                } else if (block->live()) {
+                    auto c = co_await this->commit();
+                    if (!c.ok()) {
+                        failed = true;
+                        err    = c.error();
+                        // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
+                        (void) co_await detail::sync_point(*this);
+                        if (block->live())
+                            (void) co_await this->rollback();
                     }
-                    if (_stream_block == block)
-                        _stream_block.reset(); // this block's record, and no other's
                 }
+                if (_stream_block == block)
+                    _stream_block.reset(); // this block's record, and no other's
                 closing = false;
                 end_stream_closing_(false);
             }
@@ -5411,9 +5472,11 @@ private:
      *
      *          These members are the synchronous mirror of that block, which is exact because
      *          commands are enqueued on this connection in `co_await` order:
-     *          - `_stream_txn_users` counts the streams sharing the block; 0 means none is ours, so
-     *            a live `in_transaction()` there really is a caller-opened transaction (guest mode:
-     *            declare the cursor, close only the cursor).
+     *          - `_stream_block` records the streams' own block, from the step that queues its BEGIN;
+     *            its `seats` count the streams sharing it. None -- or a record whose BEGIN found a
+     *            block open, or whose block the connection has seen end -- means none is ours, so a
+     *            live `in_transaction()` there is a block the stream is a guest of (declare the cursor,
+     *            close only the cursor, hold no seat).
      *          - `_stream_txn_closing` covers the window where the last stream out ends the block --
      *            from the step that drops its seat to the answer of its COMMIT/ROLLBACK; a stream
      *            starting there waits for that end (`stream_end_awaiter`), then opens a block of its
@@ -5424,14 +5487,12 @@ private:
      *          `_stream_cursor_seq`, so no synchronisation is needed. Every registered stream gives
      *          its seat back as it unwinds — including a coroutine frame destroyed mid-`co_await`,
      *          via the scope guard in `query_stream()` — and a lost connection fails every pending
-     *          query, which unwinds those frames too. Deliberately NOT reset in
-     *          `prepare_reconnect()` (unlike `_txn_status`): a frame that has been failed but has
-     *          not run its unwind yet still owes one decrement, and zeroing the count under it would
-     *          wrap `_stream_txn_users` and wedge every later stream.
+     *          query, which unwinds those frames too. The seats live in the record their streams
+     *          hold, never in the connection: a frame that has been failed but has not run its unwind
+     *          yet gives its seat back to that record, whatever block the connection is in by then.
      */
-    std::uint32_t _stream_txn_users{0};
-    bool          _stream_txn_closing{false};
-    bool          _stream_txn_failed{false};
+    bool _stream_txn_closing{false};
+    bool _stream_txn_failed{false};
     /// The record of the block the streams opened, while it is theirs (block_watch) (Huly QB-1283).
     std::shared_ptr<detail::block_watch> _stream_block;
     /// The streams begun while the streams' block is being ended (`_stream_txn_closing`), waiting for that end. Shared: a
@@ -5799,6 +5860,7 @@ public:
         storage_.clear();
         // No session: its end cleared the transaction status, the mark of a failed block and the block's record
         // (note_session_end_()); the next attempt starts from none all the same, as through 3.3.0 (Huly QB-1283).
+        ++_block_ends;
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();

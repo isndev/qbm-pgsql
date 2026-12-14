@@ -734,7 +734,10 @@ public:
     /// refused, the stream is that block's guest (Huly QB-1283).
     void
     at_its_turn_(bool block_open) override {
-        if (!block_open || next_query() == nullptr) // no block open, or its BEGIN sent and answered: nothing to decide
+        if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
+            return;
+        _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
+        if (!block_open)
             return;
         (void) pop_query();
         _watch->not_opened = true;
@@ -747,6 +750,75 @@ public:
             watch_block_(_watch);
         else
             _watch->not_opened = true;
+    }
+};
+
+/**
+ * @brief A stream's DECLARE, FETCH or CLOSE: at its turn, sent only while the block its cursor lives in has not ended --
+ *        the connection's count of block ends (block_ends_now()) still the one `block` recorded (Huly QB-1283).
+ * @details Ended, the statement is never sent: a DECLARE or a FETCH completes with the client's own failure, `34000`
+ *          with no server fields -- the stream tells it --; a CLOSE completes and is dropped. Otherwise its statement
+ *          runs as `execute()`'s does: its rows, its tag, its failure.
+ */
+class StreamStatement final : public Transaction {
+    [[nodiscard]] bool
+    failed_block() const noexcept override {
+        return !_result;
+    }
+
+    std::shared_ptr<block_watch>             _block;
+    std::function<void(Reply<resultset> &&)> _complete;
+    result_impl                              _results;
+
+public:
+    StreamStatement(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> block,
+                    std::function<void(Reply<resultset> &&)> complete)
+        : Transaction(parent)
+        , _block(std::move(block))
+        , _complete(std::move(complete)) {
+        _turn_check = true;
+        push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
+            std::move(sql),
+            [this]() {
+                _complete(Reply<resultset>::success(resultset(&_results).deep_snapshot()));
+                if (_parent)
+                    _parent->results() = std::move(_results);
+            },
+            [this](auto const &err) {
+                _result = false;
+                _complete(Reply<resultset>::failure(err));
+                if (_parent)
+                    _parent->on_sub_command_failed(err);
+            })));
+    }
+
+    void
+    at_its_turn_(bool /*block_open*/) override {
+        if (next_query() == nullptr || block_ends_now() == _block->ends_at_turn) // sent, or its block lives: as queued
+            return;
+        (void) pop_query();
+        _complete(Reply<resultset>::failure(error::db_error{
+            "query_stream: the block this stream's cursor lived in ended before the stream did -- nothing more of the stream "
+            "was sent",
+            "ERROR",
+            "34000",
+            {}
+        }));
+    }
+
+    void
+    on_new_row_description(row_description_type &&desc) final {
+        _results.row_description() = std::move(desc);
+    }
+
+    void
+    on_new_data_row(row_data &&data) final {
+        _results.rows().push_back(std::move(data));
+    }
+
+    void
+    on_command_complete(const std::string &tag) final {
+        _results.set_command_tag(tag);
     }
 };
 
@@ -1839,6 +1911,17 @@ begin_watched(Transaction &tr, transaction_mode mode, std::shared_ptr<block_watc
     pg_append_set_local_statement_timeout(sql, tr.get_timeout());
     return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), watch = std::move(watch)](pg_coro_complete<resultset> complete) mutable {
         tr.push_transaction(std::unique_ptr<Transaction>(new BlockBegin(&tr, std::move(sql), std::move(watch), std::move(complete))));
+    }};
+}
+
+/// A stream's DECLARE, FETCH or CLOSE, sent at its turn only while `block` -- the block its cursor lives in -- has not
+/// ended (StreamStatement) (Huly QB-1283).
+inline pg_reply_awaiter<resultset>
+stream_statement(Transaction &tr, std::string sql, std::shared_ptr<block_watch> block) {
+    if (!tr.is_connection_usable())
+        return pg_fail<resultset>(pg_not_connected_error());
+    return pg_reply_awaiter<resultset>{[&tr, sql = std::move(sql), block = std::move(block)](pg_coro_complete<resultset> complete) mutable {
+        tr.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&tr, std::move(sql), std::move(block), std::move(complete))));
     }};
 }
 
