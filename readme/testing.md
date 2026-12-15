@@ -25,7 +25,7 @@ govern how you run them:
 - **Integration suites need a live server.** Unit suites and two compile-negative callback checks have no socket, and
   the system suites (`connect-timeout`, `tls-warning-race`, `scram-mitm-refuse`, `cancel-request-wire`, `inline-query-order`, `adopted-transport`, `prepared-replan-wire`) run with no daemon; the integration suites connect to
   PostgreSQL; each gates its fixture on a successful connect and calls `GTEST_SKIP()` when the server is unreachable, so
-  the suite passes (as skipped) rather than failing on a machine with no database.
+  on a machine with no database a suite of which no case ran reads Skipped, by its exit code, rather than failing.
 
 ## Concepts
 
@@ -112,8 +112,8 @@ or across machines — point each runner at its own database, or run them sequen
 `${CMAKE_BINARY_DIR}/bin/tests` with that directory as its working
 directory (<!-- src: qb/cmake/qbFunctions.cmake:650-651, qb/cmake/qbFunctions.cmake:742-744 -->). Each test carries `tier:<tier>` and
 `module:qbm-pgsql` CTest labels plus a per-tier timeout (unit 60 s, integration 300 s)
-(<!-- src: qb/cmake/qbFunctions.cmake:382-394, qb/cmake/qbFunctions.cmake:748-753 -->). Each binary links
-`GTest::gtest_main` (<!-- src: qb/cmake/qbFunctions.cmake:619-620 -->), so it
+(<!-- src: qb/cmake/qbFunctions.cmake:382-394, qb/cmake/qbFunctions.cmake:748-753 -->). Each binary runs GoogleTest
+from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.hpp`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
@@ -195,7 +195,9 @@ ctest --test-dir build -R '^qbm-pgsql-test-' -j --output-on-failure
 ```
 
 `-R '^qbm-pgsql-test-'` selects exactly the module's suites by their registered prefix. CTest reports each suite as
-passed, failed, or — when the server is absent — passed with skipped cases.
+Passed, Failed, or -- when no case of it ran, the server absent -- Skipped, by qb's no-case-ran exit code: qb's test
+`main()` returns it, and so does every `main()` of the module's own, through `tests/shared/pg_test_main.hpp`, which
+requires qb's `qb_test_no_case_ran.h` with no fallback -- the module's tests build against a qb of the same train only.
 
 ### Run a single suite or test
 

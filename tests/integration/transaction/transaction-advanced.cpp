@@ -830,8 +830,8 @@ TEST_F(AdvancedTransactionTest, SerializableReadOnlyRejectsWrite) {
  * cannot be serialized. We assert that at least one of the two transactions hits 40001.
  */
 TEST_F(AdvancedTransactionTest, SerializableContentionRaises40001) {
-    // The fixture's db_ connected: a second or third connection that does not is a failure of its own, never the
-    // daemon-unreachable sentinel (which would mark the whole binary skipped and hide this failure).
+    // The fixture's db_ connected: a second or third connection that does not is a failure of its own, never a skip
+    // with the daemon-unreachable sentinel (the daemon answered the fixture: a skip would hide this failure).
     qb::pg::tcp::database con_a;
     qb::pg::tcp::database con_b;
     ASSERT_TRUE(qb::pg::test::pg_try_connect(con_a))

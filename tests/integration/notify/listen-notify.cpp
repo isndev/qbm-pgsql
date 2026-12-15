@@ -1215,8 +1215,8 @@ protected:
     void
     SetUp() override {
         // A plain skip, never the daemon-unreachable sentinel: these cases need a server that serves TLS, the binary's
-        // others a plain PostgreSQL -- the sentinel would mark the whole binary skipped, its passing cases and any failing
-        // one with it. gtest reports the skip; ctest reads the binary's own verdict. They skip by CONFIGURATION, before
+        // others a plain PostgreSQL -- the sentinel says the binary's daemon is unreachable, which it is not. gtest
+        // reports the skip, ctest the binary's verdict (no printed phrase is read). They skip by CONFIGURATION, before
         // any connect: QB_PG_SSL_DSN unset. Set, a connect the network refused skips (the suite's one rule), and every
         // other failure fails -- the client's own verdict included, as once a TLS connection of this process reached
         // that DSN (Huly QB-1283).

@@ -14,10 +14,10 @@
  * Integration tests need a live `postgres:5432`. The DSN is already env-overridable via
  * `test_config.hpp` (`QB_PG_DSN`); this header adds the missing half of the conventions
  * contract (dev/tests-audit/_CONVENTIONS.md §4.5): if the daemon is unreachable the test is
- * `GTEST_SKIP`-ped (never `ASSERT_TRUE(false)` / thrown), printing the exact sentinel
- * `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` that the CMake helper wires into CTest's
- * `SKIP_REGULAR_EXPRESSION` (via `REQUIRES live`), so a daemon-down run reports
- * **Skipped, not Failed** and `ctest -LE live` stays green.
+ * `GTEST_SKIP`-ped (never `ASSERT_TRUE(false)` / thrown), printing `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` for a
+ * reader. CTest reads no printed phrase: a binary of which no case ran exits with qb's no-case-ran code, its entry's
+ * `SKIP_RETURN_CODE` (tests/shared/pg_test_main.hpp), so a daemon-down run reports **Skipped, not Failed**, and
+ * `ctest -LE live` stays green; a binary of which a case ran reads Passed or Failed by its cases.
  *
  * Replaces the legacy mix (some fixtures `ASSERT_TRUE(connect)` hard-fail, some skip).
  */
@@ -39,15 +39,15 @@
 
 namespace qb::pg::test {
 
-/// Exact phrase CTest's SKIP_REGULAR_EXPRESSION matches (set by `REQUIRES live`) to mark a
-/// daemon-down binary as Skipped. Keep in sync with qb/cmake/qbFunctions.cmake.
+/// The phrase a skip prints when the binary's daemon is unreachable, for a reader. No verdict is read from it: a binary
+/// of which no case ran reads Skipped by qb's no-case-ran code (tests/shared/pg_test_main.hpp).
 inline constexpr const char *kDaemonUnreachableSentinel = "QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE";
 
 /**
  * @brief The DSNs a connection of this process reached (its `connect()` became ready), process-wide. A fixture that
  * cannot connect to one of them FAILS -- the daemon was there and went away, or it refuses this connection -- and
- * never prints @ref kDaemonUnreachableSentinel, which says "this binary's daemon is unreachable" and would mark the
- * whole binary skipped, every failure in it hidden (QB_PG_DAEMON_UNREACHABLE).
+ * never skips with @ref kDaemonUnreachableSentinel, which says "this binary's daemon is unreachable": that skip would
+ * hide the failure, its case read as skipped (QB_PG_DAEMON_UNREACHABLE).
  */
 [[nodiscard]] inline std::set<std::string> &
 pg_reached_dsns() {
@@ -155,11 +155,11 @@ pg_lost(Db const &db, std::string const &dsn = dsn_tcp_string()) {
 
 /**
  * In a fixture's `SetUp` (GTEST_SKIP and FAIL return from the function they are written in): @p db did not connect to
- * @p dsn. The suite's one rule: the sentinel -- the binary's daemon is unreachable, the binary Skipped -- only where the
+ * @p dsn. The suite's one rule: a skip with the sentinel -- the binary's daemon is unreachable -- only where the
  * network refused the connection (pg_network_refused()) and no connection of this process reached that DSN, or where
  * this build cannot answer the authentication the server asked for (pg_build_cannot_answer()); every other failed
  * connect is a FAILURE with the client's error -- a server's error, a sound server the client refuses (its own verdict:
- * `require_auth`, `channel_binding`), a daemon that went away mid-binary: the sentinel would hide each (Huly QB-1283).
+ * `require_auth`, `channel_binding`), a daemon that went away mid-binary: a skip would hide each (Huly QB-1283).
  */
 #define QB_PG_DAEMON_UNREACHABLE(db, dsn)                                                                          \
     do {                                                                                                           \
@@ -176,10 +176,10 @@ namespace qb::pg::test {
  *
  * `SetUp()` connects-or-skips against `QB_PG_DSN`, the skip carrying the client's own error (QB_PG_DAEMON_UNREACHABLE,
  * in `SetUp`'s scope: required for the skip to take effect); fixtures that need a different DSN call
- * `pg_try_connect(*db_, dsn)` themselves and end the same way. The sentinel marks the whole BINARY skipped (and hides
- * any failure printed beside it): it is printed only where the binary's daemon is unreachable -- no connection of the
- * process reached that DSN --, never by an assertion, never for a second connection after the first one connected
- * and never once a connection of the process reached the DSN: each of those is a failure with its own message. A
+ * `pg_try_connect(*db_, dsn)` themselves and end the same way. The sentinel is a reader's phrase (CTest reads none: a
+ * binary of which no case ran reads Skipped by qb's no-case-ran code): it is printed only where the binary's daemon is
+ * unreachable -- no connection of the process reached that DSN --, never by an assertion, never for a second
+ * connection after the first one connected: each of those is a failure with its own message. A
  * derived `SetUp` returns after this one on `IsSkipped() || HasFatalFailure()`: FAIL() returned from this `SetUp`
  * alone, and the derived one would go on with a database that is not connected, a second failure after the first.
  */

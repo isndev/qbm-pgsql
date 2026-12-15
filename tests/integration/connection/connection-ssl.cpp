@@ -12,11 +12,11 @@
  *  - `ScramChannelBindingNegotiatedOverTls` — over TLS, SCRAM must negotiate
  *    `SCRAM-SHA-256-PLUS` with `tls-server-end-point` channel binding.
  *
- * Compiled only under `QB_HAS_SSL`. At runtime, when the default DSN cannot complete TLS and `QB_PG_SSL_DSN` is
- * unset, every case skips with the daemon-unreachable sentinel and the client's own error (CI must export
- * `QB_PG_SSL_DSN` for the SCRAM/verify-full cases to actually run): every case needs TLS, so this binary's daemon is
- * a PostgreSQL serving it -- one without TLS (an SSLRequest answered 'N') skips it whole, as the Windows gate
- * announces. The dead-host connect timeout case lives in `system/connection/connect-timeout.cpp` (cleartext too).
+ * Compiled only under `QB_HAS_SSL`. At runtime the cases skip by configuration, before any connect, while
+ * `QB_PG_SSL_DSN` is unset (CI must export it for the SCRAM/verify-full cases to run); set, a connect the network
+ * refused skips -- the suite's one rule, the daemon-unreachable sentinel and the client's own error -- and every other
+ * failure fails, a server that answers the SSLRequest 'N' included; no case ran, the entry reads Skipped (qb's
+ * no-case-ran code). The dead-host connect timeout case lives in `system/connection/connect-timeout.cpp` (cleartext).
  *
  * @see qb::pg::tcp::ssl::database
  * @see qb::pg::ssl_verify_mode
