@@ -310,10 +310,16 @@ Should the connection end meanwhile, the waiting stream is told so, as queued wo
 *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never joined and
 never ended by `query_stream`.
 
-> **Do not start a stream while your own `begin()` is still in flight.** A caller-opened transaction is recognised as
-> caller-owned only once its `BEGIN` has **completed** — `in_transaction()` mirrors the last `ReadyForQuery`. Started
-> before that, the stream reads the session as idle and opens (and later ends) a block of its own. `co_await` the
-> `begin()` first.
+**A cancelled stream rolls back what ran in its block.** One connection is one session: a statement another coroutine
+queues on the connection while the streams' block is open runs *in* that block, and a block a stream's destroyed frame
+abandoned (a caller's deadline, a lost `when_any`) is rolled back — such a statement was told ok, and is undone. The
+same holds of a unit's block (see [transaction.md](./transaction.md)). Two ways out: a stream that may be cancelled gets
+a connection of its own, or nothing else runs on its connection until the stream has ended.
+
+> **A stream started while your own `begin()` is in flight is that block's guest.** Its `BEGIN` reaches its turn after
+> yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
+> block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
+> await first: a stream started before your `BEGIN` was answered and one started after it run the same.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2056,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4803-4811 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_streams_block; StreamStatement and its turn; watch_block_) -->
 
 ---

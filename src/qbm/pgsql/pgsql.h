@@ -5076,14 +5076,16 @@ public:
      * is ever held in memory, so an arbitrarily large result set is processed in constant
      * memory (a plain `query()` buffers the whole result set).
      *
-     * Cursors require a transaction. Inside a caller-opened transaction the cursor is simply
-     * declared there and only the cursor is closed; otherwise `query_stream` opens its own
-     * (`BEGIN` … `COMMIT`, or `ROLLBACK` on failure). PostgreSQL has a single transaction per
-     * session, so streams that overlap on one connection **share** that self-opened block: the
-     * first opens it, the last one to finish ends it, and it is rolled back if any of them
-     * failed (see `_stream_block`). Sharing one block also means a *server* error in one
-     * stream aborts it for the overlapping others. If @p on_row throws, the cursor is closed
-     * and the exception is rethrown.
+     * Cursors require a transaction. In a caller-opened one -- its `BEGIN` answered, or in flight when the stream
+     * starts -- the cursor is declared there and only it is closed; else `query_stream` opens its own (`BEGIN` …
+     * `COMMIT`, `ROLLBACK` on failure). Streams that overlap on one connection **share** that self-opened block: the
+     * first opens it, the last to finish ends it, rolled back if any failed (`_stream_block`); a *server* error in one
+     * aborts it for the others. If @p on_row throws, the cursor is closed and the exception is rethrown.
+     *
+     * One connection is one session: a statement another coroutine queues while the streams' block is open runs in it,
+     * and a block a destroyed stream abandoned (a deadline, a lost `when_any`) is rolled back -- that statement told
+     * ok, then undone: a stream that may be cancelled gets a connection of its own, or nothing else runs on its
+     * connection meanwhile. A stream begun after such a destruction waits for that ROLLBACK, then opens its own block.
      *
      * A stream knows the block its cursor lives in: nothing of it (DECLARE, FETCH, CLOSE, the last one out's COMMIT or
      * ROLLBACK, a destroyed frame's ROLLBACK) is sent once the client reads that block as ended -- its count of block
@@ -5092,9 +5094,7 @@ public:
      * 34000. Not seen, later in a string: `ROLLBACK AND CHAIN`, and for a guest `ROLLBACK` then `BEGIN` -- the next
      * FETCH then fails the new block (34000), a COMMIT or ROLLBACK of the streams ends it (Huly QB-1283).
      *
-     * @note A caller-opened transaction is only recognised once its `BEGIN` has completed —
-     *       `in_transaction()` mirrors the last ReadyForQuery. Do not start a stream while your
-     *       own `begin()` is still in flight.
+     * @note A stream started while your own `begin()` is in flight is that block's guest: it opens no block, ends none.
      *
      * @param sql        The query to stream (a `SELECT`, typically).
      * @param batch_size Rows per `FETCH` (clamped to ≥ 1).

@@ -646,9 +646,10 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   overlap on one connection do **not** each open one: the first `BEGIN`s, later ones join, and the last one out commits
   — or rolls back if *any* of them failed — only while the client reads that block as theirs: a block another
   coroutine's string opened or chained is left to that coroutine (one string is not seen: see queries.md). A
-  caller-opened transaction is never joined and never ended, but it counts as caller-owned only once its `BEGIN` has
-  **completed**, so never start a stream while your own `begin()` is still in flight. See [queries.md](./queries.md)
-  (`query_stream`).
+  caller-opened transaction is never joined and never ended: a stream started while your `begin()` is still in flight is
+  its guest too (its `BEGIN` is not sent at its turn). A statement of another coroutine queued while a stream's block is
+  open runs in that block: a cancelled stream's block is rolled back, and that statement with it. See
+  [queries.md](./queries.md) (`query_stream`).
 
 ---
 

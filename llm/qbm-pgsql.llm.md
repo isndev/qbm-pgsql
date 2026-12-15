@@ -642,10 +642,14 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > while the client reads that block as theirs (never a block another coroutine's
 > string opened or chained). A
 > server error in one stream therefore aborts the block for the others that overlap
-> it. A caller-opened transaction is never joined and never ended. Do NOT start a
-> stream while your own `begin()` is still in flight: caller ownership is
-> recognised only once that `BEGIN` completed (`in_transaction()` mirrors the last
-> ReadyForQuery), so the stream would open a block of its own.
+> it. A caller-opened transaction is never joined and never ended: a stream started
+> while your own `begin()` is in flight is that block's guest too (its `BEGIN` is not
+> sent at its turn; it opens no block and ends none). One connection is one session:
+> a statement another coroutine queues while the streams' block is open runs IN it,
+> and a block a destroyed stream abandoned is rolled back -- that statement told ok,
+> then undone. A stream that may be cancelled gets a connection of its own, or nothing
+> else runs on its connection until it ended. A stream begun after another stream's
+> frame was destroyed waits for that block's ROLLBACK, then opens its own.
 
 **`cancel() -> bool` — out-of-band query cancellation.** Sends a PostgreSQL
 `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel`
@@ -1023,8 +1027,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
 - **Overlapping `query_stream` calls share one transaction** (§3.10). They do not
   each get their own: last one out commits, and rolls back if any of them failed --
   into their own block only, never one another coroutine's string opened or chained.
-  Start a stream only *after* your own `begin()` has completed, never while it is
-  still in flight.
+  A stream started while your own `begin()` is in flight is that block's guest: it
+  neither opens nor ends a block.
 - **`cancel()` blocks** (synchronous, ≤ 2 s, plaintext even over SSL) — the one
   call in this client that briefly stalls the calling thread. `cancel_async()`
   is the same request without the stall, and negotiates TLS on a secure database.

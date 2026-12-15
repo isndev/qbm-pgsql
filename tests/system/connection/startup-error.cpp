@@ -11488,3 +11488,78 @@ TEST(PgsqlStartupError, AStreamRetriedInsideTheCallersBlockIsItsGuestAndEndsNoth
     EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH FETCH DECLARE FETCH FETCH FETCH CLOSE") << s.backend.read();
 }
 
+namespace startup_error_test {
+/// Another coroutine's INSERT, awaited; `*begun` once it is queued.
+qb::io::async::task<void>
+an_insert_awaited(qb::pg::tcp::database &db, std::shared_ptr<bool> begun, std::shared_ptr<std::string> told) {
+    *begun = true;
+    auto r = co_await db.execute(insert(7));
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace startup_error_test
+
+// One connection is one session: a statement another coroutine queues while a stream's block is open runs IN that block,
+// and the block a destroyed stream abandoned is rolled back. Queued behind the BEGIN of a stream whose frame was
+// destroyed before that BEGIN was answered, the INSERT is told ok, then undone by the block's ROLLBACK -- as a
+// statement of another coroutine is in a unit's block. A stream that may be cancelled has a connection of its own, or
+// nothing else runs on its connection until it ended (Huly QB-1283).
+TEST(PgsqlStartupError, AStatementQueuedBehindAStreamDestroyedBeforeItsBeginWasAnsweredIsRolledBackWithItsBlock) {
+    auto      held = std::make_shared<int>(0);
+    TxSession s([held](std::string const &text, int) {
+        Wish w;
+        w.hold = text.rfind("BEGIN", 0) == 0 && ++*held == 1;
+        return w;
+    });
+    auto      go    = std::make_shared<bool>(false);
+    auto      first = std::make_shared<std::string>("<not told>"), told = std::make_shared<std::string>("<not told>");
+    auto      begun = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
+    *go = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    qb::io::async::coro_scheduler().spawn(an_insert_awaited(s.db, begun, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+    s.backend.release();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*told, "ok");
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT ROLLBACK") << "the INSERT ran in the abandoned block, then rolled back";
+}
+
+// The count a stream's block lives by is taken at its BEGIN's turn, not when that BEGIN is queued: a fluent block queued
+// just before the stream ends (its COMMIT) before the stream's BEGIN is sent, and the stream's own block is read as live
+// -- told ok, its COMMIT sent (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamQueuedBehindAFluentBlockRunsInItsOwn) {
+    TxSession s;
+    bool      begun = false;
+    auto      told  = std::make_shared<std::string>("<not told>");
+    s.db.begin(
+        [&begun](auto &tr) {
+            begun = true;
+            tr.execute(insert(3), [](qb::pg::detail::Transaction &) {}, [](qb::pg::error::db_error const &) {});
+        },
+        [](auto const &) {});
+    qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_TRUE(begun);
+    EXPECT_EQ(*told, "ok") << s.backend.read();
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT BEGIN DECLARE FETCH CLOSE COMMIT") << s.backend.read();
+}
+
+// A stream started while the caller's own BEGIN is in flight: its BEGIN reaches its turn after the caller's was answered,
+// is not sent, and the stream is the caller's block's guest -- it opens no block and ends none: its cursor declared,
+// fetched and closed in the caller's block, which stays open (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamBegunWhileTheCallersBeginIsInFlightIsThatBlocksGuest) {
+    TxSession s;
+    auto      told = std::make_shared<std::string>("<not told>");
+    s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error); // the caller's BEGIN, not awaited
+    qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*told, "ok");
+    EXPECT_TRUE(s.db.in_transaction()) << "the stream ended the caller's block";
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH CLOSE") << s.backend.read();
+}
