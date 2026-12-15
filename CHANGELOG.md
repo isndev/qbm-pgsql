@@ -93,11 +93,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 ### Changed
 
 - **A stream whose block ended before it is told so by the client (Huly QB-1283).** `query_stream()`, its DECLARE or
-  FETCH not sent because the client saw the block its cursor lives in end (Fixed), fails with SQLSTATE `34000`, the
-  code 3.3.0's server answered for that cursor (it does not exist), severity `ERROR`, and `what()` the client's sentence:
-  `query_stream: the block of this stream's cursor "<name>" ended before the stream did -- nothing more of the stream
-  was sent; <N> row(s) delivered`. No server field accompanies it -- `server_fields()` is null: the server was sent
-  nothing. 3.3.0 gave the server's `cursor "<name>" does not exist`, with its fields.
+  FETCH not sent because the client saw the block its cursor lives in end (Fixed), fails with SQLSTATE `34000`, severity
+  `ERROR`, and `what()` the client's sentence: `query_stream: the block of this stream's cursor "<name>" ended before
+  the stream did -- nothing more of the stream was sent; <N> row(s) delivered`. No server field accompanies it --
+  `server_fields()` is null: the server was sent nothing. What 3.3.0 answered differs by statement. A FETCH, sent, got
+  the server's `34000` `cursor "<name>" does not exist`, with its fields -- the code this one keeps. A DECLARE, sent
+  into no block, got the server's `25P01` (`DECLARE CURSOR can only be used in transaction blocks`, PostgreSQL 18.7);
+  sent into a block begun since, it succeeded, in another's block. So a program that matched `25P01` for a stream begun
+  while its block was ending now reads the client's `34000`, its DECLARE not sent; one value says, for either statement,
+  that nothing more of the stream was sent.
 
 - **A connection string's characters, and a connect form given one it refuses (Huly QB-1283).** Relative to 3.3.0: a
   `=` in the user and the password is sent as written (3.3.0 dropped it: a password that ends in `=` was not the one
