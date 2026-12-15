@@ -291,16 +291,19 @@ only for that call — copy out anything you keep.
 **Overlapping streams share the self-opened block.** Each stream names its own cursor (`qb_stream_cursor_<n>`, from a
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
-**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. A
-stream started while that block is being ended waits for its end, then opens a block of its own. Sharing one block also
-means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
-joined and never ended by `query_stream`.
+**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. That
+`COMMIT` or `ROLLBACK` goes only into the streams' own block: once the client has seen that block end under them --
+another coroutine's `COMMIT AND CHAIN`, which opens a block of its own -- the last one out sends neither, and the chained
+block is left to the code that chained it; so is the `ROLLBACK` the connection sends when the last stream's frame is
+destroyed while its block is open. A stream started while that block is being ended waits for its end, then opens a
+block of its own. Sharing one block also means a *server* error in one stream aborts it for the others that overlap it.
+A caller-opened transaction is never joined and never ended by `query_stream`.
 
 > **Do not start a stream while your own `begin()` is still in flight.** A caller-opened transaction is recognised as
 > caller-owned only once its `BEGIN` has **completed** — `in_transaction()` mirrors the last `ReadyForQuery`. Started
 > before that, the stream reads the session as idle and opens (and later ends) a block of its own. `co_await` the
 > `begin()` first.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2056 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_streams_block) -->
 
 ---
 

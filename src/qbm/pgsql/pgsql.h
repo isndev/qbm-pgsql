@@ -5085,12 +5085,12 @@ public:
      * stream aborts it for the overlapping others. If @p on_row throws, the cursor is closed
      * and the exception is rethrown.
      *
-     * A stream knows the block its cursor lives in, and sends nothing for it once the
-     * connection has seen that block end: a DECLARE or FETCH not sent fails the stream with
-     * `34000` (no server fields: the client's own observation, with the rows delivered), a
-     * CLOSE is dropped. A cursor closed under it while its block lives is the server's `34000`,
-     * and no CLOSE follows. One end is not seen: a `ROLLBACK` that is not the first statement of
-     * its string, another block begun in the same string (Huly QB-1283).
+     * A stream knows the block its cursor lives in, and sends nothing for it once the connection has seen that
+     * block end: a DECLARE or FETCH not sent fails the stream with `34000` (no server fields: the client's own
+     * observation, with the rows delivered), a CLOSE is dropped, and so are the last one out's COMMIT and ROLLBACK:
+     * never into a block the streams did not open (a `COMMIT AND CHAIN`'s). A cursor closed under it while its block
+     * lives is the server's `34000`, and no CLOSE follows. One end is not seen: a `ROLLBACK` that is not the first
+     * statement of its string, another block begun in the same string (Huly QB-1283).
      *
      * @note A caller-opened transaction is only recognised once its `BEGIN` has completed —
      *       `in_transaction()` mirrors the last ReadyForQuery. Do not start a stream while your
@@ -5163,13 +5163,13 @@ public:
             const bool held = registered || closing;
             if (registered)
                 --mine->seats;
-            // The last seat gone with its block still open -- a frame destroyed while it waits: the connection ends that
-            // block by the streams' own rule (end_abandoned_block_()) (Huly QB-1283).
+            // The last seat gone, its block open -- a frame destroyed while it waits: ROLLBACK, sent only while the
+            // count of its block holds (rollback_streams_block()); BEGIN unanswered: end_abandoned_block_() (QB-1283).
             if (held && mine->seats == 0 && _stream_block == mine) {
                 auto block       = std::exchange(_stream_block, nullptr);
                 block->abandoned = true;
                 if (block->live() && block->root != nullptr)
-                    block->root->end_abandoned_block_(block);
+                    detail::rollback_streams_block(*this, block);
             }
             if (closing)
                 end_stream_closing_(true);
@@ -5278,21 +5278,21 @@ public:
                 // Whether a stream of this block failed is read in the step that ends their seats: no stream of another block
                 // can begin -- and reset it -- before this block is ended (Huly QB-1283).
                 const bool streams_failed = _stream_txn_failed;
-                // Every statement of the streams has had its ReadyForQuery: what the server said of THIS block decides --
-                // open and sound: COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing is sent (Huly QB-1283).
+                // Every statement of the streams answered: what the server said of THIS block decides -- open, sound:
+                // COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing -- sent while its count holds (QB-1283).
                 auto block = mine;
                 (void) co_await detail::sync_point(*this);
                 if (block->state == detail::block_watch::state_type::failed || (block->live() && streams_failed)) {
-                    (void) co_await this->rollback();
+                    (void) co_await detail::stream_statement(*this, "ROLLBACK", block);
                 } else if (block->live()) {
-                    auto c = co_await this->commit();
+                    auto c = co_await detail::stream_statement(*this, "COMMIT", block);
                     if (!c.ok()) {
-                        failed = true;
                         err    = c.error();
+                        failed = !not_sent(); // not sent: another's statement (a COMMIT AND CHAIN) ended the block
                         // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
                         (void) co_await detail::sync_point(*this);
                         if (block->live())
-                            (void) co_await this->rollback();
+                            (void) co_await detail::stream_statement(*this, "ROLLBACK", block);
                     }
                 }
                 if (_stream_block == block)

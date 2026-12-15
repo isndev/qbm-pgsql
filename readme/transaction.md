@@ -388,8 +388,10 @@ it has no effect on autocommit statements run outside a block.
 > lives in: once the client has seen it end -- its owner's COMMIT or ROLLBACK, COMMIT AND CHAIN, a session's end --
 > nothing more of the stream is sent, and it is told so, with the rows it delivered (34000, the client's words, no
 > server fields); a cursor closed under it while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT) is the server's
-> 34000. The one end not seen is a ROLLBACK that is not the first statement of its string, another block begun in the
-> same string: the stream's next statement fails that block. A stream awaited in a unit's body ends before the unit's
+> 34000. The last stream out of the streams' own block sends its COMMIT or ROLLBACK only while that block is the one
+> open: ended under the streams by another coroutine's COMMIT AND CHAIN, the chained block is that coroutine's, and
+> nothing of the streams reaches it. The one end not seen is a ROLLBACK that is not the first statement of its string,
+> another block begun in the same string: the stream's next statement fails that block. A stream awaited in a unit's body ends before the unit's
 > block. A unit that must be
 > isolated has a connection of its own. To commit and go on inside a unit, use `COMMIT AND CHAIN`: the block stays the
 > unit's.
@@ -640,9 +642,10 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   transaction's live buffers, and conversely do not hold a `resultset&` from a callback past the callback's return.
 - **Overlapping `query_stream` calls share one transaction.** A session has a single transaction, so streams that
   overlap on one connection do **not** each open one: the first `BEGIN`s, later ones join, and the last one out commits
-  — or rolls back if *any* of them failed. A caller-opened transaction is never joined and never ended, but it counts as
-  caller-owned only once its `BEGIN` has **completed**, so never start a stream while your own `begin()` is still in
-  flight. See [queries.md](./queries.md) (`query_stream`).
+  — or rolls back if *any* of them failed — the streams' own block only: one chained under them by another coroutine's
+  `COMMIT AND CHAIN` is left to that coroutine. A caller-opened transaction is never joined and never ended, but it
+  counts as caller-owned only once its `BEGIN` has **completed**, so never start a stream while your own `begin()` is
+  still in flight. See [queries.md](./queries.md) (`query_stream`).
 
 ---
 

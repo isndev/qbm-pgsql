@@ -221,6 +221,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another
   unit opened is its owner's: a unit never ends it, and the stream ends it. Case:
   `AStreamsBlockABodyLeavesOpenIsTheStreams` (`tests/integration/transaction/transaction-advanced.cpp`).
+- **The last stream out of the streams' own block sends nothing into a block the streams did not open (Huly
+  QB-1283).** `query_stream()`: another coroutine's `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` inside the block a
+  stream's BEGIN opened ends that block and opens one of that coroutine's own. The client counted that end -- the
+  stream told at its next FETCH, its CLOSE dropped --, but the record of the streams' block was open again on the
+  chained one, and the last stream out ended it: ROLLBACK when the stream had been told (PostgreSQL 18.7: the caller's
+  row in the chained block rolled back, the caller's COMMIT then answered with no transaction in progress, success),
+  COMMIT when it had delivered every row (the caller's row committed under it, its ROLLBACK undoing nothing); the
+  connection rolled the chained block back the same way for a stream whose frame was destroyed while its block was
+  open. At v3.3.0, run: the stream sent its FETCH or its CLOSE into the chained block, answered 34000, which failed it,
+  then its ROLLBACK -- or its COMMIT, answered ROLLBACK and read as success --: the caller's row lost either way. Now
+  the last one out's COMMIT and ROLLBACK, and the ROLLBACK the connection sends for the streams' block of a destroyed
+  frame, are stream statements of that block: sent at their turn only while the connection's count of block ends is
+  that block's, as its DECLARE, FETCH and CLOSE are; a COMMIT not sent is no failure of the stream. A frame destroyed
+  before its BEGIN was answered leaves the block that BEGIN opens to the connection's sync point, a unit's rule. Case
+  `TheLastStreamOutSendsNothingIntoABlockTheStreamsDidNotOpen`: on PostgreSQL 18.7
+  (`tests/integration/transaction/transaction-advanced.cpp`: COMMIT AND CHAIN and ROLLBACK AND CHAIN at the 10th row of
+  50, COMMIT AND CHAIN at the last row of 5), and on the suite's responder (`tests/system/connection/startup-error.cpp`:
+  the stream told; the last one out's decision taken before the chain was answered, its COMMIT queued behind the chain;
+  its frame destroyed where it waits, its ROLLBACK queued behind the chain).
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
   ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
   --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in

@@ -619,7 +619,9 @@ entry or at its own BEGIN's turn -- sends no BEGIN and is that block's guest (no
 client has seen its block end (a COMMIT, ROLLBACK, COMMIT AND CHAIN, a session's end), nothing more of the stream is
 sent: it fails with `34000`, `what()` the client's sentence with the rows delivered, `server_fields()` null. A cursor
 closed while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT) is the server's `34000`; no CLOSE follows. Not seen: a
-ROLLBACK that is not its string's first statement with a BEGIN after it.
+ROLLBACK that is not its string's first statement with a BEGIN after it. The last stream out sends its COMMIT or
+ROLLBACK only into the streams' own block: one another coroutine's COMMIT AND CHAIN chained under it is that
+coroutine's, and nothing of the streams reaches it.
 An
 `on_row` exception is rethrown after the cursor is closed (and any self-opened
 transaction rolled back). `batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.
@@ -632,7 +634,9 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > **Overlapping streams SHARE the self-opened block.** Cursor names are unique per
 > connection (`qb_stream_cursor_<n>`), so streams may overlap on one `database`. A
 > session has one transaction: the first stream `BEGIN`s, later ones only join, and
-> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed. A
+> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed —
+> while that block is the one open (never a block chained under it by another
+> coroutine's COMMIT AND CHAIN). A
 > server error in one stream therefore aborts the block for the others that overlap
 > it. A caller-opened transaction is never joined and never ended. Do NOT start a
 > stream while your own `begin()` is still in flight: caller ownership is
@@ -1013,7 +1017,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
 - **`copy_in` is not constant-memory** (it drains the whole source into the
   output pipe); only `copy_out` and `query_stream` stream in constant memory.
 - **Overlapping `query_stream` calls share one transaction** (§3.10). They do not
-  each get their own: last one out commits, and rolls back if any of them failed.
+  each get their own: last one out commits, and rolls back if any of them failed --
+  into their own block only, never one chained under it by COMMIT AND CHAIN.
   Start a stream only *after* your own `begin()` has completed, never while it is
   still in flight.
 - **`cancel()` blocks** (synchronous, ≤ 2 s, plaintext even over SSL) — the one

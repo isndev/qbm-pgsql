@@ -1624,6 +1624,70 @@ TEST_F(AdvancedTransactionTest, ABlockEndedInsideAStringIsSeenUnlessItsEndIsALat
     }
 }
 
+/**
+ * @brief The last stream out of the streams' own block sends nothing into a block the streams did not open (Huly
+ *        QB-1283).
+ *
+ * A stream's BEGIN opened the block; at a row of it, its callback queues a statement that ends that block and chains
+ * another -- COMMIT AND CHAIN, ROLLBACK AND CHAIN --, then a row of the caller's in the chained block. The chained block
+ * is the caller's: the client sees the streams' block end, and the last stream out, holding the count of its block,
+ * sends neither its COMMIT nor its ROLLBACK into the block open now -- whether the stream was told (its next FETCH not
+ * sent) or had delivered every row (its CLOSE dropped). The caller's row is there when the caller commits its block,
+ * gone when it rolls it back. Through 3.4.0's previews the last one out found the record of its block open again on
+ * the chained one and sent ROLLBACK there (the stream told: the caller's row rolled back, its COMMIT then answered with
+ * no block in progress, ok), or COMMIT (every row delivered: the caller's row committed, its ROLLBACK answered with no
+ * block in progress). PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, TheLastStreamOutSendsNothingIntoABlockTheStreamsDidNotOpen) {
+    using namespace transaction_advanced_test;
+    struct Row {
+        char const *what;
+        int         total; ///< the stream's rows, 10 a batch: 50 -- told at its next FETCH --, 5 -- every row delivered
+        char const *chain;
+        char const *then; ///< how the caller ends its chained block
+        char const *rows_after;
+    };
+    const Row rows_of[] = {
+        {"COMMIT AND CHAIN at the 10th row of 50: the stream told", 50, "COMMIT AND CHAIN", "COMMIT", "in-the-chained-block"},
+        {"ROLLBACK AND CHAIN at the 10th row of 50: the stream told", 50, "ROLLBACK AND CHAIN", "COMMIT", "in-the-chained-block"},
+        {"COMMIT AND CHAIN at the last row of 5: every row delivered, its CLOSE dropped", 5, "COMMIT AND CHAIN", "ROLLBACK", ""},
+    };
+    const std::string insert = "INSERT INTO test_advanced_transactions (value) VALUES ('in-the-chained-block')";
+    for (auto const &row : rows_of) {
+        SCOPED_TRACE(row.what);
+        ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
+        ASSERT_FALSE(db_->in_transaction()) << "the premise: the stream opens a block of its own";
+        std::string stream = "<not told>";
+        bool        done   = false;
+        int         rows   = 0;
+        const int   at     = row.total == 50 ? 10 : 5;
+        Wire        wire(*db_);
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, row.total, rows, stream, done, at, {row.chain, insert}));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        const bool        chained_open = db_->in_transaction();
+        const std::string end          = run_told(*db_, row.then);
+        const std::string cursor       = wire.cursor();
+        const std::string sent         = wire.all();
+        EXPECT_EQ(rows, at);
+        EXPECT_EQ(stream, row.total == 50 ? seen_end(cursor, 10) : std::string{"ok"}) << sent;
+        EXPECT_TRUE(chained_open) << "the caller's chained block was ended under it: " << sent;
+        // From the chain on: the caller's row, then the caller's end -- nothing of the streams.
+        const auto at_chain = sent.find(row.chain);
+        ASSERT_NE(at_chain, std::string::npos) << sent;
+        EXPECT_EQ(sent.substr(at_chain), std::string{row.chain} + " | " + insert.substr(0, 48) + " | " + row.then)
+            << "a statement of the streams after the chain";
+        EXPECT_EQ(end, "ok");
+        EXPECT_FALSE(db_->in_transaction());
+        std::string table = "<failed>";
+        (void) db_
+            ->execute(
+                "SELECT coalesce(string_agg(value, ',' ORDER BY id), '') FROM test_advanced_transactions",
+                [&table](Transaction &, qb::pg::results r) { table = r[0][0].template as<std::string>(); }, discard_error)
+            .await();
+        EXPECT_EQ(table, row.rows_after) << sent;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What a unit does with the one transaction its connection has (Huly QB-1283)
 // ---------------------------------------------------------------------------

@@ -2044,4 +2044,15 @@ Transaction::unlisten_all() {
     return pg_subscription_sql(this, subscription_change::unlisten_all, {}, [] { return std::string(build_unlisten_all_sql()); });
 }
 
+/// The streams' own block, its last seat gone with a destroyed frame (query_stream()): ROLLBACK, a stream statement of
+/// its record -- sent at its turn only while the count of that block holds (StreamStatement), never into a block the
+/// streams did not open, as a COMMIT AND CHAIN's (Huly QB-1283).
+inline void
+rollback_streams_block(Transaction &root, std::shared_ptr<block_watch> const &block) noexcept {
+    try {
+        root.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {})));
+    } catch (...) { // an allocation failure: the block stays open, as it would have without its end
+    }
+}
+
 } // namespace qb::pg::detail
