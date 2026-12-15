@@ -177,7 +177,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   block came next and aborted it (PostgreSQL 18.7: a second unit of work rolled back, its INSERT 25P02; a stream begun
   there 25P02, no row; a plain block's COMMIT answered ROLLBACK; run at v3.3.0 too), and a stream whose BEGIN found a
   block open kept a seat, so the next stream declared its cursor in no block (25P01). Nothing is refused to a stream
-  that 3.3.0 ran; the order and the number of messages of a program 3.3.0 ran are unchanged where no block is open --; the connection updates that record at the messages of
+  that 3.3.0 ran; the order and the number of messages of a program 3.3.0 ran are unchanged where no block is open and
+  no stream's frame is destroyed (a stream begun after one was: next entries) --; the connection updates that record at the messages of
   the statements that run in the block, and lets it go where the block ends; every decision is taken at a sync point --
   once each statement queued before has had its ReadyForQuery -- on that record: after the body, COMMIT if open and
   sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION
@@ -248,6 +249,28 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   server read from the string on and whether a block is open after; on PostgreSQL 18.7
   (`tests/integration/transaction/transaction-advanced.cpp`), the six strings and the ROLLBACK TO SAVEPOINT one, the
   stream fetching, with a row of the caller's in its block, and COMMIT AND CHAIN after every row of a 5-row stream.
+- **A stream begun after another stream's frame was destroyed delivers its rows (Huly QB-1283).** `query_stream()`: a
+  stream's frame destroyed -- a caller's deadline, a lost `when_any` -- while its block is open or its BEGIN is not
+  answered leaves that block to the connection, which rolls it back. A stream begun before that ROLLBACK was answered --
+  the retry after a deadline, the most ordinary program that destroys a stream -- was made a guest of the block being
+  rolled back: its DECLARE was not sent, and it was told the client's 34000 with 0 rows. It now waits for that end, as a
+  stream begun while the last one out ends the streams' block does, then opens a block of its own and delivers its rows;
+  two begun meanwhile share one; a stream that waits is let go if the connection ends meanwhile, and told so, as queued
+  work is. What changes on the wire for such a program: the abandoned block is rolled back, then the retry's own BEGIN
+  follows. At v3.3.0, read, not run: the frame's guard only gave its seat back, the abandoned block stayed open, and a
+  retry was that block's guest, or sent its BEGIN into it (PostgreSQL warns 25001). A block the caller opened before the
+  destroyed stream is untouched: nothing is queued for it, and a retry is its guest. Cases
+  (`tests/system/connection/startup-error.cpp`, on the suite's responder):
+  `AStreamBegunAfterAStreamWasDestroyedDeliversItsRowsInABlockOfItsOwn` (its BEGIN queued and not sent, a FETCH in
+  flight, its next FETCH queued, its CLOSE in flight),
+  `AStreamBegunAfterAStreamDestroyedBeforeItsBeginWasAnsweredRunsInABlockOfItsOwn`,
+  `TwoStreamsBegunWhileAnAbandonedBlockIsEndedDeliverTheirRowsInOneBlock`,
+  `AStreamWaitingForAnAbandonedBlocksEndIsToldTheConnectionsEnd`,
+  `AStreamDestroyedWhileItWaitsForAnAbandonedBlocksEndLeavesNothingBehind`,
+  `AStreamRetriedInsideTheCallersBlockIsItsGuestAndEndsNothing`; on PostgreSQL 18.7
+  (`tests/integration/transaction/transaction-advanced.cpp`):
+  `AStreamRetriedAfterItsDeadlineWhileItsBeginWaitedDeliversItsRows`,
+  `AStreamRetriedAfterItsDeadlineWhileItFetchedDeliversItsRows`.
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
   ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
   --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in

@@ -11204,3 +11204,287 @@ TEST(PgsqlStartupError, SslVerifyFullOnATypeThatMakesNoTlsIsRefusedBeforeAnyLink
         backend.join();
     }
 }
+
+namespace startup_error_test {
+/// A query_stream of batches of one row raced against a trigger `turns` scheduler turns after `*go` reads true: the
+/// trigger winning, the stream's frame is destroyed where it waits, as a caller's deadline or a lost when_any destroys
+/// it. `on_first_row`, if set, runs at its first row.
+qb::io::async::task<void>
+raced_ones(qb::pg::tcp::database &db, std::shared_ptr<std::string> told, std::function<void()> on_first_row) {
+    int  rows = 0;
+    auto r    = co_await db.query_stream("SELECT g", 1, [&rows, on_first_row](auto const &) {
+        if (++rows == 1 && on_first_row)
+            on_first_row();
+    });
+    *told     = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+qb::io::async::task<void>
+ones_raced(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told,
+           std::function<void()> on_first_row = {}) {
+    auto r = co_await qb::io::async::when_any(raced_ones(db, told, std::move(on_first_row)), race_trigger(std::move(go), turns));
+    if (r.index == 1)
+        *told = "destroyed where it waited";
+}
+/// A stream of batches of one row begun at once, `*begun` set as query_stream() is called: what it is told, in
+/// stream_of_ones()'s words, and how many rows it delivered.
+qb::io::async::task<void>
+ones_begun(qb::pg::tcp::database &db, std::shared_ptr<std::string> told, std::shared_ptr<int> rows, std::shared_ptr<bool> begun) {
+    *begun = true;
+    co_await stream_of_ones(db, std::move(told), std::move(rows));
+}
+/// The responder's rule for the second stream's cursor ("QB_STREAM_CURSOR_<n>"): its first two FETCHes answer one row
+/// each, the third none -- two rows delivered.
+inline bool
+two_rows_for(std::string const &text, std::string const &cursor, int &fetches) {
+    return text == "FETCH 1 FROM " + cursor && ++fetches <= 2;
+}
+} // namespace startup_error_test
+
+// A stream begun after another stream's frame was destroyed -- a retry after a deadline, the most ordinary program that
+// destroys a stream -- is never a guest of the block that destruction abandons: it waits for that block's ROLLBACK to
+// be answered, then delivers its rows in a block of its own. At each moment the frame can be destroyed at (its BEGIN
+// queued behind another statement, not sent; a FETCH in flight; its next FETCH queued behind another statement; its
+// CLOSE in flight), the second stream is told ok with its two rows, and the server read the whole of what is asserted.
+// Before, it was made a guest of the abandoned block, whose ROLLBACK ran before its DECLARE: told the client's 34000,
+// nothing of it sent, 0 rows (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamBegunAfterAStreamWasDestroyedDeliversItsRowsInABlockOfItsOwn) {
+    enum class At { begin_queued, fetch_in_flight, between_fetches, close_in_flight };
+    for (const At at : {At::begin_queued, At::fetch_in_flight, At::between_fetches, At::close_in_flight}) {
+        SCOPED_TRACE(at == At::begin_queued      ? "its BEGIN queued behind another statement, not sent"
+                     : at == At::fetch_in_flight ? "a FETCH in flight"
+                     : at == At::between_fetches ? "its next FETCH queued behind another statement"
+                                                 : "its CLOSE in flight");
+        auto                  firsts = std::make_shared<int>(0), seconds = std::make_shared<int>(0);
+        TxSession             s([at, firsts, seconds](std::string const &text, int) {
+            Wish w;
+            if (text == "FETCH 1 FROM QB_STREAM_CURSOR_0") {
+                w.one_row = true; // the first stream fetches row after row
+                w.hold    = at == At::fetch_in_flight && ++*firsts == 2;
+            }
+            w.one_row = w.one_row || two_rows_for(text, "QB_STREAM_CURSOR_1", *seconds);
+            w.hold    = w.hold || text == "SELECT 'BUSY'" || (at == At::close_in_flight && text == "CLOSE QB_STREAM_CURSOR_0");
+            return w;
+        });
+        auto                  go    = std::make_shared<bool>(false);
+        auto                  first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+        auto                  rows  = std::make_shared<int>(0);
+        auto                  begun = std::make_shared<bool>(false);
+        std::function<void()> on_first_row;
+        if (at == At::between_fetches) // its next FETCH queued behind this statement
+            on_first_row = [&s] {
+                s.db.execute("SELECT 'busy'", qb::pg::discard_query, qb::pg::discard_error);
+            };
+        if (at == At::begin_queued)
+            s.db.execute("SELECT 'busy'", qb::pg::discard_query, qb::pg::discard_error); // its BEGIN queued behind it
+        qb::io::async::coro_scheduler().spawn(at == At::close_in_flight ? one_stream_raced(s.db, go, 3, first)
+                                                                        : ones_raced(s.db, go, 3, first, on_first_row));
+        const std::string waits_at = at == At::begin_queued      ? "'BUSY'"
+                                     : at == At::fetch_in_flight ? "FETCH 1 FROM QB_STREAM_CURSOR_0 | FETCH 1 FROM QB_STREAM_CURSOR_0"
+                                     : at == At::between_fetches ? "'BUSY'"
+                                                                 : "CLOSE";
+        ASSERT_TRUE(qb::pg::test::pump_until([&s, &waits_at] { return s.backend.read().find(waits_at) != std::string::npos; }, 5s))
+            << s.backend.read();
+        *go = true;
+        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+        EXPECT_EQ(*first, "destroyed where it waited");
+        qb::io::async::coro_scheduler().spawn(ones_begun(s.db, second, rows, begun));
+        ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        s.backend.release(); // what held the first stream answered
+        ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(*second, "ok") << s.backend.read();
+        EXPECT_EQ(*rows, 2);
+        EXPECT_FALSE(s.db.in_transaction());
+        const std::string own = "BEGIN DECLARE FETCH FETCH FETCH CLOSE COMMIT"; // the second stream's block
+        EXPECT_EQ(first_words(s.backend.read()), at == At::begin_queued      ? "SELECT BEGIN ROLLBACK " + own
+                                                 : at == At::fetch_in_flight ? "BEGIN DECLARE FETCH FETCH ROLLBACK " + own
+                                                 : at == At::between_fetches ? "BEGIN DECLARE FETCH SELECT FETCH ROLLBACK " + own
+                                                                             : "BEGIN DECLARE FETCH CLOSE ROLLBACK " + own)
+            << s.backend.read();
+    }
+}
+
+// The same, the first stream's frame destroyed while its BEGIN was sent and not answered: the second stream, begun before
+// that answer, waits for the ROLLBACK the BEGIN's answer queues, then opens a block of its own (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamBegunAfterAStreamDestroyedBeforeItsBeginWasAnsweredRunsInABlockOfItsOwn) {
+    auto      held = std::make_shared<int>(0);
+    TxSession s([held](std::string const &text, int) {
+        Wish w;
+        w.hold = text.rfind("BEGIN", 0) == 0 && ++*held == 1; // the first stream's BEGIN, held
+        return w;
+    });
+    auto      go    = std::make_shared<bool>(false);
+    auto      first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    auto      begun = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
+    *go = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    EXPECT_EQ(*first, "destroyed where it waited");
+    qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, std::function<bool()>{[] { return true; }}, 0, second, begun));
+    ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    s.backend.release(); // the first stream's BEGIN answered
+    ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*second, "ok") << s.backend.read();
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN ROLLBACK BEGIN DECLARE FETCH CLOSE COMMIT") << s.backend.read();
+}
+
+// Two streams begun while the block a destroyed stream abandoned is being ended: both wait for its ROLLBACK, then share
+// one block -- the first to go on queues its BEGIN, and the second, finding the streams' block queued, joins it --, and
+// both deliver their rows; the last one out commits it (Huly QB-1283).
+TEST(PgsqlStartupError, TwoStreamsBegunWhileAnAbandonedBlockIsEndedDeliverTheirRowsInOneBlock) {
+    auto      held = std::make_shared<int>(0), b = std::make_shared<int>(0), c = std::make_shared<int>(0);
+    TxSession s([held, b, c](std::string const &text, int) {
+        Wish w;
+        w.hold    = text.rfind("BEGIN", 0) == 0 && ++*held == 1;
+        w.one_row = two_rows_for(text, "QB_STREAM_CURSOR_1", *b) || two_rows_for(text, "QB_STREAM_CURSOR_2", *c);
+        return w;
+    });
+    auto      go    = std::make_shared<bool>(false);
+    auto      first = std::make_shared<std::string>("<not told>");
+    auto      told  = std::vector{std::make_shared<std::string>("<not told>"), std::make_shared<std::string>("<not told>")};
+    auto      rows  = std::vector{std::make_shared<int>(0), std::make_shared<int>(0)};
+    auto      begun = std::vector{std::make_shared<bool>(false), std::make_shared<bool>(false)};
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
+    *go = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    for (std::size_t i = 0; i < 2; ++i)
+        qb::io::async::coro_scheduler().spawn(ones_begun(s.db, told[i], rows[i], begun[i]));
+    ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun[0] && *begun[1]; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    s.backend.release();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told[0] != "<not told>" && *told[1] != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(*told[i], "ok") << s.backend.read();
+        EXPECT_EQ(*rows[i], 2);
+    }
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN ROLLBACK BEGIN DECLARE DECLARE FETCH FETCH FETCH FETCH FETCH FETCH CLOSE CLOSE COMMIT")
+        << s.backend.read();
+}
+
+// A stream that waits for the end of a block a destroyed stream abandoned is let go when the connection ends meanwhile --
+// disconnect() or the link lost under the held BEGIN --: it is told the loss like any queued work, and no coroutine is
+// left suspended (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamWaitingForAnAbandonedBlocksEndIsToldTheConnectionsEnd) {
+    for (const bool lost : {false, true}) {
+        SCOPED_TRACE(lost ? "the link lost under the first stream's BEGIN" : "disconnect() while the second stream waits");
+        const auto frames = qb::io::async::coro_scheduler().active_count();
+        {
+            auto      held = std::make_shared<int>(0);
+            TxSession s([held, lost](std::string const &text, int) {
+                Wish w;
+                w.hold  = text.rfind("BEGIN", 0) == 0 && ++*held == 1;
+                w.close = w.hold && lost; // released, the backend ends the link without an answer
+                return w;
+            });
+            auto      go    = std::make_shared<bool>(false);
+            auto      first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+            auto      rows  = std::make_shared<int>(0);
+            auto      begun = std::make_shared<bool>(false);
+            qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
+            *go = true;
+            ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+            qb::io::async::coro_scheduler().spawn(ones_begun(s.db, second, rows, begun));
+            ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+            qb::pg::test::pump_for(20ms);
+            if (lost)
+                s.backend.release();
+            else
+                s.db.disconnect();
+            ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+            qb::pg::test::pump_for(20ms);
+            EXPECT_EQ(second->substr(0, second->find(" || ")), lost ? "database disconnected" : "database disconnected by client");
+            EXPECT_EQ(*rows, 0);
+            EXPECT_EQ(first_words(s.backend.read()), "BEGIN") << s.backend.read();
+            s.backend.release(); // the held BEGIN let go: the backend ends at once
+        }
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "a coroutine of the case is still suspended";
+    }
+}
+
+// A stream whose frame is destroyed while it waits for the end of a block another destroyed stream abandoned leaves
+// nothing behind: no seat, no wait. The next stream still delivers its rows in a block of its own (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamDestroyedWhileItWaitsForAnAbandonedBlocksEndLeavesNothingBehind) {
+    auto       held = std::make_shared<int>(0), c = std::make_shared<int>(0);
+    TxSession  s([held, c](std::string const &text, int) {
+        Wish w;
+        w.hold    = text.rfind("BEGIN", 0) == 0 && ++*held == 1;
+        w.one_row = two_rows_for(text, "QB_STREAM_CURSOR_1", *c); // the third stream's: the second named no cursor
+        return w;
+    });
+    const auto frames = qb::io::async::coro_scheduler().active_count();
+    auto       go = std::make_shared<bool>(false), go_second = std::make_shared<bool>(false);
+    auto       first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    auto       third = std::make_shared<std::string>("<not told>");
+    auto       rows  = std::make_shared<int>(0);
+    auto       begun = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
+    ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
+    *go = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go_second, 3, second)); // waits for the abandoned block's end
+    qb::pg::test::pump_for(20ms);
+    *go_second = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s));
+    EXPECT_EQ(*second, "destroyed where it waited");
+    qb::io::async::coro_scheduler().spawn(ones_begun(s.db, third, rows, begun));
+    ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    s.backend.release();
+    ASSERT_TRUE(qb::pg::test::pump_until([&third] { return *third != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*third, "ok") << s.backend.read();
+    EXPECT_EQ(*rows, 2);
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN ROLLBACK BEGIN DECLARE FETCH FETCH FETCH CLOSE COMMIT") << s.backend.read();
+    EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "a coroutine of the case is still suspended";
+}
+
+// A caller's block open before a stream that is its guest: that stream's frame destroyed while its FETCH is in flight
+// leaves nothing to end -- no ROLLBACK is queued for a block the streams did not open --, and a retry is the same
+// block's guest, delivers its rows, and leaves the caller's block open (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamRetriedInsideTheCallersBlockIsItsGuestAndEndsNothing) {
+    auto      firsts = std::make_shared<int>(0), seconds = std::make_shared<int>(0);
+    TxSession s([firsts, seconds](std::string const &text, int) {
+        Wish w;
+        if (text == "FETCH 1 FROM QB_STREAM_CURSOR_0") {
+            w.one_row = true;
+            w.hold    = ++*firsts == 2;
+        }
+        w.one_row = w.one_row || two_rows_for(text, "QB_STREAM_CURSOR_1", *seconds);
+        return w;
+    });
+    ASSERT_TRUE(s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+    ASSERT_TRUE(s.db.in_transaction()) << "the premise: the caller's block is open";
+    auto go    = std::make_shared<bool>(false);
+    auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    auto rows  = std::make_shared<int>(0);
+    auto begun = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(ones_raced(s.db, go, 3, first));
+    ASSERT_TRUE(qb::pg::test::pump_until(
+        [&s] { return s.backend.read().find("FETCH 1 FROM QB_STREAM_CURSOR_0 | FETCH 1 FROM QB_STREAM_CURSOR_0") != std::string::npos; }, 5s))
+        << s.backend.read();
+    *go = true;
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
+    EXPECT_EQ(*first, "destroyed where it waited");
+    qb::io::async::coro_scheduler().spawn(ones_begun(s.db, second, rows, begun));
+    ASSERT_TRUE(qb::pg::test::pump_until([&begun] { return *begun; }, 5s));
+    qb::pg::test::pump_for(20ms);
+    s.backend.release();
+    ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+    qb::pg::test::pump_for(20ms);
+    EXPECT_EQ(*second, "ok") << s.backend.read();
+    EXPECT_EQ(*rows, 2);
+    EXPECT_TRUE(s.db.in_transaction()) << "a stream ended the caller's block";
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH FETCH DECLARE FETCH FETCH FETCH CLOSE") << s.backend.read();
+}
+

@@ -1949,3 +1949,133 @@ TEST_F(AdvancedTransactionTest, AStreamsBlockABodyLeavesOpenIsTheStreams) {
     EXPECT_EQ(next_unit(*db_), "ok");
     other.disconnect();
 }
+
+namespace transaction_advanced_test {
+/// The first word of each statement the wire completed, in order.
+inline std::string
+first_words_of(Wire const &wire) {
+    std::string w;
+    for (auto const &x : wire.seen)
+        w += (w.empty() ? "" : " ") + x.substr(0, x.find(' '));
+    return w;
+}
+/// A stream of 5 rows in batches of 10.
+qb::io::async::task<void>
+five_rows_raced(qb::pg::tcp::database &db, std::string &told) {
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [](auto const &) {});
+    told   = told_of(r);
+}
+/// A deadline of `turns` scheduler turns.
+qb::io::async::task<void>
+turns_deadline(int turns) {
+    for (int i = 0; i < turns; ++i)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+}
+/// A stream raced against a deadline that wins while its BEGIN waits behind a long statement; then, at once, the same
+/// stream again (a retry), or another statement.
+qb::io::async::task<void>
+cancelled_then(qb::pg::tcp::database &db, bool retry_stream, std::string &first, std::string &second, int &rows, bool &done) {
+    auto r = co_await qb::io::async::when_any(five_rows_raced(db, first), turns_deadline(3));
+    if (r.index == 1)
+        first = "cancelled by its deadline";
+    if (retry_stream) {
+        auto s = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [&rows](auto const &) { ++rows; });
+        second = told_of(s);
+    } else {
+        auto i = co_await db.execute("INSERT INTO test_advanced_transactions (value) VALUES ('after-a-cancelled-stream')");
+        second = told_of(i);
+    }
+    done = true;
+}
+/// A stream of 200 rows fetched one at a time, destroyed once it delivered `after` rows; then, at once, a retry.
+qb::io::async::task<void>
+two_hundred_rows(qb::pg::tcp::database &db, int &n, std::string &told) {
+    auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 200) g", 1, [&n](auto const &) { ++n; });
+    told   = told_of(r);
+}
+qb::io::async::task<void>
+after_rows(int const &n, int want) {
+    while (n < want)
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+}
+qb::io::async::task<void>
+cancelled_mid_fetch_then_retry(qb::pg::tcp::database &db, int after, int &first_rows, std::string &first, std::string &second, int &rows,
+                               bool &done) {
+    auto r = co_await qb::io::async::when_any(two_hundred_rows(db, first_rows, first), after_rows(first_rows, after));
+    if (r.index == 1)
+        first = "cancelled by its deadline";
+    auto s = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [&rows](auto const &) { ++rows; });
+    second = told_of(s);
+    done   = true;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A stream retried after its deadline destroyed it while its BEGIN waited delivers its rows; another statement
+ *        queued there runs in the abandoned block and is rolled back with it (Huly QB-1283).
+ *
+ * Another coroutine's `pg_sleep(0.3)` holds the connection; a 5-row stream, raced against a 3-turn deadline, loses while
+ * its BEGIN waits in the client's queue. Then, at once, the same stream again: it waits for the ROLLBACK that ends the
+ * abandoned block, then opens a block of its own and delivers its 5 rows -- before, it was made a guest of the
+ * abandoned block and told 34000 with 0 rows, nothing of it sent. Or, in its place, an INSERT of the same coroutine: one
+ * connection is one session, the INSERT runs in the abandoned block, is told ok, and the block's ROLLBACK undoes it.
+ * PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, AStreamRetriedAfterItsDeadlineWhileItsBeginWaitedDeliversItsRows) {
+    using namespace transaction_advanced_test;
+    for (bool retry_stream : {true, false}) {
+        SCOPED_TRACE(retry_stream ? "then the stream retried" : "then another statement");
+        ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
+        std::string first = "<not told>", second = "<not told>";
+        int         rows = 0;
+        bool        done = false;
+        Wire        wire(*db_);
+        db_->execute("SELECT pg_sleep(0.3)", qb::pg::discard_query, qb::pg::discard_error); // the connection busy
+        qb::io::async::coro_scheduler().spawn(cancelled_then(*db_, retry_stream, first, second, rows, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+        std::string table = "<failed>"; // read behind what the connection still sends: its last SELECT
+        (void) db_
+            ->execute(
+                "SELECT coalesce(string_agg(value, ',' ORDER BY id), '') FROM test_advanced_transactions",
+                [&table](Transaction &, qb::pg::results r) { table = r[0][0].template as<std::string>(); }, discard_error)
+            .await();
+        const std::string all = wire.all(), words = first_words_of(wire);
+        EXPECT_EQ(first, "cancelled by its deadline");
+        EXPECT_EQ(second, "ok") << all;
+        EXPECT_FALSE(db_->in_transaction());
+        if (retry_stream) { // the retry's block follows the abandoned block's ROLLBACK
+            EXPECT_EQ(rows, 5) << all;
+            EXPECT_EQ(words, "SELECT BEGIN ROLLBACK BEGIN DECLARE FETCH CLOSE COMMIT SELECT") << all;
+        } else { // the INSERT ran in the abandoned block, rolled back
+            EXPECT_EQ(table, "") << all;
+            EXPECT_EQ(words, "SELECT BEGIN INSERT ROLLBACK SELECT") << all;
+        }
+    }
+}
+
+/**
+ * @brief A stream retried after its deadline destroyed it while it fetched delivers its rows (Huly QB-1283).
+ *
+ * A 200-row stream fetched one row at a time is destroyed once it delivered 3 rows; the same coroutine then runs a 5-row
+ * stream at once. The retry waits for the ROLLBACK the destruction queued, opens a block of its own and delivers its 5
+ * rows -- before, it was the abandoned block's guest and was told 34000 with 0 rows. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, AStreamRetriedAfterItsDeadlineWhileItFetchedDeliversItsRows) {
+    using namespace transaction_advanced_test;
+    std::string first = "<not told>", second = "<not told>";
+    int         first_rows = 0, rows = 0;
+    bool        done = false;
+    Wire        wire(*db_);
+    qb::io::async::coro_scheduler().spawn(cancelled_mid_fetch_then_retry(*db_, 3, first_rows, first, second, rows, done));
+    ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
+    const std::string all = wire.all(), words = first_words_of(wire);
+    EXPECT_EQ(first, "cancelled by its deadline");
+    EXPECT_GT(first_rows, 0) << "the premise: the first stream was fetching";
+    EXPECT_EQ(second, "ok") << all;
+    EXPECT_EQ(rows, 5);
+    EXPECT_FALSE(db_->in_transaction());
+    // The first stream's block -- its BEGIN, DECLARE, its FETCHes --, its ROLLBACK, then the retry's own block.
+    EXPECT_EQ(words.rfind("BEGIN DECLARE FETCH", 0), 0u) << all;
+    const std::string tail = " ROLLBACK BEGIN DECLARE FETCH CLOSE COMMIT";
+    EXPECT_TRUE(words.size() > tail.size() && words.compare(words.size() - tail.size(), tail.size(), tail) == 0) << all;
+}

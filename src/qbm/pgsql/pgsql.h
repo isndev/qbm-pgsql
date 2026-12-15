@@ -5113,13 +5113,13 @@ public:
         if (batch_size == 0)
             batch_size = 1;
 
-        // A stream begun while the last one out of the streams' block is ending it waits for that end. That stream waits
-        // for the server's word on the block before it sends its COMMIT: a BEGIN sent meanwhile went out first and landed
-        // in the block being ended, which the COMMIT then ended under the new stream ("DECLARE CURSOR can only be used in
-        // transaction blocks"); one begun once the COMMIT was queued opened a block whose record the ending stream let go
-        // as its own -- answered ok, that block was left open, and nobody ended it (Huly QB-1283).
+        // A stream begun while the streams' block is being ended -- by the last one out, or after a frame destroyed with that
+        // end to come -- waits for it: never a BEGIN into that block, never its guest (Huly QB-1283).
+        const bool waited = _stream_txn_closing; // and the connection ended meanwhile: it is told so, as queued work is
         while (_stream_txn_closing)
             co_await stream_end_awaiter{*this};
+        if (waited && !is_connection_usable())
+            co_return qb::pg::Reply<void>::failure(this->error());
 
         // Who owns the transaction is decided HERE, synchronously, before any statement of this stream is queued.
         // `in_transaction()` alone cannot decide it — it mirrors the last ReadyForQuery, so a
@@ -5145,7 +5145,7 @@ public:
             mine->streams      = true; // ended by the streams' own rule, never a unit's (watch_block_())
         }
         bool registered = mine != nullptr; // holds a seat in the streams' block
-        bool closing    = false;           // this stream is the one ending that block
+        bool closing = false, ran_out = false; // this stream ends that block; its frame ran to its end (no wait left)
         if (registered)
             ++mine->seats;
         // The block this stream's cursor lives in, its own fact: the streams' block (its count at its BEGIN's turn, its
@@ -5155,23 +5155,23 @@ public:
             known               = std::make_shared<detail::block_watch>();
             known->ends_at_turn = block_ends_now();
         }
-        // Release whatever this stream still holds even if its frame is destroyed mid-co_await
-        // (cancellation / task drop — e.g. a when_all branch torn down): a leaked seat would make
-        // every later stream believe a block is open and declare its cursor outside one. The
-        // normal paths below clear both flags first, leaving this a no-op.
-        auto txn_guard = qb::scope_guard([this, &mine, &registered, &closing] {
+        // Whatever this stream holds is let go even if its frame is destroyed mid-co_await (a caller's deadline, a lost
+        // when_any): a leaked seat would make later streams read a block open. The normal paths clear both flags first.
+        auto txn_guard = qb::scope_guard([this, &mine, &registered, &closing, &ran_out] {
             const bool held = registered || closing;
             if (registered)
                 --mine->seats;
-            // The last seat gone, its block open or its BEGIN unanswered -- a frame destroyed while it waits: its
-            // ROLLBACK, a stream statement of the block (rollback_streams_block()), now or once that BEGIN opened it.
+            // The last seat gone, its block open or its BEGIN unanswered -- a frame destroyed while it waits: its ROLLBACK
+            // (rollback_streams_block()), now or once that BEGIN opened it; a stream begun until that end waits for it.
             if (held && mine->seats == 0 && _stream_block == mine) {
                 auto block       = std::exchange(_stream_block, nullptr);
                 block->abandoned = true;
                 if (block->live() && block->root != nullptr)
                     detail::rollback_streams_block(*this, block);
+                if (!ran_out && (block->live() || (block->state == detail::block_watch::state_type::queued && !block->not_opened)))
+                    closing = _stream_txn_closing = true; // this frame ends that block: down behind its ROLLBACK or BEGIN
             }
-            if (closing)
+            if (closing) // the frame that raised the gate, and no other, asks it down (end_stream_closing_())
                 end_stream_closing_(true);
         });
 
@@ -5189,8 +5189,8 @@ public:
             if (mine->not_opened && _stream_block == mine)
                 _stream_block.reset(); // its BEGIN found a block open: its streams are that block's guests, no seat held
             if (!b.ok()) {
-                // Mark the failure for any stream that joined behind us: the block, if its string opened one, is
-                // rolled back -- by the rule, at the last stream's end.
+                // The failure, for a stream that joined behind it: the block, if one was opened, rolled back by the last one out.
+                ran_out = true; // its BEGIN answered: nothing of its block is left for a later stream to wait for
                 if (_stream_block == mine)
                     _stream_txn_failed = true;
                 co_return qb::pg::Reply<void>::failure(b.error());
