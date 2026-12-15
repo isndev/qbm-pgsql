@@ -867,9 +867,10 @@ a COMMIT answered ROLLBACK), the failure with the server's error, nothing sent; 
 failure. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the block left open and
 failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's, ended as every
 statement's wait is: by the answer, by the link's loss, or by the caller's own deadline (`with_deadline()`), which
-destroys the wrapper. A wrapper -- or the last stream of a block -- whose frame is destroyed while its block is open
-leaves that block to the connection, which ends it by the same rule: once every statement queued before has had its
-ReadyForQuery, ROLLBACK if the block is still open there, nothing if it ended. A server that holds a ReadyForQuery holds
+destroys the wrapper. A wrapper whose frame is destroyed while its block is open leaves that block to the connection,
+which ends it by the same rule: once every statement queued before has had its ReadyForQuery, ROLLBACK if the block is
+still open there, nothing if it ended (a stream's: the streams' own rule, see `query_stream`). A server that holds a
+ReadyForQuery holds
 the wrapper as it holds any statement; once the answer comes, the connection ends the block by that rule and the next
 `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result: made from the
 connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session that ended, or one not

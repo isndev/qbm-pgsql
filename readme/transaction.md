@@ -186,9 +186,10 @@ block is open there, a block it opens left open --, the unit's own failure the l
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline
-(`with_deadline()`), which destroys the wrapper. A wrapper -- or the last stream of a block -- whose frame is destroyed
-while its block is open leaves that block to the connection, which ends it by the same rule: once every statement queued
-before has had its ReadyForQuery, ROLLBACK if the block is still open there, nothing if it ended. A server that holds a
+(`with_deadline()`), which destroys the wrapper. A wrapper whose frame is destroyed while its block is open leaves that
+block to the connection, which ends it by the same rule: once every statement queued before has had its ReadyForQuery,
+ROLLBACK if the block is still open there, nothing if it ended (a stream's: the streams' own rule, see `query_stream`).
+A server that holds a
 ReadyForQuery holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that
 rule and the next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result:
 made from the connection's own drain, or from one of its hooks or callbacks while it is not `ready` (a session that
@@ -384,17 +385,18 @@ it has no effect on autocommit statements run outside a block.
 > the lost link was answered with the loss, and a body that reads its replies stops there. A unit or a stream begun
 > while another block is open or being opened never sends its BEGIN into it: at that BEGIN's turn the server's word
 > says a block is open, and the unit is refused. A stream that finds a block open -- at its entry or at that turn --
-> sends no BEGIN and is that block's guest, holding no seat among the streams. A stream knows the block its cursor
-> lives in: once the client has seen it end -- its owner's COMMIT or ROLLBACK, COMMIT AND CHAIN, a session's end --
-> nothing more of the stream is sent, and it is told so, with the rows it delivered (34000, the client's words, no
-> server fields); a cursor closed under it while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT) is the server's
-> 34000. The last stream out of the streams' own block sends its COMMIT or ROLLBACK only while that block is the one
-> open: ended under the streams by another coroutine's COMMIT AND CHAIN, the chained block is that coroutine's, and
-> nothing of the streams reaches it. The one end not seen is a ROLLBACK that is not the first statement of its string,
-> another block begun in the same string: the stream's next statement fails that block. A stream awaited in a unit's body ends before the unit's
-> block. A unit that must be
-> isolated has a connection of its own. To commit and go on inside a unit, use `COMMIT AND CHAIN`: the block stays the
-> unit's.
+> sends no BEGIN and is that block's guest, holding no seat among the streams. A stream knows the block its cursor lives
+> in: once the client reads it as ended -- its owner's COMMIT or ROLLBACK, COMMIT AND CHAIN, a session's end, or, for
+> the streams' own block, the connection's record of it ended -- nothing more of the stream is sent, and it is told so,
+> with the rows it delivered (34000, the client's words, no server fields); a cursor closed under it while its block
+> lives (CLOSE ALL, ROLLBACK TO SAVEPOINT) is the server's 34000. The streams' own block is ended by the streams alone,
+> never by a unit's rule: the last one out's COMMIT or ROLLBACK, or the ROLLBACK of a destroyed frame, goes out only
+> while the client reads the block as theirs -- never into a block another coroutine's string opened or chained. Not
+> seen: ROLLBACK AND CHAIN later in a string, and for a guest ROLLBACK then BEGIN later in a string -- the stream's next
+> FETCH fails that block; for the streams' own, their COMMIT or ROLLBACK then ends it. ROLLBACK TO SAVEPOINT then BEGIN
+> in one string inside the streams' block reads as its end: nothing more of the streams is sent. A stream awaited in a
+> unit's body ends before the unit's block. A unit that must be isolated has a connection of its own. To commit and go
+> on inside a unit, use `COMMIT AND CHAIN`: the block stays the unit's.
 
 > **Nesting.** Do not issue a second `BEGIN` on the same connection inside an open block — PostgreSQL does not support
 > nested transaction blocks. `with_transaction` now **rejects** this up front: called on a connection already in a
@@ -642,10 +644,11 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   transaction's live buffers, and conversely do not hold a `resultset&` from a callback past the callback's return.
 - **Overlapping `query_stream` calls share one transaction.** A session has a single transaction, so streams that
   overlap on one connection do **not** each open one: the first `BEGIN`s, later ones join, and the last one out commits
-  — or rolls back if *any* of them failed — the streams' own block only: one chained under them by another coroutine's
-  `COMMIT AND CHAIN` is left to that coroutine. A caller-opened transaction is never joined and never ended, but it
-  counts as caller-owned only once its `BEGIN` has **completed**, so never start a stream while your own `begin()` is
-  still in flight. See [queries.md](./queries.md) (`query_stream`).
+  — or rolls back if *any* of them failed — only while the client reads that block as theirs: a block another
+  coroutine's string opened or chained is left to that coroutine (one string is not seen: see queries.md). A
+  caller-opened transaction is never joined and never ended, but it counts as caller-owned only once its `BEGIN` has
+  **completed**, so never start a stream while your own `begin()` is still in flight. See [queries.md](./queries.md)
+  (`query_stream`).
 
 ---
 

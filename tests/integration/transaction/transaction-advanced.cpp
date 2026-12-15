@@ -1413,8 +1413,8 @@ struct Wire {
  *        (Huly QB-1283).
  *
  * A stream that finds a block open sends no BEGIN and lives as long as that block. Ended first by its owner, the block
- * takes the stream's cursor with it: the stream's next FETCH or CLOSE is not sent -- through 3.4.0's previews a CLOSE
- * went, failed inside whatever block came next and aborted it -- and the stream is told, the client's own observation:
+ * takes the stream's cursor with it: the stream's next FETCH or CLOSE is not sent -- v3.3.0, run, sent both into the
+ * block that came next, where the FETCH's 34000 aborted it -- and the stream is told, the client's own observation:
  * 34000, no server fields, the rows it delivered. A guest at its BEGIN's turn holds no seat among the streams: the next
  * stream opens a block of its own. A stream awaited in its unit's body ends before the unit: unchanged. PostgreSQL 18.7.
  */
@@ -1625,36 +1625,45 @@ TEST_F(AdvancedTransactionTest, ABlockEndedInsideAStringIsSeenUnlessItsEndIsALat
 }
 
 /**
- * @brief The last stream out of the streams' own block sends nothing into a block the streams did not open (Huly
- *        QB-1283).
+ * @brief Another coroutine's string ends the streams' own block: what the streams send after it, on PostgreSQL 18.7
+ *        (Huly QB-1283).
  *
- * A stream's BEGIN opened the block; at a row of it, its callback queues a statement that ends that block and chains
- * another -- COMMIT AND CHAIN, ROLLBACK AND CHAIN --, then a row of the caller's in the chained block. The chained block
- * is the caller's: the client sees the streams' block end, and the last stream out, holding the count of its block,
- * sends neither its COMMIT nor its ROLLBACK into the block open now -- whether the stream was told (its next FETCH not
- * sent) or had delivered every row (its CLOSE dropped). The caller's row is there when the caller commits its block,
- * gone when it rolls it back. Through 3.4.0's previews the last one out found the record of its block open again on
- * the chained one and sent ROLLBACK there (the stream told: the caller's row rolled back, its COMMIT then answered with
- * no block in progress, ok), or COMMIT (every row delivered: the caller's row committed, its ROLLBACK answered with no
- * block in progress). PostgreSQL 18.7.
+ * A stream's BEGIN opened the block; at its 10th row of 50 its callback queues one of six strings, then a row of the
+ * caller's. Five the client reads as the block's end -- COMMIT or ROLLBACK AND CHAIN first in the string, "SELECT 1;
+ * COMMIT; BEGIN", "SELECT 1; COMMIT AND CHAIN" (counted), "SELECT 1; ROLLBACK; BEGIN" (the record of the block ended at
+ * the BEGIN's tag): the stream is told at its next FETCH, not sent, and the last one out sends no COMMIT and no
+ * ROLLBACK; the caller's block holds its row and commits it. The sixth, "SELECT 1; ROLLBACK AND CHAIN", it cannot see (a
+ * later ROLLBACK's tag is ROLLBACK TO SAVEPOINT's too): the stream's FETCH goes into the chained block and fails it,
+ * the server's 34000, and the last one out's ROLLBACK ends it with the caller's row -- pinned. One more row: every row of
+ * a 5-row stream delivered before COMMIT AND CHAIN, its CLOSE dropped, its COMMIT not sent, and the caller's ROLLBACK
+ * undoes its row. And "SAVEPOINT s; ROLLBACK TO SAVEPOINT s; BEGIN": the streams' block goes on, but the record reads
+ * it ended -- nothing more of the streams is sent, and that block is the caller's to end. v3.3.0, run with COMMIT AND
+ * CHAIN, sent the FETCH and the CLOSE into the chained block, then its ROLLBACK -- or its COMMIT, answered ROLLBACK --:
+ * the caller's row lost either way.
  */
-TEST_F(AdvancedTransactionTest, TheLastStreamOutSendsNothingIntoABlockTheStreamsDidNotOpen) {
+TEST_F(AdvancedTransactionTest, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTheirs) {
     using namespace transaction_advanced_test;
     struct Row {
-        char const *what;
-        int         total; ///< the stream's rows, 10 a batch: 50 -- told at its next FETCH --, 5 -- every row delivered
-        char const *chain;
-        char const *then; ///< how the caller ends its chained block
+        char const *string;
+        int         total; ///< the stream's rows, 10 a batch: 50 -- the string at the 10th --, 5 -- every row delivered
+        bool        seen;
+        char const *then; ///< how the caller ends its block
         char const *rows_after;
     };
     const Row rows_of[] = {
-        {"COMMIT AND CHAIN at the 10th row of 50: the stream told", 50, "COMMIT AND CHAIN", "COMMIT", "in-the-chained-block"},
-        {"ROLLBACK AND CHAIN at the 10th row of 50: the stream told", 50, "ROLLBACK AND CHAIN", "COMMIT", "in-the-chained-block"},
-        {"COMMIT AND CHAIN at the last row of 5: every row delivered, its CLOSE dropped", 5, "COMMIT AND CHAIN", "ROLLBACK", ""},
+        {"COMMIT AND CHAIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"ROLLBACK AND CHAIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"SELECT 1; COMMIT; BEGIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"SELECT 1; ROLLBACK; BEGIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"SELECT 1; COMMIT AND CHAIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"SELECT 1; ROLLBACK AND CHAIN", 50, false, "COMMIT", ""},
+        // The other way: the streams' block goes on (PostgreSQL warns 25001 at that BEGIN), and the record reads ended.
+        {"SAVEPOINT s; ROLLBACK TO SAVEPOINT s; BEGIN", 50, true, "COMMIT", "in-the-chained-block"},
+        {"COMMIT AND CHAIN", 5, true, "ROLLBACK", ""},
     };
     const std::string insert = "INSERT INTO test_advanced_transactions (value) VALUES ('in-the-chained-block')";
     for (auto const &row : rows_of) {
-        SCOPED_TRACE(row.what);
+        SCOPED_TRACE(std::string{row.string} + (row.total == 5 ? " at the last row of 5" : " at the 10th row of 50"));
         ASSERT_EQ(run_told(*db_, "DELETE FROM test_advanced_transactions"), "ok");
         ASSERT_FALSE(db_->in_transaction()) << "the premise: the stream opens a block of its own";
         std::string stream = "<not told>";
@@ -1662,20 +1671,22 @@ TEST_F(AdvancedTransactionTest, TheLastStreamOutSendsNothingIntoABlockTheStreams
         int         rows   = 0;
         const int   at     = row.total == 50 ? 10 : 5;
         Wire        wire(*db_);
-        qb::io::async::coro_scheduler().spawn(stream_of(*db_, row.total, rows, stream, done, at, {row.chain, insert}));
+        qb::io::async::coro_scheduler().spawn(stream_of(*db_, row.total, rows, stream, done, at, {row.string, insert}));
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, std::chrono::seconds(10)));
-        const bool        chained_open = db_->in_transaction();
-        const std::string end          = run_told(*db_, row.then);
-        const std::string cursor       = wire.cursor();
-        const std::string sent         = wire.all();
+        const bool        open_after = db_->in_transaction();
+        const std::string end        = run_told(*db_, row.then);
+        const std::string cursor     = wire.cursor();
+        const std::string sent       = wire.all();
+        const std::string words      = "cursor \"" + cursor + "\" does not exist";
         EXPECT_EQ(rows, at);
-        EXPECT_EQ(stream, row.total == 50 ? seen_end(cursor, 10) : std::string{"ok"}) << sent;
-        EXPECT_TRUE(chained_open) << "the caller's chained block was ended under it: " << sent;
-        // From the chain on: the caller's row, then the caller's end -- nothing of the streams.
-        const auto at_chain = sent.find(row.chain);
-        ASSERT_NE(at_chain, std::string::npos) << sent;
-        EXPECT_EQ(sent.substr(at_chain), std::string{row.chain} + " | " + insert.substr(0, 48) + " | " + row.then)
-            << "a statement of the streams after the chain";
+        EXPECT_EQ(stream, row.total == 5 ? std::string{"ok"} : row.seen ? seen_end(cursor, 10) : words + " || 34000 ERROR | " + words) << sent;
+        EXPECT_EQ(open_after, row.seen) << (row.seen ? "the caller's block was ended under it: " : "pinned: the streams ended it: ") << sent;
+        // From the string on: the caller's row, then the caller's end -- or, unseen, the stream's FETCH and ROLLBACK between.
+        const auto at_string = sent.find(row.string);
+        ASSERT_NE(at_string, std::string::npos) << sent;
+        const std::string between = row.seen ? std::string{} : "FETCH 10 FROM " + cursor + " [FAILED] | ROLLBACK | ";
+        EXPECT_EQ(sent.substr(at_string), std::string{row.string} + " | " + insert.substr(0, 48) + " | " + between + row.then)
+            << "what the streams sent after the string";
         EXPECT_EQ(end, "ok");
         EXPECT_FALSE(db_->in_transaction());
         std::string table = "<failed>";

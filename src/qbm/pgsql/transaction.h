@@ -131,9 +131,9 @@ struct block_watch {
     end_type   how        = end_type::none; ///< once ended
     end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
     bool       not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
-    /// The connection's count of block ends (block_ends_now()) at its BEGIN's turn -- for a stream's guest at its entry, then:
-    /// the block it opened, or found open, lives while that count holds. A stream's statements read it at their turn.
+    /// Block ends counted (block_ends_now()) at its BEGIN's turn, a stream's guest's at its entry: its block lives while equal.
     std::uint64_t                  ends_at_turn = ~std::uint64_t{0};
+    bool                           streams      = false;   ///< the streams' own block's: never ended by a unit's rule
     std::uint32_t                  seats        = 0;       ///< the streams holding a seat in the streams' block it records
     bool                           abandoned    = false;   ///< its owner is gone: the connection ends the block
     Transaction                   *root         = nullptr; ///< the connection, while it keeps the record

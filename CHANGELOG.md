@@ -172,10 +172,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   in its string), a ReadyForQuery that leaves a block, a session's end --, and a stream's DECLARE, FETCH and CLOSE are
   sent at their turn only while that count is its block's: a DECLARE or a FETCH not sent fails the stream (see Changed),
   a CLOSE is dropped. A cursor closed under a stream while its block lives (CLOSE ALL, ROLLBACK TO SAVEPOINT past its
-  DECLARE) is the server's to tell, its 34000, and no CLOSE follows it. One end is not seen: a ROLLBACK that is not the
-  first statement of its string, another block begun in the same string ("...; ROLLBACK; BEGIN ...": its tag is
-  ROLLBACK TO SAVEPOINT's too) -- the stream's next statement goes to the server, is answered 34000 and fails that
-  block. Before, a stream cut by its block's end sent its next FETCH and its CLOSE: the CLOSE failed inside whatever
+  DECLARE) is the server's to tell, its 34000, and no CLOSE follows it. What the count does not see is said in the
+  streams' end, below. Before, a stream cut by its block's end sent its next FETCH and its CLOSE: the CLOSE failed inside whatever
   block came next and aborted it (PostgreSQL 18.7: a second unit of work rolled back, its INSERT 25P02; a stream begun
   there 25P02, no row; a plain block's COMMIT answered ROLLBACK; run at v3.3.0 too), and a stream whose BEGIN found a
   block open kept a seat, so the next stream declared its cursor in no block (25P01). Nothing is refused to a stream
@@ -186,8 +184,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the server accepted, the server's error for one answered against it), and a block plain SQL opened after it is ended
   by what the unit answers (next entry); after a failed COMMIT,
   ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT
-  an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A frame destroyed while
-  its block is open leaves that block to the connection, which ends it by the same rule. A statement outside a wrapper
+  an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A wrapper's frame
+  destroyed while its block is open leaves that block to the connection, which ends it by the same rule; a stream's,
+  by the streams' end (below). A statement outside a wrapper
   pays one test of a null pointer at its CommandComplete, its ErrorResponse and its ReadyForQuery. Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
@@ -221,25 +220,34 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another
   unit opened is its owner's: a unit never ends it, and the stream ends it. Case:
   `AStreamsBlockABodyLeavesOpenIsTheStreams` (`tests/integration/transaction/transaction-advanced.cpp`).
-- **The last stream out of the streams' own block sends nothing into a block the streams did not open (Huly
-  QB-1283).** `query_stream()`: another coroutine's `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` inside the block a
-  stream's BEGIN opened ends that block and opens one of that coroutine's own. The client counted that end -- the
-  stream told at its next FETCH, its CLOSE dropped --, but the record of the streams' block was open again on the
-  chained one, and the last stream out ended it: ROLLBACK when the stream had been told (PostgreSQL 18.7: the caller's
-  row in the chained block rolled back, the caller's COMMIT then answered with no transaction in progress, success),
-  COMMIT when it had delivered every row (the caller's row committed under it, its ROLLBACK undoing nothing); the
-  connection rolled the chained block back the same way for a stream whose frame was destroyed while its block was
-  open. At v3.3.0, run: the stream sent its FETCH or its CLOSE into the chained block, answered 34000, which failed it,
-  then its ROLLBACK -- or its COMMIT, answered ROLLBACK and read as success --: the caller's row lost either way. Now
-  the last one out's COMMIT and ROLLBACK, and the ROLLBACK the connection sends for the streams' block of a destroyed
-  frame, are stream statements of that block: sent at their turn only while the connection's count of block ends is
-  that block's, as its DECLARE, FETCH and CLOSE are; a COMMIT not sent is no failure of the stream. A frame destroyed
-  before its BEGIN was answered leaves the block that BEGIN opens to the connection's sync point, a unit's rule. Case
-  `TheLastStreamOutSendsNothingIntoABlockTheStreamsDidNotOpen`: on PostgreSQL 18.7
-  (`tests/integration/transaction/transaction-advanced.cpp`: COMMIT AND CHAIN and ROLLBACK AND CHAIN at the 10th row of
-  50, COMMIT AND CHAIN at the last row of 5), and on the suite's responder (`tests/system/connection/startup-error.cpp`:
-  the stream told; the last one out's decision taken before the chain was answered, its COMMIT queued behind the chain;
-  its frame destroyed where it waits, its ROLLBACK queued behind the chain).
+- **What the streams send for their own block goes out only while the client reads that block as theirs (Huly
+  QB-1283).** `query_stream()`: every statement of the streams' own block -- DECLARE, FETCH, CLOSE, the last one out's
+  COMMIT or ROLLBACK, the ROLLBACK the connection sends when the last stream's frame is destroyed, while its block is
+  open or before its BEGIN was answered -- goes on the wire at its turn only while the connection's count of block ends
+  is that block's AND the record the connection keeps of the block says it lives; a DECLARE or FETCH not sent fails the
+  stream (see Changed), the others are dropped, and none of them goes through a unit's rule. Another coroutine's string
+  can end the streams' block: `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN` first in the string, `SELECT 1; COMMIT AND
+  CHAIN` (counted, the record open again on the chained block), `SELECT 1; COMMIT; BEGIN` (counted, the record ended at
+  the BEGIN's tag), `SELECT 1; ROLLBACK; BEGIN` (not counted -- a later ROLLBACK's tag is ROLLBACK TO SAVEPOINT's too
+  --, the record ended): for each, nothing of the streams after the string, at every moment run -- the stream fetching
+  (told at its next FETCH), the last one out's decision taken before the string was answered, its frame destroyed where
+  it waits or before its BEGIN was answered --, and the block the string opened or chained stays open, its owner's. At
+  v3.3.0, run on PostgreSQL 18.7 with each of these five strings and the one below, a row of the caller's after it, the
+  stream sent its FETCH and its CLOSE into the block that followed, answered 34000 and 25P02, which failed it, then its
+  ROLLBACK -- or, its rows all delivered, its COMMIT, answered ROLLBACK and read as success --: the caller's row lost
+  every time. Not seen: `ROLLBACK AND CHAIN` later in a string (`SELECT 1; ROLLBACK AND CHAIN`), whose tag is ROLLBACK
+  and whose block goes on -- the stream's next FETCH goes into the chained block and fails it (34000, the server's
+  words), the last one out's ROLLBACK ends it, or its COMMIT commits it, and a destroyed frame's ROLLBACK ends it. A
+  guest -- a stream of a block it found open, of which the connection keeps no record -- has the count alone: besides,
+  `ROLLBACK` then `BEGIN` later in a string is not seen, and its next FETCH fails the block begun there. The other way,
+  a `ROLLBACK TO SAVEPOINT` then a `BEGIN` in one string inside the streams' block (PostgreSQL warns 25001, the block
+  goes on) reads as its end: nothing more of the streams is sent, and that block is left to the code that sent the
+  string (v3.3.0, run, streamed on and committed it). Cases
+  `TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTheirs`: on the suite's responder
+  (`tests/system/connection/startup-error.cpp`), the six strings by those four moments, each cell asserting what the
+  server read from the string on and whether a block is open after; on PostgreSQL 18.7
+  (`tests/integration/transaction/transaction-advanced.cpp`), the six strings and the ROLLBACK TO SAVEPOINT one, the
+  stream fetching, with a row of the caller's in its block, and COMMIT AND CHAIN after every row of a 5-row stream.
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` read the last
   ReadyForQuery of a session that had ended -- a block open when the link was lost or `disconnect()` ended the session
   --, true until a next link was installed, and a `with_transaction` begun then was told the connection was already in
@@ -679,9 +687,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   session, the failure. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the block left
   open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's, ended as
   every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline (`with_deadline()`),
-  which destroys the wrapper. A wrapper -- or the last stream of a block -- whose frame is destroyed while its block is
-  open leaves that block to the connection, which ends it by the same rule: once every statement queued before has had
-  its ReadyForQuery, ROLLBACK if the block is still open there, nothing if it ended. A server that holds a ReadyForQuery
+  which destroys the wrapper. A wrapper whose frame is destroyed while its block is open leaves that block to the
+  connection, which ends it by the same rule: once every statement queued before has had its ReadyForQuery, ROLLBACK if
+  the block is still open there, nothing if it ended (the last stream of a block leaves a ROLLBACK of the streams' own,
+  `query_stream()`). A server that holds a ReadyForQuery
   holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that rule and the
   next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result: made from the
   connection's

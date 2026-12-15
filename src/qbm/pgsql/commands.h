@@ -754,11 +754,11 @@ public:
 };
 
 /**
- * @brief A stream's DECLARE, FETCH or CLOSE: at its turn, sent only while the block its cursor lives in has not ended --
- *        the connection's count of block ends (block_ends_now()) still the one `block` recorded (Huly QB-1283).
- * @details Ended, the statement is never sent: a DECLARE or a FETCH completes with the client's own failure, `34000`
- *          with no server fields -- the stream tells it --; a CLOSE completes and is dropped. Otherwise its statement
- *          runs as `execute()`'s does: its rows, its tag, its failure.
+ * @brief A stream's DECLARE, FETCH, CLOSE, or its block's COMMIT or ROLLBACK: at its turn, sent only while the block is
+ *        the one `block` records -- its count of block ends (block_ends_now()) holds and, a record the connection armed
+ *        (a guest's never is), it is not ended (Huly QB-1283).
+ * @details Otherwise not sent: a DECLARE or a FETCH completes with the client's own `34000`, no server fields (the
+ *          stream tells it); a CLOSE, COMMIT or ROLLBACK is dropped. Sent, it runs as execute()'s: rows, tag, failure.
  */
 class StreamStatement final : public Transaction {
     [[nodiscard]] bool
@@ -794,7 +794,7 @@ public:
 
     void
     at_its_turn_(bool /*block_open*/) override {
-        if (next_query() == nullptr || block_ends_now() == _block->ends_at_turn) // sent, or its block lives: as queued
+        if (next_query() == nullptr || (block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended))
             return;
         (void) pop_query();
         _complete(Reply<resultset>::failure(error::db_error{
@@ -2044,9 +2044,9 @@ Transaction::unlisten_all() {
     return pg_subscription_sql(this, subscription_change::unlisten_all, {}, [] { return std::string(build_unlisten_all_sql()); });
 }
 
-/// The streams' own block, its last seat gone with a destroyed frame (query_stream()): ROLLBACK, a stream statement of
-/// its record -- sent at its turn only while the count of that block holds (StreamStatement), never into a block the
-/// streams did not open, as a COMMIT AND CHAIN's (Huly QB-1283).
+/// The streams' own block, its last seat gone with a destroyed frame (query_stream()), now or once its BEGIN opened it
+/// (watch_block_()): ROLLBACK, a stream statement of its record -- sent at its turn only while the client reads the block
+/// as the streams' (StreamStatement), never into one they did not open (Huly QB-1283).
 inline void
 rollback_streams_block(Transaction &root, std::shared_ptr<block_watch> const &block) noexcept {
     try {

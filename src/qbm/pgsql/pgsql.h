@@ -4806,8 +4806,8 @@ public:
         _block       = watch;
         watch->state = detail::block_watch::state_type::open;
         watch->root  = this;
-        if (watch->abandoned) [[unlikely]] // its owner went before its BEGIN was answered
-            end_abandoned_block_(watch);
+        if (watch->abandoned) [[unlikely]] // its owner went before its BEGIN was answered: the streams' end or a unit's
+            watch->streams ? detail::rollback_streams_block(*this, watch) : end_abandoned_block_(watch);
     }
 
     /// The owner of `watch` is gone: a sync point of the connection's own, then ROLLBACK only if that block is still open
@@ -5085,12 +5085,12 @@ public:
      * stream aborts it for the overlapping others. If @p on_row throws, the cursor is closed
      * and the exception is rethrown.
      *
-     * A stream knows the block its cursor lives in, and sends nothing for it once the connection has seen that
-     * block end: a DECLARE or FETCH not sent fails the stream with `34000` (no server fields: the client's own
-     * observation, with the rows delivered), a CLOSE is dropped, and so are the last one out's COMMIT and ROLLBACK:
-     * never into a block the streams did not open (a `COMMIT AND CHAIN`'s). A cursor closed under it while its block
-     * lives is the server's `34000`, and no CLOSE follows. One end is not seen: a `ROLLBACK` that is not the first
-     * statement of its string, another block begun in the same string (Huly QB-1283).
+     * A stream knows the block its cursor lives in: nothing of it (DECLARE, FETCH, CLOSE, the last one out's COMMIT or
+     * ROLLBACK, a destroyed frame's ROLLBACK) is sent once the client reads that block as ended -- its count of block
+     * ends moved, or the record of the streams' own block ended --; a DECLARE or FETCH not sent fails the stream with
+     * 34000, no server fields; the rest is dropped. A cursor closed under it while its block lives is the server's
+     * 34000. Not seen, later in a string: `ROLLBACK AND CHAIN`, and for a guest `ROLLBACK` then `BEGIN` -- the next
+     * FETCH then fails the new block (34000), a COMMIT or ROLLBACK of the streams ends it (Huly QB-1283).
      *
      * @note A caller-opened transaction is only recognised once its `BEGIN` has completed —
      *       `in_transaction()` mirrors the last ReadyForQuery. Do not start a stream while your
@@ -5142,14 +5142,14 @@ public:
             _stream_txn_failed = false;
             _stream_block      = std::make_shared<detail::block_watch>();
             mine               = _stream_block;
+            mine->streams      = true; // ended by the streams' own rule, never a unit's (watch_block_())
         }
         bool registered = mine != nullptr; // holds a seat in the streams' block
         bool closing    = false;           // this stream is the one ending that block
         if (registered)
             ++mine->seats;
-        // The block this stream's cursor lives in, a fact of its own: the streams' block (its count taken at its BEGIN's
-        // turn), or the block found open at this entry (its count now). Each DECLARE, FETCH and CLOSE of the stream goes on
-        // the wire at its turn only while that count holds (detail::stream_statement()) (Huly QB-1283).
+        // The block this stream's cursor lives in, its own fact: the streams' block (its count at its BEGIN's turn, its
+        // record) or the one found open here (its count now); each statement of it, a detail::stream_statement().
         std::shared_ptr<detail::block_watch> known = mine;
         if (!known) {
             known               = std::make_shared<detail::block_watch>();
@@ -5163,8 +5163,8 @@ public:
             const bool held = registered || closing;
             if (registered)
                 --mine->seats;
-            // The last seat gone, its block open -- a frame destroyed while it waits: ROLLBACK, sent only while the
-            // count of its block holds (rollback_streams_block()); BEGIN unanswered: end_abandoned_block_() (QB-1283).
+            // The last seat gone, its block open or its BEGIN unanswered -- a frame destroyed while it waits: its
+            // ROLLBACK, a stream statement of the block (rollback_streams_block()), now or once that BEGIN opened it.
             if (held && mine->seats == 0 && _stream_block == mine) {
                 auto block       = std::exchange(_stream_block, nullptr);
                 block->abandoned = true;
@@ -5279,7 +5279,7 @@ public:
                 // can begin -- and reset it -- before this block is ended (Huly QB-1283).
                 const bool streams_failed = _stream_txn_failed;
                 // Every statement of the streams answered: what the server said of THIS block decides -- open, sound:
-                // COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing -- sent while its count holds (QB-1283).
+                // COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing --, each a stream statement (QB-1283).
                 auto block = mine;
                 (void) co_await detail::sync_point(*this);
                 if (block->state == detail::block_watch::state_type::failed || (block->live() && streams_failed)) {
@@ -5288,7 +5288,7 @@ public:
                     auto c = co_await detail::stream_statement(*this, "COMMIT", block);
                     if (!c.ok()) {
                         err    = c.error();
-                        failed = !not_sent(); // not sent: another's statement (a COMMIT AND CHAIN) ended the block
+                        failed = !not_sent(); // not sent: the client read the block as ended before its turn
                         // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
                         (void) co_await detail::sync_point(*this);
                         if (block->live())

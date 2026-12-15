@@ -291,19 +291,27 @@ only for that call — copy out anything you keep.
 **Overlapping streams share the self-opened block.** Each stream names its own cursor (`qb_stream_cursor_<n>`, from a
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
-**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. That
-`COMMIT` or `ROLLBACK` goes only into the streams' own block: once the client has seen that block end under them --
-another coroutine's `COMMIT AND CHAIN`, which opens a block of its own -- the last one out sends neither, and the chained
-block is left to the code that chained it; so is the `ROLLBACK` the connection sends when the last stream's frame is
-destroyed while its block is open. A stream started while that block is being ended waits for its end, then opens a
-block of its own. Sharing one block also means a *server* error in one stream aborts it for the others that overlap it.
-A caller-opened transaction is never joined and never ended by `query_stream`.
+**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. Every
+statement the streams send for that block — each `DECLARE`, `FETCH` and `CLOSE`, the last one out's `COMMIT` or
+`ROLLBACK`, and the `ROLLBACK` the connection sends when the last stream's frame is destroyed (its block open, or its
+`BEGIN` not answered yet) — goes out at its turn only while the client still reads the block as the streams': no block
+end counted since their `BEGIN`, and the connection's record of the block not ended. Another coroutine's string that
+ends the block — `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN`, `SELECT 1; COMMIT; BEGIN`, `SELECT 1; ROLLBACK; BEGIN`,
+`SELECT 1; COMMIT AND CHAIN` — leaves the block it opened or chained to the code that sent it: nothing of the streams
+reaches it. One such string is not seen: `ROLLBACK AND CHAIN` later in a string (its tag is `ROLLBACK TO SAVEPOINT`'s
+too, and a block goes on) — the stream's next `FETCH` fails the chained block (`34000`), and the streams' `COMMIT` or
+`ROLLBACK` ends it. A guest — a stream of a block it found open — has the count alone: `ROLLBACK` then `BEGIN` later in
+a string is not seen for it either. The other way, `ROLLBACK TO SAVEPOINT s; BEGIN` in one string inside the streams'
+block (the block goes on; PostgreSQL warns `25001`) reads as its end: nothing more of the streams is sent, and that
+block is the sender's to end. A stream started while the block is being ended waits for its end, then opens a block of
+its own. Sharing one block also means a *server* error in one stream aborts it for the others that overlap it. A
+caller-opened transaction is never joined and never ended by `query_stream`.
 
 > **Do not start a stream while your own `begin()` is still in flight.** A caller-opened transaction is recognised as
 > caller-owned only once its `BEGIN` has **completed** — `in_transaction()` mirrors the last `ReadyForQuery`. Started
 > before that, the stream reads the session as idle and opens (and later ends) a block of its own. `co_await` the
 > `begin()` first.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2056 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_streams_block) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2056,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4803-4811 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_streams_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
