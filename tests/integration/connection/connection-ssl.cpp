@@ -766,12 +766,4 @@ main(int argc, char **argv) {
     return qb::pg::test::run_all_tests();
 }
 
-#else // QB_HAS_SSL
-
-int
-main() {
-    // SSL disabled at build time: nothing to run. A green no-op keeps ctest consistent.
-    return 0;
-}
-
 #endif // QB_HAS_SSL

@@ -798,8 +798,8 @@ public:
             return;
         (void) pop_query();
         _complete(Reply<resultset>::failure(error::db_error{
-            "query_stream: the block this stream's cursor lived in ended before the stream did -- nothing more of the stream "
-            "was sent",
+            std::string{}, // no sentence: the stream writes its own (told_block_end()); the code and the null server
+                           // fields are what it reads (not_sent()), and nothing else reads this failure (Huly QB-1283)
             "ERROR",
             "34000",
             {}

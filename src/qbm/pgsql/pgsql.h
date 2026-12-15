@@ -5542,9 +5542,9 @@ private:
     };
 
     /// The streams' block is ended: the streams that waited for its end decide again. From the guard of a frame destroyed
-    /// while it ended that block (`behind_its_end`), the block's end is decided at a sync point (end_abandoned_block_()),
-    /// which queues its ROLLBACK when it is reached: the waiters are let go once that ROLLBACK is answered -- a second
-    /// sync point, queued behind it --, so that they read the connection out of the block (Huly QB-1283).
+    /// with that end to come (`behind_its_end`), its ROLLBACK is queued at once or at its BEGIN's tag (watch_block_()):
+    /// the waiters are let go at a second sync point, queued once the first sees all before it answered -- behind that
+    /// ROLLBACK wherever it was queued; on a drain, the points end and let them go (Huly QB-1283).
     void
     end_stream_closing_(bool behind_its_end) noexcept {
         if (behind_its_end && _session_live) {

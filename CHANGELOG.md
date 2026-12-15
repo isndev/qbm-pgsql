@@ -191,8 +191,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT
   an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A wrapper's frame
   destroyed while its block is open leaves that block to the connection, which ends it by the same rule; a stream's,
-  by the streams' end (below). A statement outside a wrapper
-  pays one test of a null pointer at its CommandComplete, its ErrorResponse and its ReadyForQuery. Cases
+  by the streams' end (below). What a connection with no wrapper and no stream pays: one test of a null pointer at each
+  CommandComplete, ErrorResponse and ReadyForQuery; at each ReadyForQuery, one comparison of the status it held with the
+  one read (a block left: the count of block ends moves), the re-preparation path's ReadyForQuery included; at each
+  CommandComplete that is not its string's first, the tag's length compared with two lengths (a COMMIT or a PREPARE
+  TRANSACTION there moves that count). Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
   `ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit`, `TwoWithTransactionsBegunInOneDrainRunOneAtATime`,
