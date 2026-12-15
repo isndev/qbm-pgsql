@@ -12,8 +12,8 @@
  * @brief Shared skip-not-fail base for qbm-pgsql integration (`REQUIRES live`) tests.
  *
  * Integration tests need a live `postgres:5432`. The DSN is already env-overridable via
- * `test_config.hpp` (`QB_PG_DSN`); this header adds the missing half of the conventions
- * contract (dev/tests-audit/_CONVENTIONS.md §4.5): if the daemon is unreachable the test is
+ * `test_config.hpp` (`QB_PG_DSN`); this header adds the other half, the suite's rule on a
+ * missing daemon: if the daemon is unreachable the test is
  * `GTEST_SKIP`-ped (never `ASSERT_TRUE(false)` / thrown), printing `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` for a
  * reader. CTest reads no printed phrase: a binary of which no case ran exits with qb's no-case-ran code, its entry's
  * `SKIP_RETURN_CODE` (tests/shared/pg_test_main.hpp), so a daemon-down run reports **Skipped, not Failed**, and

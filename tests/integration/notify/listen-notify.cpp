@@ -19,7 +19,7 @@
  *
  * Migrated from test-notify.cpp; absorbs test-protocol-integration.cpp's
  * `ListenNotify_SequentialQueries_NoHang` and the free
- * `PgNotifyFromPeerDoesNotBreakListener` (D6). Added: multi-payload ordering for the
+ * `PgNotifyFromPeerDoesNotBreakListener`. Added: multi-payload ordering for the
  * callback consumer, reconnect + re-LISTEN, and a capacity-N (not just 1) drop boundary.
  *
  * NOTE: `pump_until` calls `qb::io::async::run(EVRUN_NOWAIT)`, which throws if invoked
@@ -1002,7 +1002,7 @@ TEST_F(ListenNotify, PlainDatabase_EmptyPayload) {
 }
 
 // ---------------------------------------------------------------------------
-// Absorbed from test-protocol-integration.cpp (D6)
+// Absorbed from test-protocol-integration.cpp
 // ---------------------------------------------------------------------------
 
 TEST_F(ListenNotify, SequentialQueries_AfterListenNotify_NoHang) {

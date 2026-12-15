@@ -20,8 +20,8 @@
  * prepared-statement bind and the missing-table ErrorHandling pair, now tightened to
  * assert SQLSTATE `42P01`). The callback↔coroutine 1:1 twins are folded into a single
  * `run_select`/`expect_three_users` helper expressed once and exercised through both
- * transports (D5). The former `QueryPerformance` wall-clock timing assert lives in the
- * benchmark tier now (§5).
+ * transports. The former `QueryPerformance` wall-clock timing assert lives in the
+ * benchmark tier now.
  *
  * Derives from the shared skip-not-fail fixture: when no live `postgres:5432` is reachable
  * each case is `GTEST_SKIP`-ped, never hard-failed.
@@ -104,7 +104,7 @@ protected:
      * applying @p check to the `results` of each. Surfaces server error text on failure.
      *
      * This is the single transport-parameterized helper that replaces the callback/coroutine
-     * twin bodies (D5): the SQL + expectations are written once, coverage of both transports
+     * twin bodies: the SQL + expectations are written once, coverage of both transports
      * is preserved.
      */
     template <class Check>

@@ -6090,7 +6090,7 @@ TEST(PgsqlStartupError, ANestedAwaitOnALiveSessionLeavesTheOuterAwaitItsFailure)
 
 // What an await() waits on may be destroyed under it: on_connected -- a hook the texts allow to destroy the connection --
 // ran inside the pump of an await() made from main and destroyed it; the await() read and wrote the freed connection
-// (heap-use-after-free, v3.3.0 the same; the tenth pass's frame unlink wrote into it too). The destruction now tells the
+// (heap-use-after-free, v3.3.0 the same; a frame unlink tried before this fix wrote into it too). The destruction now tells the
 // await()'s frame, tested after each turn of its pump: it returns at once, false, reading nothing of the connection.
 // Twin: the hook does not destroy.
 TEST(PgsqlStartupError, AnAwaitSurvivesOnConnectedDestroyingTheConnection) {

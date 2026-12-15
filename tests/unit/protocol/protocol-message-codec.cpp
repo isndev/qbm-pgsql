@@ -9,7 +9,7 @@
  * pre-startup packet — plus the Bind format-code policy and the `TypeConverter` scalar
  * decoders that turn server wire bytes into C++ values.
  *
- * Restructured from `test-protocol-message.cpp` (spec §2 RENAME, §7): the honest
+ * Restructured from `test-protocol-message.cpp` (renamed, its asserts tightened): the honest
  * daemon-free header is kept, the legacy `qb::io::async::init()` in `main` is dropped
  * (no event loop is touched here), `PackAppendsSecondMessageWireBytes` now DECODES the
  * embedded Sync's length + tag rather than asserting `n >= 10`, and the int8 decode

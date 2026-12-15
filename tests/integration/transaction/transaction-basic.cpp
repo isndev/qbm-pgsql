@@ -16,7 +16,7 @@
  * aborted-transaction (RfQ 'E') recovery path, and real two-connection READ COMMITTED
  * isolation (uncommitted writes are invisible to a second connection until COMMIT).
  *
- * Dedup (D4): the former `MultipleStatements` (byte-for-byte copy of `BasicTransaction`) is
+ * De-duplicated: the former `MultipleStatements` (byte-for-byte copy of `BasicTransaction`) is
  * deleted, the signal-less `TransactionTimeout` (`pg_sleep(2)` asserting nothing) is
  * deleted, and `TransactionIsolation` (a third empty-`SELECT *` smoke whose name lied) is
  * rewritten as a real 2-connection isolation test. In-lambda `ASSERT_TRUE(false)` sinks are

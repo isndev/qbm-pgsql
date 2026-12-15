@@ -1100,7 +1100,7 @@ public:
 //
 // Not carried over: each merged file's own `#pragma once` and transaction.inl's
 // self-include of commands.h. Both were no-ops at this point.
-// See dev/analysis/TEMPLATE-LINKAGE-AUDIT-3.0.md.
+// A template's body sits at the tail of the header that declares it: 3.0 retired the .inl files.
 // ---------------------------------------------------------------------------
 
 #include <cctype>

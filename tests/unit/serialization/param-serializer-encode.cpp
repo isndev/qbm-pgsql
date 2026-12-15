@@ -11,14 +11,14 @@
  * either the round-tripped C++ value or — for NUMERIC / DATE — PostgreSQL `*_send()`
  * ground-truth captured in `shared/pg_wire_ground_truth.hpp`.
  *
- * Restructured from the legacy `test-param-serializer.cpp` (spec §2 RENAME, §3 D1, §7):
+ * Restructured from the legacy `test-param-serializer.cpp` (renamed, its asserts tightened):
  * dead `qb/io/async*` + coroutine includes, the unused `createBinaryBuffer` helper, and
  * every unconditional `printBuffer` stdout dump were stripped; the misnamed
  * `NetworkAddress` / `Time` / `TimestampText` / `UUIDText` cases (which only exercised
  * `add_string`) were deleted; the bytea quartet was de-duplicated; and the value-blind
  * `BigInt` / `Float` / `Double` / NaN / Inf / MIN / MAX / array tests now decode the
  * actual bytes. The lone sharp value-semantics guard from `test-param-parsing.cpp`
- * (`QueryParamsCopyAndMovePreserveContents`, spec D1) is folded in here.
+ * (`QueryParamsCopyAndMovePreserveContents`) is folded in here.
  *
  * @see qb::pg::detail::ParamSerializer
  * @see qb::pg::detail::QueryParams
@@ -330,7 +330,7 @@ TEST_F(ParamSerializerTest, OptionalWithValueEncodesUnderlyingNoneEncodesNull) {
 // ===========================================================================
 // Extreme + special floating-point values — assert the actual encoded bytes,
 // not just OID/length (was SpecialFloatingPointValues / ExtremeValuesSerialization,
-// which a serializer writing all-zeros would have passed, spec §7.6).
+// which a serializer writing all-zeros would have passed).
 // ===========================================================================
 
 TEST_F(ParamSerializerTest, FloatLimitsEncodeExactValues) {
@@ -383,7 +383,7 @@ TEST_F(ParamSerializerTest, DoubleNanInfEncodeBitPatterns) {
 
 // ===========================================================================
 // bytea — one parametrized case replacing the legacy quartet
-// (ByteArray / LargeBinaryData / UUIDBinaryFormat / TimestampBinaryFormat, spec §2 dedup).
+// (ByteArray / LargeBinaryData / UUIDBinaryFormat / TimestampBinaryFormat, which tested one thing four times).
 // ===========================================================================
 
 class ByteaEncodeTest : public ::testing::TestWithParam<std::size_t> {};
@@ -438,7 +438,7 @@ TEST_F(ParamSerializerTest, SerializeParamsPrependsBigEndianParamCount) {
 }
 
 // Was IntVectorSerialization, which only checked length>0. Decode the full 1-D
-// header and the first/last element value (spec §7.6).
+// header and the first/last element value.
 TEST_F(ParamSerializerTest, IntVectorEncodesArrayHeaderAndElements) {
     std::vector<int> v = {1, 2, 3, 4, 5};
     serializer->serialize_params(v);
@@ -634,7 +634,7 @@ TEST_F(ParamSerializerTest, ResetClearsThenAllowsReuse) {
 
 // ===========================================================================
 // NUMERIC / DATE — anchored to PostgreSQL *_send() ground truth, not self
-// round-trips (spec §7.2). Encode the C++ value and compare the value bytes
+// round-trips. Encode the C++ value and compare the value bytes
 // (after the 4-byte length prefix to_binary emits) against the golden literal.
 // ===========================================================================
 
@@ -745,7 +745,7 @@ TEST_F(ParamSerializerTest, JsonbEncodesVersionByteAndParsableContent) {
 }
 
 // ===========================================================================
-// QueryParams value semantics — folded from test-param-parsing.cpp (spec D1).
+// QueryParams value semantics — folded from test-param-parsing.cpp.
 // The variadic forwarding ctor must NOT swallow a QueryParams copy/move.
 // ===========================================================================
 

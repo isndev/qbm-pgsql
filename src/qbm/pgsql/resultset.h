@@ -874,7 +874,7 @@ operator-(resultset::row const &a, resultset::row const &b) {
 //
 // They must follow the class -- they define members of resultset::row -- and are
 // left at the tail rather than tucked in just after it so that equality holds.
-// See dev/analysis/TEMPLATE-LINKAGE-AUDIT-3.0.md.
+// A template's body sits at the tail of the header that declares it: 3.0 retired the .inl files.
 // ---------------------------------------------------------------------------
 
 #include <qb/utility/type_traits.h>

@@ -21,7 +21,7 @@
  * Skips (never fails) when the daemon is unreachable.
  *
  * Migrated from test-protocol-integration.cpp. LISTEN/NOTIFY cases moved to
- * integration/notify/listen-notify.cpp (D6). COPY round-trips kept here as the
+ * integration/notify/listen-notify.cpp. COPY round-trips kept here as the
  * protocol-path corner; CopyToStdout now asserts the streamed bytes, not just `ok`.
  */
 

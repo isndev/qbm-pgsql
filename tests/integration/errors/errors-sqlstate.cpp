@@ -75,9 +75,9 @@ protected:
     TearDown() override {
         // Not when SetUp skipped (no PostgreSQL reachable) or failed (HasFatalFailure(): a base
         // SetUp that failed never connected): `db_` is then an object that was never connected,
-        // and a statement on it is only refused (Huly QB-1283). The same guard is on the TearDowns
-        // of transaction-advanced.cpp and prepared-statements.cpp, the other two integration
-        // suites that issue a statement here. A test body's fatal failure skips the DROP too: the
+        // and a statement on it is only refused (Huly QB-1283). The same guard is on the TearDowns of transaction-advanced.cpp,
+        // prepared-statements.cpp and coro-cancel-and-connection-loss.cpp, the other integration suites that issue a
+        // statement here. A test body's fatal failure skips the DROP too: the
         // next SetUp drops the table first.
         if (db_ && !IsSkipped() && !HasFatalFailure()) {
             (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();

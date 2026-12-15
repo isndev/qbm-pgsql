@@ -6,7 +6,7 @@
  * `qb::pg::detail::connection_options::parse` (and the `_pg` literal that wraps it)
  * with zero I/O — no `qb::Main`, no event loop, no `RESOURCE_LOCK`. Split out of the
  * tier-mixing `test-connection.cpp` (whose other 9 cases are live-PG integration) and
- * co-located with the other unit parsers per `_spec-qbm-pgsql.md` §1.
+ * co-located with the other unit parsers (the unit tier: no socket, no event loop).
  *
  * Coverage:
  *  - the full grammar: `alias=`, `schema://`, `user:password@`, `host:port`, `[database]`;
@@ -380,7 +380,7 @@ TEST(DsnParse, GenerateAliasFromUserUriDatabase) {
 }
 
 // ---------------------------------------------------------------------------
-// Malformed DSN (ADD — spec §2 / c03 §ADD)
+// Malformed DSN: what the parser refuses
 // ---------------------------------------------------------------------------
 
 /**

@@ -138,11 +138,11 @@ protected:
             qb::io::async::listener::current.reset_coro_scheduler();
             db_.reset();
         }
-        // The table outlives the connection it was made on, so drop it from a fresh session.
-        auto cleanup = std::make_unique<qb::pg::tcp::database>();
+        if (IsSkipped() || HasFatalFailure()) // SetUp skipped or failed, or the body failed fatally: the next SetUp drops the table
+            return;
+        auto cleanup = std::make_unique<qb::pg::tcp::database>(); // the table outlives its session: a fresh one drops it
         if (qb::pg::test::pg_try_connect(*cleanup)) {
-            (void) cleanup->execute(std::string("DROP TABLE IF EXISTS ") + std::string(kTable), qb::pg::discard_query, qb::pg::discard_error)
-                .await();
+            (void) cleanup->execute("DROP TABLE IF EXISTS " + std::string(kTable), qb::pg::discard_query, qb::pg::discard_error).await();
             cleanup->disconnect();
         }
     }
