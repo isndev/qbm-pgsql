@@ -32,6 +32,7 @@
 #include <vector>
 #include <qbm/pgsql/pgsql.h>
 #include "../../shared/pg_test_main.hpp"
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 namespace {
 // The fault: once armed, let `allocations_to_pass` allocations through and fail the next one. A countdown, not
@@ -45,74 +46,20 @@ thread_local std::size_t allocations_counted = 0;
 } // namespace
 
 // This test binary contains only the prepared-storage and name-cache unit tests.
-// The fault is armed only around one cache call on the current thread.
-void *
-operator new(std::size_t size) {
+// The fault is armed only around one cache call on the current thread. Every allocation of the program, whichever of
+// the twenty forms makes it -- the aligned ones included --, is shown here first (qb's qb_test_global_allocation.h).
+bool
+qb::test::global_allocation::admit(std::size_t) noexcept {
     if (counting)
         ++allocations_counted;
     if (fail_armed) {
         if (allocations_to_pass == 0) {
             fail_armed = false;
-            throw std::bad_alloc{};
+            return false;
         }
         --allocations_to_pass;
     }
-    if (void *memory = std::malloc(size == 0 ? 1 : size))
-        return memory;
-    throw std::bad_alloc{};
-}
-
-void *
-operator new[](std::size_t size) {
-    return ::operator new(size);
-}
-
-void *
-operator new(std::size_t size, const std::nothrow_t &) noexcept {
-    try {
-        return ::operator new(size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-void *
-operator new[](std::size_t size, const std::nothrow_t &) noexcept {
-    try {
-        return ::operator new[](size);
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-void
-operator delete(void *memory) noexcept {
-    std::free(memory);
-}
-
-void
-operator delete(void *memory, std::size_t) noexcept {
-    std::free(memory);
-}
-
-void
-operator delete[](void *memory) noexcept {
-    std::free(memory);
-}
-
-void
-operator delete[](void *memory, std::size_t) noexcept {
-    std::free(memory);
-}
-
-void
-operator delete(void *memory, const std::nothrow_t &) noexcept {
-    std::free(memory);
-}
-
-void
-operator delete[](void *memory, const std::nothrow_t &) noexcept {
-    std::free(memory);
+    return true;
 }
 
 using namespace qb::pg;
@@ -488,6 +435,31 @@ TEST(PreparedStorageLRU, ConstLookupPromotesRecency) {
     copy.push(make_query("q3", "SELECT 3"));
     EXPECT_TRUE(copy.has("q1"));
     EXPECT_FALSE(copy.has("q2"));
+}
+
+// The two cases below hold that a promotion allocates nothing by arming a fault it must not reach: the fault fails the
+// allocation it names -- the first one, or the one after those it lets through --, whatever form makes it, or they
+// would pass with a promotion that allocates.
+TEST(PreparedStorageLRU, TheArmedFaultFailsTheAllocationItNames) {
+    bool first = false;
+    {
+        FailNextAllocation fault(0);
+        try {
+            ::operator delete(::operator new(16));
+        } catch (const std::bad_alloc &) {
+            first = true;
+        }
+    }
+    bool second = false;
+    {
+        FailNextAllocation fault(1);
+        ::operator delete(::operator new(16)); // the one let through
+        void *const refused = ::operator new[](16, std::nothrow);
+        second              = refused == nullptr;
+        ::operator delete[](refused);
+    }
+    EXPECT_TRUE(first) << "the first allocation armed to fail was made";
+    EXPECT_TRUE(second) << "the allocation after the one let through, a nothrow one, was made";
 }
 
 TEST(PreparedStorageLRU, ConstLookupPromotionSurvivesAllocationFailure) {
