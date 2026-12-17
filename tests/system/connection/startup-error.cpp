@@ -1793,6 +1793,13 @@ public:
             out += (out.empty() ? "" : " | ") + t;
         return out;
     }
+    /// Whether a statement read so far contains `needle`: read()'s question without building its string, for a fact a
+    /// coroutine polls once per yield (up to 65536 times in one turn of the loop).
+    [[nodiscard]] bool
+    saw(std::string_view needle) const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return std::any_of(_texts.begin(), _texts.end(), [needle](std::string const &t) { return t.find(needle) != std::string::npos; });
+    }
 
 private:
     void
@@ -2098,6 +2105,15 @@ private:
     std::vector<std::string> _texts;
     std::thread              _thread;
 };
+
+/// One step back to the scheduler, resumed again in the same turn of the loop after every coroutine ready before it --
+/// what the cases count as a "turn" --, with an empty token: `cancellation_token{}` allocates a state per call, and a
+/// coroutine that polls with yields is resumed up to 65536 times in one turn of the loop -- a heap allocation each, which
+/// a Debug build's heap makes the most of a case's time.
+inline qb::io::async::yield_awaiter
+yield_step() {
+    return qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
+}
 
 /// The statements the responder reads: "BAD" fails (42703), the others succeed.
 inline std::string
@@ -8413,7 +8429,7 @@ namespace startup_error_test {
 qb::io::async::task<void>
 when_fact(std::function<bool()> fact) {
     while (!fact())
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
 }
 
 /// What a unit raced against when_fact() was told: "destroyed where it waited" when the fact came first.
@@ -8436,15 +8452,14 @@ TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) 
     bool        first_done = false;
     // The frame is destroyed once the server has read the held INSERT: the unit waits there, its block open.
     qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
-        auto r = co_await qb::io::async::when_any(
-            qb::pg::with_transaction(session.db,
-                                     [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
-                                         (void) co_await tr.execute(insert(1));
-                                         (void) co_await tr.execute(insert(2));
-                                     }),
-            when_fact([&session] { return session.backend.read().find("INSERT INTO T VALUES (1)") != std::string::npos; }));
-        out = told_of(r);
-        fin = true;
+        auto r = co_await qb::io::async::when_any(qb::pg::with_transaction(session.db,
+                                                                           [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+                                                                               (void) co_await tr.execute(insert(1));
+                                                                               (void) co_await tr.execute(insert(2));
+                                                                           }),
+                                                  when_fact([&session] { return session.backend.saw("INSERT INTO T VALUES (1)"); }));
+        out    = told_of(r);
+        fin    = true;
     }(s, first, first_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
     EXPECT_EQ(first, "destroyed where it waited");
@@ -8480,7 +8495,7 @@ waiting_unit(qb::pg::tcp::database &db, std::string first, bool const &destroy, 
                                      if (!first.empty())
                                          (void) co_await tr.execute(first);
                                      for (;;)
-                                         co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                         co_await yield_step();
                                  }),
         when_fact([&destroy] { return destroy; }));
     done = true;
@@ -8618,7 +8633,7 @@ unit_across_a_link(qb::pg::tcp::database &db, bool const &go, bool const &destro
                                              mark m{frame_gone};
                                              (void) co_await tr.execute(insert(1));
                                              while (!go)
-                                                 co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                                                 co_await yield_step();
                                          }),
                 std::chrono::steady_clock::now() + 20s),
             when_fact([&destroy] { return destroy; }));
@@ -8723,7 +8738,7 @@ unit_then_wait(qb::pg::tcp::database &db, std::vector<std::string> statements, s
                 for (auto const &sql : statements)
                     (void) co_await tr.execute(sql);
                 while (!go)
-                    co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                    co_await yield_step();
                 for (auto const &sql : after)
                     (void) co_await tr.execute(sql);
                 returned = true; // the unit's end is queued in this same step, behind what is in flight
@@ -8863,7 +8878,7 @@ unit_going_on(qb::pg::tcp::database &db, qb::pg::tcp::database &other, GoingOn h
         db, [&db, &other, how, &go, &body_said](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
             (void) co_await tr.execute(insert(1)); // the link is closed under it
             while (!go)
-                co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+                co_await yield_step();
             auto said = [&body_said](bool ok, std::string const &what) {
                 body_said += (body_said.empty() ? "" : "; ") + (ok ? std::string{"ok"} : what);
             };
@@ -9065,7 +9080,7 @@ TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTh
             auto r = co_await qb::io::async::when_any(
                 qb::pg::with_transaction(
                     session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); }),
-                when_fact([&session] { return session.backend.read().find("COMMIT") != std::string::npos; }));
+                when_fact([&session] { return session.backend.saw("COMMIT"); }));
             out = told_of(r);
             fin = true;
         }(s, first, first_done));
@@ -10509,9 +10524,9 @@ qb::io::async::task<void>
 one_stream_when(qb::pg::tcp::database &db, std::function<bool()> go, int turns, std::shared_ptr<std::string> told,
                 std::shared_ptr<bool> begun = std::make_shared<bool>(false)) {
     while (!go())
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
     for (int i = 0; i < turns; ++i)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
     *begun = true;
     auto r = co_await db.query_stream("SELECT g", 10, [](auto const &) {});
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
@@ -10569,8 +10584,8 @@ TEST(PgsqlStartupError, AStreamBegunWhileTheStreamsBlockEndsHasABlockOfItsOwn) {
         });
         auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(one_stream(s.db, row.first_throws, {}, first));
-        std::function<bool()> go = row.turns < 0 ? std::function<bool()>{[&s] { return s.backend.read().find("COMMIT") != std::string::npos; }}
-                                                 : std::function<bool()>{[close_done] { return *close_done; }};
+        std::function<bool()> go    = row.turns < 0 ? std::function<bool()>{[&s] { return s.backend.saw("COMMIT"); }}
+                                                    : std::function<bool()>{[close_done] { return *close_done; }};
         auto                  begun = std::make_shared<bool>(false);
         qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, go, std::max(row.turns, 0), second, begun));
         if (row.turns < 0) {
@@ -10609,9 +10624,9 @@ raced_stream(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
 qb::io::async::task<void>
 race_trigger(std::shared_ptr<bool> go, int turns) {
     while (!*go)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
     for (int i = 0; i < turns; ++i)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
 }
 qb::io::async::task<void>
 one_stream_raced(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told) {
@@ -11002,7 +11017,7 @@ namespace startup_error_test {
 qb::io::async::task<void>
 queue_after(qb::pg::tcp::database &db, int turns, std::vector<std::string> then, std::shared_ptr<bool> queued) {
     for (int i = 0; i < turns; ++i)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
     for (auto const &sql : then)
         db.execute(sql, [](qb::pg::detail::Transaction &, qb::pg::results) {}, qb::pg::discard_error);
     *queued = true;
@@ -11950,7 +11965,7 @@ raced_unit_then(qb::pg::tcp::database &db, std::shared_ptr<bool> go, bool stream
     else
         co_await a_unit_of(db, 2, next);
     while (!*later)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await yield_step();
     co_await a_unit_of(db, 3, last);
 }
 } // namespace startup_error_test
@@ -12207,7 +12222,7 @@ qb::io::async::task<void>
 a_unit_on_a_node(qb::pg::detail::Transaction &node, std::shared_ptr<bool> go, std::shared_ptr<std::string> told) {
     auto r = co_await qb::pg::with_transaction(node, [go](qb::pg::detail::Transaction &) -> qb::io::async::task<void> {
         while (!*go)
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            co_await yield_step();
     });
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
