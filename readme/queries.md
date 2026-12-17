@@ -312,20 +312,20 @@ queued then is (`connection is not established; query rejected (the handle is di
 means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
 joined and never ended by `query_stream`.
 
-**A cancelled stream leaves nothing behind it.** When a stream's frame is destroyed (a caller's deadline, a lost
-`when_any`): its `BEGIN`, not sent yet, is never sent; its block open, or its `BEGIN` in flight, gets a `ROLLBACK`
-queued at that moment, sent at its turn only if that `BEGIN` opened the block. Nothing a program queues after the
-destruction — the same coroutine's next write included — runs inside that block: it runs outside it, and what it did
-stays. What remains of one connection being one session: a statement *another* coroutine queued before the destruction,
-while the streams' block was open or behind its `BEGIN` already sent, ran in that block and is rolled back with it, told
-ok — as in a unit's block (see [transaction.md](./transaction.md)). A stream that may be cancelled while other
-coroutines write on its connection gets a connection of its own.
+**A cancelled stream.** The rules -- one connection, one block; what an abandoned block leaves; who may enter a block
+the library manages -- are written once, in [transaction.md](./transaction.md#one-connection-one-block). For the
+streams: when the *last* stream of their block is destroyed (a caller's deadline, a lost `when_any`), its `BEGIN`, not
+sent yet, is never sent, and its block open, or its `BEGIN` in flight, gets a `ROLLBACK` queued at that moment, sent at
+its turn only if that block still lives -- so nothing a program queues after that destruction runs inside it. A stream
+destroyed while another stream still shares the block abandons nothing: the block lives on, and whatever anyone queues
+runs in it while it is open -- the destroyed stream's own coroutine's next write included, committed or rolled back with
+the sharer's block. A write that must not share a stream's end goes on another connection.
 
 > **A stream started while your own `begin()` is in flight is that block's guest.** Its `BEGIN` reaches its turn after
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2056,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4803-4811 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_streams_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5110-5310,5135-5176,5178-5181,5271-5302,4763-4771, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2060,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4803-4809 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 

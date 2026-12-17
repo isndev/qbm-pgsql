@@ -282,9 +282,9 @@ the same two caveats, and throws `timeout_error`. Both are documented, with thei
 The wrapper works by **destroying** the inner coroutine frame. Destroying a suspended coroutine runs the destructors of
 its live locals and nothing else: no `catch` block, no statement after the suspension point -- `with_transaction`'s own
 `COMMIT` and `ROLLBACK` never run there. Its frame holds the owner of the block its `BEGIN` opened, whose destructor
-hands that block to the connection, and the connection ends it by the wrapper's own rule: once every statement queued
-before has had its ReadyForQuery, `ROLLBACK` if the block is still open there, nothing if a `COMMIT` in flight ended it
-(Huly QB-1283).
+hands that block to the connection, which ends it by the one rule of an abandoned block: its `BEGIN` not sent yet is
+never sent; else its `ROLLBACK` is queued at once and sent at its turn only if the block still lives -- nothing if a
+`COMMIT` in flight ended it (Huly QB-1283; see [transaction.md](./transaction.md#one-connection-one-block)).
 <!-- src: qbm/pgsql/src/qbm/pgsql/commands.h (block_owner); qbm/pgsql/src/qbm/pgsql/pgsql.h (end_abandoned_block_) -->
 
 So a `co_await ctx.cancellable(with_transaction(db, body))` cancelled mid-body leaves no block open: the statement in

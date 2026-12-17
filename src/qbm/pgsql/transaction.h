@@ -123,11 +123,11 @@ struct await_frame {
 /// ends. The unit decides on THIS record at a sync point, never on the connection's status when its coroutine happens to
 /// run: by then the block may have ended and another unit begun one of its own (Huly QB-1283).
 struct block_watch {
-    enum class state_type : std::uint8_t { queued, open, failed, ended };
+    enum class state_type : std::uint8_t { none, queued, open, failed, ended }; // none: no BEGIN of it queued
     /// How it ended: by a statement the server accepted -- COMMIT, ROLLBACK, PREPARE TRANSACTION --; against the statement
     /// meant to end it -- answered with an ERROR, or a COMMIT answered ROLLBACK --; by the end of the session.
     enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost };
-    state_type state      = state_type::queued;
+    state_type state      = state_type::none;
     end_type   how        = end_type::none; ///< once ended
     end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
     bool       not_opened = false;          ///< its BEGIN not sent: a block was open (not this unit's), or its stream gone
@@ -538,12 +538,12 @@ public:
         return p != nullptr && p->block_owned();
     }
 
-    /// The owner of `watch` is gone while its block may be open: the root ends it by the owner's own rule -- a sync point,
-    /// then ROLLBACK only if the block is still open there (Huly QB-1283). A node forwards it up.
-    virtual void
+    /// The owner of `watch` is gone -- a unit's frame, or the last stream of the streams' block, destroyed: the root ends
+    /// that block by the one rule of an abandoned block; true when its ROLLBACK is queued (Huly QB-1283). A node forwards
+    /// it up.
+    [[nodiscard]] virtual bool
     end_abandoned_block_(std::shared_ptr<block_watch> const &watch) noexcept {
-        if (_parent != nullptr)
-            _parent->end_abandoned_block_(watch);
+        return _parent != nullptr && _parent->end_abandoned_block_(watch);
     }
 
     /**

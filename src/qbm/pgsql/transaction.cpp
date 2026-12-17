@@ -178,7 +178,7 @@ Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
         // Every callback API queues through this method. Match the coroutine
         // overloads' closed-handle contract before a command can enter the
         // queue or leave bytes in an output buffer that reconnect will clear.
-        const error::connection_error err{"connection is not established; query rejected (the handle is disconnected)"};
+        const error::connection_error err = pg_not_connected_error(); // the one writer of that refusal
         for (auto *node = this; node; node = node->_parent) {
             node->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
             node->_result   = false;

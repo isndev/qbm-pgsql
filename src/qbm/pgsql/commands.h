@@ -713,8 +713,9 @@ public:
         : Transaction(parent)
         , _watch(std::move(watch))
         , _complete(std::move(complete)) {
-        _turn_check = true;
-        note_block_begin_(+1); // queued: until it is answered or dropped, another unit is refused at its entry
+        _turn_check   = true;
+        _watch->state = block_watch::state_type::queued; // until answered or dropped, another unit is refused at its entry
+        note_block_begin_(+1);
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
             [this](auto const &err) {
@@ -726,18 +727,19 @@ public:
     }
 
     ~BlockBegin() {
-        note_block_begin_(-1);
+        note_block_begin_(_watch->abandoned && _watch->ends_at_turn == ~std::uint64_t{0} ? 0 : -1);
     }
 
-    /// A block open at this BEGIN's turn: not sent; its unit or stream is told it found one open, as a BEGIN answered in a
-    /// block would tell it -- the unit refused, the stream that block's guest. Its stream's frame gone before this turn (the
-    /// record abandoned): not sent either -- no block, nothing to end, nothing after it runs in one (Huly QB-1283).
+    /// A block open at this BEGIN's turn: not sent; its unit or stream is told it found one open (the unit refused, the
+    /// stream that block's guest). Its owner's frame destroyed before this turn (abandoned, a unit's or the streams'): not
+    /// sent either, and it stopped counting at that destruction (end_abandoned_block_()): its node gives none back (QB-1283).
     void
     at_its_turn_(bool block_open) override {
         if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
             return;
-        _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
-        if (!block_open && !(_watch->abandoned && _watch->streams))
+        if (!_watch->abandoned)
+            _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
+        if (!block_open && !_watch->abandoned)
             return;
         (void) pop_query();
         _watch->not_opened = true;
@@ -746,10 +748,8 @@ public:
 
     void
     on_block_begin_(bool opened) noexcept override {
-        if (opened)
+        if (opened) // always: sent only on an idle status, its tag reads that status
             watch_block_(_watch);
-        else
-            _watch->not_opened = true;
     }
 };
 
@@ -1926,17 +1926,17 @@ stream_statement(Transaction &tr, std::string sql, std::shared_ptr<block_watch> 
 }
 
 /// The owner of a watched block: a frame destroyed while its block may be open -- a caller's deadline, a when_any lost
-/// -- leaves that block to the connection, which ends it by the owner's rule (end_abandoned_block_()). A frame that
+/// -- leaves that block to the connection, which ends it by the one rule of an abandoned block (end_abandoned_block_()),
+/// the streams' too: its BEGIN not at its turn never sent, else its ROLLBACK queued at the destruction. A frame that
 /// finishes finds its block ended, or never opened: nothing to do (Huly QB-1283).
 struct block_owner {
+    Transaction                 *tr;
     std::shared_ptr<block_watch> watch;
 
     ~block_owner() {
         if (watch->state == block_watch::state_type::ended || watch->not_opened)
             return;
-        watch->abandoned = true; // a BEGIN not answered yet: the connection ends the block when it arms the record
-        if (watch->live() && watch->root != nullptr)
-            watch->root->end_abandoned_block_(watch);
+        (void) tr->end_abandoned_block_(watch);
     }
 };
 
@@ -2044,14 +2044,18 @@ Transaction::unlisten_all() {
     return pg_subscription_sql(this, subscription_change::unlisten_all, {}, [] { return std::string(build_unlisten_all_sql()); });
 }
 
-/// The streams' own block, its last seat gone with a destroyed frame (query_stream()), now or once its BEGIN opened it
-/// (watch_block_()): ROLLBACK, a stream statement of its record -- sent at its turn only while the client reads the block
-/// as the streams' (StreamStatement), never into one they did not open (Huly QB-1283).
-inline void
-rollback_streams_block(Transaction &root, std::shared_ptr<block_watch> const &block) noexcept {
+/// An abandoned block's end (end_abandoned_block_()), queued at the destruction: ROLLBACK, sent at its turn only while
+/// its record says that block lives (StreamStatement). Nothing pushed onto a session that has ended: its end ended the
+/// block. True when it is queued (Huly QB-1283).
+inline bool
+rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &block) noexcept {
+    if (!root.is_connection_usable())
+        return false;
     try {
         root.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {})));
+        return true;
     } catch (...) { // an allocation failure: the block stays open, as it would have without its end
+        return false;
     }
 }
 

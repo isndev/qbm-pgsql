@@ -188,10 +188,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   sound, ROLLBACK if failed; if the body ended it, its outcome (success for a COMMIT, a ROLLBACK, a PREPARE TRANSACTION
   the server accepted, the server's error for one answered against it), and a block plain SQL opened after it is ended
   by what the unit answers (next entry); after a failed COMMIT,
-  ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT
-  an ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A wrapper's frame
-  destroyed while its block is open leaves that block to the connection, which ends it by the same rule; a stream's,
-  by the streams' end (below). What a connection with no wrapper and no stream pays for the blocks' records, their count
+  ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT an
+  ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A wrapper's frame destroyed
+  leaves its block to the connection, which ends it by the one rule of an abandoned block (Fixed, below), the last
+  stream's too. What a connection with no wrapper and no stream pays for the blocks' records, their count
   of ends and the status the client keeps, counted in the code against v3.3.0: at each statement it sends, one test of
   its node's turn flag and one store (the next tag is its first); at each CommandComplete, the first-tag exchange, one
   null test (a kept block), one more live-session test beside the LISTEN one, the BEGIN test (a length, then two
@@ -259,25 +259,31 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   server read from the string on and whether a block is open after; on PostgreSQL 18.7
   (`tests/integration/transaction/transaction-advanced.cpp`), the six strings and the ROLLBACK TO SAVEPOINT one, the
   stream fetching, with a row of the caller's in its block, and COMMIT AND CHAIN after every row of a 5-row stream.
-- **A stream's destroyed frame leaves nothing behind it: a retry delivers its rows, a later write stays (Huly
-  QB-1283).** `query_stream()`, its frame destroyed -- a caller's deadline, a lost `when_any`. Its BEGIN, not sent yet,
-  is never sent: no block, nothing to end, nothing to wait for. Its block open, or its BEGIN in flight: the block's
-  ROLLBACK is queued at that moment, behind what is queued then, and decided at its own turn -- sent only if that BEGIN
-  opened the block (a BEGIN answered with an ERROR, or not sent, leaves nothing to end); a stream begun before that
-  ROLLBACK is answered waits for it, then opens a block of its own -- two begun meanwhile share one -- or is the guest
-  of a block the caller opened; a stream whose BEGIN string opened the block and then failed (a cancel between its BEGIN
-  and its SET LOCAL) leaves the same ROLLBACK, the same wait. So nothing a program queues after the destruction runs
-  inside that block: the same coroutine's next write runs outside it, and what it did stays. What stays of one
-  connection being one session: a statement another coroutine queued before the destruction, in the open block or behind
-  its BEGIN already sent, ran in it and is rolled back with it, told ok. A stream that waits and finds the connection
-  ended is refused as every statement queued then is -- `connection is not established; query rejected (the handle is
-  disconnected)`, by the one function that writes it --, whatever ended the session (`disconnect()`, a lost link, a
-  server's FATAL). At v3.3.0, read, not run: the frame's guard only gave its seat back, the abandoned block stayed open
-  -- a later write ran in it, never committed --, and a retry was that block's guest, or sent its BEGIN into it
-  (PostgreSQL warns 25001). A block the caller opened before the destroyed stream is untouched: nothing is queued for
-  it, and a retry is its guest. Cases (`tests/system/connection/startup-error.cpp`, on the suite's responder):
-  `AStatementQueuedAfterAStreamWasDestroyedRunsOutsideItsBlock` (the same coroutine's INSERT after its `when_any` lost,
-  its BEGIN not at its turn, in flight, answered with an ERROR; another coroutine's INSERT queued before, rolled back),
+- **An abandoned block leaves nothing behind it, a unit's as the last stream's: a retry delivers its rows, a later write
+  stays (Huly QB-1283).** One rule, whoever owned the block -- a unit's frame (`with_transaction`), or the last stream
+  of the streams' block (`query_stream()`), destroyed by a caller's deadline or a lost `when_any`. Its BEGIN, not sent
+  yet, is never sent, and stops counting at once: a unit begun next is not refused for it. Its BEGIN in flight, or its
+  block open: the block's ROLLBACK is queued at that moment, behind what is queued then, and decided at its own turn --
+  sent only if that block still lives (a BEGIN answered with an ERROR, or a block a COMMIT in flight or anyone's
+  statement ended, leaves nothing to end); nothing is queued on a session that has ended. So nothing a program queues
+  after the destruction runs in that block -- the same coroutine's next write runs outside it, and what it did stays --,
+  and what was queued before it, in it, is undone with it: while a block is open, every statement of the connection runs
+  in it, whoever queued it. A stream destroyed while another stream still shares the block abandons nothing: the block
+  lives on, and what anyone queues runs in it. A stream begun before an abandoned streams' block's ROLLBACK is answered
+  waits for it, then opens a block of its own -- two begun meanwhile share one -- or is the guest of a block the caller
+  opened; a stream whose BEGIN string opened the block and then failed (a cancel between its BEGIN and its SET LOCAL)
+  leaves the same ROLLBACK, the same wait. A stream that waits and finds the connection ended is refused as every
+  statement queued then is -- `connection is not established; query rejected (the handle is disconnected)`, from the one
+  function that writes it --, whatever ended the session (`disconnect()`, a lost link, a server's FATAL). At v3.3.0,
+  read, not run: an abandoned unit's or stream's block stayed open -- a later write ran in it, never committed --, and a
+  retry was that block's guest, or sent its BEGIN into it (PostgreSQL warns 25001). A block the caller opened before the
+  destroyed stream is untouched. The rules are written once, in readme/transaction.md ("One connection, one block").
+  Cases (`tests/system/connection/startup-error.cpp`, on the suite's responder):
+  `AStatementQueuedAfterAUnitWasDestroyedRunsOutsideItsBlock` (its BEGIN not at its turn, in flight, its block open with
+  a statement in flight), `AStatementQueuedAfterAStreamWasDestroyedRunsOutsideItsBlock` (the same for a stream, its
+  BEGIN answered with an ERROR; another coroutine's INSERT queued before, rolled back),
+  `AWriteAfterAStreamWasDestroyedRunsInTheBlockAnotherStreamStillShares`,
+  `AUnitBegunAfterAStreamWhoseBeginWillNeverBeSentRuns`, `AnAbandonedBlockAfterTheSessionEndedQueuesNothing`,
   `AStreamBegunAfterAStreamWasDestroyedDeliversItsRowsInABlockOfItsOwn` (its BEGIN queued and not sent, a FETCH in
   flight, its next FETCH queued, its CLOSE in flight),
   `AStreamBegunAfterAStreamDestroyedBeforeItsBeginWasAnsweredRunsInABlockOfItsOwn`,
@@ -729,10 +735,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   session, the failure. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the block left
   open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's, ended as
   every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline (`with_deadline()`),
-  which destroys the wrapper. A wrapper whose frame is destroyed while its block is open leaves that block to the
-  connection, which ends it by the same rule: once every statement queued before has had its ReadyForQuery, ROLLBACK if
-  the block is still open there, nothing if it ended (the last stream of a block leaves a ROLLBACK of the streams' own,
-  `query_stream()`). A server that holds a ReadyForQuery
+  which destroys the wrapper. A wrapper whose frame is destroyed leaves its block to the connection, which ends it by
+  the one rule of an abandoned block, the last stream's too (Fixed): its BEGIN not sent yet is never sent; else its
+  ROLLBACK is queued at once and sent at its turn only if the block still lives. A server that holds a ReadyForQuery
   holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that rule and the
   next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result: made from the
   connection's

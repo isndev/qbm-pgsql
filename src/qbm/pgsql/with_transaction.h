@@ -132,7 +132,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // BEGIN, with its mode and its statement timeout, run in the other's block before it is refused (Huly QB-1283).
     if (tr.in_transaction() || tr.block_begin_queued())
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
-    block_owner         owner{std::make_shared<block_watch>()};
+    block_owner         owner{&tr, std::make_shared<block_watch>()};
     block_watch        &watch   = *owner.watch;
     const std::uint64_t session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
     auto                b       = co_await begin_watched(tr, mode, owner.watch);

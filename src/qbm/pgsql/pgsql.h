@@ -4806,24 +4806,24 @@ public:
         _block       = watch;
         watch->state = detail::block_watch::state_type::open;
         watch->root  = this;
-        if (watch->abandoned && !watch->streams) [[unlikely]] // a unit's owner gone before its BEGIN was answered; the
-            end_abandoned_block_(watch);                      // streams' end was queued at the destruction (query_stream()'s guard)
     }
 
-    /// The owner of `watch` is gone: a sync point of the connection's own, then ROLLBACK only if that block is still open
-    /// there -- never one queued blindly, which could end the block another unit began after a COMMIT ended this one.
-    void
+    /// The one rule of an abandoned block -- a unit's frame, or the last stream of the streams' block, destroyed (a
+    /// deadline, a lost when_any): its BEGIN not at its turn yet is never sent (BlockBegin) and stops counting now; its
+    /// BEGIN in flight, or its block open, the block's ROLLBACK is queued now, behind what is queued then, and sent at its
+    /// turn only if that block still lives (StreamStatement: not after a BEGIN answered by an error, nor once a COMMIT in
+    /// flight or anyone's statement ended it) -- so nothing queued after the destruction runs in that block, and what was
+    /// queued before it, in it, is undone with it. The turn check reads the count of block ends and the record with every
+    /// earlier answer in: no ROLLBACK into a block another began since. True when that ROLLBACK is queued (Huly QB-1283).
+    [[nodiscard]] bool
     end_abandoned_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
+        const bool sent  = watch->state == detail::block_watch::state_type::queued && !watch->not_opened; // or to be
         watch->abandoned = true;
-        if (!watch->live() || !_session_live)
-            return;
-        try {
-            this->push_transaction(std::unique_ptr<detail::Transaction>(new detail::SyncPoint(this, [watch](detail::Transaction &root) {
-                if (watch->live() && watch->root == &root)
-                    root.execute("ROLLBACK", [](detail::Transaction &) {}, [](error::db_error const &) {});
-            })));
-        } catch (...) { // an allocation failure: the block stays open, as it would have without the owner's end
+        if (sent && watch->ends_at_turn == ~std::uint64_t{0}) {
+            note_block_begin_(-1); // not at its turn yet: never sent, it stops counting here, not when its node goes
+            return false;
         }
+        return (sent || watch->live()) && detail::rollback_abandoned_block(*this, watch);
     }
 
     /// The record of the block in progress, if a unit watches it: let go -- the session ended, or a new one begins.
@@ -5076,16 +5076,18 @@ public:
      * is ever held in memory, so an arbitrarily large result set is processed in constant
      * memory (a plain `query()` buffers the whole result set).
      *
-     * Cursors require a transaction. In a caller-opened one -- its `BEGIN` answered, or in flight when the stream
-     * starts -- the cursor is declared there and only it is closed; else `query_stream` opens its own (`BEGIN` …
-     * `COMMIT`, `ROLLBACK` on failure). Streams that overlap on one connection **share** that self-opened block: the
-     * first opens it, the last to finish ends it, rolled back if any failed (`_stream_block`); a *server* error in one
-     * aborts it for the others. If @p on_row throws, the cursor is closed and the exception is rethrown.
+     * Cursors require a transaction: in the caller's, only the cursor is declared and closed; else `query_stream` opens
+     * its own (`BEGIN` … `COMMIT`, `ROLLBACK` on failure), shared by overlapping streams, ended by the last one out; a
+     * *server* error in one aborts it for all. If @p on_row throws, the cursor is closed and the exception rethrown.
      *
-     * A frame destroyed (a deadline, a lost `when_any`): its BEGIN not sent yet never is; its block open or its BEGIN
-     * in flight, a ROLLBACK queued then is sent at its turn if that block lives. Nothing queued later runs in it;
-     * another coroutine's statement queued before, in it, is undone. A stream begun meanwhile waits, then opens its own
-     * block or is the caller's block's guest.
+     * Rules of one connection (readme/transaction.md, "One connection, one block"): (1) one session, one block -- while
+     * it is open EVERY statement of the connection runs in it, whoever queued it; a write that must not share a
+     * stream's end goes on another connection. (2) The library manages a unit's block and the streams'. (3) Abandoned
+     * -- a unit's frame or the LAST stream of the block destroyed: its BEGIN not sent yet is never sent; else its
+     * ROLLBACK is queued at once, sent at its turn only if the block lives -- nothing queued later runs in it; a stream
+     * begun meanwhile waits, then opens its own block or is the caller's guest. (4) Entered -- a unit is refused in a
+     * managed block, a stream is its guest, a begin() is NOT refused: the streams' end then ends what its caller takes
+     * for its block.
      *
      * A stream knows the block its cursor lives in: nothing of it (DECLARE, FETCH, CLOSE, the last one out's COMMIT or
      * ROLLBACK, a destroyed frame's ROLLBACK) is sent once the client reads that block as ended -- its count of block
@@ -5093,8 +5095,6 @@ public:
      * 34000, no server fields; the rest is dropped. A cursor closed under it while its block lives is the server's
      * 34000. Not seen, later in a string: `ROLLBACK AND CHAIN`, and for a guest `ROLLBACK` then `BEGIN` -- the next
      * FETCH then fails the new block (34000), a COMMIT or ROLLBACK of the streams ends it (Huly QB-1283).
-     *
-     * @note A stream started while your own `begin()` is in flight is that block's guest: it opens no block, ends none.
      *
      * @param sql        The query to stream (a `SELECT`, typically).
      * @param batch_size Rows per `FETCH` (clamped to ≥ 1).
@@ -5144,8 +5144,8 @@ public:
             mine               = _stream_block;
             mine->streams      = true; // ended by the streams' own rule, never a unit's (watch_block_())
         }
-        bool registered = mine != nullptr;     // holds a seat in the streams' block
-        bool closing = false, ran_out = false; // this stream ends that block; its BEGIN failed, the frame went on
+        bool registered = mine != nullptr; // holds a seat in the streams' block
+        bool closing    = false;           // this frame ends that block: the last one out, or its guard (the gate up)
         if (registered)
             ++mine->seats;
         // The block this stream's cursor lives in, its own fact: the streams' block (its count at its BEGIN's turn, its
@@ -5155,22 +5155,22 @@ public:
             known               = std::make_shared<detail::block_watch>();
             known->ends_at_turn = block_ends_now();
         }
-        // What this stream holds is let go even if its frame is destroyed mid-co_await; the normal paths clear both flags.
-        auto txn_guard = qb::scope_guard([this, &mine, &registered, &closing, &ran_out] {
+        // What this stream holds is let go even if its frame is destroyed mid-co_await (a caller's deadline, a lost
+        // when_any); the normal paths clear both flags, and a frame that returns early -- its BEGIN failed -- lets its seat
+        // go here too. The last seat gone, the streams' block is abandoned and ended by the one rule of an abandoned block,
+        // a unit's too (end_abandoned_block_()): its BEGIN not at its turn yet is never sent; its BEGIN in flight or its
+        // block open, its ROLLBACK is queued now and decided at its turn, and the gate stays up until that ROLLBACK is
+        // answered -- a stream begun meanwhile waits for it, then opens its own block or is the guest of a block the caller
+        // opened. A stream destroyed while another still holds a seat abandons nothing: that block lives on with its
+        // sharers, and what anyone queues runs in it, as everything does while a block is open. A frame whose BEGIN was
+        // answered by an error queues an end that is never sent (not live()), and the gate stays up for that turn only:
+        // no message changes (Huly QB-1283).
+        auto txn_guard = qb::scope_guard([this, &mine, &registered, &closing] {
             const bool held = registered || closing;
             if (registered)
                 --mine->seats;
-            // The last seat gone with its block open or its BEGIN in flight: its ROLLBACK queued now, decided at its turn.
-            if (held && mine->seats == 0 && _stream_block == mine) {
-                auto block       = std::exchange(_stream_block, nullptr);
-                block->abandoned = true; // a BEGIN not at its turn yet is not sent (BlockBegin): no block, nothing to end
-                if (block->live()
-                    || (!ran_out && block->state == detail::block_watch::state_type::queued && !block->not_opened
-                        && block->ends_at_turn != ~std::uint64_t{0})) { // its BEGIN sent, unanswered
-                    detail::rollback_streams_block(*this, block);       // sent at its turn only if that BEGIN opened the block
-                    closing = _stream_txn_closing = true;               // this frame ends that block: a stream begun waits
-                }
-            }
+            if (held && mine->seats == 0 && _stream_block == mine && end_abandoned_block_(std::exchange(_stream_block, nullptr)))
+                closing = _stream_txn_closing = true;
             if (closing) // the frame that raised the gate, and no other, asks it down (end_stream_closing_())
                 end_stream_closing_(true);
         });
@@ -5189,8 +5189,8 @@ public:
             if (mine->not_opened && _stream_block == mine)
                 _stream_block.reset(); // its BEGIN found a block open: its streams are that block's guests, no seat held
             if (!b.ok()) {
-                // The failure, for a stream that joined behind it: the block, if one was opened, rolled back by the last one out.
-                ran_out = true; // its BEGIN answered: what its string opened, if anything, the guard ends (the gate up)
+                // The failure, for a stream that joined behind it; the block, if its string opened one and then failed, ended
+                // by the guard's rule as the frame returns (its ROLLBACK queued then, the gate up until it is answered).
                 if (_stream_block == mine)
                     _stream_txn_failed = true;
                 co_return qb::pg::Reply<void>::failure(b.error());
@@ -5542,22 +5542,22 @@ private:
     };
 
     /// The streams' block is ended: the streams that waited for its end decide again. From the guard of a frame destroyed
-    /// with that end to come (`behind_its_end`), its ROLLBACK is queued at once or at its BEGIN's tag (watch_block_()):
-    /// the waiters are let go at a second sync point, queued once the first sees all before it answered -- behind that
-    /// ROLLBACK wherever it was queued; on a drain, the points end and let them go (Huly QB-1283).
+    /// with that end to come (`behind_its_end`), the block's ROLLBACK is already queued (end_abandoned_block_()): the
+    /// waiters are let go at a sync point queued behind it -- once every statement queued before has had its answer, that
+    /// ROLLBACK's included; on a drain the point ends and lets them go; a session not live lets them go at once. Nothing
+    /// is resumed here: let_stream_waiters_go_() schedules each waiter for the scheduler's next drain. The gate is raised
+    /// by the last one out (query_stream()'s `closing`) or by a guard that queued an abandoned block's ROLLBACK, and
+    /// asked down by the frame that raised it, no other. A first sync point that queued a second one behind it served a
+    /// ROLLBACK queued later, at its BEGIN's tag: none is queued there any more. The guard queues that ROLLBACK and then
+    /// this point, in one step, so the point is always behind it; a waiter let go there reads the connection out of that
+    /// block -- it opens its own, or is the guest of the caller's --, or is refused if the session ended, as every
+    /// statement queued then is (Huly QB-1283).
     void
     end_stream_closing_(bool behind_its_end) noexcept {
         if (behind_its_end && _session_live) {
             try {
-                this->push_transaction(std::unique_ptr<detail::Transaction>(new detail::SyncPoint(this, [](detail::Transaction &root) {
-                    auto &db = static_cast<Database &>(root);
-                    try {
-                        db.push_transaction(std::unique_ptr<detail::Transaction>(
-                            new detail::SyncPoint(&db, [](detail::Transaction &r) { static_cast<Database &>(r).let_stream_waiters_go_(); })));
-                    } catch (...) { // an allocation failure: the waiters go now
-                        db.let_stream_waiters_go_();
-                    }
-                })));
+                this->push_transaction(std::unique_ptr<detail::Transaction>(
+                    new detail::SyncPoint(this, [](detail::Transaction &root) { static_cast<Database &>(root).let_stream_waiters_go_(); })));
                 return;
             } catch (...) { // an allocation failure: the waiters go now
             }
