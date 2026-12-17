@@ -94,11 +94,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **`with_transaction`'s refusal at its entry has words true wherever it is given (Huly QB-1283).** Its `client_error`
   reads `with_transaction: a transaction block is open, being begun or being rolled back on this connection; units do
-  not nest (a SAVEPOINT inside a unit); after a deadline, retry once the abandoned block has ended`. 3.3.0 gave
-  `with_transaction: connection already in a transaction block; nested transactions are not supported (...) — use a
-  SAVEPOINT instead`, only while `in_transaction()` read true; it is now given also while a unit's or the streams' BEGIN
-  is queued (Fixed), and a retry right after the caller's own unit was destroyed meets it with nothing nested. Same
-  type, no other text; a program that matched the 3.3.0 words matches none.
+  not nest (a SAVEPOINT inside a unit); after a deadline, retry once the abandoned block has ended -- with the session,
+  should the server refuse its ROLLBACK`. 3.3.0 gave `with_transaction: connection already in a transaction block;
+  nested transactions are not supported (...) — use a SAVEPOINT instead`, only while `in_transaction()` read true; it is
+  now given also while a unit's or the streams' BEGIN is queued (Fixed), and a retry right after the caller's own unit
+  was destroyed meets it with nothing nested. Same type, no other text; a program that matched the 3.3.0 words matches
+  none.
 - **A stream whose block ended before it is told so by the client (Huly QB-1283).** `query_stream()`, its DECLARE or
   FETCH not sent because the client saw the block its cursor lives in end (Fixed), fails with SQLSTATE `34000`, severity
   `ERROR`, and `what()` the client's sentence: `query_stream: the block of this stream's cursor "<name>" ended before
@@ -161,6 +162,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
+  session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next
+  pass -- at once, or deferred from a hook as the hooks' text prescribes -- was read by them when they resumed:
+  `query_stream()` after any of its waits, `with_transaction` after its body or its COMMIT, the notification receiver
+  after a gap was handed to it. Each now holds its connection's liveness by value and reads it after each resumption
+  before it touches the connection; a frame that finds it gone is told `connection is not established; query rejected
+  (the handle is disconnected)`. At v3.3.0, read, not run: `query_stream()`'s CLOSE after a FETCH the drain failed, and
+  `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
+  (`tests/system/connection/startup-error.cpp`, on the suite's responder, under AddressSanitizer):
+  `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it.
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
@@ -200,8 +211,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   leaves its block to the rule of an abandoned block (Fixed, below). What a connection with no wrapper and no stream
   pays for the blocks' records, their count of ends and the status the client keeps, read in the source against v3.3.0,
   not measured: at each statement it sends, the callback-depth test, the walk of its node's ancestors -- for a node
-  under the root, two calls of the out-of-line `parent()`, one virtual `failed_block()` call and the loop's tests -- and
-  the test of what it found, the test of its node's turn flag and one store (the next tag is its first); at each
+  under the root, three calls of the out-of-line `parent()`, one virtual `failed_block()` call and the loop's tests --
+  and the test of what it found, the test of its node's turn flag and one store (the next tag is its first); at each
   CommandComplete, the first-tag exchange, one null test (a kept block), a live-session test on the LISTEN line and
   another on the BEGIN line, the BEGIN test (a length, then up to two comparisons) and, on its string's first tag with a
   query in flight, up to three comparisons (ROLLBACK, COMMIT, PREPARE TRANSACTION; an 8-byte tag such as `SELECT 1`
@@ -302,8 +313,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   ROLLBACK sent; the server refused that ROLLBACK: the block left failed, the streams let go as its guests),
   `AStreamsFrameDestroyedAfterItsConnectionTouchesNothingOfIt` (its BEGIN queued, in flight, a guest),
   `ABeginRefusedInTwoReadsLeavesNothingToEnd` (a unit, a stream), `SeededProgramsLeaveTheConnectionQuiet` (200 seeded
-  programs of units, streams, callbacks, destroyed frames and sessions; once quiet, no BEGIN counted, no block open but
-  one a chain in flight left, the gate down, every unit told ok committed); on PostgreSQL 18.7
+  programs of units, streams, callbacks, destroyed frames and sessions, the loop turned by the seed; once quiet, no BEGIN
+  counted, no block open, the gate down, every unit told ok committed; a failing seed prints its replay),
+  `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five cases beside it (a stream at
+  its BEGIN, at its FETCH; a unit at its BEGIN, after its body, at its COMMIT: the session ended, the connection destroyed
+  before the frame's turn), `AStreamWaitingWhenItsConnectionIsDestroyedIsNeverResumed`,
+  `AUnitsBlockIsEndedWhereverItsChainLedIt` (its body's chain in flight; another coroutine's `COMMIT; BEGIN`),
+  `TheStreamsBlockChainedByAnotherCoroutineIsLeftToIt`; on PostgreSQL 18.7
   (`tests/integration/transaction/transaction-advanced.cpp`):
   `AStreamDestroyedWhileItsBeginWaitedLeavesNoBlockForARetryOrAWrite`,
   `AStreamRetriedAfterItsDeadlineWhileItFetchedDeliversItsRows`.

@@ -218,31 +218,34 @@ nothing queued made during a later handshake reports the earlier drain's failure
 3. **Abandoned.** The frame that owned a managed block is destroyed (a deadline, a lost `when_any`) -- a unit's frame,
    or the *last* stream of the streams' block. Its `BEGIN`, not at its turn yet, is never sent, and stops counting at
    once: a unit begun next is not refused for it. Its `BEGIN` in flight, or its block open: that block's `ROLLBACK` takes
-   its place in the connection's queue at the destruction, and is sent at its turn while the block its record names at
-   the destruction lives -- a block the body chained before (`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`) is that block; one
-   ended since is not, and one chained after the destruction, by any statement queued before it (the body's own chain
-   still in flight included: the client cannot tell who sent it), is left open to its sender, the program or the
-   session's end. The rule
+   its place in the connection's queue at the destruction. A unit's is sent at its turn while the unit's record lives:
+   the block it names then, chained or not -- a `COMMIT AND CHAIN` or `ROLLBACK AND CHAIN`, the body's own or a string
+   another coroutine queued inside the block before the destruction, leads the record, and the `ROLLBACK` ends the
+   block it led to; that coroutine's later statements, queued behind the `ROLLBACK`, run outside any block. The streams'
+   is sent while the count of block ends taken at their `BEGIN`'s turn holds: the streams never chain, a chain in their
+   block is another coroutine's, and the chained block is left to it. The rule
    is the queue's ORDER: what the queue places ahead of that `ROLLBACK` runs in the block and is undone with it -- what was
    queued before the destruction, and what a callback of a statement queued before queues later, since a callback's
    statements run under their statement --; what is queued behind it runs outside -- the same coroutine's next write
    included. A `BEGIN` that went without opening a block (answered with an error -- from that error on, its
    ReadyForQuery read with it or later --, refused at its turn, failed by the session's end), or a block the session's
-   end already ended, leaves nothing to end: nothing is queued for it. A frame that outlives its connection -- a unit's
-   or a stream's -- touches nothing of it. A stream destroyed while another stream still shares the block abandons
-   nothing: the block lives on with its sharer, and rule 1 holds for whatever anyone queues -- the destroyed stream's
-   own coroutine included. While that `ROLLBACK` is to come, whoever owned the block: a stream begun waits for its
-   answer, then opens its own block or is the guest of a block the caller opened since (the session ending meanwhile,
-   the waiting stream is told what every statement queued then is); a unit begun is refused while that block is open or
-   its `BEGIN` in flight (rule 4). Limits: a `ROLLBACK` the server refuses leaves the block open and failed until the
-   session ends -- the waiting streams go all the same and are its guests (`25P02`); an allocation failure of that
-   `ROLLBACK` leaves the block open, with no wait; a block the unit's body opened by plain SQL after ending its own
-   (`COMMIT; BEGIN`) is no record's -- the unit left it, and a frame destroyed then leaves it open until the program or
-   the session ends it.
+   end already ended, leaves nothing to end: nothing is queued for it. A frame touches nothing of a connection that was
+   destroyed -- a unit's or a stream's, destroyed after it or resumed after it (its session ended, the connection
+   destroyed before the frame's turn): resumed, it is told `connection is not established; query rejected (the handle
+   is disconnected)`. A stream destroyed while another stream still shares the block abandons nothing: the block lives
+   on with its sharer, and rule 1 holds for whatever anyone queues -- the destroyed stream's own coroutine included.
+   While that `ROLLBACK` is to come, whoever owned the block: a stream begun waits for its answer, then opens its own
+   block or is the guest of a block the caller opened since (the session ending meanwhile, the waiting stream is told
+   `connection is not established; query rejected (the handle is disconnected)`, as a statement queued after that end
+   is); a unit begun is refused while that block is open or its `BEGIN` in flight (rule 4). Limits: a `ROLLBACK` the
+   server refuses leaves the block open and failed until the session ends or the program sends its own `ROLLBACK` --
+   the waiting streams go all the same and are its guests (`25P02`); an allocation failure of that `ROLLBACK` leaves the
+   block open, with no wait; a block the unit's body opened by plain SQL after ending its own (`COMMIT; BEGIN`) is no
+   record's -- the unit left it, and a frame destroyed then leaves it open until the program or the session ends it.
 4. **Entered.** Nothing enters a managed block by a `BEGIN` of its own when the client knows the block: a unit begun
    while a unit's or the streams' `BEGIN` is queued, or a block is open, is refused -- "a transaction block is open, being
    begun or being rolled back on this connection; units do not nest (a SAVEPOINT inside a unit); after a deadline, retry
-   once the abandoned block has ended" --; a stream there is that block's guest. A `begin()` is not refused: called while
+   once the abandoned block has ended -- with the session, should the server refuse its ROLLBACK" --; a stream there is that block's guest. A `begin()` is not refused: called while
    a managed block's `BEGIN` is queued or in flight, or its block is open -- the streams', or a unit's (another
    coroutine's, or the unit's own body) --, it is sent, PostgreSQL answers it inside that block (`25001`: nothing opens),
    and the caller is told ok; that block's end -- the last one out's `COMMIT`, the unit's `COMMIT` or `ROLLBACK`, an

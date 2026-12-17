@@ -767,7 +767,7 @@ class StreamStatement final : public Transaction {
     std::shared_ptr<block_watch>             _block;
     std::function<void(Reply<resultset> &&)> _complete;
     result_impl                              _results;
-    std::uint64_t                            _ends_at; ///< an abandoned block's ROLLBACK: block ends counted at the destruction; else ~0
+    bool                                     _abandoned_end; ///< a unit's abandoned block's ROLLBACK (end_abandoned_block_())
 
 public:
     StreamStatement(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> block,
@@ -775,7 +775,7 @@ public:
         : Transaction(parent)
         , _block(std::move(block))
         , _complete(std::move(complete))
-        , _ends_at(abandoned_end ? block_ends_now() : ~std::uint64_t{0}) {
+        , _abandoned_end(abandoned_end) {
         _turn_check = true;
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql),
@@ -794,13 +794,13 @@ public:
 
     void
     at_its_turn_(bool /*block_open*/) override {
-        // Sent while the count of block ends is the one it holds and its record is not ended (abandoned: while it lives).
-        // A stream's statement holds its record's, from its BEGIN's turn: a chain ends its cursor's block. An abandoned
-        // block's ROLLBACK holds the count at the destruction: the block its record names then, chained or not, is ended;
-        // one ended or chained since is not its own. Not sent: 34000, no sentence (not_sent()); else dropped (QB-1283).
-        const auto count = _ends_at != ~std::uint64_t{0} ? _ends_at : _block->ends_at_turn;
-        if (next_query() == nullptr
-            || (block_ends_now() == count && _block->state != block_watch::state_type::ended && (_block->live() || !_block->abandoned)))
+        // A stream's statement -- the streams' abandoned block's ROLLBACK too --: sent while its record's count of block
+        // ends (taken at its BEGIN's turn) holds and the record is not ended, abandoned only while it lives: the streams
+        // never chain, a chain in their block is another's. A unit's abandoned block's ROLLBACK: sent while its record
+        // lives -- at its turn every earlier statement had its ReadyForQuery, so a live record is the block open, the
+        // chains it followed since the destruction included. Not sent: 34000, no sentence (not_sent()) (Huly QB-1283).
+        const bool holds = block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended;
+        if (next_query() == nullptr || (_abandoned_end ? _block->live() : holds && (_block->live() || !_block->abandoned)))
             return;
         (void) pop_query();
         _complete(Reply<resultset>::failure(error::db_error{std::string{}, "ERROR", "34000", {}}));
@@ -1925,14 +1925,14 @@ stream_statement(Transaction &tr, std::string sql, std::shared_ptr<block_watch> 
     }};
 }
 
-/// The owner of a watched block: a frame destroyed while its block may be open -- a caller's deadline, a when_any lost
-/// -- leaves that block to the connection, which ends it by the one rule of an abandoned block (end_abandoned_block_()).
-/// It reaches the connection through the record's link only (block_watch::root): set while the connection holds the
-/// BEGIN's node or the record armed, cut by that node's end without a block, by the block's end, by the session's end and
-/// by the connection's destruction -- so a frame that finishes, or outlives its connection or its node, calls nothing: its
-/// block ended, never opened, or its BEGIN went without one, and there is nothing to end (Huly QB-1283).
+/// The owner of a watched block: a frame destroyed while its block may be open (a deadline, a when_any lost) leaves that
+/// block to the rule of an abandoned block (end_abandoned_block_()), reached through the record's link only
+/// (block_watch::root): set while the connection holds the BEGIN's node or the record armed, cut by that node's end
+/// without a block, by the block's end, the session's end and the connection's destruction -- so a frame that finishes,
+/// or outlives its connection or its node, calls nothing. `alive`: the connection's liveness, held by value (QB-1283).
 struct block_owner {
     std::shared_ptr<block_watch> watch;
+    std::shared_ptr<bool>        alive;
 
     ~block_owner() {
         if (watch->root != nullptr)
@@ -2044,15 +2044,15 @@ Transaction::unlisten_all() {
     return pg_subscription_sql(this, subscription_change::unlisten_all, {}, [] { return std::string(build_unlisten_all_sql()); });
 }
 
-/// An abandoned block's end (end_abandoned_block_()), queued at the destruction: ROLLBACK, sent at its turn only while
-/// its record says that block lives (StreamStatement). Nothing pushed onto a session that has ended: its end ended the
-/// block. True when it is queued (Huly QB-1283).
+/// An abandoned block's end (end_abandoned_block_()), queued at the destruction: ROLLBACK, sent at its turn only while its
+/// record says that block lives (StreamStatement); nothing pushed onto a session that has ended. True when queued (QB-1283).
 inline bool
 rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &block) noexcept {
     if (!root.is_connection_usable())
         return false;
     try {
-        root.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {}, true)));
+        root.push_transaction(
+            std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {}, block->unit)));
         return true;
     } catch (...) { // an allocation failure: the block stays open, as it would have without its end
         return false;
@@ -2065,6 +2065,17 @@ inline void
 give_back_begin(Transaction &tr, block_watch &watch) noexcept {
     if (std::exchange(watch.counted, false))
         tr.note_block_begin_(-1);
+}
+
+/// The statement `op()` queues while the connection lives -- `alive`, its liveness, held by value by the coroutine that
+/// awaits it --, else the refusal every statement gets once its connection is gone, the connection untouched: what a
+/// coroutine of this module awaits after a resumption (Huly QB-1283).
+template <typename T, typename Op>
+[[nodiscard]] pg_reply_awaiter<T>
+while_alive(std::shared_ptr<bool> const &alive, Op &&op) {
+    if (alive && !*alive)
+        return pg_fail<T>(pg_not_connected_error());
+    return std::forward<Op>(op)();
 }
 
 } // namespace qb::pg::detail

@@ -138,7 +138,7 @@ struct block_watch {
     bool                           abandoned    = false;   ///< its owner is gone: the connection ends the block
     Transaction                   *root         = nullptr; ///< the connection, while it holds its BEGIN's node or the record armed
     std::optional<error::db_error> error{};                ///< the last error a statement of the block was answered
-
+    bool unit = false; ///< a unit's (with_transaction): abandoned, its ROLLBACK ends the block it names then, chained or not
     /// Open on the server, sound or failed: the connection keeps it.
     [[nodiscard]] bool
     live() const noexcept {
@@ -510,6 +510,14 @@ public:
         return p != nullptr && p->block_begin_queued();
     }
 
+    /// The connection's liveness, read on the root, for a coroutine of this module to hold by value: the destructor clears
+    /// it, and the coroutine reads it after each resumption before it touches the connection (Huly QB-1283).
+    [[nodiscard]] virtual std::shared_ptr<bool>
+    liveness_() const {
+        const Transaction *p = parent();
+        return p != nullptr ? p->liveness_() : std::make_shared<bool>(true);
+    }
+
     /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
     /// (Huly QB-1283).
     [[nodiscard]] std::uint64_t
@@ -572,18 +580,10 @@ public:
         return nullptr;
     }
 
-    /**
-     * @brief Adds a sub-transaction to the queue
-     *
-     * @param cmd Pointer to the sub-transaction
-     */
+    /// Adds a sub-transaction to the queue.
     void push_transaction(std::unique_ptr<Transaction> cmd);
 
-    /**
-     * @brief Removes and returns the next sub-transaction from the queue
-     *
-     * @return Transaction* Pointer to the removed sub-transaction or nullptr if empty
-     */
+    /// Removes and returns the next sub-transaction from the queue, or nullptr if empty.
     std::unique_ptr<Transaction> pop_transaction();
 
     /**

@@ -12550,18 +12550,26 @@ add_committed(std::string const &reads, std::uint64_t refuse, std::set<int> &com
 
 // Seeded programs on the responder, 200 seeds: units (a body that chains its block once in four) and streams begun,
 // statements queued from a callback of another, frames destroyed where they wait, the session ended and another begun;
-// each BEGIN accepted or refused by the seed, its ERROR and ReadyForQuery in one read or two. Once quiet: every frame
-// not destroyed was told, no BEGIN is counted, no block is open, a stream begun then is told (the gate is down), and
-// every unit told ok has its INSERT committed (no ROLLBACK went into its block). Then frames begun at the end and the
-// connection go in a seeded order, the connection first or last -- under AddressSanitizer, a use after free is the
-// failure (Huly QB-1283).
+// each BEGIN accepted or refused by the seed, its ERROR and ReadyForQuery in one read or two; the loop turned a seeded
+// number of times between steps, no wall clock. Once quiet: every frame not destroyed was told, no BEGIN is counted, no
+// block is open, a stream begun then is told (the gate is down), and every unit told ok has its INSERT committed (no
+// ROLLBACK went into its block). Then frames begun at the end and the connection go in a seeded order, the connection
+// first or last -- under AddressSanitizer, a use after free is the failure. A seed replays its program and its loop
+// turns; how the server's thread answers within them is the run's. A failing seed prints its replay: QB_PG_SEEDED=<seed>
+// runs that one, and the program, each server's wire and what each frame was told (Huly QB-1283).
 TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
     using startup_error_test::seeded_frame;
     using startup_error_test::seeded_rule;
-    auto &sched = qb::io::async::coro_scheduler();
-    for (std::uint32_t seed = 1; seed <= 200; ++seed) {
+    auto               &sched  = qb::io::async::coro_scheduler();
+    const char         *one    = std::getenv("QB_PG_SEEDED");
+    const std::uint32_t first  = one != nullptr ? static_cast<std::uint32_t>(std::strtoul(one, nullptr, 10)) : 1;
+    const std::uint32_t end    = one != nullptr ? first + 1 : 201;
+    auto const         *result = ::testing::UnitTest::GetInstance()->current_test_info()->result();
+    for (std::uint32_t seed = first; seed < end; ++seed) {
         SCOPED_TRACE("seed " + std::to_string(seed));
+        const int                                 parts_before = result->total_part_count();
         std::mt19937_64                           rng(seed);
+        std::string                               program;
         std::vector<std::shared_ptr<seeded_rule>> rules;
         std::vector<std::unique_ptr<TxResponder>> servers;
         int                                       released = 0;
@@ -12589,6 +12597,11 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
             for (; released < rules.back()->splits.load(); ++released)
                 servers.back()->release();
         };
+        auto turns = [&](std::uint64_t n) { // the loop turned n times: what runs between two steps, no clock read
+            program += " turns " + std::to_string(n) + ";";
+            for (; n != 0; --n)
+                qb::io::async::run(EVRUN_NOWAIT);
+        };
         auto db = std::make_unique<qb::pg::tcp::database>();
         ASSERT_TRUE(qb::io::async::run_sync(db->connect(serve().dsn())));
         std::vector<seeded_frame> frames;
@@ -12596,10 +12609,14 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
         auto                      begin = [&](std::vector<seeded_frame> &into) {
             seeded_frame f;
             if (rng() % 2) {
-                f.unit  = value++;
-                f.frame = sched.spawn_tracked(startup_error_test::a_seeded_unit(*db, rng() % 4 == 0, f.unit, f.told));
-            } else
+                f.unit           = value++;
+                const bool chain = rng() % 4 == 0;
+                program += " unit " + std::to_string(f.unit) + (chain ? " chaining;" : ";");
+                f.frame = sched.spawn_tracked(startup_error_test::a_seeded_unit(*db, chain, f.unit, f.told));
+            } else {
+                program += " stream;";
                 f.frame = sched.spawn_tracked(a_stream_to_cancel(*db, f.told));
+            }
             into.push_back(std::move(f));
         };
         auto destroy = [&](seeded_frame &f) {
@@ -12616,6 +12633,7 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
                     break;
                 case 3: {
                     const int m = 1000 + value++;
+                    program += " callback inserting " + std::to_string(m) + ";";
                     db->execute(
                         "SELECT 'cb'",
                         [m](qb::pg::detail::Transaction &t, qb::pg::results) {
@@ -12625,11 +12643,15 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
                     break;
                 }
                 case 4:
-                    if (!frames.empty())
-                        destroy(frames[rng() % frames.size()]);
+                    if (!frames.empty()) {
+                        const auto k = rng() % frames.size();
+                        program += " destroy frame " + std::to_string(k) + ";";
+                        destroy(frames[k]);
+                    }
                     break;
                 case 5:
                     if (servers.size() == 1 && rng() % 2) {
+                        program += " session ended, another begun;";
                         db->disconnect();
                         ASSERT_TRUE(qb::io::async::run_sync(db->connect(serve().dsn()))) << db->error().what();
                     }
@@ -12638,7 +12660,7 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
                     break;
             }
             release();
-            qb::pg::test::pump_for(std::chrono::milliseconds(rng() % 3));
+            turns(rng() % 4);
         }
         const bool quiet = qb::pg::test::pump_until(
             [&] {
@@ -12646,20 +12668,10 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
                 return std::all_of(frames.begin(), frames.end(), [](seeded_frame const &f) { return f.destroyed || *f.told != "<not told>"; });
             },
             10s);
-        EXPECT_TRUE(quiet) << "a frame never told: " << servers.back()->read();
+        EXPECT_TRUE(quiet) << "a frame never told";
         qb::pg::test::pump_for(5ms);
         EXPECT_FALSE(static_cast<qb::pg::detail::Transaction &>(*db).block_begin_queued());
-        if (db->in_transaction()) {
-            // The one block allowed open: chained by a COMMIT AND CHAIN still in flight when its unit's frame was destroyed
-            // -- the client cannot tell it from another's string, and leaves it to the program, which ends it here.
-            const auto reads = servers.back()->read();
-            const auto chain = reads.rfind("COMMIT AND CHAIN");
-            EXPECT_TRUE(chain != std::string::npos && reads.find("COMMIT", chain + 16) == std::string::npos
-                        && reads.find("ROLLBACK", chain) == std::string::npos && reads.find("BEGIN", chain) == std::string::npos)
-                << "a block open at quiet that no chain left: " << reads;
-            db->execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error);
-            EXPECT_TRUE(qb::pg::test::pump_until([&] { return !db->in_transaction(); }, 5s));
-        }
+        EXPECT_FALSE(db->in_transaction()) << "a block left open";
         auto probe = std::make_shared<std::string>("<not told>");
         sched.spawn(a_stream_to_cancel(*db, probe));
         EXPECT_TRUE(qb::pg::test::pump_until(
@@ -12668,20 +12680,31 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
                 return *probe != "<not told>";
             },
             5s))
-            << "the streams' gate stayed up: " << servers.back()->read();
+            << "the streams' gate stayed up";
         std::set<int> committed;
         for (std::size_t i = 0; i < servers.size(); ++i)
             startup_error_test::add_committed(servers[i]->read(), rules[i]->refuse, committed);
         for (auto const &f : frames) {
             if (f.unit != 0 && *f.told == "ok") {
-                EXPECT_TRUE(committed.count(f.unit)) << "unit " << f.unit << " told ok, its INSERT undone: " << servers.back()->read();
+                EXPECT_TRUE(committed.count(f.unit)) << "unit " << f.unit << " told ok, its INSERT undone";
             }
+        }
+        if (result->total_part_count() != parts_before) { // what replays it
+            std::string told;
+            for (std::size_t k = 0; k < frames.size(); ++k)
+                told += " [" + std::to_string(k) + (frames[k].unit != 0 ? " unit " + std::to_string(frames[k].unit) : std::string{" stream"})
+                        + (frames[k].destroyed ? " destroyed" : "") + ": " + *frames[k].told + "]";
+            std::printf("[seeded] replay: QB_PG_SEEDED=%u --gtest_filter=PgsqlStartupError.SeededProgramsLeaveTheConnectionQuiet\n"
+                        "[seeded] program:%s\n[seeded] told:%s\n",
+                        seed, program.c_str(), told.c_str());
+            for (std::size_t i = 0; i < servers.size(); ++i)
+                std::printf("[seeded] server %zu read: %s\n", i, servers[i]->read().c_str());
         }
         // The end: frames begun now, then they and the connection go in a seeded order.
         std::vector<seeded_frame> last;
         for (auto n = rng() % 3; n != 0; --n)
             begin(last);
-        qb::pg::test::pump_for(std::chrono::milliseconds(rng() % 2));
+        turns(rng() % 2);
         const bool connection_first = rng() % 2 != 0;
         if (connection_first)
             db.reset();
@@ -12693,5 +12716,245 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
         qb::pg::test::pump_for(2ms);
         for (auto &s : servers)
             s->join(); // a ReadyForQuery still held is let go
+    }
+}
+
+namespace startup_error_test {
+/// What a frame is waiting at when its session ends and its connection is destroyed right after.
+enum class waiting_at { gate, stream_begin, fetch, unit_begin, unit_body, unit_commit };
+/// The program of one row: a stream or a unit begun, held by the server where `at` says (a stream waiting at the gate
+/// behind a unit's abandoned block); its told string.
+struct resumed_after {
+    TxResponder                            backend;
+    std::unique_ptr<qb::pg::tcp::database> db   = std::make_unique<qb::pg::tcp::database>();
+    std::shared_ptr<std::string>           told = std::make_shared<std::string>("<not told>");
+    std::coroutine_handle<>                frame;
+
+    explicit resumed_after(waiting_at at)
+        : backend([at](std::string const &text, int) {
+            Wish w;
+            w.hold = (at == waiting_at::gate && text == "INSERT INTO T VALUES (1)")
+                     || ((at == waiting_at::stream_begin || at == waiting_at::unit_begin) && text.rfind("BEGIN", 0) == 0)
+                     || (at == waiting_at::fetch && text.rfind("FETCH", 0) == 0)
+                     || (at == waiting_at::unit_body && text == "INSERT INTO T VALUES (2)")
+                     || (at == waiting_at::unit_commit && text == "COMMIT");
+            return w;
+        }) {}
+    /// The frame begun and waiting where `at` says.
+    bool
+    set_up(waiting_at at) {
+        if (!qb::io::async::run_sync(db->connect(backend.dsn())))
+            return false;
+        auto &sched = qb::io::async::coro_scheduler();
+        if (at == waiting_at::gate) { // a unit's frame destroyed with its block open: the gate held behind its ROLLBACK
+            auto unit = sched.spawn_tracked(a_unit_that_sends(*db, "", std::make_shared<std::string>()));
+            if (!qb::pg::test::pump_until([this] { return backend.read().find("VALUES (1)") != std::string::npos; }, 5s))
+                return false;
+            qb::pg::test::pump_for(10ms);
+            sched.cancel_spawned(unit);
+        }
+        const bool stream = at == waiting_at::gate || at == waiting_at::stream_begin || at == waiting_at::fetch;
+        frame             = stream ? sched.spawn_tracked(a_stream_to_cancel(*db, told)) : sched.spawn_tracked(a_unit_of(*db, 2, told));
+        char const *held  = at == waiting_at::gate          ? "VALUES (1)"
+                            : at == waiting_at::fetch       ? "FETCH"
+                            : at == waiting_at::unit_body   ? "VALUES (2)"
+                            : at == waiting_at::unit_commit ? "COMMIT"
+                                                            : "BEGIN";
+        if (!qb::pg::test::pump_until([this, held] { return backend.read().find(held) != std::string::npos; }, 5s))
+            return false;
+        qb::pg::test::pump_for(20ms);
+        return *told == "<not told>";
+    }
+};
+} // namespace startup_error_test
+
+namespace startup_error_test {
+/// The session ends (disconnect()) -- what the drain failed hands the waiting frame to the scheduler -- and the
+/// connection is destroyed before the scheduler's next pass: deferred as the hooks' text prescribes (async::defer), then
+/// at once. The frame reads its connection's liveness, held by value, after its resumption, and is told what a statement
+/// is told at its connection's end. Under AddressSanitizer, a use after free is the failure (Huly QB-1283).
+inline void
+resumed_after_its_connections_destruction(waiting_at at) {
+    for (const bool deferred : {true, false}) {
+        SCOPED_TRACE(deferred ? "the destruction deferred past the step" : "destroyed in the same step");
+        resumed_after r(at);
+        ASSERT_TRUE(r.set_up(at)) << r.backend.read();
+        r.db->disconnect(); // the session's end: the frame handed to the scheduler
+        if (deferred) {
+            auto *db = &r.db;
+            qb::io::async::defer([db] { db->reset(); });
+        } else
+            r.db.reset();
+        ASSERT_TRUE(qb::pg::test::pump_until([&r] { return *r.told != "<not told>"; }, 5s)) << "never resumed";
+        EXPECT_FALSE(r.db) << "the premise: destroyed before the frame's resumption";
+        EXPECT_NE(*r.told, "ok");
+        r.backend.release();
+    }
+}
+} // namespace startup_error_test
+
+// No coroutine of the module touches its connection after the connection's destruction when it is RESUMED after it:
+// one case per place a frame waits -- a stream at the gate, at its BEGIN, at its FETCH; a unit at its BEGIN, at its
+// body's statement, at its COMMIT (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::gate);
+}
+TEST(PgsqlStartupError, AStreamResumedAtItsBeginAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::stream_begin);
+}
+TEST(PgsqlStartupError, AStreamResumedAtItsFetchAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::fetch);
+}
+TEST(PgsqlStartupError, AUnitResumedAtItsBeginAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_begin);
+}
+TEST(PgsqlStartupError, AUnitResumedAfterItsBodyAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_body);
+}
+TEST(PgsqlStartupError, AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_commit);
+}
+
+// The connection's destruction lets no waiter of the streams' gate go, and nothing given back afterwards does: the
+// last one out of the streams' block holds the gate (its COMMIT held by the server) and a stream waits; the connection
+// is destroyed, then the last one out's frame (its guard gives its hold back), then the waiter's -- and the other order,
+// the frames first. The waiter is never resumed (Huly QB-1283). Run under AddressSanitizer.
+TEST(PgsqlStartupError, AStreamWaitingWhenItsConnectionIsDestroyedIsNeverResumed) {
+    for (const bool connection_first : {true, false}) {
+        SCOPED_TRACE(connection_first ? "the connection first" : "the frames first");
+        TxResponder backend([](std::string const &text, int) {
+            Wish w;
+            w.hold = text == "COMMIT";
+            return w;
+        });
+        ASSERT_TRUE(backend.listening());
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+        auto  last = std::make_shared<std::string>("<not told>"), waiter = std::make_shared<std::string>("<not told>");
+        auto &sched = qb::io::async::coro_scheduler();
+        auto  l     = sched.spawn_tracked(a_stream_to_cancel(*db, last));
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("COMMIT") != std::string::npos; }, 5s));
+        auto w = sched.spawn_tracked(a_stream_to_cancel(*db, waiter));
+        qb::pg::test::pump_for(20ms);
+        ASSERT_EQ(*waiter, "<not told>") << "the premise: it waits at the gate";
+        if (connection_first)
+            db.reset();
+        sched.cancel_spawned(l); // its guard gives its hold back
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(*waiter, "<not told>") << "a waiter let go: " << backend.read();
+        if (*waiter == "<not told>")
+            sched.cancel_spawned(w);
+        db.reset();
+        qb::pg::test::pump_for(10ms);
+        backend.release();
+    }
+}
+
+// A unit's block is ended by its abandoned block's ROLLBACK, whichever block its record names at that ROLLBACK's turn:
+// the body's COMMIT AND CHAIN, or ROLLBACK AND CHAIN, still in flight when the frame is destroyed -- the record follows
+// the chain, the ROLLBACK ends the chained block, and what is queued after runs outside it (another coroutine's INSERT
+// told ok and kept, a stream, a unit). A block another owner's BEGIN opened is never its own: another coroutine's
+// string `COMMIT; BEGIN` queued before the destruction ends the record at its BEGIN's tag, and the ROLLBACK is not
+// sent into the block that BEGIN opened (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitsBlockIsEndedWhereverItsChainLedIt) {
+    struct Row {
+        char const *said;
+        std::string body;  ///< what the body sends, held by the server
+        std::string other; ///< another coroutine's string queued in the block before the destruction
+    };
+    const Row rows[] = {
+        {"its body's COMMIT AND CHAIN in flight", "COMMIT AND CHAIN", ""},
+        {"its body's ROLLBACK AND CHAIN in flight", "ROLLBACK AND CHAIN", ""},
+        {"another coroutine's COMMIT; BEGIN", "", "COMMIT; BEGIN"},
+    };
+    for (auto const &row : rows) {
+        SCOPED_TRACE(row.said);
+        TxSession s([held = row.body.empty() ? std::string{"INSERT INTO T VALUES (1)"} : row.body](std::string const &text, int) {
+            Wish w;
+            w.hold = text == held;
+            return w;
+        });
+
+        auto  told  = std::make_shared<std::string>("<not told>");
+        auto &sched = qb::io::async::coro_scheduler();
+        auto  u     = sched.spawn_tracked(a_unit_that_sends(s.db, row.body, told));
+        ASSERT_TRUE(qb::pg::test::pump_until(
+            [&s, &row] { return s.backend.read().find(row.body.empty() ? "VALUES (1)" : row.body) != std::string::npos; }, 5s));
+        std::string other = "<not told>";
+        if (!row.other.empty())
+            s.db.execute(
+                row.other, [&other](qb::pg::detail::Transaction &, qb::pg::results) { other = "ok"; },
+                [&other](qb::pg::error::db_error const &e) { other = e.what(); });
+        qb::pg::test::pump_for(10ms);
+        sched.cancel_spawned(u); // the chain (or the INSERT) in flight: the rule queues the ROLLBACK
+        s.backend.release();
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return !s.db.block_begin_queued() && s.backend.queries() > 0; }, 5s));
+        qb::pg::test::pump_for(50ms);
+        std::string five = "<not told>";
+        s.db.execute(
+            insert(5), [&five](qb::pg::detail::Transaction &, qb::pg::results) { five = "ok"; },
+            [&five](qb::pg::error::db_error const &e) { five = e.what(); });
+        ASSERT_TRUE(qb::pg::test::pump_until([&five] { return five != "<not told>"; }, 5s));
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(five, "ok");
+        if (row.other.empty()) {
+            EXPECT_EQ(first_words(s.backend.read()), "BEGIN " + first_words(row.body) + " ROLLBACK INSERT") << s.backend.read();
+            EXPECT_FALSE(s.db.in_transaction()) << "INSERT 5 ran outside any block: kept";
+            auto stream = std::make_shared<std::string>("<not told>"), unit = std::make_shared<std::string>("<not told>");
+            sched.spawn(a_stream_to_cancel(s.db, stream));
+            ASSERT_TRUE(qb::pg::test::pump_until([&stream] { return *stream != "<not told>"; }, 5s));
+            sched.spawn(a_unit_of(s.db, 6, unit));
+            ASSERT_TRUE(qb::pg::test::pump_until([&unit] { return *unit != "<not told>"; }, 5s));
+            EXPECT_EQ(*stream, "ok");
+            EXPECT_EQ(*unit, "ok");
+        } else {
+            EXPECT_EQ(other, "ok");
+            EXPECT_EQ(first_words(s.backend.read()), "BEGIN INSERT COMMIT; INSERT")
+                << "no ROLLBACK into the block BEGIN opened: " << s.backend.read();
+            EXPECT_TRUE(s.db.in_transaction()) << "the block the other coroutine's BEGIN opened is left to it";
+        }
+    }
+}
+
+// The streams never chain: a chain in their block is another coroutine's, and the chained block is that coroutine's. A
+// stream's FETCH held, another coroutine's COMMIT AND CHAIN then INSERT 7 queued; the FETCH answered, the stream's frame
+// destroyed after the chain, or not destroyed; that coroutine's COMMIT queued: nothing of the streams goes into the
+// chained block, the streams' abandoned block's ROLLBACK included -- INSERT 7 and its COMMIT told ok, kept (Huly QB-1283).
+TEST(PgsqlStartupError, TheStreamsBlockChainedByAnotherCoroutineIsLeftToIt) {
+    for (const bool destroyed : {true, false}) {
+        SCOPED_TRACE(destroyed ? "the stream's frame destroyed after the chain" : "the stream not destroyed");
+        TxSession s([](std::string const &text, int) {
+            Wish w;
+            w.hold = text.rfind("FETCH", 0) == 0 || text == "INSERT INTO T VALUES (7)";
+            return w;
+        });
+
+        auto  told  = std::make_shared<std::string>("<not told>");
+        auto &sched = qb::io::async::coro_scheduler();
+        auto  f     = sched.spawn_tracked(a_stream_to_cancel(s.db, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("FETCH") != std::string::npos; }, 5s));
+        std::string chain = "<not told>", seven = "<not told>", commit = "<not told>";
+        s.db.execute(
+            "COMMIT AND CHAIN", [&chain](qb::pg::detail::Transaction &, qb::pg::results) { chain = "ok"; },
+            [&chain](qb::pg::error::db_error const &e) { chain = e.what(); });
+        s.db.execute(
+            insert(7), [&seven](qb::pg::detail::Transaction &, qb::pg::results) { seven = "ok"; },
+            [&seven](qb::pg::error::db_error const &e) { seven = e.what(); });
+        s.backend.release(); // the FETCH: the stream queues its CLOSE behind the chain and INSERT 7 (held)
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("(7)") != std::string::npos; }, 5s));
+        qb::pg::test::pump_for(10ms);
+        if (destroyed)
+            sched.cancel_spawned(f);
+        s.db.execute(
+            "COMMIT", [&commit](qb::pg::detail::Transaction &, qb::pg::results) { commit = "ok"; },
+            [&commit](qb::pg::error::db_error const &e) { commit = e.what(); });
+        s.backend.release(); // INSERT 7
+        ASSERT_TRUE(qb::pg::test::pump_until([&commit] { return commit != "<not told>"; }, 5s)) << s.backend.read();
+        qb::pg::test::pump_for(20ms);
+        EXPECT_EQ(chain, "ok");
+        EXPECT_EQ(seven, "ok");
+        EXPECT_EQ(commit, "ok");
+        EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE FETCH COMMIT INSERT COMMIT") << s.backend.read();
+        EXPECT_FALSE(s.db.in_transaction());
     }
 }
