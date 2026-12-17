@@ -648,8 +648,8 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   coroutine's string opened or chained is left to that coroutine (one string is not seen: see queries.md). A
   caller-opened transaction is never joined and never ended: a stream started while your `begin()` is still in flight is
   its guest too (its `BEGIN` is not sent at its turn). A statement of another coroutine queued while a stream's block is
-  open runs in that block: a cancelled stream's block is rolled back, and that statement with it. See
-  [queries.md](./queries.md) (`query_stream`).
+  open runs in that block: a cancelled stream's block is rolled back, and that statement with it; nothing queued after
+  the stream's frame was destroyed runs in it. See [queries.md](./queries.md) (`query_stream`).
 
 ---
 

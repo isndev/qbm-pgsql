@@ -130,7 +130,7 @@ struct block_watch {
     state_type state      = state_type::queued;
     end_type   how        = end_type::none; ///< once ended
     end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
-    bool       not_opened = false;          ///< its BEGIN found a block already open: not this unit's (PostgreSQL's 25001)
+    bool       not_opened = false;          ///< its BEGIN not sent: a block was open (not this unit's), or its stream gone
     /// Block ends counted (block_ends_now()) at its BEGIN's turn, a stream's guest's at its entry: its block lives while equal.
     std::uint64_t                  ends_at_turn = ~std::uint64_t{0};
     bool                           streams      = false;   ///< the streams' own block's: never ended by a unit's rule

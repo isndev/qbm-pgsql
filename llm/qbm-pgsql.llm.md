@@ -644,12 +644,12 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > server error in one stream therefore aborts the block for the others that overlap
 > it. A caller-opened transaction is never joined and never ended: a stream started
 > while your own `begin()` is in flight is that block's guest too (its `BEGIN` is not
-> sent at its turn; it opens no block and ends none). One connection is one session:
-> a statement another coroutine queues while the streams' block is open runs IN it,
-> and a block a destroyed stream abandoned is rolled back -- that statement told ok,
-> then undone. A stream that may be cancelled gets a connection of its own, or nothing
-> else runs on its connection until it ended. A stream begun after another stream's
-> frame was destroyed waits for that block's ROLLBACK, then opens its own.
+> sent at its turn; it opens no block and ends none). A stream's frame destroyed: its
+> BEGIN not sent yet is never sent; its block open or its BEGIN in flight, a ROLLBACK
+> queued then is sent at its turn only if that block lives. Nothing queued after the
+> destruction runs in that block (it stays); another coroutine's statement queued
+> before, in the open block, is rolled back with it, told ok. A stream begun while that
+> ROLLBACK is to come waits, then opens its own block or is the caller's block's guest.
 
 **`cancel() -> bool` — out-of-band query cancellation.** Sends a PostgreSQL
 `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel`

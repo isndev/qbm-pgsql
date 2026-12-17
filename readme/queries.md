@@ -305,16 +305,21 @@ a string is not seen for it either. The other way, `ROLLBACK TO SAVEPOINT s; BEG
 block (the block goes on; PostgreSQL warns `25001`) reads as its end: nothing more of the streams is sent, and that
 block is the sender's to end. A stream started while the block is being ended — by the last one out, or by the
 connection after a stream's frame was destroyed (a caller's deadline, a lost `when_any`) with its block open or its
-`BEGIN` unanswered — waits for that end, then opens a block of its own: a retry after a deadline delivers its rows.
-Should the connection end meanwhile, the waiting stream is told so, as queued work is. Sharing one block also means a
-*server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never joined and
-never ended by `query_stream`.
+`BEGIN` in flight — waits for that end, then opens a block of its own, or is the guest of a block the caller opened: a
+retry after a deadline delivers its rows. Nothing is waited for after a destroyed stream whose `BEGIN` was not sent yet,
+or that was itself a guest. Should the connection end while it waits, the waiting stream is refused as any statement
+queued then is (`connection is not established; query rejected (the handle is disconnected)`). Sharing one block also
+means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
+joined and never ended by `query_stream`.
 
-**A cancelled stream rolls back what ran in its block.** One connection is one session: a statement another coroutine
-queues on the connection while the streams' block is open runs *in* that block, and a block a stream's destroyed frame
-abandoned (a caller's deadline, a lost `when_any`) is rolled back — such a statement was told ok, and is undone. The
-same holds of a unit's block (see [transaction.md](./transaction.md)). Two ways out: a stream that may be cancelled gets
-a connection of its own, or nothing else runs on its connection until the stream has ended.
+**A cancelled stream leaves nothing behind it.** When a stream's frame is destroyed (a caller's deadline, a lost
+`when_any`): its `BEGIN`, not sent yet, is never sent; its block open, or its `BEGIN` in flight, gets a `ROLLBACK`
+queued at that moment, sent at its turn only if that `BEGIN` opened the block. Nothing a program queues after the
+destruction — the same coroutine's next write included — runs inside that block: it runs outside it, and what it did
+stays. What remains of one connection being one session: a statement *another* coroutine queued before the destruction,
+while the streams' block was open or behind its `BEGIN` already sent, ran in that block and is rolled back with it, told
+ok — as in a unit's block (see [transaction.md](./transaction.md)). A stream that may be cancelled while other
+coroutines write on its connection gets a connection of its own.
 
 > **A stream started while your own `begin()` is in flight is that block's guest.** Its `BEGIN` reaches its turn after
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your

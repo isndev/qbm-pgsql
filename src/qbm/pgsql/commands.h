@@ -729,15 +729,15 @@ public:
         note_block_begin_(-1);
     }
 
-    /// A block is open at this BEGIN's turn: it is not sent; the unit or the stream it is for is told it found one open,
-    /// as a BEGIN the server answered inside a block would have told it -- without entering that block: the unit is
-    /// refused, the stream is that block's guest (Huly QB-1283).
+    /// A block open at this BEGIN's turn: not sent; its unit or stream is told it found one open, as a BEGIN answered in a
+    /// block would tell it -- the unit refused, the stream that block's guest. Its stream's frame gone before this turn (the
+    /// record abandoned): not sent either -- no block, nothing to end, nothing after it runs in one (Huly QB-1283).
     void
     at_its_turn_(bool block_open) override {
         if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
             return;
         _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
-        if (!block_open)
+        if (!block_open && !(_watch->abandoned && _watch->streams))
             return;
         (void) pop_query();
         _watch->not_opened = true;
@@ -794,16 +794,16 @@ public:
 
     void
     at_its_turn_(bool /*block_open*/) override {
-        if (next_query() == nullptr || (block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended))
+        // Sent while its count holds and its record is not ended -- and, the record abandoned (its stream's frame gone),
+        // only while its BEGIN's block lives (live()): the end queued at that destruction is never sent after a BEGIN that
+        // failed. Not sent: completed with 34000 and no sentence -- the stream writes its own and reads the code and the
+        // null fields (not_sent()); a CLOSE, COMMIT or ROLLBACK not sent is dropped (Huly QB-1283).
+        if (next_query() == nullptr
+            || (block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended
+                && (_block->live() || !_block->abandoned)))
             return;
         (void) pop_query();
-        _complete(Reply<resultset>::failure(error::db_error{
-            std::string{}, // no sentence: the stream writes its own (told_block_end()); the code and the null server
-                           // fields are what it reads (not_sent()), and nothing else reads this failure (Huly QB-1283)
-            "ERROR",
-            "34000",
-            {}
-        }));
+        _complete(Reply<resultset>::failure(error::db_error{std::string{}, "ERROR", "34000", {}}));
     }
 
     void
