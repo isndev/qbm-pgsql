@@ -12829,6 +12829,74 @@ TEST(PgsqlStartupError, AUnitResumedAtItsCommitAfterItsConnectionsDestructionTou
     startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_commit);
 }
 
+namespace startup_error_test {
+/// A unit whose body records that it ran, then inserts 7.
+qb::io::async::task<void>
+a_unit_marking(qb::pg::tcp::database &db, std::shared_ptr<bool> body_ran, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [body_ran](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        *body_ran = true;
+        (void) co_await tr.execute(insert(7));
+    });
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+/// One receive() of a co-consumer, kept.
+qb::io::async::task<void>
+receive_one(qb::pg::tcp::notify_co_consumer &c, std::shared_ptr<std::optional<qb::pg::notification>> got, std::shared_ptr<bool> done) {
+    auto n = co_await c.receive();
+    *got   = std::move(n);
+    *done  = true;
+}
+} // namespace startup_error_test
+
+// A unit whose BEGIN was answered OK, resumed after its connection's destruction, runs no body: the connection is
+// destroyed in the loop turn that read that answer, before the turn's coroutines run (async::defer from
+// on_query_complete, which runs ahead of them). The unit is told the refusal every statement gets once its connection is
+// gone; the server read its BEGIN and nothing more. Under AddressSanitizer, a body run on the destroyed connection is a
+// use after free (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDestructionRunsNoBody) {
+    TxResponder backend;
+    ASSERT_TRUE(backend.listening());
+    auto db = std::make_unique<qb::pg::tcp::database>();
+    ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+    auto *slot      = &db;
+    auto  destroyed = std::make_shared<bool>(false);
+    db->on_query_complete([slot, destroyed](qb::pg::query_info const &q) {
+        if (q.ok && q.sql.rfind("BEGIN", 0) == 0)
+            qb::io::async::defer([slot, destroyed] {
+                slot->reset();
+                *destroyed = true;
+            });
+    });
+    auto told = std::make_shared<std::string>("<not told>");
+    auto ran  = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_marking(*db, ran, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << backend.read();
+    EXPECT_TRUE(*destroyed) << "the premise: the connection destroyed in the turn that read the BEGIN's answer";
+    EXPECT_FALSE(*ran) << "the body ran on a destroyed connection";
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()});
+    EXPECT_EQ(first_words(backend.read()), "BEGIN") << backend.read();
+    backend.join();
+}
+
+// A receiver handed a gap marker reads nothing of its consumer when it is resumed after the consumer's destruction: a
+// receiver parked in receive(), a marker handed to it as a reconnected session's ready hands one (on_pg_notify_gap), the
+// consumer destroyed before the receiver's turn. It resumes with the marker; the marker's account stays the consumer's.
+// Under AddressSanitizer, reading that account is a use after free (Huly QB-1283). No server.
+TEST(PgsqlStartupError, AReceiverHandedAGapResumedAfterItsConsumersDestructionReadsNothingOfIt) {
+    auto c    = std::make_unique<qb::pg::tcp::notify_co_consumer>();
+    auto got  = std::make_shared<std::optional<qb::pg::notification>>();
+    auto done = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(startup_error_test::receive_one(*c, got, done));
+    qb::pg::test::pump_for(5ms);
+    ASSERT_FALSE(*done) << "the premise: the receiver parked";
+    c->on_pg_notify_gap(qb::io::gap_info{qb::io::gap_reason::reconnect, 0}); // handed to the parked receiver
+    ASSERT_FALSE(*done) << "the premise: handed, not resumed yet";
+    c.reset(); // the consumer destroyed before the receiver's turn
+    ASSERT_TRUE(qb::pg::test::pump_until([&done] { return *done; }, 2s)) << "never resumed";
+    ASSERT_TRUE(got->has_value());
+    EXPECT_EQ((*got)->kind, qb::pg::notification_kind::gap);
+}
+
 // The connection's destruction lets no waiter of the streams' gate go, and nothing given back afterwards does: the
 // last one out of the streams' block holds the gate (its COMMIT held by the server) and a stream waits; the connection
 // is destroyed, then the last one out's frame (its guard gives its hold back), then the waiter's -- and the other order,

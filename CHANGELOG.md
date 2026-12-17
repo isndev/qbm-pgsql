@@ -174,7 +174,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   drain failed, and `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder, under AddressSanitizer):
   `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it, each told that
-  one answer.
+  one answer; `AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDestructionRunsNoBody` (its BEGIN answered, the
+  connection destroyed in the same loop turn: no body runs),
+  `AReceiverHandedAGapResumedAfterItsConsumersDestructionReadsNothingOfIt` (a gap marker handed to a parked receiver,
+  the consumer destroyed before its turn).
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
