@@ -291,7 +291,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   one rule of the connection -- what is ended, what runs in the block and what outside, who waits and who is refused --,
   written once in readme/transaction.md ("One connection, one block", rule 3). At v3.3.0, read, not run: an abandoned
   unit's or stream's block stayed open -- a later write ran in it, never committed --, and a retry was that block's
-  guest, or sent its BEGIN into it (PostgreSQL warns 25001).
+  guest (a stream), was refused (a unit, the block open: `in_transaction()`), or sent its BEGIN into it (either, that
+  block's BEGIN not answered yet: PostgreSQL warns 25001).
   Cases (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AStatementQueuedAfterAUnitWasDestroyedRunsOutsideItsBlock` (its BEGIN not at its turn, in flight, its block open with
   a statement in flight), `AStatementQueuedAfterAStreamWasDestroyedRunsOutsideItsBlock` (the same for a stream, its

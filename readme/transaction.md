@@ -224,7 +224,9 @@ nothing queued made during a later handshake reports the earlier drain's failure
    another coroutine queued inside the block before the destruction, leads the record, and the `ROLLBACK` ends the
    block it led to; that coroutine's later statements, queued behind the `ROLLBACK`, run outside any block. The streams'
    is sent while the count of block ends taken at their `BEGIN`'s turn holds: the streams never chain, a chain in their
-   block is another coroutine's, and the chained block is left to it. The rule
+   block is another coroutine's, and the chained block is left to it -- except a `ROLLBACK AND CHAIN` later in another
+   coroutine's string, which the client does not see (below, "A connection has one transaction"): the count holds, the
+   record names the chained block, and the streams' `ROLLBACK` ends it. The rule
    is the queue's ORDER: what the queue places ahead of that `ROLLBACK` runs in the block and is undone with it -- what was
    queued before the destruction, and what a callback of a statement queued before queues later, since a callback's
    statements run under their statement --; what is queued behind it runs outside -- the same coroutine's next write
