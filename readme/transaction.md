@@ -214,7 +214,8 @@ nothing queued made during a later handshake reports the earlier drain's failure
    was cancelled. A write that must not share a stream's or a unit's end goes on another connection.
 2. **Two kinds of block are managed by the library:** a unit's (`with_transaction`), and the streams' (`query_stream`:
    the first stream opens it, later ones join, the last one out ends it). A block opened by `begin()` or a hand-written
-   `BEGIN` is the caller's, and the caller ends it.
+   `BEGIN` is the caller's, and the caller ends it -- unless a unit ends first on the same connection: a unit ends the
+   block open at the moment it ends (rule 4).
 3. **Abandoned.** The frame that owned a managed block is destroyed (a deadline, a lost `when_any`) -- a unit's frame,
    or the *last* stream of the streams' block. Its `BEGIN`, not at its turn yet, is never sent, and stops counting at
    once: a unit begun next is not refused for it. Its `BEGIN` in flight, or its block open: that block's `ROLLBACK` takes
@@ -254,9 +255,14 @@ nothing queued made during a later handshake reports the earlier drain's failure
    abandoned block's `ROLLBACK` -- then ends what the caller takes for its block: its next write runs outside any block
    and stays, and its `rollback()` is told ok and undoes nothing. A block the caller opened itself -- `begin()` on a
    connection in no block, or a hand-written `BEGIN` -- is the caller's: a unit begun there is refused, a stream there is
-   its guest, and no managed end ends it. Call `begin()` on a connection no stream and no unit is using, or use
-   `with_transaction`. A `begin()` inside a block a raw `begin()` or a hand-written string opened: the server's warning,
-   nothing more.
+   its guest, and neither the streams' end nor an abandoned block's `ROLLBACK` ends it. A unit does: a unit ends the
+   block open at the moment it ends. A unit running while the caller opens its block -- its body ended the unit's own
+   block first (its own `COMMIT`), or the unit's block ended under it -- finds that block open when its body returns,
+   and ends it as it ends one plain SQL left open on its session: `COMMIT` when it answers success, `ROLLBACK` when it
+   answers a failure; the caller's next write then runs outside any block and its `rollback()` is told ok and undoes
+   nothing. Two coroutines must not interleave blocks on one connection: call `begin()` on a connection no stream and
+   no unit is using, or use `with_transaction`. A `begin()` inside a block a raw `begin()` or a hand-written string
+   opened: the server's warning, nothing more.
 
 ### `Reply<T>` (coroutine results)
 
@@ -428,7 +434,8 @@ it has no effect on autocommit statements run outside a block.
 > **A connection has one transaction.** Statements another coroutine sends on the same connection while a unit runs
 > are inside the unit's block: committed with it, rolled back with it. A `COMMIT`, a `ROLLBACK` or a `BEGIN` sent from
 > anywhere on that connection ends or opens the block for everyone on it. When a unit answers success, it commits what
-> plain SQL left open on its own session; when it answers a failure, what is open is rolled back -- a COMMIT its body
+> plain SQL left open on its own session -- another coroutine's `begin()` after the body ended the unit's own block
+> included (rule 4 above); when it answers a failure, what is open is rolled back -- a COMMIT its body
 > sent itself stands --; on a session it did not begin in its end sends nothing. The body holds the connection's own
 > handle: what it sends after its link was lost goes on the next session, outside the unit -- the first statement on
 > the lost link was answered with the loss, and a body that reads its replies stops there. A unit or a stream begun
