@@ -2078,4 +2078,15 @@ while_alive(std::shared_ptr<bool> const &alive, Op &&op) {
     return std::forward<Op>(op)();
 }
 
+/// What a coroutine of this module answers for the statement it waited on, resumed: `err`, that statement's failure --
+/// unless its connection was destroyed meanwhile (`alive`, held by value), then the refusal every statement gets once its
+/// connection is gone, whatever the session's end told that statement. One answer for a destroyed connection, wherever
+/// the frame waited: its BEGIN, a FETCH, its COMMIT, as its other waits answer it (Huly QB-1283).
+[[nodiscard]] inline error::db_error
+resumed_error(std::shared_ptr<bool> const &alive, error::db_error err) {
+    if (alive && !*alive)
+        return pg_not_connected_error();
+    return err;
+}
+
 } // namespace qb::pg::detail

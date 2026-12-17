@@ -5197,7 +5197,7 @@ public:
                 // The failure, for a stream that joined behind it; a block its string opened, then failed: the guard's rule.
                 if (streams->block == mine)
                     streams->failed = true;
-                co_return qb::pg::Reply<void>::failure(b.error());
+                co_return qb::pg::Reply<void>::failure(detail::resumed_error(alive, b.error()));
             }
         }
 
@@ -5305,7 +5305,7 @@ public:
         if (user_exc)
             std::rethrow_exception(user_exc);
         if (failed)
-            co_return qb::pg::Reply<void>::failure(err);
+            co_return qb::pg::Reply<void>::failure(detail::resumed_error(alive, std::move(err)));
         co_return qb::pg::Reply<void>::success();
     }
 

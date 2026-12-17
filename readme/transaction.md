@@ -232,8 +232,10 @@ nothing queued made during a later handshake reports the earlier drain's failure
    end already ended, leaves nothing to end: nothing is queued for it. A frame touches nothing of a connection that was
    destroyed -- a unit's or a stream's, destroyed after it or resumed after it (its session ended, the connection
    destroyed before the frame's turn): resumed, it is told `connection is not established; query rejected (the handle
-   is disconnected)`. A stream destroyed while another stream still shares the block abandons nothing: the block lives
-   on with its sharer, and rule 1 holds for whatever anyone queues -- the destroyed stream's own coroutine included.
+   is disconnected)` wherever it waited -- the gate, its `BEGIN`, a `FETCH`, its body, its `COMMIT` --, never the words
+   the session's end failed its statement with (`database disconnected by client`). A stream destroyed while another
+   stream still shares the block abandons nothing: the block lives on with its sharer, and rule 1 holds for whatever
+   anyone queues -- the destroyed stream's own coroutine included.
    While that `ROLLBACK` is to come, whoever owned the block: a stream begun waits for its answer, then opens its own
    block or is the guest of a block the caller opened since (the session ending meanwhile, the waiting stream is told
    `connection is not established; query rejected (the handle is disconnected)`, as a statement queued after that end
