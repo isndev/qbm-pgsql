@@ -12782,10 +12782,13 @@ struct resumed_after {
 namespace startup_error_test {
 /// The session ends (disconnect()) -- what the drain failed hands the waiting frame to the scheduler -- and the
 /// connection is destroyed before the scheduler's next pass: deferred as the hooks' text prescribes (async::defer), then
-/// at once. The frame reads its connection's liveness, held by value, after its resumption, and is told what a statement
-/// is told at its connection's end. Under AddressSanitizer, a use after free is the failure (Huly QB-1283).
+/// at once. The frame reads its connection's liveness, held by value, after its resumption, and is told the refusal every
+/// statement gets once its connection is gone, word for word, wherever it waited -- never what the session's end told
+/// the statement it waited on ("database disconnected by client"). Under AddressSanitizer, a use after free is the
+/// failure (Huly QB-1283).
 inline void
 resumed_after_its_connections_destruction(waiting_at at) {
+    const std::string refusal = qb::pg::detail::pg_not_connected_error().what();
     for (const bool deferred : {true, false}) {
         SCOPED_TRACE(deferred ? "the destruction deferred past the step" : "destroyed in the same step");
         resumed_after r(at);
@@ -12798,15 +12801,15 @@ resumed_after_its_connections_destruction(waiting_at at) {
             r.db.reset();
         ASSERT_TRUE(qb::pg::test::pump_until([&r] { return *r.told != "<not told>"; }, 5s)) << "never resumed";
         EXPECT_FALSE(r.db) << "the premise: destroyed before the frame's resumption";
-        EXPECT_NE(*r.told, "ok");
+        EXPECT_EQ(*r.told, refusal);
         r.backend.release();
     }
 }
 } // namespace startup_error_test
 
-// No coroutine of the module touches its connection after the connection's destruction when it is RESUMED after it:
-// one case per place a frame waits -- a stream at the gate, at its BEGIN, at its FETCH; a unit at its BEGIN, at its
-// body's statement, at its COMMIT (Huly QB-1283).
+// No coroutine of the module touches its connection after the connection's destruction when it is RESUMED after it, and
+// each is told the same refusal: one case per place a frame waits -- a stream at the gate, at its BEGIN, at its FETCH;
+// a unit at its BEGIN, at its body's statement, at its COMMIT (Huly QB-1283).
 TEST(PgsqlStartupError, AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing) {
     startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::gate);
 }

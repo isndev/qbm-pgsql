@@ -168,10 +168,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `query_stream()` after any of its waits, `with_transaction` after its body or its COMMIT, the notification receiver
   after a gap was handed to it. Each now holds its connection's liveness by value and reads it after each resumption
   before it touches the connection; a frame that finds it gone is told `connection is not established; query rejected
-  (the handle is disconnected)`. At v3.3.0, read, not run: `query_stream()`'s CLOSE after a FETCH the drain failed, and
-  `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
+  (the handle is disconnected)` wherever it waited -- the gate, its BEGIN, a FETCH, the body, its COMMIT --, never the
+  words the session's end failed its statement with (`database disconnected by client`), one answer written once
+  (`resumed_error()` beside `while_alive()`). At v3.3.0, read, not run: `query_stream()`'s CLOSE after a FETCH the
+  drain failed, and `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder, under AddressSanitizer):
-  `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it.
+  `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it, each told that
+  one answer.
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already

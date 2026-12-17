@@ -23,7 +23,7 @@
 #include <qb/io/async/coroutine.h>
 #include <qb/utility/compat.h>
 
-#include "./commands.h" // pg_not_connected_error(), begin_watched(), block_owner, sync_point()
+#include "./commands.h" // pg_not_connected_error(), begin_watched(), block_owner, sync_point(), resumed_error()
 #include "./common.h"
 #include "./pg_reply.h"
 #include "./transaction.h"
@@ -144,7 +144,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
             if (watch.live())
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
         }
-        co_return ::qb::pg::Reply<T>::failure(b.ok() ? error::db_error{pg_not_connected_error()} : b.error());
+        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, b.error())); // ok only with the connection gone
     }
 
     enum class Catch : std::uint8_t { none, transaction_abort, rethrow };
@@ -220,7 +220,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
     if (watch.live())
         (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-    co_return ::qb::pg::Reply<T>::failure(c.error());
+    co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, c.error()));
 }
 
 } // namespace qb::pg::detail
