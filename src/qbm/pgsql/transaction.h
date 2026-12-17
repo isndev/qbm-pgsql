@@ -123,20 +123,20 @@ struct await_frame {
 /// ends. The unit decides on THIS record at a sync point, never on the connection's status when its coroutine happens to
 /// run: by then the block may have ended and another unit begun one of its own (Huly QB-1283).
 struct block_watch {
-    enum class state_type : std::uint8_t { none, queued, open, failed, ended }; // none: no BEGIN of it queued
+    enum class state_type : std::uint8_t { queued, open, failed, ended }; // queued: not opened (yet)
     /// How it ended: by a statement the server accepted -- COMMIT, ROLLBACK, PREPARE TRANSACTION --; against the statement
     /// meant to end it -- answered with an ERROR, or a COMMIT answered ROLLBACK --; by the end of the session.
     enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost };
-    state_type state      = state_type::none;
+    state_type state      = state_type::queued;
     end_type   how        = end_type::none; ///< once ended
     end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
     bool       not_opened = false;          ///< its BEGIN not sent: a block was open (not this unit's), or its stream gone
     /// Block ends counted (block_ends_now()) at its BEGIN's turn, a stream's guest's at its entry: its block lives while equal.
     std::uint64_t                  ends_at_turn = ~std::uint64_t{0};
-    bool                           streams      = false;   ///< the streams' own block's: never ended by a unit's rule
+    bool                           counted      = false;   ///< its BEGIN's node took a count of the BEGINs queued, not given back
     std::uint32_t                  seats        = 0;       ///< the streams holding a seat in the streams' block it records
     bool                           abandoned    = false;   ///< its owner is gone: the connection ends the block
-    Transaction                   *root         = nullptr; ///< the connection, while it keeps the record
+    Transaction                   *root         = nullptr; ///< the connection, while it holds its BEGIN's node or the record armed
     std::optional<error::db_error> error{};                ///< the last error a statement of the block was answered
 
     /// Open on the server, sound or failed: the connection keeps it.

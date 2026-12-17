@@ -312,14 +312,8 @@ queued then is (`connection is not established; query rejected (the handle is di
 means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
 joined and never ended by `query_stream`.
 
-**A cancelled stream.** The rules -- one connection, one block; what an abandoned block leaves; who may enter a block
-the library manages -- are written once, in [transaction.md](./transaction.md#one-connection-one-block). For the
-streams: when the *last* stream of their block is destroyed (a caller's deadline, a lost `when_any`), its `BEGIN`, not
-sent yet, is never sent, and its block open, or its `BEGIN` in flight, gets a `ROLLBACK` queued at that moment, sent at
-its turn only if that block still lives -- so nothing a program queues after that destruction runs inside it. A stream
-destroyed while another stream still shares the block abandons nothing: the block lives on, and whatever anyone queues
-runs in it while it is open -- the destroyed stream's own coroutine's next write included, committed or rolled back with
-the sharer's block. A write that must not share a stream's end goes on another connection.
+**A cancelled stream.** What a destroyed stream leaves -- and who may enter a block the library manages -- is written
+once, in [transaction.md](./transaction.md#one-connection-one-block).
 
 > **A stream started while your own `begin()` is in flight is that block's guest.** Its `BEGIN` reaches its turn after
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your

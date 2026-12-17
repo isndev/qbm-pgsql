@@ -111,7 +111,7 @@ other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string 
                     throw qb::pg::transaction_abort{one.error()};
             }
         });
-        if (retries && !r.ok() && std::string{r.error().what()}.find("already in a transaction block") != std::string::npos) {
+        if (retries && !r.ok() && std::string{r.error().what()}.find("being begun or being rolled back") != std::string::npos) {
             co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
             continue;
         }
@@ -1206,7 +1206,7 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoAnotherUnitsBlock) {
     qb::io::async::coro_scheduler().spawn(read_write_unit(*db_, read_only, insert_told, a, a_done));
     qb::io::async::coro_scheduler().spawn(read_only_unit(*db_, b, b_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, std::chrono::seconds(10)));
-    EXPECT_NE(b.find("already in a transaction block"), std::string::npos) << "the second unit: " << b;
+    EXPECT_NE(b.find("being begun or being rolled back"), std::string::npos) << "the second unit: " << b;
     EXPECT_EQ(read_only, "off") << "the first unit's block runs under the mode of the second's BEGIN";
     EXPECT_EQ(insert_told, "ok");
     EXPECT_EQ(a, "ok");
@@ -1247,7 +1247,7 @@ TEST_F(AdvancedTransactionTest, ARefusedUnitSendsNothingIntoABlockPlainSqlOpened
         qb::io::async::coro_scheduler().spawn(plain_read_write_block(*db_, typed, read_only, insert_told, a, a_done));
         qb::io::async::coro_scheduler().spawn(read_only_unit(*db_, b, b_done));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, std::chrono::seconds(10)));
-        EXPECT_NE(b.find("already in a transaction block"), std::string::npos) << "the unit: " << b;
+        EXPECT_NE(b.find("being begun or being rolled back"), std::string::npos) << "the unit: " << b;
         EXPECT_EQ(read_only, "off") << "the block runs under the mode of the unit's BEGIN";
         EXPECT_EQ(insert_told, "ok");
         EXPECT_EQ(a, "ok");

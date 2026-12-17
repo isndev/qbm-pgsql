@@ -167,11 +167,10 @@ PREPARE TRANSACTION) is not guessed: one that ran ended the block, rolled back (
 PostgreSQL 18.7) -- the status stays as it was until the ReadyForQuery says which, and `last_transaction_failed()` is
 set there when the block ended; a later statement of a string is read at the ReadyForQuery too (an `INSERT ...; COMMIT`
 whose COMMIT fails reads failed and open until `Z:I`). `with_transaction` -- and a `query_stream`'s own block -- acts on
-ITS block, on the server's word. A unit begun while a block is open, or while another unit's BEGIN is queued and not
-answered yet, is refused at its entry, "connection already in a transaction block", and sends nothing. Its BEGIN arms a
-record of the block it opens (a BEGIN that finds a block open all the same is refused, and the body never runs); every
-decision after it is taken once
-each statement queued before has had its ReadyForQuery, on that record -- never on `in_transaction()` when the coroutine
+ITS block, on the server's word. Who is refused at the entry, and with which words, is rule 4 of "One connection, one
+block" below; a unit refused sends nothing. Its BEGIN arms a record of the block it opens (a BEGIN that finds a block
+open all the same is refused, and the body never runs); every decision after it is taken once each statement queued
+before has had its ReadyForQuery, on that record -- never on `in_transaction()` when the coroutine
 happens to run: a COMMIT that ran and failed leaves the session idle, and another unit of work may have begun a block of
 its own by then. When the body returns: the block open and sound, COMMIT; open and failed, ROLLBACK and 25P02; ended by
 the body with a COMMIT, a ROLLBACK or a PREPARE TRANSACTION the server accepted, nothing is sent for it and the body's
@@ -186,10 +185,8 @@ block is open there, a block it opens left open --, the unit's own failure the l
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline
-(`with_deadline()`), which destroys the wrapper. A wrapper whose frame is destroyed leaves its block to the connection,
-which ends it by the one rule of an abandoned block, the streams' too: its BEGIN not sent yet is never sent; else its
-ROLLBACK is queued at once, behind what is queued then, and sent at its turn only if the block still lives -- nothing if
-it ended (see "One connection, one block").
+(`with_deadline()`), which destroys the wrapper. A wrapper whose frame is destroyed leaves its block to the rule of an
+abandoned block (rule 3 of "One connection, one block").
 A server that holds a
 ReadyForQuery holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that
 rule and the next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result:
@@ -219,22 +216,32 @@ nothing queued made during a later handshake reports the earlier drain's failure
    the first stream opens it, later ones join, the last one out ends it). A block opened by `begin()` or a hand-written
    `BEGIN` is the caller's, and the caller ends it.
 3. **Abandoned.** The frame that owned a managed block is destroyed (a deadline, a lost `when_any`) -- a unit's frame,
-   or the *last* stream of the streams' block: its `BEGIN`, not sent yet, is never sent (and stops counting at once: a unit
-   begun next is not refused for it); its `BEGIN` in flight, or its block open, that block's `ROLLBACK` is queued at the
-   destruction, behind what is queued then, and sent at its turn only if the block still lives. So nothing queued after the
-   destruction runs in that block, and what was queued before it, in it, is undone with it. A stream destroyed while
-   another stream still shares the block abandons nothing: the block lives on with its sharer, and rule 1 holds for
-   whatever anyone queues -- the destroyed stream's own coroutine included. A stream begun while an abandoned streams'
-   block's `ROLLBACK` is to come waits for it, then opens its own block or is the guest of a block the caller opened; the
-   connection down meanwhile, it is refused as every statement queued then is.
+   or the *last* stream of the streams' block. Its `BEGIN`, not at its turn yet, is never sent, and stops counting at
+   once: a unit begun next is not refused for it. Its `BEGIN` in flight, or its block open: that block's `ROLLBACK` takes
+   its place in the connection's queue at the destruction, and is sent at its turn only if the block still lives. The rule
+   is the queue's ORDER: what the queue places ahead of that `ROLLBACK` runs in the block and is undone with it -- what was
+   queued before the destruction, and what a callback of a statement queued before queues later, since a callback's
+   statements run under their statement --; what is queued behind it runs outside -- the same coroutine's next write
+   included. A `BEGIN` that went without opening a block (answered with an error, refused at its turn, failed by the
+   session's end), or a block the session's end already ended, leaves nothing to end: nothing is queued for it. A frame
+   that outlives its connection calls nothing of it. A stream destroyed while another stream still shares the block abandons nothing: the block lives on with its
+   sharer, and rule 1 holds for whatever anyone queues -- the destroyed stream's own coroutine included. While that
+   `ROLLBACK` is to come, whoever owned the block: a stream begun waits for its answer, then opens its own block or is the
+   guest of a block the caller opened since (the connection down meanwhile, it is refused as every statement queued then
+   is); a unit begun is refused while that block is open or its `BEGIN` in flight (rule 4).
 4. **Entered.** Nothing enters a managed block by a `BEGIN` of its own when the client knows the block: a unit begun
-   while another unit's or the streams' `BEGIN` is queued, or their block is open, is refused; a stream there is that
-   block's guest. A `begin()` is not refused: called while the streams' `BEGIN` is in flight or their block is open, it is
-   sent, PostgreSQL answers it inside that block (`25001`: nothing opens), and the caller is told ok; the streams' end --
-   the last one out's `COMMIT`, or the `ROLLBACK` of a destroyed stream -- then ends what the caller takes for its block:
-   its next write runs outside any block and stays, and its `rollback()` is told ok and undoes nothing. Call `begin()` on a
-   connection no stream and no unit is using, or use `with_transaction`. A `begin()` inside a block a raw `begin()` or a
-   hand-written string opened: the server's warning, nothing more.
+   while a unit's or the streams' `BEGIN` is queued, or a block is open, is refused -- "a transaction block is open, being
+   begun or being rolled back on this connection; units do not nest (a SAVEPOINT inside a unit); after a deadline, retry
+   once the abandoned block has ended" --; a stream there is that block's guest. A `begin()` is not refused: called while
+   a managed block's `BEGIN` is queued or in flight, or its block is open -- the streams', or a unit's (another
+   coroutine's, or the unit's own body) --, it is sent, PostgreSQL answers it inside that block (`25001`: nothing opens),
+   and the caller is told ok; that block's end -- the last one out's `COMMIT`, the unit's `COMMIT` or `ROLLBACK`, an
+   abandoned block's `ROLLBACK` -- then ends what the caller takes for its block: its next write runs outside any block
+   and stays, and its `rollback()` is told ok and undoes nothing. A block the caller opened itself -- `begin()` on a
+   connection in no block, or a hand-written `BEGIN` -- is the caller's: a unit begun there is refused, a stream there is
+   its guest, and no managed end ends it. Call `begin()` on a connection no stream and no unit is using, or use
+   `with_transaction`. A `begin()` inside a block a raw `begin()` or a hand-written string opened: the server's warning,
+   nothing more.
 
 ### `Reply<T>` (coroutine results)
 
@@ -672,11 +679,9 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
 - **Overlapping `query_stream` calls share one transaction.** A session has a single transaction, so streams that
   overlap on one connection do **not** each open one: the first `BEGIN`s, later ones join, and the last one out commits
   — or rolls back if *any* of them failed — only while the client reads that block as theirs: a block another
-  coroutine's string opened or chained is left to that coroutine (one string is not seen: see queries.md). A
-  caller-opened transaction is never joined and never ended: a stream started while your `begin()` is still in flight is
-  its guest too (its `BEGIN` is not sent at its turn). While a block is open, every statement of the connection runs in
-  it, and what an abandoned block leaves is the one rule of [One connection, one block](#one-connection-one-block). See
-  [queries.md](./queries.md) (`query_stream`).
+  coroutine's string opened or chained is left to that coroutine (one string is not seen: see queries.md). Who enters
+  a block -- yours included --, and what an abandoned block leaves: [One connection, one block](#one-connection-one-block).
+  See [queries.md](./queries.md) (`query_stream`).
 
 ---
 

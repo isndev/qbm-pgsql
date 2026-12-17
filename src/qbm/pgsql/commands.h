@@ -694,10 +694,10 @@ public:
     }
 };
 
+inline void give_back_begin(Transaction &tr, block_watch &watch) noexcept; // the count's one giver (below)
 /**
- * @brief The BEGIN of a block a unit of work watches: told by the root, at its own `BEGIN` tag, whether it OPENED the
- *        block -- the connection then keeps the unit's record -- or found one open (Huly QB-1283).
- * @details Its statement fails and succeeds as any statement's node does (`Query`).
+ * @brief The BEGIN of a block a unit of work watches: told by the root, at its own `BEGIN` tag, that it OPENED the block
+ *        -- the connection then keeps the record --; it fails and succeeds as any statement's node does (Huly QB-1283).
  */
 class BlockBegin final : public Transaction {
     [[nodiscard]] bool
@@ -713,9 +713,7 @@ public:
         : Transaction(parent)
         , _watch(std::move(watch))
         , _complete(std::move(complete)) {
-        _turn_check   = true;
-        _watch->state = block_watch::state_type::queued; // until answered or dropped, another unit is refused at its entry
-        note_block_begin_(+1);
+        _turn_check = true;
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
             [this](auto const &err) {
@@ -724,21 +722,24 @@ public:
                 if (_parent)
                     _parent->on_sub_command_failed(err);
             })));
+        for (Transaction *t = this; t != nullptr; t = t->parent()) // built: the link (block_watch::root), the connection
+            _watch->root = t;
+        _watch->counted = true; // until given back (give_back_begin()), another unit is refused at its entry
+        note_block_begin_(+1);
     }
 
-    ~BlockBegin() {
-        note_block_begin_(_watch->abandoned && _watch->ends_at_turn == ~std::uint64_t{0} ? 0 : -1);
+    ~BlockBegin() { // its end -- answered, refused, drained, discarded: the link cut if no block opened, the count given back
+        _watch->root = _watch->live() ? _watch->root : nullptr;
+        give_back_begin(*this, *_watch);
     }
 
-    /// A block open at this BEGIN's turn: not sent; its unit or stream is told it found one open (the unit refused, the
-    /// stream that block's guest). Its owner's frame destroyed before this turn (abandoned, a unit's or the streams'): not
-    /// sent either, and it stopped counting at that destruction (end_abandoned_block_()): its node gives none back (QB-1283).
+    /// A block open at this BEGIN's turn, or its owner's frame destroyed before it (abandoned): not sent; a unit or stream
+    /// is told it found one open (the unit refused, the stream that block's guest), an abandoned one is gone (QB-1283).
     void
     at_its_turn_(bool block_open) override {
         if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
             return;
-        if (!_watch->abandoned)
-            _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
+        _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
         if (!block_open && !_watch->abandoned)
             return;
         (void) pop_query();
@@ -747,9 +748,8 @@ public:
     }
 
     void
-    on_block_begin_(bool opened) noexcept override {
-        if (opened) // always: sent only on an idle status, its tag reads that status
-            watch_block_(_watch);
+    on_block_begin_(bool /*opened*/) noexcept override {
+        watch_block_(_watch); // it opened the block, always: sent only on an idle status, and its tag reads that status
     }
 };
 
@@ -1926,17 +1926,17 @@ stream_statement(Transaction &tr, std::string sql, std::shared_ptr<block_watch> 
 }
 
 /// The owner of a watched block: a frame destroyed while its block may be open -- a caller's deadline, a when_any lost
-/// -- leaves that block to the connection, which ends it by the one rule of an abandoned block (end_abandoned_block_()),
-/// the streams' too: its BEGIN not at its turn never sent, else its ROLLBACK queued at the destruction. A frame that
-/// finishes finds its block ended, or never opened: nothing to do (Huly QB-1283).
+/// -- leaves that block to the connection, which ends it by the one rule of an abandoned block (end_abandoned_block_()).
+/// It reaches the connection through the record's link only (block_watch::root): set while the connection holds the
+/// BEGIN's node or the record armed, cut by that node's end without a block, by the block's end, by the session's end and
+/// by the connection's destruction -- so a frame that finishes, or outlives its connection or its node, calls nothing: its
+/// block ended, never opened, or its BEGIN went without one, and there is nothing to end (Huly QB-1283).
 struct block_owner {
-    Transaction                 *tr;
     std::shared_ptr<block_watch> watch;
 
     ~block_owner() {
-        if (watch->state == block_watch::state_type::ended || watch->not_opened)
-            return;
-        (void) tr->end_abandoned_block_(watch);
+        if (watch->root != nullptr)
+            (void) watch->root->end_abandoned_block_(watch);
     }
 };
 
@@ -2057,6 +2057,14 @@ rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &
     } catch (...) { // an allocation failure: the block stays open, as it would have without its end
         return false;
     }
+}
+
+/// The count of the BEGINs queued (note_block_begin_()) given back for one record, once: by its BEGIN node's end or by its
+/// abandonment before that BEGIN's turn, whichever comes first -- the record holds it until then (Huly QB-1283).
+inline void
+give_back_begin(Transaction &tr, block_watch &watch) noexcept {
+    if (std::exchange(watch.counted, false))
+        tr.note_block_begin_(-1);
 }
 
 } // namespace qb::pg::detail

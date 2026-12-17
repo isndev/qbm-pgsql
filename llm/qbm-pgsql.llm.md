@@ -642,17 +642,9 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > while the client reads that block as theirs (never a block another coroutine's
 > string opened or chained). A
 > server error in one stream therefore aborts the block for the others that overlap
-> it. A caller-opened transaction is never joined and never ended: a stream started
-> while your own `begin()` is in flight is that block's guest too (its `BEGIN` is not
-> sent at its turn; it opens no block and ends none). One connection is one block:
-> while it is open EVERY statement of the connection runs in it, whoever queued it.
-> The LAST stream of the block destroyed (or a unit's frame): its BEGIN not sent yet
-> is never sent; its block open or its BEGIN in flight, a ROLLBACK queued then is sent
-> at its turn only if that block lives, so nothing queued after runs in it. A stream
-> destroyed while another shares the block abandons nothing: what is queued after runs
-> in the shared block. A begin() is not refused there: called while the streams' BEGIN
-> is in flight or their block open, it is told ok and the streams' end ends it.
-> Rules: readme/transaction.md, "One connection, one block".
+> it. Who enters a block -- your own `begin()`'s included --, what an abandoned block
+> (a unit's, or the LAST stream's) leaves, and what a `begin()` meets in a block the
+> library manages: readme/transaction.md, "One connection, one block".
 
 **`cancel() -> bool` — out-of-band query cancellation.** Sends a PostgreSQL
 `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel`

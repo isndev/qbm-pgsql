@@ -86,11 +86,11 @@ failed_transaction_error() {
     };
 }
 
-/// A transaction is in progress on the connection -- or another unit's BEGIN was answered first: not this unit's to run in.
+/// A block is open, being begun or being rolled back on the connection: not this unit's to run in -- one text for each.
 inline error::db_error
 nested_transaction_error() {
-    return error::client_error{"with_transaction: connection already in a transaction block; nested transactions are not "
-                               "supported (PostgreSQL flattens them, silently losing isolation) — use a SAVEPOINT instead"};
+    return error::client_error{"with_transaction: a transaction block is open, being begun or being rolled back on this connection; units "
+                               "do not nest (a SAVEPOINT inside a unit); after a deadline, retry once the abandoned block has ended"};
 }
 
 /// What a block its body ended itself is told: success when it ended by the statement the server accepted (a COMMIT, a
@@ -128,11 +128,11 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     // BEGIN while already in a block warns 25001 and flattens the nesting — the inner scope's
     // COMMIT/ROLLBACK would end the OUTER transaction and the other scope's writes would run
     // outside any transaction (silent lost isolation). Reject it loudly; use SAVEPOINTs to nest.
-    // Nor while another unit's BEGIN is queued and not answered yet: it opens a block this unit would land in -- its
-    // BEGIN, with its mode and its statement timeout, run in the other's block before it is refused (Huly QB-1283).
+    // Nor while a BEGIN of a unit or of the streams is queued and not answered: it opens a block this unit would land in
+    // -- its BEGIN, its mode and its statement timeout, run in the other's block before it is refused (Huly QB-1283).
     if (tr.in_transaction() || tr.block_begin_queued())
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
-    block_owner         owner{&tr, std::make_shared<block_watch>()};
+    block_owner         owner{std::make_shared<block_watch>()};
     block_watch        &watch   = *owner.watch;
     const std::uint64_t session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
     auto                b       = co_await begin_watched(tr, mode, owner.watch);
@@ -234,9 +234,9 @@ namespace qb::pg {
  * the block ITS BEGIN opened, once every statement queued before has had its ReadyForQuery: open and sound, COMMIT;
  * open and failed, or `transaction_abort` / an exception from the body, ROLLBACK; ended by the body, nothing is sent for
  * it and its value is the success unless the block ended against the statement meant to end it; a failed COMMIT is
- * followed by ROLLBACK only when its ReadyForQuery left the block open (`E`). A frame destroyed while its block is open
- * leaves that block to the connection, which rolls it back by the same rule. Refused at its entry -- nothing sent --
- * while a block is open or another unit's BEGIN is queued (Huly QB-1283).
+ * followed by ROLLBACK only when its ReadyForQuery left the block open (`E`). A frame destroyed leaves its block to the
+ * rule of an abandoned block (readme/transaction.md, "One connection, one block"). Refused at its entry -- nothing sent
+ * -- while a block is open or a BEGIN of a unit or of the streams is queued (Huly QB-1283).
  *
  * A connection has one transaction: statements another coroutine sends on it while the unit runs are inside the unit's
  * block, and a COMMIT, a ROLLBACK or a BEGIN sent from anywhere on it ends or opens the block for everyone. A block
