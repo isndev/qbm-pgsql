@@ -8230,11 +8230,14 @@ unit_of_work(qb::pg::tcp::database &db, std::string sql, std::string &verdict, b
 
 /// Another unit of work on the same connection: it waits until the connection is out of a block (or, `retries`, calls
 /// with_transaction and tries again when told the connection is in one), then runs two statements in a transaction.
+/// Each wait is a timer of the loop, never a yield: a yield is resumed again in the same turn of the loop, up to 65536
+/// times, so a refused unit retried that way spends the turn's CPU before the loop reads the server's answer -- on a
+/// Debug build sharing its CPUs with three more binaries (ctest -j4), past the case's bound.
 qb::io::async::task<void>
 other_unit(qb::pg::tcp::database &db, std::string first, std::string second, bool const &go, bool retries, std::string &verdict, bool &done) {
     for (;;) {
         if (!go || (!retries && db.in_transaction())) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            co_await qb::io::async::sleep(1ms);
             continue;
         }
         auto r = co_await qb::pg::with_transaction(db, [&first, &second](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
@@ -8246,7 +8249,7 @@ other_unit(qb::pg::tcp::database &db, std::string first, std::string second, boo
                 throw qb::pg::transaction_abort{two.error()};
         });
         if (retries && !r.ok() && std::string{r.error().what()}.find("being begun or being rolled back") != std::string::npos) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            co_await qb::io::async::sleep(1ms);
             continue;
         }
         verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
