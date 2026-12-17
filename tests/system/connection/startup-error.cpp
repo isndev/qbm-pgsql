@@ -12669,7 +12669,18 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
             },
             10s);
         EXPECT_TRUE(quiet) << "a frame never told";
-        qb::pg::test::pump_for(5ms);
+        // Everything queued before it has had its answer once a statement queued now is answered: the queue's order.
+        bool drained = false;
+        db->execute(
+            "SELECT 'quiet'", [&drained](qb::pg::detail::Transaction &, qb::pg::results) { drained = true; },
+            [&drained](qb::pg::error::db_error const &) { drained = true; });
+        EXPECT_TRUE(qb::pg::test::pump_until(
+            [&] {
+                release();
+                return drained;
+            },
+            10s))
+            << "the connection's queue never drained";
         EXPECT_FALSE(static_cast<qb::pg::detail::Transaction &>(*db).block_begin_queued());
         EXPECT_FALSE(db->in_transaction()) << "a block left open";
         auto probe = std::make_shared<std::string>("<not told>");
