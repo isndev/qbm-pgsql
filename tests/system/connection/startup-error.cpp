@@ -12946,6 +12946,46 @@ TEST(PgsqlStartupError, AHoldOfAnEndedSessionLeavesTheNextSessionsGateOpen) {
     }
 }
 
+// A stream let go by the session's end and resumed after its connection's destruction is told the refusal, whatever is
+// given back to the gate after that destruction: the last one out's COMMIT is answered -- its frame due to resume first
+// --, then in the same loop turn disconnect() lets the waiting stream go behind it and the connection is destroyed
+// (async::defer from on_query_complete). The last one out then gives its hold back to a gate the destruction emptied:
+// nothing to give back to, and the stream that resumes next finds no hold (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamLetGoAsItsConnectionIsDestroyedIsToldTheRefusal) {
+    const std::string refusal = qb::pg::detail::pg_not_connected_error().what();
+    TxResponder       backend([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "COMMIT";
+        return w;
+    });
+    ASSERT_TRUE(backend.listening());
+    auto db = std::make_unique<qb::pg::tcp::database>();
+    ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+    auto &sched = qb::io::async::coro_scheduler();
+    auto  last = std::make_shared<std::string>("<not told>"), waiter = std::make_shared<std::string>("<not told>");
+    sched.spawn(a_stream_to_cancel(*db, last));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("COMMIT") != std::string::npos; }, 5s));
+    sched.spawn(a_stream_to_cancel(*db, waiter));
+    qb::pg::test::pump_for(20ms);
+    ASSERT_EQ(*waiter, "<not told>") << "the premise: it waits at the gate";
+    auto *slot      = &db;
+    auto  destroyed = std::make_shared<bool>(false);
+    db->on_query_complete([slot, destroyed](qb::pg::query_info const &q) {
+        if (q.ok && q.sql == "COMMIT")
+            qb::io::async::defer([slot, destroyed] {
+                (*slot)->disconnect();
+                slot->reset();
+                *destroyed = true;
+            });
+    });
+    backend.release(); // the COMMIT answered: the last one out's frame is due to resume before the waiter's
+    ASSERT_TRUE(qb::pg::test::pump_until([&waiter] { return *waiter != "<not told>"; }, 5s)) << "the waiter never told";
+    EXPECT_TRUE(*destroyed) << "the premise: the connection destroyed in the turn that read the COMMIT's answer";
+    EXPECT_EQ(*last, "ok") << "its COMMIT was answered";
+    EXPECT_EQ(*waiter, refusal);
+    backend.join();
+}
+
 // The connection's destruction lets no waiter of the streams' gate go, and nothing given back afterwards does: the
 // last one out of the streams' block holds the gate (its COMMIT held by the server) and a stream waits; the connection
 // is destroyed, then the last one out's frame (its guard gives its hold back), then the waiter's -- and the other order,
