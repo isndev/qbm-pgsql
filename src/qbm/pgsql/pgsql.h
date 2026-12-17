@@ -5144,7 +5144,7 @@ public:
             mine               = _stream_block;
             mine->streams      = true; // ended by the streams' own rule, never a unit's (watch_block_())
         }
-        bool registered = mine != nullptr; // holds a seat in the streams' block
+        bool registered = mine != nullptr;     // holds a seat in the streams' block
         bool closing = false, ran_out = false; // this stream ends that block; its frame ran to its end (no wait left)
         if (registered)
             ++mine->seats;
