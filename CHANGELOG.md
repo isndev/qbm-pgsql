@@ -325,6 +325,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five cases beside it (a stream at
   its BEGIN, at its FETCH; a unit at its BEGIN, after its body, at its COMMIT: the session ended, the connection destroyed
   before the frame's turn), `AStreamWaitingWhenItsConnectionIsDestroyedIsNeverResumed`,
+  `AHoldOfAnEndedSessionLeavesTheNextSessionsGateOpen` (the last one out's hold, an abandoned unit's point: each goes
+  back with its owner at the session's end, which zeroes nothing; the next session's stream runs),
   `AUnitsBlockIsEndedWhereverItsChainLedIt` (its body's chain in flight; another coroutine's `COMMIT; BEGIN`),
   `TheStreamsBlockChainedByAnotherCoroutineIsLeftToIt`; on PostgreSQL 18.7
   (`tests/integration/transaction/transaction-advanced.cpp`):

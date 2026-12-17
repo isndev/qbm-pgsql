@@ -1088,7 +1088,7 @@ private:
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
-        _streams->end_session(); // every hold given back, the waiters let go: they are told what every statement is
+        _streams->end_session(); // the waiters let go, told what every statement is; each hold goes back with its owner
         for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
             if (!frame->failed) {
                 frame->failed = true;
@@ -5479,9 +5479,9 @@ private:
     /// `failed`: a stream of that block failed, so its last one out sends ROLLBACK. The gate is a COUNT of holds: one
     /// taken by the last one out while it ends the streams' block, one by each point the rule of an abandoned block
     /// queues behind that block's ROLLBACK (queue_stream_point_()); each hold has one owner, which gives it back once
-    /// (give_back()); at zero the waiters go. The session's end gives every hold back and lets the waiters go -- each then
-    /// refused as a statement queued after that end is --; the connection's destruction forgets the holds and the
-    /// waiters, and lets none go. A waiter is resumed from the scheduler's next drain, never here.
+    /// (give_back()); at zero the waiters go. The session's end lets the waiters go -- each refused as a statement
+    /// queued after that end is -- and gives no hold back: it drains or resumes every holder, which then gives its own.
+    /// The connection's destruction forgets the holds and the waiters, lets none go. Waiters resume from the scheduler.
     struct stream_gate {
         std::vector<std::coroutine_handle<>> waiters;
         std::shared_ptr<detail::block_watch> block; ///< the record of the block the streams opened, while it is theirs
@@ -5494,12 +5494,12 @@ private:
         }
         void
         give_back() noexcept {
-            if (holds != 0 && --holds == 0)
+            if (holds != 0 && --holds == 0) // zero before a give-back only after forget(): nothing to give back to
                 let_go();
         }
         void
         end_session() noexcept {
-            holds = 0;
+            // No hold given back here: each holder, drained or resumed by this end, gives its own back in that pass.
             let_go();
         }
         void

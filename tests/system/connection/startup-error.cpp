@@ -12897,6 +12897,55 @@ TEST(PgsqlStartupError, AReceiverHandedAGapResumedAfterItsConsumersDestructionRe
     EXPECT_EQ((*got)->kind, qb::pg::notification_kind::gap);
 }
 
+// A hold of the streams' gate goes back with its owner at the session's end, and the next session's gate is open: the
+// last one out of the streams' block (its COMMIT held by the server), or the point behind an abandoned unit's ROLLBACK
+// (its INSERT held), holds the gate while a stream waits there; disconnect() ends the session -- the point is drained,
+// the last one out resumed by its failed COMMIT, each gives its hold back in that pass --: the waiting stream is told the
+// refusal; the connection connects again, and a stream there opens its block and delivers its rows (Huly QB-1283).
+TEST(PgsqlStartupError, AHoldOfAnEndedSessionLeavesTheNextSessionsGateOpen) {
+    const std::string refusal = qb::pg::detail::pg_not_connected_error().what();
+    for (const bool unit : {false, true}) {
+        SCOPED_TRACE(unit ? "the point behind an abandoned unit's ROLLBACK" : "the last one out of the streams' block");
+        TxResponder first([unit](std::string const &text, int) {
+            Wish w;
+            w.hold = unit ? text == "INSERT INTO T VALUES (1)" : text == "COMMIT";
+            return w;
+        });
+        ASSERT_TRUE(first.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto &sched  = qb::io::async::coro_scheduler();
+        auto  holder = std::make_shared<std::string>("<not told>"), waiter = std::make_shared<std::string>("<not told>");
+        if (unit) {
+            auto u = sched.spawn_tracked(a_unit_that_sends(db, "", holder));
+            ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.read().find("VALUES (1)") != std::string::npos; }, 5s));
+            qb::pg::test::pump_for(10ms);
+            sched.cancel_spawned(u); // its ROLLBACK queued behind the held INSERT, the point behind it holds the gate
+        } else {
+            sched.spawn(a_stream_to_cancel(db, holder));
+            ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.read().find("COMMIT") != std::string::npos; }, 5s));
+        }
+        sched.spawn(a_stream_to_cancel(db, waiter));
+        qb::pg::test::pump_for(20ms);
+        ASSERT_EQ(*waiter, "<not told>") << "the premise: it waits at the gate";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&waiter] { return *waiter != "<not told>"; }, 5s)) << "the waiter never told";
+        EXPECT_EQ(*waiter, refusal);
+        first.release();
+        TxResponder second;
+        ASSERT_TRUE(second.listening());
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
+        auto next = std::make_shared<std::string>("<not told>");
+        sched.spawn(a_stream_to_cancel(db, next));
+        EXPECT_TRUE(qb::pg::test::pump_until([&next] { return *next != "<not told>"; }, 5s)) << "the next session's gate stayed up";
+        EXPECT_EQ(*next, "ok");
+        EXPECT_EQ(first_words(second.read()), "BEGIN DECLARE FETCH CLOSE COMMIT") << second.read();
+        db.disconnect();
+        first.join();
+        second.join();
+    }
+}
+
 // The connection's destruction lets no waiter of the streams' gate go, and nothing given back afterwards does: the
 // last one out of the streams' block holds the gate (its COMMIT held by the server) and a stream waits; the connection
 // is destroyed, then the last one out's frame (its guard gives its hold back), then the waiter's -- and the other order,
