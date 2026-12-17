@@ -256,7 +256,8 @@ namespace qb::pg {
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
  * aborted transaction.
  *
- * @param tr Connection / transaction object (`tcp::database&`, etc.).
+ * @param tr The connection (`tcp::database&`, etc.), which outlives the unit: a statement's node -- a callback's
+ *           `Transaction&` -- may end before the unit starts, and the unit would read it after (Huly QB-1283).
  * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`).
  */
 template <detail::pg_with_transaction_fn F>

@@ -482,10 +482,10 @@ public:
         return _turn_check;
     }
 
-    /// The BEGIN this node sent was answered BEGIN; `opened`: no block was open before it. The root calls it on the node
-    /// whose statement is in flight; the node of a unit that watches the block it opens overrides it (Huly QB-1283).
+    /// The BEGIN this node sent was answered BEGIN. The root calls it on the node whose statement is in flight; the node
+    /// of a unit that watches the block it opens overrides it: sent only on an idle status, it opened it (Huly QB-1283).
     virtual void
-    on_block_begin_(bool /*opened*/) noexcept {}
+    on_block_begin_() noexcept {}
 
     /// The root keeps `watch` as the record of the block its statements now run in; a node forwards it up.
     virtual void

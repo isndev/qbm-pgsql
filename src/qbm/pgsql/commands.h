@@ -717,7 +717,8 @@ public:
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
             [this](auto const &err) {
-                _result = false;
+                _result      = false;
+                _watch->root = _watch->live() ? _watch->root : nullptr; // no block opened: nothing to end from its error on
                 _complete(Reply<resultset>::failure(err));
                 if (_parent)
                     _parent->on_sub_command_failed(err);
@@ -733,8 +734,7 @@ public:
         give_back_begin(*this, *_watch);
     }
 
-    /// A block open at this BEGIN's turn, or its owner's frame destroyed before it (abandoned): not sent; a unit or stream
-    /// is told it found one open (the unit refused, the stream that block's guest), an abandoned one is gone (QB-1283).
+    /// Not sent at its turn: a block open there (the unit refused, the stream its guest), or its owner gone (QB-1283).
     void
     at_its_turn_(bool block_open) override {
         if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
@@ -748,17 +748,15 @@ public:
     }
 
     void
-    on_block_begin_(bool /*opened*/) noexcept override {
+    on_block_begin_() noexcept override {
         watch_block_(_watch); // it opened the block, always: sent only on an idle status, and its tag reads that status
     }
 };
 
 /**
- * @brief A stream's DECLARE, FETCH, CLOSE, or its block's COMMIT or ROLLBACK: at its turn, sent only while the block is
- *        the one `block` records -- its count of block ends (block_ends_now()) holds and, a record the connection armed
- *        (a guest's never is), it is not ended (Huly QB-1283).
- * @details Otherwise not sent: a DECLARE or a FETCH completes with the client's own `34000`, no server fields (the
- *          stream tells it); a CLOSE, COMMIT or ROLLBACK is dropped. Sent, it runs as execute()'s: rows, tag, failure.
+ * @brief A stream's DECLARE, FETCH, CLOSE, its block's COMMIT or ROLLBACK, or an abandoned block's ROLLBACK: at its turn,
+ *        sent only while the block is the one `block` records (at_its_turn_()); else a DECLARE or a FETCH completes with
+ *        the client's own `34000`, no server fields, the rest is dropped. Sent, it runs as execute()'s (Huly QB-1283).
  */
 class StreamStatement final : public Transaction {
     [[nodiscard]] bool
@@ -769,13 +767,15 @@ class StreamStatement final : public Transaction {
     std::shared_ptr<block_watch>             _block;
     std::function<void(Reply<resultset> &&)> _complete;
     result_impl                              _results;
+    std::uint64_t                            _ends_at; ///< an abandoned block's ROLLBACK: block ends counted at the destruction; else ~0
 
 public:
     StreamStatement(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> block,
-                    std::function<void(Reply<resultset> &&)> complete)
+                    std::function<void(Reply<resultset> &&)> complete, bool abandoned_end = false)
         : Transaction(parent)
         , _block(std::move(block))
-        , _complete(std::move(complete)) {
+        , _complete(std::move(complete))
+        , _ends_at(abandoned_end ? block_ends_now() : ~std::uint64_t{0}) {
         _turn_check = true;
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql),
@@ -794,13 +794,13 @@ public:
 
     void
     at_its_turn_(bool /*block_open*/) override {
-        // Sent while its count holds and its record is not ended -- and, the record abandoned (its stream's frame gone),
-        // only while its BEGIN's block lives (live()): the end queued at that destruction is never sent after a BEGIN that
-        // failed. Not sent: completed with 34000 and no sentence -- the stream writes its own and reads the code and the
-        // null fields (not_sent()); a CLOSE, COMMIT or ROLLBACK not sent is dropped (Huly QB-1283).
+        // Sent while the count of block ends is the one it holds and its record is not ended (abandoned: while it lives).
+        // A stream's statement holds its record's, from its BEGIN's turn: a chain ends its cursor's block. An abandoned
+        // block's ROLLBACK holds the count at the destruction: the block its record names then, chained or not, is ended;
+        // one ended or chained since is not its own. Not sent: 34000, no sentence (not_sent()); else dropped (QB-1283).
+        const auto count = _ends_at != ~std::uint64_t{0} ? _ends_at : _block->ends_at_turn;
         if (next_query() == nullptr
-            || (block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended
-                && (_block->live() || !_block->abandoned)))
+            || (block_ends_now() == count && _block->state != block_watch::state_type::ended && (_block->live() || !_block->abandoned)))
             return;
         (void) pop_query();
         _complete(Reply<resultset>::failure(error::db_error{std::string{}, "ERROR", "34000", {}}));
@@ -2052,7 +2052,7 @@ rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &
     if (!root.is_connection_usable())
         return false;
     try {
-        root.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {})));
+        root.push_transaction(std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {}, true)));
         return true;
     } catch (...) { // an allocation failure: the block stays open, as it would have without its end
         return false;

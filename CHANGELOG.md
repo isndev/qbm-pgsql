@@ -198,16 +198,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   ROLLBACK only if its ReadyForQuery said `E`. `query_stream`'s own block takes the same rule: it rolls back a COMMIT an
   ERROR pre-empted (before, it sent nothing, and the next stream joined the failed block). A wrapper's frame destroyed
   leaves its block to the rule of an abandoned block (Fixed, below). What a connection with no wrapper and no stream
-  pays for the blocks' records, their count of ends and the status the client keeps, counted in the source against
-  v3.3.0 (each test at least a load and a branch), not measured by a disassembly: at each statement it sends, the
-  callback-depth test, the walk of its node's ancestors (one virtual call and two loop tests for a node under the root),
-  one test of its node's turn flag and one store (the next tag is its first); at each CommandComplete, the first-tag
-  exchange, one null test (a kept block), one more live-session test beside the LISTEN one, the BEGIN test (a length,
-  then two comparisons) and, on its string's first tag with a query in flight, up to three comparisons (ROLLBACK,
-  COMMIT, PREPARE TRANSACTION) -- on a later tag, two length compares instead; at each ErrorResponse, one null test and
-  the live-session, status and query tests; at each ReadyForQuery (the re-preparation path's included), one null test,
-  one comparison of the status it held with the one read, and one exchange (an end's error owed): about 25 instructions
-  a statement and its two messages. Cases
+  pays for the blocks' records, their count of ends and the status the client keeps, read in the source against v3.3.0,
+  not measured: at each statement it sends, the callback-depth test, the walk of its node's ancestors -- for a node
+  under the root, two calls of the out-of-line `parent()`, one virtual `failed_block()` call and the loop's tests -- and
+  the test of what it found, the test of its node's turn flag and one store (the next tag is its first); at each
+  CommandComplete, the first-tag exchange, one null test (a kept block), a live-session test on the LISTEN line and
+  another on the BEGIN line, the BEGIN test (a length, then up to two comparisons) and, on its string's first tag with a
+  query in flight, up to three comparisons (ROLLBACK, COMMIT, PREPARE TRANSACTION; an 8-byte tag such as `SELECT 1`
+  reaches the byte comparison with `ROLLBACK`) -- on a later tag, two length compares instead; at each ErrorResponse,
+  one null test and the live-session, status and query tests; at each ReadyForQuery (the re-preparation path's
+  included), one null test, two comparisons of the statuses with `I`, and one exchange (an end's error owed). Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
   `ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit`, `TwoWithTransactionsBegunInOneDrainRunOneAtATime`,
@@ -297,7 +297,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   no ROLLBACK), `AStreamWhoseBeginFailedRaisesNoGate`,
   `WhatACallbackOfAStatementQueuedBeforeQueuesRunsAheadOfTheRollback`,
   `WhatACoroutineBeginsRightAfterItsUnitWasDestroyed` (a stream waits for the ROLLBACK and opens its own block; a unit
-  is refused, then runs once it is answered), `AStreamBegunWhileTwoAbandonedBlocksEndWaitsForTheLast`; on PostgreSQL 18.7
+  is refused, then runs once it is answered), `AStreamBegunWhileTwoAbandonedBlocksEndWaitsForTheLast`,
+  `AnAbandonedBlockItsRecordStillNamesIsEndedAndTheGateFalls` (the body chained it by COMMIT or ROLLBACK AND CHAIN: its
+  ROLLBACK sent; the server refused that ROLLBACK: the block left failed, the streams let go as its guests),
+  `AStreamsFrameDestroyedAfterItsConnectionTouchesNothingOfIt` (its BEGIN queued, in flight, a guest),
+  `ABeginRefusedInTwoReadsLeavesNothingToEnd` (a unit, a stream), `SeededProgramsLeaveTheConnectionQuiet` (200 seeded
+  programs of units, streams, callbacks, destroyed frames and sessions; once quiet, no BEGIN counted, no block open but
+  one a chain in flight left, the gate down, every unit told ok committed); on PostgreSQL 18.7
   (`tests/integration/transaction/transaction-advanced.cpp`):
   `AStreamDestroyedWhileItsBeginWaitedLeavesNoBlockForARetryOrAWrite`,
   `AStreamRetriedAfterItsDeadlineWhileItFetchedDeliversItsRows`.

@@ -303,12 +303,10 @@ too, and a block goes on) — the stream's next `FETCH` fails the chained block 
 `ROLLBACK` ends it. A guest — a stream of a block it found open — has the count alone: `ROLLBACK` then `BEGIN` later in
 a string is not seen for it either. The other way, `ROLLBACK TO SAVEPOINT s; BEGIN` in one string inside the streams'
 block (the block goes on; PostgreSQL warns `25001`) reads as its end: nothing more of the streams is sent, and that
-block is the sender's to end. A stream started while the block is being ended — by the last one out, or by the
-connection after a stream's frame was destroyed (a caller's deadline, a lost `when_any`) with its block open or its
-`BEGIN` in flight — waits for that end, then opens a block of its own, or is the guest of a block the caller opened: a
-retry after a deadline delivers its rows. Nothing is waited for after a destroyed stream whose `BEGIN` was not sent yet,
-or that was itself a guest. Should the connection end while it waits, the waiting stream is refused as any statement
-queued then is (`connection is not established; query rejected (the handle is disconnected)`). Sharing one block also
+block is the sender's to end. A stream started while the last one out ends the streams' block waits for that end, then
+opens a block of its own, or is the guest of a block the caller opened; what a stream started after an abandoned block
+-- a unit's or the streams' -- meets is rule 3 of [One connection, one block](./transaction.md#one-connection-one-block).
+Sharing one block also
 means a *server* error in one stream aborts it for the others that overlap it. A caller-opened transaction is never
 joined and never ended by `query_stream`.
 
