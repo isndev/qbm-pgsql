@@ -181,7 +181,9 @@ of the session, the failure. A block that plain SQL opened on the unit's own ses
 then the unit's --, ROLLBACK when it answers a failure, an exception included; a COMMIT the body sent itself stands; on
 a session it did not begin in the unit's end sends nothing -- such a block, lost with the unit's session, was never
 committed: the unit answers `connection is not established; query rejected (the handle is disconnected)`, as 3.3.0
-did --, while a statement its body sends after the loss goes on the
+did; one limit: a unit resumed after its connection's *destruction* reads nothing of it and answers by its own block
+alone, ok when its body committed it, whatever plain SQL had left open --, while a statement its body sends after the
+loss goes on the
 connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
 block is open there, a block it opens left open --, the unit's own failure the loss whatever its body did; a block a
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
@@ -406,7 +408,7 @@ out is told its loss itself (Huly QB-1283).
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:124-228, tests/integration/api/coro-api.cpp:315-352 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:124-229, tests/integration/api/coro-api.cpp:315-352 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown

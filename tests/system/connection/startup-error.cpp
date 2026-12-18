@@ -13137,6 +13137,41 @@ TEST(PgsqlStartupError, AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal
     backend.join();
 }
 
+// The written limit of the trace: a unit whose body ended its own block (committed) and opened another by plain SQL,
+// that block's INSERT held, the session ended (disconnect()) and the connection destroyed before the unit resumed --
+// deferred as the hooks' text prescribes, then at once. The unit reads nothing of the destroyed connection, the trace of
+// the plain block lost with it included, and answers by its own block alone: ok. Under AddressSanitizer, a read of the
+// connection is a use after free (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitResumedAfterItsConnectionsDestructionAnswersByItsOwnBlock) {
+    for (const bool deferred : {true, false}) {
+        SCOPED_TRACE(deferred ? "the destruction deferred past the step" : "destroyed in the same step");
+        TxResponder backend([](std::string const &text, int) {
+            Wish w;
+            w.hold = text == "INSERT INTO T VALUES (3)"; // the responder reads a statement in upper case
+            return w;
+        });
+        ASSERT_TRUE(backend.listening());
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_opening_a_plain_block(*db, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("VALUES (3)") != std::string::npos; }, 5s));
+        qb::pg::test::pump_for(10ms);
+        ASSERT_EQ(*told, "<not told>") << "the premise: the body waits at its plain block's INSERT";
+        db->disconnect();
+        if (deferred) {
+            auto *held = &db;
+            qb::io::async::defer([held] { held->reset(); });
+        } else
+            db.reset();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << "never resumed";
+        EXPECT_FALSE(db) << "the premise: destroyed before the unit resumed";
+        EXPECT_EQ(*told, "ok") << "its own block, committed by its body, is all the unit reads";
+        EXPECT_EQ(first_words(backend.read()), "BEGIN COMMIT BEGIN INSERT") << backend.read();
+        backend.release();
+    }
+}
+
 // The coroutine API's COMMIT on a session that did not begin the block it would end: begin() and an INSERT, the session
 // ended by disconnect(), connect() to a new one. That block was lost with its session; the server would answer COMMIT (no
 // transaction in progress, a warning) and the program be told ok. The COMMIT is refused, never sent, as a connection error

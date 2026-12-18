@@ -195,7 +195,8 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
         // stands. On a session it did not begin in, nothing is sent: a block plain SQL left open on the unit's session when
         // that session ended (the connection's trace names it) was never committed -- the unit's failure, the refusal
-        // 3.3.0 told when its COMMIT met the handle down. A block a unit or a stream opened is its owner's.
+        // 3.3.0 told when its COMMIT met the handle down. A block a unit or a stream opened is its owner's. Its connection
+        // destroyed, the unit reads nothing of it, that trace included: it answers by its own block (the written limit).
         if (plain_block_open(tr, session, owner.alive.alive())) {
             if (failure) {
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
