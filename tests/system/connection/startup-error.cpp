@@ -12749,8 +12749,58 @@ TEST(PgsqlStartupError, SeededProgramsLeaveTheConnectionQuiet) {
 }
 
 namespace startup_error_test {
+/// A unit whose body reads its statement's reply and, refused, throws `transaction_abort{reply.error()}`, as
+/// with_transaction's text prescribes.
+qb::io::async::task<void>
+a_unit_aborting_on_its_reply(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        auto one = co_await tr.execute(insert(2));
+        if (!one.ok())
+            throw qb::pg::transaction_abort{one.error()};
+    });
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+/// A unit whose body ends its own block and opens another by plain SQL: the unit's COMMIT ends that one when it answers.
+qb::io::async::task<void>
+a_unit_leaving_a_plain_block(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute("COMMIT");
+        (void) co_await tr.execute("BEGIN");
+    });
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+/// A unit whose body runs a statement the server fails and goes on without reading it: the unit rolls the failed block
+/// back when the body returns.
+qb::io::async::task<void>
+a_unit_going_on_after_a_failure(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(
+        db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute("BAD"); });
+    *told = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+/// How many statements the server read are exactly `sql`.
+inline int
+count_read(std::string const &reads, std::string const &sql) {
+    int         n    = 0;
+    std::size_t from = 0;
+    while (from <= reads.size()) {
+        const auto to = std::min(reads.find(" | ", from), reads.size());
+        n += reads.compare(from, to - from, sql) == 0 ? 1 : 0;
+        from = to + 3;
+    }
+    return n;
+}
 /// What a frame is waiting at when its session ends and its connection is destroyed right after.
-enum class waiting_at { gate, stream_begin, fetch, unit_begin, unit_body, unit_commit };
+enum class waiting_at {
+    gate,
+    stream_begin,
+    fetch,
+    unit_begin,
+    unit_body,
+    unit_commit,
+    unit_body_aborts,
+    unit_plain_commit,
+    unit_failed_rollback
+};
 /// The program of one row: a stream or a unit begun, held by the server where `at` says (a stream waiting at the gate
 /// behind a unit's abandoned block); its told string.
 struct resumed_after {
@@ -12760,13 +12810,15 @@ struct resumed_after {
     std::coroutine_handle<>                frame;
 
     explicit resumed_after(waiting_at at)
-        : backend([at](std::string const &text, int) {
+        : backend([at, commits = std::make_shared<int>(0)](std::string const &text, int) {
             Wish w;
             w.hold = (at == waiting_at::gate && text == "INSERT INTO T VALUES (1)")
                      || ((at == waiting_at::stream_begin || at == waiting_at::unit_begin) && text.rfind("BEGIN", 0) == 0)
                      || (at == waiting_at::fetch && text.rfind("FETCH", 0) == 0)
-                     || (at == waiting_at::unit_body && text == "INSERT INTO T VALUES (2)")
-                     || (at == waiting_at::unit_commit && text == "COMMIT");
+                     || ((at == waiting_at::unit_body || at == waiting_at::unit_body_aborts) && text == "INSERT INTO T VALUES (2)")
+                     || (at == waiting_at::unit_commit && text == "COMMIT")
+                     || (at == waiting_at::unit_plain_commit && text == "COMMIT" && ++*commits == 2) // the unit's own
+                     || (at == waiting_at::unit_failed_rollback && text == "ROLLBACK");
             return w;
         }) {}
     /// The frame begun and waiting where `at` says.
@@ -12783,13 +12835,26 @@ struct resumed_after {
             sched.cancel_spawned(unit);
         }
         const bool stream = at == waiting_at::gate || at == waiting_at::stream_begin || at == waiting_at::fetch;
-        frame             = stream ? sched.spawn_tracked(a_stream_to_cancel(*db, told)) : sched.spawn_tracked(a_unit_of(*db, 2, told));
-        char const *held  = at == waiting_at::gate          ? "VALUES (1)"
-                            : at == waiting_at::fetch       ? "FETCH"
-                            : at == waiting_at::unit_body   ? "VALUES (2)"
-                            : at == waiting_at::unit_commit ? "COMMIT"
-                                                            : "BEGIN";
-        if (!qb::pg::test::pump_until([this, held] { return backend.read().find(held) != std::string::npos; }, 5s))
+        frame             = stream                                   ? sched.spawn_tracked(a_stream_to_cancel(*db, told))
+                            : at == waiting_at::unit_body_aborts     ? sched.spawn_tracked(a_unit_aborting_on_its_reply(*db, told))
+                            : at == waiting_at::unit_plain_commit    ? sched.spawn_tracked(a_unit_leaving_a_plain_block(*db, told))
+                            : at == waiting_at::unit_failed_rollback ? sched.spawn_tracked(a_unit_going_on_after_a_failure(*db, told))
+                                                                     : sched.spawn_tracked(a_unit_of(*db, 2, told));
+        char const *held  = at == waiting_at::gate                                              ? "VALUES (1)"
+                            : at == waiting_at::fetch                                           ? "FETCH"
+                            : at == waiting_at::unit_body || at == waiting_at::unit_body_aborts ? "VALUES (2)"
+                            : at == waiting_at::unit_commit                                     ? "COMMIT"
+                                                                                                : "BEGIN";
+        const int   need  = at == waiting_at::unit_plain_commit ? 2 : 1; // its own COMMIT is the second one
+        if (at == waiting_at::unit_plain_commit)
+            held = "COMMIT";
+        if (at == waiting_at::unit_failed_rollback)
+            held = "ROLLBACK";
+        if (!qb::pg::test::pump_until(
+                [this, held, need] {
+                    return need == 1 ? backend.read().find(held) != std::string::npos : count_read(backend.read(), held) >= need;
+                },
+                5s))
             return false;
         qb::pg::test::pump_for(20ms);
         return *told == "<not told>";
@@ -12846,6 +12911,19 @@ TEST(PgsqlStartupError, AUnitResumedAfterItsBodyAfterItsConnectionsDestructionTo
 TEST(PgsqlStartupError, AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing) {
     startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_commit);
 }
+// The body written as with_transaction's text prescribes -- it reads its statement's reply and throws
+// transaction_abort{reply.error()} -- and the COMMIT a unit sends for a block plain SQL left open after its body ended its
+// own: resumed after the connection's destruction, the unit is told the refusal there too (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitWhoseBodyAbortsOnItsReplyResumedAfterItsConnectionsDestructionIsToldTheRefusal) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_body_aborts);
+}
+TEST(PgsqlStartupError, AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_plain_commit);
+}
+// ... and the ROLLBACK a unit sends for the block a failed statement of its body left failed, the body gone on.
+TEST(PgsqlStartupError, AUnitResumedAtTheRollbackOfItsFailedBlockAfterItsConnectionsDestructionIsToldTheRefusal) {
+    startup_error_test::resumed_after_its_connections_destruction(startup_error_test::waiting_at::unit_failed_rollback);
+}
 
 namespace startup_error_test {
 /// A unit whose body records that it ran, then inserts 7.
@@ -12891,6 +12969,44 @@ TEST(PgsqlStartupError, AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDest
     ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << backend.read();
     EXPECT_TRUE(*destroyed) << "the premise: the connection destroyed in the turn that read the BEGIN's answer";
     EXPECT_FALSE(*ran) << "the body ran on a destroyed connection";
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()});
+    EXPECT_EQ(first_words(backend.read()), "BEGIN") << backend.read();
+    backend.join();
+}
+
+// A unit whose BEGIN is dropped at its turn -- a block plain SQL opened is open there --, its connection destroyed in the
+// loop turn that read that block's BEGIN (async::defer from on_query_complete, ahead of the turn's coroutines): resumed,
+// the unit is told the refusal every statement gets once its connection is gone, not the nesting refusal; no body runs,
+// and the server read the plain BEGIN alone (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitWhoseBeginWasDroppedAtItsTurnResumedAfterItsConnectionsDestructionIsToldTheRefusal) {
+    TxResponder backend([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "BEGIN"; // the plain BEGIN, held: the unit's own queues behind it
+        return w;
+    });
+    ASSERT_TRUE(backend.listening());
+    auto db = std::make_unique<qb::pg::tcp::database>();
+    ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+    db->execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error);
+    auto told = std::make_shared<std::string>("<not told>");
+    auto ran  = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_marking(*db, ran, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("BEGIN") != std::string::npos; }, 5s));
+    qb::pg::test::pump_for(10ms);
+    ASSERT_EQ(*told, "<not told>") << "the premise: the unit waits at its BEGIN";
+    auto *slot      = &db;
+    auto  destroyed = std::make_shared<bool>(false);
+    db->on_query_complete([slot, destroyed](qb::pg::query_info const &q) {
+        if (q.ok && q.sql.rfind("BEGIN", 0) == 0)
+            qb::io::async::defer([slot, destroyed] {
+                slot->reset();
+                *destroyed = true;
+            });
+    });
+    backend.release(); // the plain BEGIN answered: a block is open at the unit's BEGIN's turn
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << backend.read();
+    EXPECT_TRUE(*destroyed) << "the premise: the connection destroyed in the turn that read the plain BEGIN's answer";
+    EXPECT_FALSE(*ran) << "the body ran";
     EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()});
     EXPECT_EQ(first_words(backend.read()), "BEGIN") << backend.read();
     backend.join();

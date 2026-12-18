@@ -137,7 +137,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     const std::uint64_t session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
     auto                b       = co_await begin_watched(tr, mode, owner.watch);
     if (watch.not_opened) // its BEGIN found a block open: another unit's, begun since the test above
-        co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
+        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, nested_transaction_error()));
     if (!b.ok() || owner.alive.finished()) { // its BEGIN failed, or its connection is gone: the body never runs
         if (watch.live()) {                  // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
             (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
@@ -184,7 +184,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         if (watch.live() || plain_block_open(tr, session, owner.alive.alive()))
             (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
         if (which == Catch::transaction_abort)
-            co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
+            co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*abort_err)));
         std::rethrow_exception(rethrow_ex);
     }
     if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
@@ -205,12 +205,12 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
             }
         }
         if (failure)
-            co_return ::qb::pg::Reply<T>::failure(std::move(*failure));
+            co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*failure)));
         co_return succeed();
     }
     if (watch.state == block_watch::state_type::failed) { // a statement of the body failed and the body went on
         (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-        co_return ::qb::pg::Reply<T>::failure(failed_transaction_error());
+        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, failed_transaction_error()));
     }
     auto c = co_await while_alive<resultset>(owner.alive, [&] { return tr.commit(); });
     if (c.ok())
