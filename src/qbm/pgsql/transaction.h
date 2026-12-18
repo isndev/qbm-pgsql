@@ -99,7 +99,8 @@ protected:
  * in a natural and readable syntax.
  */
 class Transaction;
-class liveness; // a connection's liveness: defined after Transaction, at the end of this file
+class liveness;     // a connection's liveness: defined after Transaction, at the end of this file
+class liveness_key; // the key to its accessors: defined beside it
 /// An await()'s record of its own window (Huly QB-1283): a frame on the await()'s stack, linked on the connection's
 /// root while it pumps. A failure written on the awaiting node meanwhile -- the drain's, the server's, a refusal's -- is
 /// recorded in it at that moment -- the first one, the cause; nothing written later in the same loop turn (a link's
@@ -145,7 +146,6 @@ struct block_watch {
         return state == state_type::open || state == state_type::failed;
     }
 };
-
 class Transaction {
 protected:
     Transaction                             *_parent{nullptr}; ///< Parent transaction (for nested transactions)
@@ -513,9 +513,9 @@ public:
 protected:
     template <typename T, typename F>
     friend qb::io::async::task<::qb::pg::Reply<T>> with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode);
-    /// The connection's liveness, read on the root, held by value by a coroutine of this module (with_transaction): the
+    /// The connection's liveness, read on the root, held by value by with_transaction, the only maker of the key: the
     /// connection's destruction finishes it; with no connection above, the empty holder (Huly QB-1283). Defined below.
-    [[nodiscard]] virtual liveness liveness_() const;
+    [[nodiscard]] virtual liveness liveness_(liveness_key key) const;
 
 public:
     /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
@@ -1247,7 +1247,7 @@ public:
  *
  * THE THREAD RULE: a connection, its queue and every frame of its coroutines live on the thread of its loop. Every
  * holder is made, copied, read and destroyed on that thread, as the connection itself is, and none is handed to another
- * thread: nothing a program can name returns one.
+ * thread: nothing a program can name returns one (its two accessors take a liveness_key, which a program cannot make).
  */
 class liveness {
 public:
@@ -1288,10 +1288,22 @@ private:
     qb::io::async::cancellation_token _state{qb::io::async::null_token};
 };
 
+/// What only the module's own coroutines can make -- with_transaction (Transaction::liveness_()) and a notify consumer's
+/// receive() (Database::connection_liveness_()) --: the two accessors of a connection's liveness take one, so a class
+/// derived from the connection, which could call them, cannot (Huly QB-1283).
+class liveness_key {
+    liveness_key() noexcept = default;
+
+    template <typename>
+    friend class notify_co_consumer;
+    template <typename T, typename F>
+    friend qb::io::async::task<::qb::pg::Reply<T>> with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode);
+};
+
 inline liveness
-Transaction::liveness_() const {
+Transaction::liveness_(liveness_key key) const {
     const Transaction *p = parent();
-    return p != nullptr ? p->liveness_() : liveness{};
+    return p != nullptr ? p->liveness_(key) : liveness{};
 }
 
 } // namespace qb::pg::detail
