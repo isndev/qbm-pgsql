@@ -849,7 +849,7 @@ private:
     liveness                                 _alive{liveness::made()};
     /// The liveness a coroutine of this module holds by value, read after each resumption (Transaction::liveness_()).
     [[nodiscard]] liveness
-    liveness_() const override {
+    liveness_(liveness_key) const override {
         return _alive;
     }
     /// The attempts and adoptions waiting to install their link. Shared: a waiter destroyed after the database leaves it.
@@ -4672,7 +4672,7 @@ protected:
     count_gap() noexcept {
         ++_stats.gaps;
     }
-    [[nodiscard]] liveness const &connection_liveness_() const noexcept; ///< receive()'s: no virtual call, no copy (QB-1283)
+    [[nodiscard]] liveness const &connection_liveness_(liveness_key) const noexcept; ///< receive()'s: no virtual call, no copy
 
 public:
     /**
@@ -6307,7 +6307,7 @@ public:
     receive() {
         if (pending_gap_ && notify_channel_->size() == 0 && !notify_channel_->is_closed())
             queue_marker_();
-        const auto alive = this->connection_liveness_();
+        const auto alive = this->connection_liveness_(liveness_key{});
         auto       next  = co_await notify_channel_->recv();
         if (next && alive.alive() && next->kind == ::qb::pg::notification_kind::gap && !marker_infos_.empty()) {
             next->gap = marker_infos_.front();
@@ -6450,7 +6450,7 @@ namespace qb::pg::detail {
 /// itself, never through Transaction::liveness_()'s virtual call (Huly QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 liveness const &
-Database<QB_IO_, NotifyDerived>::connection_liveness_() const noexcept {
+Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexcept {
     return _alive;
 }
 } // namespace qb::pg::detail
