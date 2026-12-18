@@ -193,7 +193,9 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
         // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
         // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
-        // stands. On a session it did not begin in, nothing is sent. A block a unit or a stream opened is its owner's.
+        // stands. On a session it did not begin in, nothing is sent: a block plain SQL left open on the unit's session when
+        // that session ended (the connection's trace names it) was never committed -- the unit's failure, the refusal
+        // 3.3.0 told when its COMMIT met the handle down. A block a unit or a stream opened is its owner's.
         if (plain_block_open(tr, session, owner.alive.alive())) {
             if (failure) {
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
@@ -203,6 +205,8 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
                     (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
                 failure = c.error();
             }
+        } else if (!failure && owner.alive.alive() && tr.plain_block_lost_(liveness_key{}) == session + 1) {
+            failure = pg_not_connected_error();
         }
         if (failure)
             co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*failure)));

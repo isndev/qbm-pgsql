@@ -13056,6 +13056,45 @@ TEST(PgsqlStartupError, AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTh
     backend.join();
 }
 
+namespace startup_error_test {
+/// A unit whose body ends its own block, then opens another by plain SQL and inserts 3 in it: the unit ends that block.
+qb::io::async::task<void>
+a_unit_opening_a_plain_block(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute("COMMIT");
+        (void) co_await tr.execute("BEGIN");
+        (void) co_await tr.execute(insert(3));
+    });
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace startup_error_test
+
+// A unit whose body ended its own block and opened another by plain SQL, the session ended (disconnect()) at that block's
+// INSERT: the unit was to COMMIT that block; the session is gone, so the block was never committed -- the unit is told the
+// refusal, as 3.3.0 told it (its COMMIT refused on the handle that was down), never ok. The connection keeps the trace of
+// a session that ended inside a block nobody watched. The server read BEGIN COMMIT BEGIN INSERT (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal) {
+    TxResponder backend([](std::string const &text, int) {
+        Wish w;
+        w.hold = text == "INSERT INTO T VALUES (3)"; // the responder reads a statement in upper case
+        return w;
+    });
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_opening_a_plain_block(db, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("VALUES (3)") != std::string::npos; }, 5s)) << backend.read();
+    qb::pg::test::pump_for(10ms);
+    ASSERT_EQ(*told, "<not told>") << "the premise: the body waits at its plain block's INSERT";
+    db.disconnect();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()}) << "a plain block lost with its session was told ok";
+    EXPECT_EQ(first_words(backend.read()), "BEGIN COMMIT BEGIN INSERT") << backend.read();
+    backend.release();
+    backend.join();
+}
+
 // A receiver handed a gap marker reads nothing of its consumer when it is resumed after the consumer's destruction: a
 // receiver parked in receive(), a marker handed to it as a reconnected session's ready hands one (on_pg_notify_gap), the
 // consumer destroyed before the receiver's turn. It resumes with the marker; the marker's account stays the consumer's.
