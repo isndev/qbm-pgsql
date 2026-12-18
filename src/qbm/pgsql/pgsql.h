@@ -3171,10 +3171,10 @@ public:
     enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollback, rollback_chain };
     [[nodiscard]] static txn_end
     ends_transaction_(ISqlQuery const &query) {
-        const auto info = query.describe();
-        if (info.kind == query_kind::commit)
+        const auto info = query.describe(); // a simple query of the library's own words is read without a parse
+        if (info.kind == query_kind::commit || (info.kind == query_kind::simple && is_tag_(info.sql, "COMMIT")))
             return txn_end::commit;
-        if (info.kind == query_kind::rollback)
+        if (info.kind == query_kind::rollback || (info.kind == query_kind::simple && is_tag_(info.sql, "ROLLBACK")))
             return txn_end::rollback;
         if (info.kind != query_kind::simple && info.kind != query_kind::execute)
             return txn_end::none;
