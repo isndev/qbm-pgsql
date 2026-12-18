@@ -638,7 +638,8 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > **Overlapping streams SHARE the self-opened block.** Cursor names are unique per
 > connection (`qb_stream_cursor_<n>`), so streams may overlap on one `database`. A
 > session has one transaction: the first stream `BEGIN`s, later ones only join, and
-> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed —
+> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed; its
+> session ended before that end went out: the refusal, never ok (never committed) —
 > while the client reads that block as theirs (never a block another coroutine's
 > string opened or chained). A
 > server error in one stream therefore aborts the block for the others that overlap

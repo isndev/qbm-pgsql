@@ -291,7 +291,9 @@ only for that call — copy out anything you keep.
 **Overlapping streams share the self-opened block.** Each stream names its own cursor (`qb_stream_cursor_<n>`, from a
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
-**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed. Every
+**join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed.
+Should the session end before that end goes out, the block was never committed: the last one out is told
+`connection is not established; query rejected (the handle is disconnected)`, never `ok`. Every
 statement the streams send for that block — each `DECLARE`, `FETCH` and `CLOSE`, the last one out's `COMMIT` or
 `ROLLBACK`, and the `ROLLBACK` the connection sends when the last stream's frame is destroyed (its block open, or its
 `BEGIN` not answered yet) — goes out at its turn only while the client still reads the block as the streams': no block

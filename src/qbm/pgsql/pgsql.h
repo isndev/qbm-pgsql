@@ -5269,17 +5269,15 @@ public:
             if (failed && own)
                 streams->failed = true;
             if (--mine->seats == 0 && own) {
-                // Last one out ends the shared block. The seat is dropped and a hold of the gate taken in
-                // the same step, and held until that end is answered: a stream starting in that window waits
-                // for it, then opens a block of its own -- never declaring its cursor into a block that is
-                // being ended, nor sending a BEGIN ahead of its COMMIT (Huly QB-1283).
+                // Last one out ends the shared block. The seat is dropped and a hold of the gate taken in the same step, and held
+                // until that end is answered: a stream starting in that window waits for it, then opens a block of its own --
+                // never declaring its cursor into a block that is being ended, nor sending a BEGIN ahead of its COMMIT (QB-1283).
                 closing = true;
                 streams->take();
-                // Whether a stream of this block failed is read in the step that ends their seats: no stream of another block
-                // can begin -- and reset it -- before this block is ended (Huly QB-1283).
+                // Read in the step that ends their seats: no stream of another block can begin -- and reset it -- before this ends (QB-1283).
                 const bool streams_failed = streams->failed;
-                // Every statement of the streams answered: what the server said of THIS block decides -- open, sound:
-                // COMMIT; failed, or a stream failed: ROLLBACK; ended: nothing --, each a stream statement (QB-1283).
+                // Every statement of the streams answered: THIS block's record decides -- open, sound: COMMIT; failed, or a stream
+                // failed: ROLLBACK; ended: nothing sent, and a block its session lost before that was never committed (QB-1283).
                 auto block = mine;
                 (void) co_await sync();
                 if (block->state == detail::block_watch::state_type::failed || (block->live() && streams_failed)) {
@@ -5288,12 +5286,14 @@ public:
                     auto c = co_await statement("COMMIT", block);
                     if (!c.ok()) {
                         err    = c.error();
-                        failed = !not_sent(); // not sent: the client read the block as ended before its turn
-                        // The COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended the block: nothing.
-                        (void) co_await sync();
+                        failed = !not_sent();   // not sent: the client read the block as ended before its turn
+                        (void) co_await sync(); // the COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended it: nothing
                         if (block->live())
                             (void) co_await statement("ROLLBACK", block);
                     }
+                } else if (block->how == detail::block_watch::end_type::lost && !failed) {
+                    failed = true; // never committed: the stream's failure, the refusal a unit gets for its lost block
+                    err    = detail::pg_not_connected_error();
                 }
                 if (streams->block == block)
                     streams->block.reset(); // this block's record, and no other's
