@@ -2419,8 +2419,7 @@ private:
     next_transaction(Transaction *cmd) {
         if (!cmd)
             return nullptr;
-
-        auto sub = cmd->next_transaction();
+        auto *const sub = cmd->_sub_commands.empty() ? nullptr : cmd->_sub_commands.front().get(); // read, not called
         if (!sub)
             return cmd;
         else
@@ -2456,7 +2455,7 @@ private:
         // sends nothing more: what it queued is told "not sent", and it leaves its parent as a failed node does, kept
         // alive by its closing node until its ROLLBACK / ROLLBACK TO is answered (QB-1283).
         Transaction *failed = nullptr;
-        for (auto *node = _current_command; node != nullptr && node->parent() != nullptr; node = node->parent())
+        for (auto *node = _current_command; node != nullptr && node->_parent != nullptr; node = node->_parent)
             if (node->failed_block())
                 failed = node;
         if (failed != nullptr) [[unlikely]] {
@@ -2548,8 +2547,8 @@ private:
                     std::rethrow_exception(thrown);
                 return dispatched;
             }
-        } else if (_current_command->parent()) {
-            auto next_cmd = _current_command->parent();
+        } else if (_current_command->_parent) {
+            auto next_cmd = _current_command->_parent;
             do {
                 // pop_transaction() may invoke on_before_pop(), then a Then/Error destructor callback. A callback can
                 // disconnect: defer draining the parent until no code below still reads next_cmd.
@@ -2557,7 +2556,8 @@ private:
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
                 // A node that failed leaves with work still queued on it -- a statement's callback whose statement
                 // failed, a block's ROLLBACK goes the other way (process_query) --: not sent, each statement told (QB-1283).
-                if (auto *leaving = next_cmd->next_transaction(); leaving != nullptr && !leaving->result()) [[unlikely]]
+                if (auto *leaving = next_cmd->_sub_commands.empty() ? nullptr : next_cmd->_sub_commands.front().get();
+                    leaving != nullptr && !leaving->_result) [[unlikely]]
                     leaving->fail_queued(
                         error::client_error{
                             std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
@@ -2568,9 +2568,9 @@ private:
                     return false;
                 // A node that failed inside the pop of one of its children (a `.then()` that threw) takes a failed
                 // node's own step, at once: what it queued is refused, a block kept.
-                if (next_cmd->result() || next_cmd->failed_block())
+                if (next_cmd->_result || next_cmd->failed_block())
                     break;
-                next_cmd = next_cmd->parent();
+                next_cmd = next_cmd->_parent;
             } while (next_cmd);
 
             return process_query(next_cmd);
