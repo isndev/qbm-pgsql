@@ -277,7 +277,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed; a COMMIT its body sent itself stands. On a session it did not begin in -- its link lost, the connection
   connected again -- the unit's END sends nothing, and a block plain SQL left open on the unit's session, lost with
   it, was never committed: the unit answers `connection is not established; query rejected (the handle is
-  disconnected)`, as 3.3.0 did (its COMMIT refused on the handle that was down). Its BODY holds the connection's own
+  disconnected)`, as 3.3.0 did (its COMMIT refused on the handle that was down); one limit, written: a unit resumed
+  after its connection's destruction reads nothing of it and answers by its own block alone -- ok when its body
+  committed it, whatever plain SQL had left open. Its BODY holds the connection's own
   handle: a statement it sends after the loss goes on the connection's next session like any statement of the
   connection -- outside the unit, committed alone, or inside whatever block is open there, a block it opens there left
   open, ended by no unit. The first statement the body sent on the lost link was answered with the loss: a body that
@@ -286,7 +288,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
   `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;
   `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` and
-  `AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal` (`tests/system/connection/startup-error.cpp`).
+  `AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal` and
+  `AUnitResumedAfterItsConnectionsDestructionAnswersByItsOwnBlock` (`tests/system/connection/startup-error.cpp`).
 - **A unit of work no longer ends a stream's transaction (Huly QB-1283).** In 3.3.0 a unit whose body ended its block,
   then began a `query_stream` it did not wait for, committed at its end the block that stream had opened: the stream
   failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another
