@@ -2089,4 +2089,12 @@ resumed_error(liveness const &alive, error::db_error err) {
     return err;
 }
 
+/// What a statement that would end a block lost with its session is told -- a COMMIT, an END, a PREPARE TRANSACTION on
+/// a later session before any BEGIN there --: refused, never sent; nothing of that block was committed. The family of
+/// pg_not_connected_error(), the refusal a block lost with its session gets, its words naming the cause (QB-1283).
+[[nodiscard]] inline error::connection_error
+pg_block_lost_error() {
+    return error::connection_error("transaction block lost with its session; query rejected (nothing of it was committed)");
+}
+
 } // namespace qb::pg::detail

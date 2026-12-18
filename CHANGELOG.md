@@ -192,6 +192,22 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `with_transaction` tells for its own block lost the same way. Case (`tests/system/connection/startup-error.cpp`):
   `AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal`, red before (told `ok`, the server reading
   BEGIN DECLARE FETCH CLOSE and no COMMIT).
+- **A COMMIT of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
+  or by plain SQL -- no unit's, no stream's -- whose session ended before its end went out (the link lost, or
+  `disconnect()` then `connect()`) was never committed, and the next session holds nothing of it. 3.3.0 sent the
+  program's `commit()` on that next session: PostgreSQL ended nothing, warned 25P01 (there is no transaction in
+  progress) and answered COMMIT, and the program was told ok -- its rows, never committed, taken for committed. A
+  COMMIT, COMMIT AND CHAIN, END or PREPARE TRANSACTION at its turn on that session, before any BEGIN there, is now
+  refused, never sent: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
+  `connection_error` -- the family of the refusal a unit or the last stream out is told for its own block lost the
+  same way (`detail::pg_block_lost_error()`) --, once. A ROLLBACK goes out and is told ok (nothing was committed),
+  and a BEGIN answered on that session ends the refusal. The connection keeps the trace at the session's end, when
+  the status said a block was open and no unit and no stream owned it; a statement sent pays one test more, where it
+  leaves the client. Cases (`tests/system/connection/startup-error.cpp`):
+  `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT; COMMIT twice; ROLLBACK, COMMIT; BEGIN,
+  COMMIT; BEGIN, COMMIT twice), red before on its first two rows (told ok, the new session reading COMMIT);
+  `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone` (a unit's own block lost is told to the unit, and the
+  next session's COMMIT goes out).
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already

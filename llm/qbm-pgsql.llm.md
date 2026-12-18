@@ -318,6 +318,11 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   `[A-Za-z0-9_]`). The name is **quoted as a SQL identifier** (double-quoted,
   embedded `"` doubled) on **both** the coroutine and callback paths before it
   goes into the simple-query string, so a savepoint name can never inject SQL.
+- A block lost with its session (the link lost, or `disconnect()` then `connect()`)
+  was never committed: its `commit()` on the next session -- any COMMIT / END /
+  PREPARE TRANSACTION before a BEGIN there -- is refused, never sent (`transaction
+  block lost with its session; query rejected (nothing of it was committed)`, a
+  `connection_error`), once; a `rollback()` there goes out and is told ok.
 
 **Callback** — `begin(on_success, on_error, mode = {})`; chain on the inner
 `transaction&` with `then` / `success` / `error`; commit is automatic on chain
