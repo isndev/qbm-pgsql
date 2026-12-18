@@ -3252,11 +3252,13 @@ public:
         return end;
     }
 
-    /**
-     * @brief Handles command complete messages
-     *
-     * @param msg Command complete message
-     */
+    /// A CommandComplete's tag is `word`: its size, then its bytes, inline (std::string's == with a C string: calls).
+    template <std::size_t N>
+    [[nodiscard]] static bool
+    is_tag_(std::string_view tag, char const (&word)[N]) noexcept {
+        return tag.size() == N - 1 && std::char_traits<char>::compare(tag.data(), word, N - 1) == 0;
+    }
+    /// Handles a CommandComplete: the tag read (is_tag_()), then what it writes of the session.
     void
     on_command_complete(message &msg) {
         command_complete cmpl;
@@ -3264,7 +3266,7 @@ public:
         QB_LOG_DEBUG("[pgsql] Command complete (" << cmpl.command_tag << ")");
         // What a tag writes of the session -- its transaction status, the mark of its last block, a raw LISTEN -- is written
         // while the session is live only, as the ReadyForQuery's status is (Huly QB-1283).
-        if (_session_live && cmpl.command_tag.size() == 6 && cmpl.command_tag[0] == 'L' && cmpl.command_tag == "LISTEN") [[unlikely]]
+        if (_session_live && is_tag_(cmpl.command_tag, "LISTEN")) [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
         // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
         // string answers for itself. A statement that RAN and ended the block -- the first of its string
@@ -3274,8 +3276,7 @@ public:
         const bool first_tag = std::exchange(_first_tag, false);
         if (_block) [[unlikely]]
             block_tag_(cmpl.command_tag);
-        if (_session_live && ((cmpl.command_tag.size() == 5 && cmpl.command_tag == "BEGIN") || cmpl.command_tag == "START TRANSACTION"))
-            [[unlikely]] {
+        if (_session_live && (is_tag_(cmpl.command_tag, "BEGIN") || is_tag_(cmpl.command_tag, "START TRANSACTION"))) [[unlikely]] {
             if (_current_command)
                 _current_command->on_block_begin_();
             _txn_status      = 'T';
@@ -3285,17 +3286,16 @@ public:
             // A later statement of its string: a COMMIT or a PREPARE TRANSACTION there can only have ended the block a
             // stream holds the count of -- outside a block nobody holds one. A ROLLBACK's tag is ROLLBACK TO SAVEPOINT's
             // too: the one end not seen here ("...; ROLLBACK; BEGIN ..."), its ReadyForQuery reading T (Huly QB-1283).
-            if ((cmpl.command_tag.size() == 6 && cmpl.command_tag == "COMMIT")
-                || (cmpl.command_tag.size() == 19 && cmpl.command_tag == "PREPARE TRANSACTION")) [[unlikely]]
+            if (is_tag_(cmpl.command_tag, "COMMIT") || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION")) [[unlikely]]
                 ++_block_ends;
         } else if (_current_query
-                   && (cmpl.command_tag == "ROLLBACK" || cmpl.command_tag == "COMMIT" || cmpl.command_tag == "PREPARE TRANSACTION"))
-            [[unlikely]] {
+                   && (is_tag_(cmpl.command_tag, "ROLLBACK") || is_tag_(cmpl.command_tag, "COMMIT")
+                       || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION"))) [[unlikely]] {
             const auto end = ends_transaction_(*_current_query);
             if (end != txn_end::none) {
                 ++_block_ends; // AND CHAIN too: the block ends, another begins (its cursors go with it)
                 _txn_status      = end == txn_end::commit_chain || end == txn_end::rollback_chain ? 'T' : 'I';
-                _last_txn_failed = cmpl.command_tag == "ROLLBACK" && end != txn_end::rollback && end != txn_end::rollback_chain;
+                _last_txn_failed = is_tag_(cmpl.command_tag, "ROLLBACK") && end != txn_end::rollback && end != txn_end::rollback_chain;
                 if (_last_txn_failed) {
                     on_error_query(error::db_error{
                         end == txn_end::prepare ? "PREPARE TRANSACTION answered ROLLBACK: the transaction had failed, and PostgreSQL "
@@ -4839,15 +4839,15 @@ public:
     /// A CommandComplete of a statement of the watched block: how the block may end; a BEGIN after such an end begins
     /// another block -- the watched one ended there (a string `COMMIT; BEGIN; ...`).
     QB_NOINLINE QB_COLD void
-    block_tag_(std::string const &tag) noexcept {
+    block_tag_(std::string_view tag) noexcept {
         using end_type = detail::block_watch::end_type;
-        if (tag == "COMMIT")
+        if (is_tag_(tag, "COMMIT"))
             _block->noted = end_type::committed;
-        else if (tag == "ROLLBACK")
+        else if (is_tag_(tag, "ROLLBACK"))
             _block->noted = end_type::rolled_back;
-        else if (tag == "PREPARE TRANSACTION")
+        else if (is_tag_(tag, "PREPARE TRANSACTION"))
             _block->noted = end_type::prepared;
-        else if ((tag == "BEGIN" || tag == "START TRANSACTION") && _block->noted != end_type::none)
+        else if ((is_tag_(tag, "BEGIN") || is_tag_(tag, "START TRANSACTION")) && _block->noted != end_type::none)
             end_block_(_last_txn_failed ? end_type::failed : _block->noted);
     }
 
