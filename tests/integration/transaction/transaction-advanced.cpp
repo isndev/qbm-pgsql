@@ -101,7 +101,7 @@ qb::io::async::task<void>
 other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string &verdict, bool &done) {
     for (;;) {
         if (!go || (!retries && db.in_transaction())) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
             continue;
         }
         auto r = co_await qb::pg::with_transaction(db, [](Transaction &tr) -> qb::io::async::task<void> {
@@ -112,7 +112,7 @@ other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string 
             }
         });
         if (retries && !r.ok() && std::string{r.error().what()}.find("being begun or being rolled back") != std::string::npos) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
             continue;
         }
         verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
@@ -1343,7 +1343,7 @@ plain_block_then_commit(qb::pg::tcp::database &db, bool const &stream_begun, std
     Transaction &tr = db;
     auto         b  = co_await tr.execute("BEGIN");
     while (!stream_begun)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
     (void) co_await tr.execute("SELECT pg_sleep(0.1)");
     auto c  = co_await tr.execute("COMMIT");
     verdict = b.ok() && c.ok() ? std::string{"ok"} : std::string{"failed"};
@@ -1969,7 +1969,7 @@ five_rows_raced(qb::pg::tcp::database &db, std::string &told) {
 qb::io::async::task<void>
 turns_deadline(int turns) {
     for (int i = 0; i < turns; ++i)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
 }
 /// A stream raced against a deadline that wins while its BEGIN waits behind a long statement; then, at once, the same
 /// stream again (a retry), or another statement.
@@ -1998,7 +1998,7 @@ two_hundred_rows(qb::pg::tcp::database &db, int &n, std::string &told) {
 qb::io::async::task<void>
 after_rows(int const &n, int want) {
     while (n < want)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
 }
 qb::io::async::task<void>
 cancelled_mid_fetch_then_retry(qb::pg::tcp::database &db, int after, int &first_rows, std::string &first, std::string &second, int &rows,
