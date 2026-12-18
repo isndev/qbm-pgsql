@@ -96,12 +96,22 @@ streaming_unit(qb::pg::tcp::database &db, std::string sql, std::string &verdict,
 }
 
 /// Another unit of work on the same connection: once the connection is out of a block (or, `retries`, trying again
-/// when told it is in one), a transaction of two statements -- the second fails on a duplicate key.
+/// when told it is in one), a transaction of two statements -- the second fails on a duplicate key; `*refusals`, when
+/// given, counts the tries refused. A retrying unit waits for `go` by yield, so its first try comes in the loop turn
+/// where `go` turned true -- the first unit's block still open --; every other wait, a retry's included, is a 1 ms timer
+/// of the loop: a refused with_transaction retried at each yield is resumed up to 65536 times in one turn of the loop.
 qb::io::async::task<void>
-other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string &verdict, bool &done) {
+other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string &verdict, bool &done, int *refusals = nullptr) {
     for (;;) {
-        if (!go || (!retries && db.in_transaction())) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
+        if (!go) {
+            if (retries)
+                co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
+            else
+                co_await qb::io::async::sleep(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (!retries && db.in_transaction()) {
+            co_await qb::io::async::sleep(std::chrono::milliseconds(1));
             continue;
         }
         auto r = co_await qb::pg::with_transaction(db, [](Transaction &tr) -> qb::io::async::task<void> {
@@ -112,7 +122,9 @@ other_unit(qb::pg::tcp::database &db, bool const &go, bool retries, std::string 
             }
         });
         if (retries && !r.ok() && std::string{r.error().what()}.find("being begun or being rolled back") != std::string::npos) {
-            co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
+            if (refusals != nullptr)
+                ++*refusals;
+            co_await qb::io::async::sleep(std::chrono::milliseconds(1));
             continue;
         }
         verdict = r.ok() ? std::string{"ok"} : std::string{r.error().code};
@@ -969,6 +981,7 @@ main(int argc, char **argv) {
  *        when refused -- runs in a transaction of its own, whole: told its duplicate key, nothing of it stays. The
  *        first unit -- a with_transaction, a query_stream's own block -- sends nothing after its failed COMMIT, the rule
  *        that keeps the other unit's block from being ended under it (Huly QB-1283). The control: a COMMIT that succeeds.
+ *        The unit that tries again was refused: its first try comes while the first unit's block is open.
  */
 TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction) {
     using namespace transaction_advanced_test;
@@ -993,7 +1006,7 @@ TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction)
           Row{"control: a COMMIT that succeeds", false, false, false}}) {
         SCOPED_TRACE(row.name);
         constexpr int kRounds = 20; // a round costs up to a second and a half under a sanitizer
-        int           kept = 0, rounds = 0, a_failed = 0, b_failed = 0;
+        int           kept = 0, rounds = 0, a_failed = 0, b_failed = 0, refusals = 0;
         for (int round = 0; round < kRounds; ++round) {
             std::string a = "<not answered>", b = "<not answered>";
             bool        body_ran = false, a_done = false, b_done = false;
@@ -1005,7 +1018,7 @@ TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction)
                                                                        ? std::string{"INSERT INTO qb_unit_child VALUES (1, 999)"}
                                                                        : "INSERT INTO qb_unit_parent VALUES (" + std::to_string(round) + ")",
                                                                    a, body_ran, a_done));
-            qb::io::async::coro_scheduler().spawn(other_unit(*db_, body_ran, row.retries, b, b_done));
+            qb::io::async::coro_scheduler().spawn(other_unit(*db_, body_ran, row.retries, b, b_done, &refusals));
             ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 10s)) << "round " << round;
             ++rounds;
             a_failed += a == "23503";
@@ -1018,6 +1031,9 @@ TEST_F(AdvancedTransactionTest, AFailedCommitThatRanEndsNoOtherUnitsTransaction)
         EXPECT_EQ(a_failed, row.fails ? kRounds : 0);
         EXPECT_EQ(b_failed, kRounds);
         EXPECT_EQ(kept, 0) << "a transaction told it failed and rolled back left a row committed";
+        if (row.retries) {
+            EXPECT_GT(refusals, 0) << "the unit that tries again was never refused: the row retries nothing";
+        }
     }
     (void) run("DROP TABLE IF EXISTS qb_unit_child, qb_unit_parent, qb_unit_b");
     (void) run("DROP FUNCTION IF EXISTS qb_unit_write()");
