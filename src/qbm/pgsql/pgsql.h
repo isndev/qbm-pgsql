@@ -3280,7 +3280,7 @@ public:
                 _current_command->on_block_begin_();
             _txn_status      = 'T';
             _last_txn_failed = false;
-            _lost_block      = 0; // a block begun on this session: a COMMIT now ends it, never one lost before
+            _lost_block      = 0; // invariant: while the trace is armed no block is open -- a block opens on a BEGIN answered here
         } else if (!first_tag) {
             // A later statement of its string: a COMMIT or a PREPARE TRANSACTION there can only have ended the block a
             // stream holds the count of -- outside a block nobody holds one. A ROLLBACK's tag is ROLLBACK TO SAVEPOINT's
@@ -6464,17 +6464,17 @@ Database<QB_IO_, NotifyDerived>::plain_block_lost_(liveness_key) const noexcept 
     return _lost_block;
 }
 
-/// The statement in hand about to be sent while that trace is armed (process_query(): the one test a statement sent
-/// pays for it): on an idle session, a COMMIT, a COMMIT AND CHAIN, an END or a PREPARE TRANSACTION ends nothing of the
-/// block lost with its session, and a COMMIT's answer there (a warning, 25P01) reads as that block committed. It is
-/// refused, never sent (true), once, told pg_block_lost_error() exactly as Transaction::fail_queued() tells a statement
-/// it refuses -- counted (on_query_complete), then its callback, its exception contained, under the callback counter,
-/// error() left alone --; the queue goes on from its node.
-/// A ROLLBACK goes out: nothing of that block was committed. Either ends the trace (Huly QB-1283).
+/// The statement in hand about to be sent while that trace is armed (process_query(): the one test a statement sent pays
+/// for it): a COMMIT, a COMMIT AND CHAIN, an END or a PREPARE TRANSACTION ends nothing of the block lost with its
+/// session -- the session is idle (see the BEGIN tag's clearing) --, and a COMMIT's answer there (a warning, 25P01)
+/// reads as that block committed. It is refused, never sent (true), once, told pg_block_lost_error() exactly as
+/// Transaction::fail_queued() tells a statement it refuses -- counted (on_query_complete), then its callback, its
+/// exception contained, under the callback counter, error() left alone --; the queue goes on from its node. A ROLLBACK
+/// goes out: nothing of that block was committed. Either ends the trace (Huly QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 bool
 Database<QB_IO_, NotifyDerived>::refuse_lost_block_end_() {
-    if (!_session_live || _txn_status != 'I')
+    if (!_session_live)
         return false;
     const auto end = ends_transaction_(*_current_query);
     if (end == txn_end::none)
