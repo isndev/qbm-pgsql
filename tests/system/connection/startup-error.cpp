@@ -8245,14 +8245,24 @@ unit_of_work(qb::pg::tcp::database &db, std::string sql, std::string &verdict, b
 }
 
 /// Another unit of work on the same connection: it waits until the connection is out of a block (or, `retries`, calls
-/// with_transaction and tries again when told the connection is in one), then runs two statements in a transaction.
-/// Each wait is a timer of the loop, never a yield: a yield is resumed again in the same turn of the loop, up to 65536
-/// times, so a refused unit retried that way spends the turn's CPU before the loop reads the server's answer -- on a
-/// Debug build sharing its CPUs with three more binaries (ctest -j4), past the case's bound.
+/// with_transaction and tries again when told the connection is in one), then runs two statements in a transaction;
+/// `*refusals`, when given, counts the tries refused. A retrying unit waits for `go` by yield, so its first try comes in
+/// the loop turn where `go` turned true -- the first unit's block still open --; every other wait, a retry's included, is
+/// a timer of the loop: a yield is resumed again in the same turn, up to 65536 times, and a refused unit retried that way
+/// spent the turn's CPU before the loop read the server's answer -- on a Debug build sharing its CPUs with three more
+/// binaries (ctest -j4), past the case's bound.
 qb::io::async::task<void>
-other_unit(qb::pg::tcp::database &db, std::string first, std::string second, bool const &go, bool retries, std::string &verdict, bool &done) {
+other_unit(qb::pg::tcp::database &db, std::string first, std::string second, bool const &go, bool retries, std::string &verdict, bool &done,
+           int *refusals = nullptr) {
     for (;;) {
-        if (!go || (!retries && db.in_transaction())) {
+        if (!go) {
+            if (retries)
+                co_await yield_step();
+            else
+                co_await qb::io::async::sleep(1ms);
+            continue;
+        }
+        if (!retries && db.in_transaction()) {
             co_await qb::io::async::sleep(1ms);
             continue;
         }
@@ -8265,6 +8275,8 @@ other_unit(qb::pg::tcp::database &db, std::string first, std::string second, boo
                 throw qb::pg::transaction_abort{two.error()};
         });
         if (retries && !r.ok() && std::string{r.error().what()}.find("being begun or being rolled back") != std::string::npos) {
+            if (refusals != nullptr)
+                ++*refusals;
             co_await qb::io::async::sleep(1ms);
             continue;
         }
@@ -8278,7 +8290,8 @@ other_unit(qb::pg::tcp::database &db, std::string first, std::string second, boo
 // A COMMIT that RAN and failed -- a serialization failure, a deferred constraint: ERROR, then ReadyForQuery 'I', in one
 // read and in two -- ended the block, rolled back. Another unit of work that begins on the connection once it is out of
 // the block -- waiting for it, or trying again when refused -- runs in a block of its own: the first unit sends nothing
-// after its failed COMMIT, so nothing ends the other's block; both are told their own outcome (Huly QB-1283).
+// after its failed COMMIT, so nothing ends the other's block; both are told their own outcome. The unit that tries again
+// was refused at least once: its first try comes while the first unit's block is open (Huly QB-1283).
 TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
     for (const bool split : {false, true})
         for (const bool retries : {false, true}) {
@@ -8296,8 +8309,9 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
             });
             std::string a = "<not answered>", b = "<not answered>";
             bool        body_ran = false, a_done = false, b_done = false;
+            int         refusals = 0;
             qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, body_ran, a_done));
-            qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done));
+            qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done, &refusals));
             if (split) {
                 ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, kAnswerWait));
                 qb::pg::test::pump_for(20ms);
@@ -8310,6 +8324,9 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
             EXPECT_EQ(s.backend.read(),
                       "BEGIN | INSERT INTO T VALUES (1) | COMMIT | BEGIN | INSERT INTO T VALUES (2) | INSERT INTO T VALUES (3) | COMMIT")
                 << "something was sent after the failed COMMIT, or the other unit's block was ended";
+            if (retries) {
+                EXPECT_GT(refusals, 0) << "the unit that tries again was never refused: the row retries nothing";
+            }
         }
 }
 
