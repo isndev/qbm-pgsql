@@ -320,7 +320,9 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
 
 - Body returns normally → `COMMIT`. Throw `transaction_abort{err}` → `ROLLBACK`,
   mapped to `Reply::failure(err)` (no rethrow). Any other exception after BEGIN
-  → `ROLLBACK` and rethrow.
+  → `ROLLBACK` and rethrow. A body that ends its own block and leaves one open by
+  plain SQL (`COMMIT; BEGIN; ...`): the unit ends that one by what it answers; lost
+  with the unit's session, it was never committed: `connection is not established`.
 - Isolation/mode: `with_transaction(db, transaction_mode mode, body)`.
   `transaction_mode{ isolation_level::read_committed|repeatable_read|serializable,
   read_only, deferrable }` (defaults: read_committed, false, false).

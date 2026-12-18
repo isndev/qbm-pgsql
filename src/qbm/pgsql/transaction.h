@@ -493,7 +493,6 @@ public:
         if (_parent != nullptr)
             _parent->watch_block_(watch);
     }
-
     /// A unit's BEGIN -- a with_transaction's, a query_stream's own -- is queued on the connection (+1), or answered or
     /// dropped (-1): the root counts them, so that a unit that begins meanwhile is refused before it sends anything
     /// (Huly QB-1283). A node forwards it up.
@@ -502,7 +501,6 @@ public:
         if (_parent != nullptr)
             _parent->note_block_begin_(delta);
     }
-
     /// Whether a unit's BEGIN is queued on the connection and not answered yet (note_block_begin_()).
     [[nodiscard]] virtual bool
     block_begin_queued() const noexcept {
@@ -516,6 +514,8 @@ protected:
     /// The connection's liveness, read on the root, held by value by with_transaction, the only maker of the key: the
     /// connection's destruction finishes it; with no connection above, the empty holder (Huly QB-1283). Defined below.
     [[nodiscard]] virtual liveness liveness_(liveness_key key) const;
+    /// The trace of a plain block lost with its session, read on the root as liveness_() is (Huly QB-1283). Below.
+    [[nodiscard]] virtual std::uint64_t plain_block_lost_(liveness_key key) const noexcept;
 
 public:
     /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
@@ -1288,9 +1288,10 @@ private:
     qb::io::async::cancellation_token _state{qb::io::async::null_token};
 };
 
-/// What only the module's own coroutines can make -- with_transaction (Transaction::liveness_()) and a notify consumer's
-/// receive() (Database::connection_liveness_()) --: the two accessors of a connection's liveness take one, so a class
-/// derived from the connection, which could call them, cannot (Huly QB-1283).
+/// What only the module's own coroutines can make -- with_transaction (Transaction::liveness_(), plain_block_lost_())
+/// and a notify consumer's receive() (Database::connection_liveness_()) --: the accessors of a connection's liveness and
+/// of the trace of a plain block lost with its session take one, so a class derived from the connection, which could
+/// call them, cannot (Huly QB-1283).
 class liveness_key {
     liveness_key() noexcept = default;
 
@@ -1304,6 +1305,11 @@ inline liveness
 Transaction::liveness_(liveness_key key) const {
     const Transaction *p = parent();
     return p != nullptr ? p->liveness_(key) : liveness{};
+}
+
+inline std::uint64_t
+Transaction::plain_block_lost_(liveness_key key) const noexcept {
+    return _parent != nullptr ? _parent->plain_block_lost_(key) : 0;
 }
 
 } // namespace qb::pg::detail

@@ -817,6 +817,7 @@ private:
     std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
     std::uint64_t              _ready_times   = 0;                         ///< sessions begun: enter_ready_()
     std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: block_ends_()
+    std::uint64_t              _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
     unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
     bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
@@ -1003,8 +1004,7 @@ private:
     /// seconds). Destroying this member with the Database stops the watcher.
     std::unique_ptr<qb::io::async::ScopedTimeout<std::function<void()>>> connect_deadline_timer_{};
 
-    /// When `NotifyDerived` is `void`, optional handler for `NotificationResponse` (plain
-    /// `database`).
+    /// When `NotifyDerived` is `void`, optional handler for `NotificationResponse` (plain `database`).
     std::function<void(::qb::pg::notification &&)> inbound_notify_handler_{};
 
     /// `on_notice`: every NoticeResponse, with all its fields (Huly QB-108); empty: logged at INFO.
@@ -1043,13 +1043,12 @@ private:
     sessions_ended_() const noexcept override {
         return _session_ends;
     }
-
     /// How many transaction blocks this connection has seen end (`_block_ends`) (Huly QB-1283).
     [[nodiscard]] std::uint64_t
     block_ends_() const noexcept override {
         return _block_ends;
     }
-
+    [[nodiscard]] std::uint64_t plain_block_lost_(liveness_key) const noexcept override; ///< `_lost_block`: defined below
     [[nodiscard]] await_frame **
     await_frames_() noexcept override {
         return &_await_frames;
@@ -1081,10 +1080,11 @@ private:
 
     /// A session's end fails every node still queued: recorded, as the connection says its word, in EVERY await() frame
     /// open on the connection (Huly QB-1283). What was the session's ends here, before any callback of the user runs: its
-    /// transaction status, the mark of its last block's failure, the record of a unit's block, the streams' gate.
+    /// transaction status and a plain block's trace, its last block's failure mark, a unit's record, the streams' gate.
     void
     note_session_end_() {
         ++_block_ends; // whatever block was open ended with the session
+        _lost_block      = _txn_status != 'I' && !_block ? _session_ends : _lost_block;
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
@@ -6452,6 +6452,16 @@ template <typename QB_IO_, typename NotifyDerived>
 liveness const &
 Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexcept {
     return _alive;
+}
+
+/// The trace of a block lost with its session that no unit and no stream owned -- plain SQL's, begin()'s, a fluent
+/// Begin's --: what sessions_ended_() counted when that session ended, 0 when none did. Set at the session's end,
+/// before the status is reset (note_session_end_()); a unit whose own session it names reads it (with_transaction)
+/// (Huly QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+std::uint64_t
+Database<QB_IO_, NotifyDerived>::plain_block_lost_(liveness_key) const noexcept {
+    return _lost_block;
 }
 } // namespace qb::pg::detail
 

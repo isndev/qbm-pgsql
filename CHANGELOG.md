@@ -257,15 +257,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   answers success, as 3.3.0 did -- that COMMIT's failure is then the unit's --, ROLLBACK when it answers a failure -- its
   own block's failed end, an exception, `transaction_abort` --: what the unit sends commits nothing of a unit told it
   failed; a COMMIT its body sent itself stands. On a session it did not begin in -- its link lost, the connection
-  connected again -- the unit's END sends nothing. Its BODY holds the connection's own handle: a statement it sends
-  after the loss goes on the connection's next session like any statement of the connection -- outside the unit,
-  committed alone, or inside whatever block is open there, a block it opens there left open, ended by no unit. The first
-  statement the body sent on the lost link was answered with the loss: a body that reads its replies stops there. The
-  unit's own failure is the loss, whatever its body did after it.
+  connected again -- the unit's END sends nothing, and a block plain SQL left open on the unit's session, lost with
+  it, was never committed: the unit answers `connection is not established; query rejected (the handle is
+  disconnected)`, as 3.3.0 did (its COMMIT refused on the handle that was down). Its BODY holds the connection's own
+  handle: a statement it sends after the loss goes on the connection's next session like any statement of the
+  connection -- outside the unit, committed alone, or inside whatever block is open there, a block it opens there left
+  open, ended by no unit. The first statement the body sent on the lost link was answered with the loss: a body that
+  reads its replies stops there. The unit's own failure is the loss, whatever its body did after it.
   Cases (`tests/integration/transaction/transaction-advanced.cpp`):
   `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
   `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;
-  `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` (`tests/system/connection/startup-error.cpp`).
+  `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` and
+  `AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal` (`tests/system/connection/startup-error.cpp`).
 - **A unit of work no longer ends a stream's transaction (Huly QB-1283).** In 3.3.0 a unit whose body ended its block,
   then began a `query_stream` it did not wait for, committed at its end the block that stream had opened: the stream
   failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another
