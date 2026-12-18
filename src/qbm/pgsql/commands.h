@@ -1932,7 +1932,7 @@ stream_statement(Transaction &tr, std::string sql, std::shared_ptr<block_watch> 
 /// or outlives its connection or its node, calls nothing. `alive`: the connection's liveness, held by value (QB-1283).
 struct block_owner {
     std::shared_ptr<block_watch> watch;
-    std::shared_ptr<bool>        alive;
+    liveness                     alive;
 
     ~block_owner() {
         if (watch->root != nullptr)
@@ -2072,8 +2072,8 @@ give_back_begin(Transaction &tr, block_watch &watch) noexcept {
 /// coroutine of this module awaits after a resumption (Huly QB-1283).
 template <typename T, typename Op>
 [[nodiscard]] pg_reply_awaiter<T>
-while_alive(std::shared_ptr<bool> const &alive, Op &&op) {
-    if (alive && !*alive)
+while_alive(liveness const &alive, Op &&op) {
+    if (alive.finished())
         return pg_fail<T>(pg_not_connected_error());
     return std::forward<Op>(op)();
 }
@@ -2083,8 +2083,8 @@ while_alive(std::shared_ptr<bool> const &alive, Op &&op) {
 /// connection is gone, whatever the session's end told that statement. One answer for a destroyed connection, wherever
 /// the frame waited: its BEGIN, a FETCH, its COMMIT, as its other waits answer it (Huly QB-1283).
 [[nodiscard]] inline error::db_error
-resumed_error(std::shared_ptr<bool> const &alive, error::db_error err) {
-    if (alive && !*alive)
+resumed_error(liveness const &alive, error::db_error err) {
+    if (alive.finished())
         return pg_not_connected_error();
     return err;
 }

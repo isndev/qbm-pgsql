@@ -99,7 +99,7 @@ protected:
  * in a natural and readable syntax.
  */
 class Transaction;
-
+class liveness; // a connection's liveness: defined after Transaction, at the end of this file
 /// An await()'s record of its own window (Huly QB-1283): a frame on the await()'s stack, linked on the connection's
 /// root while it pumps. A failure written on the awaiting node meanwhile -- the drain's, the server's, a refusal's -- is
 /// recorded in it at that moment -- the first one, the cause; nothing written later in the same loop turn (a link's
@@ -510,14 +510,14 @@ public:
         return p != nullptr && p->block_begin_queued();
     }
 
-    /// The connection's liveness, read on the root, for a coroutine of this module to hold by value: the destructor clears
-    /// it, and the coroutine reads it after each resumption before it touches the connection (Huly QB-1283).
-    [[nodiscard]] virtual std::shared_ptr<bool>
-    liveness_() const {
-        const Transaction *p = parent();
-        return p != nullptr ? p->liveness_() : std::make_shared<bool>(true);
-    }
+protected:
+    template <typename T, typename F>
+    friend qb::io::async::task<::qb::pg::Reply<T>> with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode);
+    /// The connection's liveness, read on the root, held by value by a coroutine of this module (with_transaction): the
+    /// connection's destruction finishes it; with no connection above, the empty holder (Huly QB-1283). Defined below.
+    [[nodiscard]] virtual liveness liveness_() const;
 
+public:
     /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
     /// (Huly QB-1283).
     [[nodiscard]] std::uint64_t
@@ -1233,6 +1233,66 @@ public:
 
     status await();
 };
+
+/**
+ * @brief A connection's liveness, held by value by what may outlive the connection: alive() until the connection is
+ *        destroyed, finished() from then on (Huly QB-1283).
+ * @details A coroutine of this module -- with_transaction, query_stream, a notify consumer's receive() -- and an awaiter
+ *          of the connection's own flows hold one, and read it after each resumption before they touch anything of the
+ *          connection. Only the connection makes one (Database), and finishes it as it is destroyed; the empty holder --
+ *          what Transaction::liveness_() answers on a node with no connection above it -- is never finished. A copy
+ *          costs no atomic operation: the copies share a plain count (qb-io's cancellation_token, which no other place
+ *          of this module names), where a std::shared_ptr's count is a locked read-modify-write in every program that
+ *          has started a thread. There is no move: no holder is ever left empty by one.
+ *
+ * THE THREAD RULE: a connection, its queue and every frame of its coroutines live on the thread of its loop. Every
+ * holder is made, copied, read and destroyed on that thread, as the connection itself is, and none is handed to another
+ * thread: nothing a program can name returns one.
+ */
+class liveness {
+public:
+    liveness(liveness const &) noexcept            = default;
+    liveness &operator=(liveness const &) noexcept = default;
+    ~liveness()                                    = default;
+
+    /// The connection lives (the empty holder: always).
+    [[nodiscard]] bool
+    alive() const noexcept {
+        return !_state.is_cancelled();
+    }
+    /// The connection was destroyed: nothing of it may be read.
+    [[nodiscard]] bool
+    finished() const noexcept {
+        return _state.is_cancelled();
+    }
+
+private:
+    friend class Transaction;
+    template <typename, typename>
+    friend class Database;
+
+    liveness() noexcept = default; ///< the empty holder: no state, alive for ever
+    explicit liveness(qb::io::async::cancellation_token state) noexcept
+        : _state(std::move(state)) {}
+    /// A connection's own: one state, alive until finish().
+    [[nodiscard]] static liveness
+    made() {
+        return liveness{qb::io::async::cancellation_token{}};
+    }
+    /// The connection is destroyed: every holder reads finished() from now on.
+    void
+    finish() {
+        _state.cancel();
+    }
+
+    qb::io::async::cancellation_token _state{qb::io::async::null_token};
+};
+
+inline liveness
+Transaction::liveness_() const {
+    const Transaction *p = parent();
+    return p != nullptr ? p->liveness_() : liveness{};
+}
 
 } // namespace qb::pg::detail
 

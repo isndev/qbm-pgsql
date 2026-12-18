@@ -846,9 +846,9 @@ private:
     std::function<void()>                    _on_connected{};
     std::function<void(qb::io::down_reason)> _on_disconnected{};
     std::function<void(qb::io::down_reason)> _on_down{};
-    std::shared_ptr<bool>                    _alive{std::make_shared<bool>(true)};
+    liveness                                 _alive{liveness::made()};
     /// The liveness a coroutine of this module holds by value, read after each resumption (Transaction::liveness_()).
-    [[nodiscard]] std::shared_ptr<bool>
+    [[nodiscard]] liveness
     liveness_() const override {
         return _alive;
     }
@@ -936,10 +936,10 @@ private:
      */
     struct backoff_awaiter {
         Database                    &_db;
-        std::shared_ptr<bool>        _alive;
+        liveness                     _alive;
         qb::io::async::timer_awaiter _sleep;
 
-        backoff_awaiter(Database &db, std::shared_ptr<bool> alive, qb::duration wait)
+        backoff_awaiter(Database &db, liveness alive, qb::duration wait)
             : _db(db)
             , _alive(std::move(alive))
             , _sleep(qb::io::async::sleep(wait)) {}
@@ -947,7 +947,7 @@ private:
         backoff_awaiter(backoff_awaiter const &)            = delete;
         backoff_awaiter &operator=(backoff_awaiter const &) = delete;
         ~backoff_awaiter() {
-            if (*_alive && _db._backoff == this)
+            if (_alive.alive() && _db._backoff == this)
                 _db._backoff = nullptr; // resumed, or destroyed while it waits: nothing of this frame stays behind
         }
 
@@ -1112,7 +1112,7 @@ private:
         restore_error_();
         ++_hooks_told;
         notify_(hook, what, args...);
-        if (!*alive)
+        if (alive.finished())
             return;
         --_hooks_told;
         restore_error_();
@@ -1300,13 +1300,13 @@ private:
 
         Database                     &db;
         qb::duration                  timeout;
-        std::shared_ptr<bool>         alive; // the connection's token: it may be gone when this wait ends
+        liveness                      alive; // the connection's liveness: it may be finished when this wait ends
         std::optional<transport_sock> sock{};
         std::coroutine_handle<>       handle{};
         std::shared_ptr<bool>         valid{std::make_shared<bool>(true)};
         bool                          failed_now = false; ///< nothing was started (a TLS context that cannot be built)
 
-        transport_awaiter(Database &d, qb::duration t, std::shared_ptr<bool> a)
+        transport_awaiter(Database &d, qb::duration t, liveness a)
             : db(d)
             , timeout(t)
             , alive(std::move(a)) {}
@@ -1389,7 +1389,7 @@ private:
         /// Takes this wait back from the connection, when there is still one to take it from.
         void
         leave_() noexcept {
-            if (*alive && db._transport == this)
+            if (alive.alive() && db._transport == this)
                 db._transport = nullptr;
         }
 
@@ -1481,10 +1481,10 @@ private:
     /// comes first takes the waiter. The hook is this wait's: when it ends, a hook that has not is ended with it.
     struct hook_awaiter {
         Database                   &db;
-        std::shared_ptr<bool>       alive;
+        liveness                    alive;
         std::shared_ptr<hook_state> state;
 
-        hook_awaiter(Database &d, std::shared_ptr<bool> a, std::shared_ptr<hook_state> s)
+        hook_awaiter(Database &d, liveness a, std::shared_ptr<hook_state> s)
             : db(d)
             , alive(std::move(a))
             , state(std::move(s)) {}
@@ -1515,7 +1515,7 @@ private:
 
         void
         leave_() noexcept {
-            if (*alive && db._hook == this)
+            if (alive.alive() && db._hook == this)
                 db._hook = nullptr;
         }
 
@@ -1751,13 +1751,13 @@ private:
 
     /// The reconnection run: the policy's attempts, until ready, refused, spent or superseded.
     qb::io::async::task<void>
-    run_(RetryPolicy policy, std::shared_ptr<bool> alive, std::uint64_t epoch) {
+    run_(RetryPolicy policy, liveness alive, std::uint64_t epoch) {
         // A task first runs at the scheduler's next drain, not at spawn(): the client may be gone by then.
-        if (!*alive || epoch != _epoch)
+        if (alive.finished() || epoch != _epoch)
             co_return;
         QB_LOG_INFO("[pgsql] auto-reconnect starting");
         const bool ok = co_await establish_(std::move(policy), run_mode::recovery, alive, epoch);
-        if (!*alive)
+        if (alive.finished())
             co_return;
         if (ok)
             QB_LOG_INFO("[pgsql] auto-reconnect succeeded");
@@ -1774,18 +1774,18 @@ private:
      *             (connect_with_retry), or the reconnection run (`reconnecting` between attempts).
      */
     qb::io::async::task<bool>
-    establish_(RetryPolicy policy, run_mode mode, std::shared_ptr<bool> alive, std::uint64_t epoch) {
+    establish_(RetryPolicy policy, run_mode mode, liveness alive, std::uint64_t epoch) {
         static thread_local std::mt19937 rng{std::random_device{}()};
         const auto         between = mode == run_mode::recovery ? qb::io::connection_state::reconnecting : qb::io::connection_state::connecting;
         const qb::duration limit   = attempt_timeout_(policy.connect_timeout);
         int                attempt = 0;
         while (policy.allows_attempt(attempt)) {
-            if (!*alive || epoch != _epoch)
+            if (alive.finished() || epoch != _epoch)
                 co_return false;
             ++attempt;
             _state             = between;
             const auto outcome = co_await attempt_(limit, alive, epoch);
-            if (!*alive || epoch != _epoch || outcome == attempt_outcome::cancelled)
+            if (alive.finished() || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
             // An attempt of this lifecycle ended: error() is its own from here, a link installed or not.
             _error_stale = false;
@@ -1800,12 +1800,12 @@ private:
                 break;
             const qb::duration wait = policy.next_delay(attempt, &rng);
             tell_(policy.on_retry, "on_retry", attempt, wait);
-            if (!*alive || epoch != _epoch)
+            if (alive.finished() || epoch != _epoch)
                 co_return false; // on_retry disconnected
             // The back-off: let go by what supersedes the run -- disconnect(), the connection's destruction.
             co_await backoff_awaiter{*this, alive, wait};
         }
-        if (!*alive || epoch != _epoch)
+        if (alive.finished() || epoch != _epoch)
             co_return false;
         enter_down_(mode == run_mode::single ? _loss_cause : qb::io::down_reason::retries_exhausted, attempt, mode == run_mode::recovery);
         co_return false;
@@ -1928,7 +1928,7 @@ private:
     }
 
     qb::io::async::task<attempt_outcome>
-    attempt_(qb::duration limit, std::shared_ptr<bool> alive, std::uint64_t epoch) {
+    attempt_(qb::duration limit, liveness alive, std::uint64_t epoch) {
         if (auto refusal = auth_options_refusal_()) [[unlikely]] {
             QB_LOG_CRIT("[pgsql] " << refusal->what());
             _refusal = *refusal; // nothing is sent: terminal, as the server's refusal (Huly QB-1283)
@@ -1936,7 +1936,7 @@ private:
         }
         transport_awaiter connecting{*this, limit, alive};
         auto              sock = co_await connecting;
-        if (!*alive || epoch != _epoch)
+        if (alive.finished() || epoch != _epoch)
             co_return attempt_outcome::cancelled; // the socket closes with this frame
         if (!sock.is_open()) {
             if (!connecting.failed_now)
@@ -1950,7 +1950,7 @@ private:
         link_free_awaiter link_free{*this, limit};
         while (!link_installable_()) {
             const bool in_time = co_await link_free;
-            if (!*alive || epoch != _epoch)
+            if (alive.finished() || epoch != _epoch)
                 co_return attempt_outcome::cancelled; // the socket closes with this frame
             if (!in_time && !link_installable_()) {
                 own_error_(link_held_());
@@ -1979,11 +1979,11 @@ private:
      *          `ready` passes one of the three reads with no suspension after it (Huly QB-1283).
      */
     qb::io::async::task<attempt_outcome>
-    handshake_(std::shared_ptr<bool> alive, std::uint64_t epoch) {
+    handshake_(liveness alive, std::uint64_t epoch) {
         const std::uint64_t id      = _gate->live;
         auto                startup = _startup;
         co_await slot_awaiter<startup_slot>{startup};
-        if (!*alive || epoch != _epoch)
+        if (alive.finished() || epoch != _epoch)
             co_return attempt_outcome::cancelled;
         if (startup->outcome == startup_outcome::refused)
             co_return finish_attempt_(attempt_outcome::refused);
@@ -2000,7 +2000,7 @@ private:
             state->runner = qb::io::async::coro_scheduler().spawn_tracked(
                 run_hook_(_hs_hook, handshake_session{*root_transaction(), _gate, id}, {state, state->runner}));
             co_await hook_awaiter{*this, alive, state};
-            if (!*alive || epoch != _epoch)
+            if (alive.finished() || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
             if (!handshake_live_(id) || _server_failed) // the link went away under the hook, or a FATAL ended the session
                 co_return finish_attempt_(attempt_outcome::transport_failed);
@@ -2013,7 +2013,7 @@ private:
         }
         if (auto replay = _replay) {
             co_await slot_awaiter<replay_slot>{replay};
-            if (!*alive || epoch != _epoch)
+            if (alive.finished() || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
             if (!handshake_live_(id) || _server_failed) // a FATAL answered the replay, or followed its answer
                 co_return finish_attempt_(attempt_outcome::transport_failed);
@@ -2058,9 +2058,9 @@ private:
     }
 
     qb::io::async::task<void>
-    connect_flow_(RetryPolicy policy, std::shared_ptr<connect_completion> done, std::shared_ptr<bool> alive, std::uint64_t epoch) {
+    connect_flow_(RetryPolicy policy, std::shared_ptr<connect_completion> done, liveness alive, std::uint64_t epoch) {
         const bool ok = co_await establish_(std::move(policy), run_mode::single, alive, epoch);
-        done->settle(ok && *alive && _state == qb::io::connection_state::ready);
+        done->settle(ok && alive.alive() && _state == qb::io::connection_state::ready);
     }
 
     /// Start one connect() attempt for `done`; false when the client was busy (nothing started).
@@ -2085,8 +2085,8 @@ private:
 
     /// One attempt on the adopted transport: the handshake on it, or down -- never a dial of the DSN.
     qb::io::async::task<void>
-    adopted_flow_(qb::duration limit, std::shared_ptr<connect_completion> done, std::shared_ptr<bool> alive, std::uint64_t epoch) {
-        if (!*alive || epoch != _epoch) {
+    adopted_flow_(qb::duration limit, std::shared_ptr<connect_completion> done, liveness alive, std::uint64_t epoch) {
+        if (alive.finished() || epoch != _epoch) {
             done->settle(false);
             co_return;
         }
@@ -2097,7 +2097,7 @@ private:
         link_free_awaiter link_free{*this, limit};
         while (!held && !link_installable_()) {
             const bool in_time = co_await link_free;
-            if (!*alive || epoch != _epoch) {
+            if (alive.finished() || epoch != _epoch) {
                 done->settle(false); // superseded while it waited: the call that did it owns the state
                 co_return;
             }
@@ -2118,7 +2118,7 @@ private:
             _loss_cause = qb::io::down_reason::peer;
             own_error_(error::connection_error{"the transport given to connect(dsn, raw_io) is not open"});
         }
-        if (!*alive) {
+        if (alive.finished()) {
             done->settle(false);
             co_return;
         }
@@ -4041,7 +4041,7 @@ public:
         discard_(); // what is queued goes with it: none of its callbacks runs, a fluent node's included
         let_go_block_();
         _streams->forget(); // a stream frame that outlives it gives back nothing, and no waiter resumes into it
-        *_alive          = false;
+        _alive.finish();
         _gate->live      = 0;
         _gate->admitting = false;
         if (auto startup = std::exchange(_startup, nullptr))
@@ -4667,12 +4667,12 @@ protected:
     count_notification_dropped() noexcept {
         ++_stats.notifications_dropped;
     }
-
     /// A notify consumer emitted a gap marker (`stats().gaps`, Huly QB-111).
     void
     count_gap() noexcept {
         ++_stats.gaps;
     }
+    [[nodiscard]] liveness const &connection_liveness_() const noexcept; ///< receive()'s: no virtual call, no copy (QB-1283)
 
 public:
     /**
@@ -5121,7 +5121,7 @@ public:
         const auto streams = _streams;
         while (streams->holds != 0)
             co_await stream_end_awaiter{streams};
-        if (!*alive)
+        if (alive.finished())
             co_return qb::pg::Reply<void>::failure(detail::pg_not_connected_error());
 
         // Who owns the transaction is decided HERE, synchronously, before any statement of this stream is queued:
@@ -6307,9 +6307,9 @@ public:
     receive() {
         if (pending_gap_ && notify_channel_->size() == 0 && !notify_channel_->is_closed())
             queue_marker_();
-        const auto alive = static_cast<Transaction const &>(*this).liveness_();
+        const auto alive = this->connection_liveness_();
         auto       next  = co_await notify_channel_->recv();
-        if (next && *alive && next->kind == ::qb::pg::notification_kind::gap && !marker_infos_.empty()) {
+        if (next && alive.alive() && next->kind == ::qb::pg::notification_kind::gap && !marker_infos_.empty()) {
             next->gap = marker_infos_.front();
             marker_infos_.pop_front();
             if (marker_infos_.empty())
@@ -6444,6 +6444,16 @@ struct tcp {
 };
 
 } // namespace qb::pg
+
+namespace qb::pg::detail {
+/// The connection's liveness for a notify consumer's receive(), which copies it into its frame: read on the connection
+/// itself, never through Transaction::liveness_()'s virtual call (Huly QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+liveness const &
+Database<QB_IO_, NotifyDerived>::connection_liveness_() const noexcept {
+    return _alive;
+}
+} // namespace qb::pg::detail
 
 #include "./with_transaction.h"
 
