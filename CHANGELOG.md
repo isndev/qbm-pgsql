@@ -167,11 +167,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   pass -- at once, or deferred from a hook as the hooks' text prescribes -- was read by them when they resumed:
   `query_stream()` after any of its waits, `with_transaction` after its body or its COMMIT, the notification receiver
   after a gap was handed to it. Each now holds its connection's liveness by value and reads it after each resumption
-  before it touches the connection; a frame that finds it gone is told `connection is not established; query rejected
-  (the handle is disconnected)` wherever it waited -- the gate, its BEGIN, a FETCH, the body, its COMMIT --, never the
-  words the session's end failed its statement with (`database disconnected by client`), one answer written once
-  (`resumed_error()` beside `while_alive()`). At v3.3.0, read, not run: `query_stream()`'s CLOSE after a FETCH the
-  drain failed, and `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
+  before it touches the connection -- a hold that costs no atomic operation: its copies share a plain count, on the
+  thread of the connection's loop (`detail::liveness`); a frame that finds it gone is told `connection is not
+  established; query rejected (the handle is disconnected)` wherever it waited -- the gate, its BEGIN, a FETCH, the
+  body, its COMMIT --, never the words the session's end failed its statement with (`database disconnected by client`),
+  one answer written once (`resumed_error()` beside `while_alive()`). At v3.3.0, read, not run: `query_stream()`'s CLOSE
+  after a FETCH the drain failed, and `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder, under AddressSanitizer):
   `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it, each told that
   one answer; `AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDestructionRunsNoBody` (its BEGIN answered, the

@@ -138,8 +138,8 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     auto                b       = co_await begin_watched(tr, mode, owner.watch);
     if (watch.not_opened) // its BEGIN found a block open: another unit's, begun since the test above
         co_return ::qb::pg::Reply<T>::failure(nested_transaction_error());
-    if (!b.ok() || !*owner.alive) { // its BEGIN failed, or its connection is gone: the body never runs
-        if (watch.live()) {         // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
+    if (!b.ok() || owner.alive.finished()) { // its BEGIN failed, or its connection is gone: the body never runs
+        if (watch.live()) {                  // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
             (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
             if (watch.live())
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
@@ -181,7 +181,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     if (which != Catch::none) {
         // Never a ROLLBACK to a block a unit or a stream owns: another unit's may be open by now. Its own block, or one
         // plain SQL left open after the body ended it, is rolled back, as through 3.3.0.
-        if (watch.live() || plain_block_open(tr, session, *owner.alive))
+        if (watch.live() || plain_block_open(tr, session, owner.alive.alive()))
             (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
         if (which == Catch::transaction_abort)
             co_return ::qb::pg::Reply<T>::failure(std::move(*abort_err));
@@ -194,12 +194,12 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
         // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
         // stands. On a session it did not begin in, nothing is sent. A block a unit or a stream opened is its owner's.
-        if (plain_block_open(tr, session, *owner.alive)) {
+        if (plain_block_open(tr, session, owner.alive.alive())) {
             if (failure) {
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
             } else if (auto c = co_await while_alive<resultset>(owner.alive, [&] { return tr.commit(); }); !c.ok()) {
                 (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
-                if (plain_block_open(tr, session, *owner.alive))
+                if (plain_block_open(tr, session, owner.alive.alive()))
                     (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
                 failure = c.error();
             }
