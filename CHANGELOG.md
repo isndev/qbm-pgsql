@@ -183,6 +183,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   connection destroyed in the same loop turn: no body runs),
   `AReceiverHandedAGapResumedAfterItsConsumersDestructionReadsNothingOfIt` (a gap marker handed to a parked receiver,
   the consumer destroyed before its turn).
+- **A stream whose session ends before the streams' block is committed is told the failure, never ok (Huly QB-1283).**
+  The last stream out of the streams' own block reads the block's record at its sync point: open, it sends the COMMIT
+  (or the ROLLBACK); ended, nothing. A block its session lost before that COMMIT went out -- every row delivered, the
+  CLOSE answered by nobody, the session ended by `disconnect()` or a lost link -- was never committed, and the stream
+  was told `ok`. It is told `connection is not established; query rejected (the handle is disconnected)` now: the
+  words 3.3.0 told for that play (its COMMIT, queued on the handle that was down, refused), and those
+  `with_transaction` tells for its own block lost the same way. Case (`tests/system/connection/startup-error.cpp`):
+  `AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal`, red before (told `ok`, the server reading
+  BEGIN DECLARE FETCH CLOSE and no COMMIT).
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already

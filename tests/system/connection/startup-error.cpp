@@ -13029,6 +13029,33 @@ TEST(PgsqlStartupError, AUnitWhoseBeginWasDroppedAtItsTurnResumedAfterItsConnect
     backend.join();
 }
 
+// A stream whose rows were all delivered and whose session ends before the streams' block is committed -- its CLOSE
+// held, the session ended by disconnect(), the connection alive -- is told the failure, never ok: its block was never
+// committed. The words are the refusal a statement gets once its session is gone, those 3.3.0 told (its COMMIT, queued
+// on the handle that was down, refused), those a unit gets for its block lost with its session. The server read BEGIN
+// DECLARE FETCH CLOSE, no COMMIT (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal) {
+    TxResponder backend([](std::string const &text, int) {
+        Wish w;
+        w.hold = text.rfind("CLOSE", 0) == 0;
+        return w;
+    });
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_stream_to_cancel(db, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.read().find("CLOSE") != std::string::npos; }, 5s)) << backend.read();
+    qb::pg::test::pump_for(10ms);
+    ASSERT_EQ(*told, "<not told>") << "the premise: the stream waits at its CLOSE, its rows delivered";
+    db.disconnect();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()}) << "a block never committed was told ok";
+    EXPECT_EQ(first_words(backend.read()), "BEGIN DECLARE FETCH CLOSE") << backend.read();
+    backend.release();
+    backend.join();
+}
+
 // A receiver handed a gap marker reads nothing of its consumer when it is resumed after the consumer's destruction: a
 // receiver parked in receive(), a marker handed to it as a reconnected session's ready hands one (on_pg_notify_gap), the
 // consumer destroyed before the receiver's turn. It resumes with the marker; the marker's account stays the consumer's.
