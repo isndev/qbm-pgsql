@@ -1629,9 +1629,9 @@ one_stream(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
 qb::io::async::task<void>
 one_stream_after(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told) {
     while (!*go)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
     for (int i = 0; i < turns; ++i)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{});
+        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
     auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [](auto const &) {});
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
