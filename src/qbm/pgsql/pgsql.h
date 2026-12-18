@@ -6467,8 +6467,9 @@ Database<QB_IO_, NotifyDerived>::plain_block_lost_(liveness_key) const noexcept 
 /// The statement in hand about to be sent while that trace is armed (process_query(): the one test a statement sent
 /// pays for it): on an idle session, a COMMIT, a COMMIT AND CHAIN, an END or a PREPARE TRANSACTION ends nothing of the
 /// block lost with its session, and a COMMIT's answer there (a warning, 25P01) reads as that block committed. It is
-/// refused, never sent (true): told pg_block_lost_error() as a statement not sent is told -- recorded on its node,
-/// counted, under the callback counter, its callback's exception contained --, once; the queue goes on from its node.
+/// refused, never sent (true), once, told pg_block_lost_error() exactly as Transaction::fail_queued() tells a statement
+/// it refuses -- counted (on_query_complete), then its callback, its exception contained, under the callback counter,
+/// error() left alone --; the queue goes on from its node.
 /// A ROLLBACK goes out: nothing of that block was committed. Either ends the trace (Huly QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 bool
@@ -6484,11 +6485,10 @@ Database<QB_IO_, NotifyDerived>::refuse_lost_block_end_() {
     ++_completion_callback_depth;
     auto                          callback_guard = qb::scope_guard([this] { finish_query_callback(); });
     const error::connection_error why            = pg_block_lost_error();
-    _current_command->query_failed(why); // recorded before its callback runs, as a statement's failure is
-    auto refused           = _current_command->pop_query();
-    _current_query         = nullptr;
-    _active_copy_operation = nullptr;
-    _refusals.on_drained_query(*refused, why); // a completed query that never left the client
+    auto                          refused        = _current_command->pop_query();
+    _current_query                               = nullptr;
+    _active_copy_operation                       = nullptr;
+    _refusals.on_drained_query(*refused, why); // as fail_queued(): a completed query that never left the client
     try {
         refused->on_error(why);
     } catch (...) {
