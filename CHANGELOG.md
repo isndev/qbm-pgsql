@@ -175,7 +175,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   after a FETCH the drain failed, and `with_transaction`'s COMMIT after its body, read the destroyed connection. Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder, under AddressSanitizer):
   `AStreamWaitingAtTheGateResumedAfterItsConnectionsDestructionTouchesNothing` and the five beside it, each told that
-  one answer; `AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDestructionRunsNoBody` (its BEGIN answered, the
+  one answer; `AUnitWhoseBodyAbortsOnItsReplyResumedAfterItsConnectionsDestructionIsToldTheRefusal` and the two beside
+  it -- a body that throws `transaction_abort{reply.error()}` as with_transaction's text prescribes, the COMMIT of a
+  block plain SQL left open after the body ended its own, the ROLLBACK of a block a failed statement left failed --, and
+  `AUnitWhoseBeginWasDroppedAtItsTurnResumedAfterItsConnectionsDestructionIsToldTheRefusal` (not the nesting refusal),
+  told the same; `AUnitWhoseBeginWasAnsweredResumedAfterItsConnectionsDestructionRunsNoBody` (its BEGIN answered, the
   connection destroyed in the same loop turn: no body runs),
   `AReceiverHandedAGapResumedAfterItsConsumersDestructionReadsNothingOfIt` (a gap marker handed to a parked receiver,
   the consumer destroyed before its turn).
