@@ -1049,11 +1049,11 @@ private:
         return _block_ends;
     }
     [[nodiscard]] std::uint64_t plain_block_lost_(liveness_key) const noexcept override; ///< `_lost_block`: defined below
+    QB_NOINLINE QB_COLD bool    refuse_lost_block_end_(); ///< a statement about to be sent while it is armed: below
     [[nodiscard]] await_frame **
     await_frames_() noexcept override {
         return &_await_frames;
     }
-
     [[nodiscard]] std::uint64_t
     sessions_begun_() const noexcept override {
         return _ready_times;
@@ -2483,10 +2483,9 @@ private:
         // A unit's or a stream's own BEGIN goes on the wire only where no block is open at its turn -- the status of the
         // last ReadyForQuery, the server's word: a block opened meanwhile by begin(), the fluent Begin or a BEGIN in a
         // string is never entered by that BEGIN, its mode or its SET LOCAL. The unit is refused, the stream joins the open
-        // block as where it finds one; nothing is sent (Huly QB-1283).
-        // Its node drops that BEGIN and tells its owner, as a completion does: under the callback counter; the node, left
-        // with nothing queued, then leaves its parent as any finished node does. Only such a node -- a flag it carries,
-        // read without a call -- takes this path: every other statement pays the flag's test, no more.
+        // block as where it finds one; nothing is sent. Its node drops that BEGIN and tells its owner as a completion
+        // does, under the callback counter, then leaves its parent as a finished node does. Only such a node -- a flag it
+        // carries, read without a call -- takes this path: every other statement pays the flag's test (Huly QB-1283).
         if (_current_command->turn_check_()) [[unlikely]] {
             {
                 ++_completion_callback_depth;
@@ -2503,6 +2502,8 @@ private:
 
         if (_current_query) {
             if (qb::likely(_current_query->is_valid())) {
+                if (_lost_block != 0 && refuse_lost_block_end_()) [[unlikely]] // the trace of a plain block lost: below
+                    return _session_live && process_query(_current_command);
                 _query_bound = false;
                 _first_tag   = true; // the next CommandComplete is this query's first
                 if (storage_.has_stale()) [[unlikely]] {
@@ -2550,9 +2551,8 @@ private:
         } else if (_current_command->parent()) {
             auto next_cmd = _current_command->parent();
             do {
-                // pop_transaction() may invoke on_before_pop(), then a Then/Error
-                // destructor callback. A callback can disconnect: defer draining the
-                // parent until no code below still reads next_cmd.
+                // pop_transaction() may invoke on_before_pop(), then a Then/Error destructor callback. A callback can
+                // disconnect: defer draining the parent until no code below still reads next_cmd.
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
                 // A node that failed leaves with work still queued on it -- a statement's callback whose statement
@@ -3160,9 +3160,8 @@ public:
         }
     }
 
-    // Bring the base semantic hook Transaction::on_command_complete(const std::string&)
-    // into scope so this protocol-level overload (message&) does not hide it
-    // (-Woverloaded-virtual). The two are intentionally distinct: this one parses the
+    // Bring the base semantic hook Transaction::on_command_complete(const std::string&) into scope so this protocol-level
+    // overload (message&) does not hide it (-Woverloaded-virtual). The two are intentionally distinct: this one parses the
     // wire message and forwards the parsed tag to the Transaction hook via _current_command.
     using Transaction::on_command_complete;
 
@@ -3281,6 +3280,7 @@ public:
                 _current_command->on_block_begin_();
             _txn_status      = 'T';
             _last_txn_failed = false;
+            _lost_block      = 0; // a block begun on this session: a COMMIT now ends it, never one lost before
         } else if (!first_tag) {
             // A later statement of its string: a COMMIT or a PREPARE TRANSACTION there can only have ended the block a
             // stream holds the count of -- outside a block nobody holds one. A ROLLBACK's tag is ROLLBACK TO SAVEPOINT's
@@ -6455,13 +6455,45 @@ Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexce
 }
 
 /// The trace of a block lost with its session that no unit and no stream owned -- plain SQL's, begin()'s, a fluent
-/// Begin's --: what sessions_ended_() counted when that session ended, 0 when none did. Set at the session's end,
-/// before the status is reset (note_session_end_()); a unit whose own session it names reads it (with_transaction)
-/// (Huly QB-1283).
+/// Begin's --: what sessions_ended_() counted when that session ended, 0 when none did or once that block's end was
+/// told (a BEGIN answered since, a block end refused, a ROLLBACK sent). Set at the session's end, before the status is
+/// reset (note_session_end_()); a unit whose own session it names reads it (with_transaction) (Huly QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 std::uint64_t
 Database<QB_IO_, NotifyDerived>::plain_block_lost_(liveness_key) const noexcept {
     return _lost_block;
+}
+
+/// The statement in hand about to be sent while that trace is armed (process_query(): the one test a statement sent
+/// pays for it): on an idle session, a COMMIT, a COMMIT AND CHAIN, an END or a PREPARE TRANSACTION ends nothing of the
+/// block lost with its session, and a COMMIT's answer there (a warning, 25P01) reads as that block committed. It is
+/// refused, never sent (true): told pg_block_lost_error() as a statement not sent is told -- recorded on its node,
+/// counted, under the callback counter, its callback's exception contained --, once; the queue goes on from its node.
+/// A ROLLBACK goes out: nothing of that block was committed. Either ends the trace (Huly QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+bool
+Database<QB_IO_, NotifyDerived>::refuse_lost_block_end_() {
+    if (!_session_live || _txn_status != 'I')
+        return false;
+    const auto end = ends_transaction_(*_current_query);
+    if (end == txn_end::none)
+        return false;
+    _lost_block = 0;
+    if (end == txn_end::rollback || end == txn_end::rollback_chain)
+        return false;
+    ++_completion_callback_depth;
+    auto                          callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+    const error::connection_error why            = pg_block_lost_error();
+    _current_command->query_failed(why); // recorded before its callback runs, as a statement's failure is
+    auto refused           = _current_command->pop_query();
+    _current_query         = nullptr;
+    _active_copy_operation = nullptr;
+    _refusals.on_drained_query(*refused, why); // a completed query that never left the client
+    try {
+        refused->on_error(why);
+    } catch (...) {
+    }
+    return true;
 }
 } // namespace qb::pg::detail
 

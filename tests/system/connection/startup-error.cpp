@@ -13067,6 +13067,48 @@ a_unit_opening_a_plain_block(qb::pg::tcp::database &db, std::shared_ptr<std::str
     });
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
+/// The coroutine API across a session's end: begin() and an INSERT, disconnect(), connect() to `second`; then `then` --
+/// "commit", "commit twice", "rollback, commit", "begin, commit", "begin, commit twice" --, each answer in `*told`.
+qb::io::async::task<void>
+a_raw_block_across_sessions(qb::pg::tcp::database &db, std::string second, std::string then, std::shared_ptr<std::string> told) {
+    auto word = [](auto const &r) {
+        return r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    };
+    auto b = co_await db.begin();
+    auto i = co_await db.execute(insert(4));
+    db.disconnect();
+    const bool  again = co_await db.connect(second);
+    std::string said  = word(b) + " | " + word(i) + " | " + (again ? "connected" : "not connected");
+    if (then == "commit" || then == "commit twice")
+        said += " | " + word(co_await db.commit());
+    if (then == "commit twice")
+        said += " | " + word(co_await db.commit());
+    if (then == "rollback, commit") {
+        said += " | " + word(co_await db.rollback());
+        said += " | " + word(co_await db.commit());
+    }
+    if (then == "begin, commit" || then == "begin, commit twice") {
+        said += " | " + word(co_await db.begin());
+        said += " | " + word(co_await db.commit());
+    }
+    if (then == "begin, commit twice")
+        said += " | " + word(co_await db.commit());
+    *told = said;
+}
+/// A unit whose body ends its session (disconnect(), its INSERT answered), then connect() to `second` and a COMMIT: the
+/// unit's answer, the connection's and the COMMIT's in `*told`.
+qb::io::async::task<void>
+a_unit_lost_then_a_commit(qb::pg::tcp::database &db, std::string second, std::shared_ptr<std::string> told) {
+    auto word = [](auto const &r) {
+        return r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+    };
+    auto       u     = co_await qb::pg::with_transaction(db, [&db](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute(insert(5));
+        db.disconnect();
+    });
+    const bool again = co_await db.connect(second);
+    *told            = word(u) + " | " + (again ? "connected" : "not connected") + " | " + word(co_await db.commit());
+}
 } // namespace startup_error_test
 
 // A unit whose body ended its own block and opened another by plain SQL, the session ended (disconnect()) at that block's
@@ -13093,6 +13135,57 @@ TEST(PgsqlStartupError, AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal
     EXPECT_EQ(first_words(backend.read()), "BEGIN COMMIT BEGIN INSERT") << backend.read();
     backend.release();
     backend.join();
+}
+
+// The coroutine API's COMMIT on a session that did not begin the block it would end: begin() and an INSERT, the session
+// ended by disconnect(), connect() to a new one. That block was lost with its session; the server would answer COMMIT (no
+// transaction in progress, a warning) and the program be told ok. The COMMIT is refused, never sent, as a connection error
+// naming the cause -- the family of the refusal a lost block gets --, once: a second COMMIT goes out. A ROLLBACK goes out,
+// told ok (nothing was committed), and ends the refusal; so does a BEGIN on the new session (Huly QB-1283).
+TEST(PgsqlStartupError, TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused) {
+    const std::string refused = "transaction block lost with its session; query rejected (nothing of it was committed)";
+    struct Row {
+        char const *then;
+        char const *said;        ///< what each statement was told after the reconnection; R: the refusal
+        char const *second_read; ///< what the new session's server read
+    };
+    for (auto const &row :
+         {Row{"commit", "R", ""}, Row{"commit twice", "R | ok", "COMMIT"}, Row{"rollback, commit", "ok | ok", "ROLLBACK COMMIT"},
+          Row{"begin, commit", "ok | ok", "BEGIN COMMIT"}, Row{"begin, commit twice", "ok | ok | ok", "BEGIN COMMIT COMMIT"}}) {
+        SCOPED_TRACE(row.then);
+        TxResponder first, second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(startup_error_test::a_raw_block_across_sessions(db, second.dsn(), row.then, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        std::string expected = std::string{"ok | ok | connected | "} + row.said;
+        if (const auto at = expected.find('R'); at != std::string::npos)
+            expected.replace(at, 1, refused);
+        EXPECT_EQ(*told, expected);
+        EXPECT_EQ(first_words(first.read()), "BEGIN INSERT") << first.read();
+        EXPECT_EQ(second.read().empty() ? std::string{} : first_words(second.read()), row.second_read) << second.read();
+        db.disconnect();
+        qb::pg::test::pump_for(5ms);
+    }
+}
+
+// The trace is never a unit's: a unit's own block lost with its session is told to the unit itself (the refusal), and
+// a COMMIT on the next session goes out and is told ok, as before (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone) {
+    TxResponder first, second;
+    ASSERT_TRUE(first.listening() && second.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+    auto told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_lost_then_a_commit(db, second.dsn(), told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_not_connected_error().what()} + " | connected | ok");
+    EXPECT_EQ(first_words(first.read()), "BEGIN INSERT") << first.read();
+    EXPECT_EQ(first_words(second.read()), "COMMIT") << second.read();
+    db.disconnect();
+    qb::pg::test::pump_for(5ms);
 }
 
 // A receiver handed a gap marker reads nothing of its consumer when it is resumed after the consumer's destruction: a

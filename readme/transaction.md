@@ -395,6 +395,15 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 `commit()` and `rollback()` are coroutine-only (`co_await` → `Reply<resultset>`); there are no callback twins. Use the
 `End` command (the callback `begin` path) when you want implicit commit/rollback in callback style.
 
+A block whose session ended before its `commit()` -- the link lost, or `disconnect()` then `connect()` -- was never
+committed, and the next session holds nothing of it. Its `commit()` there -- any `COMMIT`, `END` or `PREPARE
+TRANSACTION` sent on that session before a `BEGIN` -- is refused, never sent: `transaction block lost with its session;
+query rejected (nothing of it was committed)`, a `connection_error` as every refusal of a block lost with its session,
+once. A `rollback()` there goes out and is told ok -- nothing was committed --, and ends the refusal, as a `BEGIN`
+answered on that session does. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and answered
+`COMMIT`, and the program was told ok. A block a unit or a stream opened is not this one: the unit or the last stream
+out is told its loss itself (Huly QB-1283).
+
 ### `with_transaction` (coroutine sugar)
 
 <!-- src: src/qbm/pgsql/with_transaction.h:124-228, tests/integration/api/coro-api.cpp:315-352 -->
