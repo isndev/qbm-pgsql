@@ -191,7 +191,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   words 3.3.0 told for that play (its COMMIT, queued on the handle that was down, refused), and those
   `with_transaction` tells for its own block lost the same way. Case (`tests/system/connection/startup-error.cpp`):
   `AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal`, red before (told `ok`, the server reading
-  BEGIN DECLARE FETCH CLOSE and no COMMIT).
+  BEGIN DECLARE FETCH CLOSE and no COMMIT). A stream that is not the last one out returns once its own work is done,
+  as in 3.3.0: its `ok` says its rows were delivered and its cursor closed, never that the block was committed -- the
+  block's fate is told to the last one out (`readme/queries.md`).
 - **A COMMIT of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
   or by plain SQL -- no unit's, no stream's -- whose session ended before its end went out (the link lost, or
   `disconnect()` then `connect()`) was never committed, and the next session holds nothing of it. 3.3.0 sent the

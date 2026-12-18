@@ -293,7 +293,9 @@ per-connection counter), so two `query_stream` calls may be in flight on the sam
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
 **join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed.
 Should the session end before that end goes out, the block was never committed: the last one out is told
-`connection is not established; query rejected (the handle is disconnected)`, never `ok`. Every
+`connection is not established; query rejected (the handle is disconnected)`, never `ok`. A stream that is not the
+last one out returns once its own work is done: its `ok` says its rows were delivered and its cursor closed, never
+that the block was committed -- the block's fate is told to the last one out. Every
 statement the streams send for that block — each `DECLARE`, `FETCH` and `CLOSE`, the last one out's `COMMIT` or
 `ROLLBACK`, and the `ROLLBACK` the connection sends when the last stream's frame is destroyed (its block open, or its
 `BEGIN` not answered yet) — goes out at its turn only while the client still reads the block as the streams': no block

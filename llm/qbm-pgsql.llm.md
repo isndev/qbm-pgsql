@@ -648,7 +648,8 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed; its
 > session ended before that end went out: the refusal, never ok (never committed) —
 > while the client reads that block as theirs (never a block another coroutine's
-> string opened or chained). A
+> string opened or chained). An earlier stream's `ok`: its rows delivered and its
+> cursor closed, never the block committed -- that is told to the last one out. A
 > server error in one stream therefore aborts the block for the others that overlap
 > it. Who enters a block -- your own `begin()`'s included --, what an abandoned block
 > (a unit's, or the LAST stream's) leaves, and what a `begin()` meets in a block the
