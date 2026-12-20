@@ -8,7 +8,7 @@
  */
 
 /**
- * @file pg_test_main.hpp
+ * @file pg_test_main.h
  * @brief What a test binary of the module that has its own main() returns: what its cases decided, or qb's no-case-ran
  *        code when every case it was asked to run skipped itself (Huly QB-1283).
  *
