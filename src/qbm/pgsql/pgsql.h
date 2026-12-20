@@ -829,6 +829,7 @@ private:
     std::uint64_t                   _link_lifecycle  = 0; ///< the lifecycle the installed link belongs to
     std::uint64_t                   _handshake_seq   = 0;
     std::optional<error::db_error>  _found_cause     = std::nullopt; ///< the first cause since the result was made true
+    std::size_t                     _failed_in_call  = 0; ///< a failure of the program's own call: the loop's count then, + 1; else 0
     std::shared_ptr<handshake_gate> _gate            = std::make_shared<handshake_gate>();
     std::shared_ptr<startup_slot>   _startup{};
     std::shared_ptr<replay_slot>    _replay{};
@@ -1058,16 +1059,13 @@ private:
         return _ready_times;
     }
 
-    /// The first cause that reached the connection since its result was last made true (error() left alone), and whether a
-    /// failure was written in a call of the program on a ready session -- outside the read dispatch and the drain: a
-    /// statement refused at its turn (`_failed_in_call`). Both live as long as the false result they explain: cleared where
-    /// the root's result is made true (an await()'s exit, result(true), a session's ready, prepare_reconnect()) (QB-1283).
-    void
-    keep_found_cause_(error::db_error const &why) override {
-        if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
-            _found_cause = why;
-        _failed_in_call |= _dispatching == dispatch_state::off && _drain_depth == 0 && _state == qb::io::connection_state::ready;
-    }
+    /// The first cause that reached the connection since its result was last made true (error() left alone), and a failure
+    /// written by the program's own call on a ready session -- outside the loop's run, every await() of this connection, its
+    /// read dispatch, its drain and its hooks: a statement refused at its turn --, for the await() chained on that call
+    /// (failed_in_call_()); what a coroutine, a timer or a callback writes is told to its own caller only. Both live as long
+    /// as the false result they explain: cleared where the root's result is made true (an await()'s exit, result(true), a
+    /// session's ready, prepare_reconnect()); that failure, too, by another call (on_new_command()) or the loop (QB-1283).
+    void keep_found_cause_(error::db_error const &why) override;
     [[nodiscard]] error::db_error const *
     found_cause_() const noexcept override {
         return _found_cause ? &*_found_cause : nullptr;
@@ -1075,16 +1073,18 @@ private:
     void
     forget_found_cause_() noexcept override {
         _found_cause.reset();
-        _failed_in_call = false;
+        _failed_in_call = 0;
     }
+    [[nodiscard]] bool      failed_in_call_() const noexcept override;
+    [[nodiscard]] plain_end plain_block_at_end_() const;
     /// A session's end, recorded before any callback of the user runs: in EVERY await() frame open on the connection (Huly
     /// QB-1283); its status, a plain block's trace and record, its last block's failure mark, a unit's record, the gate.
     void
     note_session_end_() {
         ++_block_ends; // whatever block was open ended with the session
-        const plain_end in_flight = end_in_flight_();
-        if (_txn_status != 'I' && !_block) [[unlikely]] // a plain block: the trace, and the record its session's units read
-            lose_plain_block_(_session_ends, in_flight == plain_end::none ? plain_end::lost : in_flight);
+        const plain_end in_flight = end_in_flight_(), open = _block ? plain_end::none : plain_block_at_end_();
+        if (open != plain_end::none) [[unlikely]] // a plain block open at the end: the trace, the record its session's units read
+            lose_plain_block_(_session_ends, open);
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_(in_flight);
@@ -2197,12 +2197,10 @@ private:
     }
 
     /**
-     * @brief Handles new command events in the transaction
+     * @brief Handles new command events in the transaction: the program's call that queues it, outside the callbacks of
+     *        this connection, makes an earlier failure of its own call an earlier operation's (failed_in_call_()) (QB-1283)
      */
-    void
-    on_new_command() final {
-        process_if_query_ready();
-    }
+    void on_new_command() final;
 
     /**
      * @brief Handles sub-command status updates
@@ -2363,7 +2361,7 @@ private:
     void
     fail_all_pending_counted(error::db_error const &err) {
         if (end_in_flight_() != plain_end::none) [[unlikely]] // sent, never answered: not the drain's word (QB-1283)
-            fail_current_query_(loss_of_query_in_flight_(err));
+            fail_query_in_flight_contained_(err);
         drain_counter counter{*this};
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
@@ -2372,6 +2370,8 @@ private:
         restore_error_(); // nor what the last one did
         _query_sent = false;
     }
+    /// The query in flight failed by the drain, its error callback's exception contained as the drain's are (QB-1283).
+    void fail_query_in_flight_contained_(error::db_error const &err) noexcept;
 
     /// Write one protocol message, counting the bytes the output buffer took.
     void
@@ -3213,8 +3213,8 @@ private:
         plain_end in_flight = plain_end::none;
         try {
             in_flight = _session_live ? end_in_flight_() : plain_end::none;
-            if (_session_live && _txn_status != 'I' && !_block)
-                _alive.end_session_(_session_ends + 1, in_flight == plain_end::none ? plain_end::lost : in_flight);
+            if (const plain_end open = _session_live && !_block ? plain_block_at_end_() : plain_end::none; open != plain_end::none)
+                _alive.end_session_(_session_ends + 1, open);
         } catch (...) {
         }
         let_go_block_(in_flight);
@@ -6452,6 +6452,71 @@ template <typename QB_IO_, typename NotifyDerived>
 liveness const &
 Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexcept {
     return _alive;
+}
+
+/// Whether the thread's loop runs code now: a watcher, a timer or a deferred call it drains inside its run (libev's depth), a
+/// coroutine its scheduler drains or resumes inline (Huly QB-1283).
+[[nodiscard]] inline bool
+loop_runs() noexcept {
+    auto const &thread = qb::io::async::detail::thread_loop();
+    return thread.inline_resumes != 0 || (thread.scheduler != nullptr && thread.scheduler->is_draining_ready())
+           || (thread.raw != nullptr && ev_depth(thread.raw) != 0);
+}
+
+/// The failure's mark is the loop's count of events at that moment, + 1: an event it counts since -- a watcher, a timer, a
+/// coroutine, a deferred call drained at the tail of a run -- means the loop ran between that call and an await() (QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+void
+Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) {
+    if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
+        _found_cause = why;
+    if (_dispatching == dispatch_state::off && (_drain_depth | _hooks_told) == 0 && _await_frames == nullptr
+        && _state == qb::io::connection_state::ready && !loop_runs()) [[unlikely]]
+        _failed_in_call = qb::io::async::listener::current.total_events_processed() + 1;
+}
+
+/// That failure, for the await() chained on its call: neither another call (on_new_command()) nor the loop ran since.
+template <typename QB_IO_, typename NotifyDerived>
+bool
+Database<QB_IO_, NotifyDerived>::failed_in_call_() const noexcept {
+    return _failed_in_call != 0 && _failed_in_call == qb::io::async::listener::current.total_events_processed() + 1;
+}
+
+template <typename QB_IO_, typename NotifyDerived>
+void
+Database<QB_IO_, NotifyDerived>::on_new_command() {
+    if (_failed_in_call != 0 && (_completion_callback_depth | _drain_depth) == 0 && _dispatching == dispatch_state::off) [[unlikely]]
+        _failed_in_call = 0; // another call: what failed before it is an earlier operation's, told to its own caller
+    process_if_query_ready();
+}
+
+/// The plain block open at the session's end, read to the last statement in flight that ends or opens one
+/// (string_block_at_end()): the one a BEGIN of it opened, lost; else the one open before, lost or in doubt; else none
+/// (Huly QB-1283). A unit's or a stream's BEGIN opens a block its owner watches: its record is that watch.
+template <typename QB_IO_, typename NotifyDerived>
+plain_end
+Database<QB_IO_, NotifyDerived>::plain_block_at_end_() const {
+    const bool unit = _current_command != nullptr && _current_command->turn_check_();
+    const auto last = _current_query == nullptr || !_query_sent || unit ? block_at_end{} : string_block_at_end(*_current_query, scs_());
+    if (last.opens)
+        return plain_end::lost;
+    if (_txn_status == 'I')
+        return plain_end::none;
+    return last.how == plain_end::none ? plain_end::lost : last.how;
+}
+
+/// The query in flight told its outcome at the session's end, its error callback's exception contained as the drain's are:
+/// the drain, and what follows it, goes on (Huly QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+void
+Database<QB_IO_, NotifyDerived>::fail_query_in_flight_contained_(error::db_error const &err) noexcept {
+    try {
+        fail_current_query_(loss_of_query_in_flight_(err));
+    } catch (std::exception const &thrown) {
+        QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the session's end: " << thrown.what());
+    } catch (...) {
+        QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the session's end");
+    }
 }
 
 } // namespace qb::pg::detail

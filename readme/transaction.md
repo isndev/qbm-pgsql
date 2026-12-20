@@ -108,7 +108,7 @@ recover it; a node below the connection keeps it in its `error()`), the error of
 (the loss, a FATAL, the client's end, recorded as the connection says it, before any callback of the user runs, in every
 `await()` open on the connection, a block's too), a refusal -- is recorded at that moment, the cause (3.3.0 reported the
 last one written), and nothing written later in the same loop turn (a callback's refused push, a new attempt's install,
-the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written as the program queued its statement --, its text the connection's word at that time --
+the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written by the program's own call the `await()` is chained on --, its text the connection's word at that time --
 or, when that word holds no cause (a throw leaves the connection none), the first cause that reached the connection
 since its result was last made true, which that `await()` reports once and every later failure replaces -- the root's
 kept cause lives exactly as long as the false result it explains: it is cleared where the root's result is made true,
@@ -117,11 +117,12 @@ were each told their outcome; so does a session's `ready`; a reconnection run's 
 result, and the cause with it: the loss it follows is still owed to an `await()`, in its own words) (a failure found at entry and written in the loop -- an earlier statement's ERROR, a session's end -- with work queued
 at entry is that work's await()'s to leave: the await() reports its own work, never an earlier operation's, and resets
 `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened between a
-statement's ERROR and its ReadyForQuery reports that ERROR; one written as the program queued its statement -- a
-statement refused at its turn inside `execute()`, before anything of it left -- is reported whatever is queued at entry:
-3.3.0 reported success when that statement's callback had queued more work; a failure written so by any code on the
-connection's thread -- a coroutine of the loop, a timer -- is the connection's: its next `await()` reports it, until a
-later result replaces it); else success -- never a
+statement's ERROR and its ReadyForQuery reports that ERROR; one written by the program's own call outside the loop's
+run -- a statement refused at its turn inside `execute()`, before anything of it left -- is reported by the `await()` chained on that call whatever is queued at entry: 3.3.0 reported success
+when that statement's callback had queued more work; another call of the program before that `await()`
+(`execute(a).execute(b).await()` is two calls), or a turn of the loop, makes it an earlier operation's, and one written
+while the loop runs -- by a coroutine, a timer, a deferred call, a callback -- is told to its own caller only, as 3.3.0
+did); else success -- never a
 success for a failure recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node:
 an `await()` reports its node's outcome, and never changes the state of a node below the connection's root -- a block's
 result is its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a
@@ -405,13 +406,20 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 A block whose session ended -- the link lost, or `disconnect()` then `connect()` -- holds nothing on the next session.
 The connection keeps a record of it and refuses, never sends, the first string that would end a block before it opens
 one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among its statements, read as PostgreSQL's
-scanner reads them (literals, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a
-`PREPARE <name> AS ...` is no block's end) --, on whatever session or server comes next, once:
+scanner reads them (literals, a literal continued past a newline in its own mode -- an `E''` one's backslash escapes on
+--, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a `PREPARE <name> AS ...` is no
+block's end) and split as psql splits them (a `;` inside parentheses, or inside the `BEGIN ATOMIC ... END` body of a
+`CREATE FUNCTION` / `PROCEDURE` -- a `CASE ... END` in it --, ends nothing) --, on whatever session or server comes
+next, once. The block is the one open at the session's end, a string in flight read to its last statement that ends or
+opens one: `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened -- the string is told its `COMMIT`'s outcome is
+unknown, that block's end never left --, and a block a string in flight opened on an idle session (a `BEGIN` in it,
+`begin()` itself) is recorded too:
 
 - its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
   block lost with its session; query rejected (nothing of it was committed)`, a `connection_error`; a `rollback()` goes
   out and is told ok;
-- its `COMMIT` or `PREPARE TRANSACTION` left the client and its answer was lost with the session: its outcome is unknown
+- its `COMMIT` or `PREPARE TRANSACTION` -- the string's last statement that ends or opens a block -- left the client and
+  its answer was lost with the session: its outcome is unknown
   -- the transaction may have been committed, a prepared transaction may exist on the server --; that statement was
   told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`), and the refusal says the same, a `rollback()`
   refused as well: it would be told ok for a block it ends nothing of. The client does not guess: a program that must

@@ -394,8 +394,9 @@ Transaction::await() {
     // operation (including errors) synchronously before `execute()`/`prepare()` returns.
     // If we always reset `_result`/`_error` here, `await()` reports success for a statement that failed before it
     // began (prepared-statement client validation, a refusal) -- and its callback may have queued more work since.
-    // A failure found at entry is snapshotted before resetting: one written in a call of the program -- the statement this
-    // await() covers, refused as execute() queued it -- whatever is queued; any other when nothing is (QB-1283).
+    // A failure found at entry is snapshotted before resetting: one written by the program's own call this await() is
+    // chained on -- the statement it covers, refused as execute() queued it -- whatever is queued; any other when nothing
+    // is, as 3.3.0: an await() reports its own work, never an earlier operation's (QB-1283).
     if (_parent == nullptr)
         results() = {};
     // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback or a read-dispatch
@@ -435,7 +436,7 @@ Transaction::await() {
         if (auto const *const kept_cause = found_cause_())
             found_cause = *kept_cause;
     }
-    if ((empty_at_entry || (is_root && !_result && _failed_in_call)) && !pre_success) // written in a call: whatever is queued
+    if ((empty_at_entry || (is_root && !_result && failed_in_call_())) && !pre_success) // its own call's: whatever is queued
         pre_failure_error = is_root && holds_no_cause_() && found_cause ? *found_cause : _error;
 
     if (is_root) {

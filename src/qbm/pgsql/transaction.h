@@ -1234,10 +1234,14 @@ public:
     status await();
 
 protected:
-    /// On the ROOT: a failure was written in a call of the program -- a statement refused at its turn before anything of
-    /// it left, as execute() queued it -- since the result was last made true: the next await() reports it, whatever that
-    /// statement's callback queued after it (Huly QB-1283). Kept by the connection (keep_found_cause_()).
-    bool _failed_in_call{false};
+    /// On the ROOT, the Database overrides it: a failure written by the program's own call outside the loop's run -- a
+    /// statement refused at its turn before anything of it left, as execute() queued it --, neither another call nor the
+    /// loop run since: the await() chained on that call reports it, whatever that statement's callback queued after it
+    /// (`execute(...).await()`); any other failure is told to its own caller only (Huly QB-1283).
+    [[nodiscard]] virtual bool
+    failed_in_call_() const noexcept {
+        return false;
+    }
 };
 
 /// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent

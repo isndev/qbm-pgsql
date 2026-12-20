@@ -13622,6 +13622,8 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
           Row{"PREPARE TRANSACTION", "PREPARE TRANSACTION 'g'", "PREPARE TRANSACTION 'G'", false,
               "prepared transaction may exist on the server"},
           Row{"a COMMIT later in its string", "INSERT INTO t VALUES (5); COMMIT", "INSERT INTO T VALUES (5); COMMIT", false,
+              "may have been committed"},
+          Row{"a COMMIT after an E'' literal continued past a newline", "SELECT E'x'\n'\\' ' ; COMMIT", "SELECT E'X'\n'\\' ' ; COMMIT", false,
               "may have been committed"}}) {
         SCOPED_TRACE(row.name);
         startup_error_test::TxResponder first([row](std::string const &text, int) {
@@ -13760,7 +13762,19 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           Row{"COMMIT\xE9", false, nullptr}, Row{"COMMIT\xE9", false, "tr_TR.ISO8859-9"}, Row{"SELECT 'x;COMMIT'", false, nullptr},
           Row{"SELECT E'\\';COMMIT'", false, nullptr}, Row{"SELECT $q$;COMMIT$q$", false, nullptr}, Row{"SELECT \"a;COMMIT\"", false, nullptr},
           Row{"SELECT 1 /* ; COMMIT /* nested */ ; */", false, nullptr}, Row{"BEGIN; INSERT INTO t VALUES (6); COMMIT", false, nullptr},
-          Row{"SELECT 1; ROLLBACK; COMMIT", false, nullptr}}) {
+          Row{"SELECT 1; ROLLBACK; COMMIT", false, nullptr},
+          // A '' literal continued past a newline goes on in its own mode (E: a backslash escapes the quote), a `--` comment
+          // before that newline or after it included; with no newline there is no continuation.
+          Row{"SELECT E'x'\n'\\' ' ; COMMIT", true, nullptr}, Row{"SELECT E'x' -- c\n -- d\n'\\' ' ; COMMIT", true, nullptr},
+          Row{"SELECT E'x'\n'\\' ; COMMIT '", false, nullptr}, Row{"SELECT 'x'\n'\\' ; COMMIT", true, nullptr},
+          // A CREATE [OR REPLACE] FUNCTION / PROCEDURE whose body is BEGIN ATOMIC ... END -- a CASE ... END inside it -- is one
+          // statement, as psql splits it; a `;` inside parentheses ends nothing.
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END", false, nullptr},
+          Row{"create or replace procedure p() begin atomic insert into t values (1); end", false, nullptr},
+          Row{"CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; END", false, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COMMIT", true, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; END", true, nullptr},
+          Row{"CREATE TABLE b (id int); SELECT CASE WHEN true THEN 1 END; END", true, nullptr}, Row{"SELECT (1; COMMIT)", false, nullptr}}) {
         SCOPED_TRACE(row.text + (row.locale ? std::string{" under "} + row.locale : std::string{}));
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());
@@ -13970,32 +13984,209 @@ a_coroutine_refused_at_its_turn(qb::pg::tcp::database &db, std::shared_ptr<std::
 }
 } // namespace startup_error_test
 
-// A failure written by a call on a ready session from any code on the connection's thread -- a coroutine of the loop, a
-// timer -- is the connection's: the next await() of that connection reports it, with nothing queued at entry as 3.3.0
-// did, and with work queued at entry too (main's own statement queued, then awaited); the await() that reported it
-// leaves the result made true, and a later success is ok (Huly QB-1283).
-TEST(PgsqlStartupError, AFailureWrittenByACallOnTheLoopIsReportedByTheNextAwaitThenALaterSuccessIsOk) {
-    for (std::string from : {"a coroutine", "a timer"})
-        for (const bool queued : {false, true}) {
-            SCOPED_TRACE(from + (queued ? ", main's await() over a statement it queued" : ", main's empty await()"));
-            startup_error_test::TxSession s;
-            auto                          told = std::make_shared<std::string>("<not told>");
+namespace startup_error_test {
+/// `fn` run by a coroutine of the loop: what it calls is a call made while the loop runs.
+qb::io::async::task<void>
+run_in_a_coroutine(std::function<void()> fn) {
+    fn();
+    co_return;
+}
+/// A coroutine that waits for `*go`, then awaits the connection with nothing of its own queued: what it reports, in `*told`.
+qb::io::async::task<void>
+an_await_of_another_coroutine(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto st = db.await();
+    *told   = st ? std::string{"ok"} : std::string{st.error().what()};
+    co_return;
+}
+} // namespace startup_error_test
+
+// A statement refused at its turn inside a call made while the loop runs -- by a coroutine, a timer, a deferred call --
+// is told to its own caller, its error callback, only, as in 3.3.0: main's next await() reports its own work -- its
+// own SELECT, or what that callback queued, ok --, and so does another coroutine's await() in the same turn of the loop.
+// An await() that finds nothing queued reports the failure it finds, as 3.3.0 did; a later success is ok (Huly QB-1283).
+TEST(PgsqlStartupError, AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly) {
+    enum class Await { empty, own_select, what_its_callback_queued, another_coroutine };
+    for (std::string from : {"a coroutine", "a timer", "a deferred call"})
+        for (const Await awaits : {Await::empty, Await::own_select, Await::what_its_callback_queued, Await::another_coroutine}) {
+            if (awaits == Await::another_coroutine && from != "a coroutine")
+                continue;
+            SCOPED_TRACE(from
+                         + (awaits == Await::empty                      ? ", main's empty await()"
+                            : awaits == Await::own_select               ? ", main's await() over its own SELECT"
+                            : awaits == Await::what_its_callback_queued ? ", main's await() over what the error callback queued"
+                                                                        : ", another coroutine's await() in the same turn"));
+            const bool                    requeue = awaits == Await::what_its_callback_queued || awaits == Await::another_coroutine;
+            startup_error_test::TxSession s([requeue](std::string const &text, int) {
+                startup_error_test::Wish w;
+                w.hold = requeue && text == "SELECT 2"; // queued at the await()'s entry, its answer not read yet
+                return w;
+            });
+            auto                          told    = std::make_shared<std::string>("<not told>");
+            auto                          refused = [&s, told, requeue] {
+                s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
+                             [&s, told, requeue](qb::pg::error::db_error const &e) {
+                                 *told = e.what();
+                                 if (requeue)
+                                     s.db.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error);
+                             });
+            };
+            auto other = std::make_shared<std::string>("<not told>");
             if (from == "a coroutine") {
-                qb::io::async::coro_scheduler().spawn(startup_error_test::a_coroutine_refused_at_its_turn(s.db, told));
+                qb::io::async::coro_scheduler().spawn(startup_error_test::run_in_a_coroutine(refused));
+                if (awaits == Await::another_coroutine) { // resumed after it, in the same drain, SELECT 2 queued and not answered
+                    s.backend.release();
+                    qb::io::async::coro_scheduler().spawn(startup_error_test::an_await_of_another_coroutine(s.db, other));
+                }
+            } else if (from == "a timer") {
+                qb::io::async::callback(refused, 1ms);
             } else {
-                qb::io::async::callback(
-                    [&s, told] {
-                        s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
-                                     [told](qb::pg::error::db_error const &e) { *told = e.what(); });
-                    },
-                    1ms);
+                qb::io::async::defer(refused);
             }
             ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
             ASSERT_NE(*told, "ok") << "the premise: the statement was refused at its turn";
-            auto reported = queued ? s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await() : s.db.await();
-            EXPECT_FALSE(static_cast<bool>(reported)) << "a failure of the connection lost by its next await()";
-            EXPECT_EQ(std::string{reported.error().what()}, *told);
+            if (awaits == Await::another_coroutine) {
+                ASSERT_TRUE(qb::pg::test::pump_until([&other] { return *other != "<not told>"; }, 5s));
+                EXPECT_EQ(*other, "ok") << "another coroutine's await() reported a failure told to its own caller";
+                continue;
+            }
+            if (requeue) {
+                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.saw("SELECT 2"); }, 5s));
+                s.backend.release(); // answered at once; read by the await() below
+            }
+            auto reported =
+                awaits == Await::own_select ? s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await() : s.db.await();
+            if (awaits == Await::empty) {
+                EXPECT_FALSE(static_cast<bool>(reported)) << "nothing queued: the failure found, as 3.3.0 reported it";
+                EXPECT_EQ(std::string{reported.error().what()}, *told);
+            } else {
+                EXPECT_TRUE(static_cast<bool>(reported))
+                    << "an await() of its own work reported another caller's failure: " << reported.error().what();
+            }
             auto later = s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await();
             EXPECT_TRUE(static_cast<bool>(later)) << "a later success reported the failure again: " << later.error().what();
         }
+}
+
+// The program's own calls, outside the loop: a statement refused inside execute() and told to its error callback, then
+// another call and its await() -- a second statement, or the same chain going on (`execute(...).execute(...).await()`, the
+// same two calls) -- reports that call's own work: ok, as 3.3.0 did. The await() chained on the refused call itself
+// reports the refusal, whatever its callback queued (Huly QB-1283).
+TEST(PgsqlStartupError, AnAwaitReportsItsOwnCallsWorkNeverAnEarlierCallsHandledRefusal) {
+    for (std::string shape : {"two statements", "one chain", "the refused call's own await()"}) {
+        SCOPED_TRACE(shape);
+        startup_error_test::TxSession s;
+        int                           handled    = 0;
+        bool                          selected   = false;
+        auto                          on_refused = [&handled](qb::pg::error::db_error const &) {
+            ++handled;
+        };
+        auto on_select = [&selected](qb::pg::detail::Transaction &, qb::pg::resultset) {
+            selected = true;
+        };
+        qb::pg::detail::Transaction::status st =
+            shape == "two statements" ? (s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused),
+                                         s.db.execute("SELECT 1", on_select, qb::pg::discard_error).await())
+            : shape == "one chain"
+                ? s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused)
+                      .execute("SELECT 1", on_select, qb::pg::discard_error)
+                      .await()
+                : s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused).await();
+        EXPECT_EQ(handled, 1) << "the premise: refused inside the call, told to its error callback";
+        if (shape == "the refused call's own await()") {
+            EXPECT_FALSE(static_cast<bool>(st)) << "the await() chained on the refused call lost its failure";
+        } else {
+            EXPECT_TRUE(selected);
+            EXPECT_TRUE(static_cast<bool>(st)) << "the await() of its own SELECT reported an earlier call's handled refusal: "
+                                               << st.error().what();
+        }
+    }
+}
+
+namespace startup_error_test {
+/// `held` -- begin() and an INSERT first when `in_block` --, then, once the session ended under it, connect() to `second`,
+/// COMMIT and COMMIT again: each answer in `*told` ("<held> | connected | <COMMIT> | <COMMIT>").
+qb::io::async::task<void>
+a_string_in_flight_then_commits(qb::pg::tcp::database &db, bool in_block, std::string held, std::string second, std::shared_ptr<bool> sent,
+                                std::shared_ptr<std::string> told) {
+    if (in_block) {
+        (void) co_await db.begin();
+        (void) co_await db.execute(insert(4));
+    }
+    *sent             = true;
+    std::string out   = held == "begin()" ? said(co_await db.begin()) : said(co_await db.execute(held));
+    const bool  again = co_await db.connect(second);
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    out += " | " + said(co_await db.execute("COMMIT"));
+    out += " | " + said(co_await db.execute("COMMIT"));
+    *told = out;
+}
+} // namespace startup_error_test
+
+// The plain block open when the session ends with a string in flight is read to the string's last statement that ends or
+// opens one: a BEGIN, an AND CHAIN after the block's COMMIT opened the block open at the end, whose end never left -- the
+// next session's COMMIT is refused, nothing of it was committed --, from a block or from an idle session, the library's
+// own BEGIN too; a COMMIT last leaves it in doubt; a string that opens nothing on an idle session leaves no block. The
+// string itself is told what its own statements may have done (Huly QB-1283).
+TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne) {
+    const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
+    const std::string loss = "database disconnected by client";
+    struct Row {
+        bool        in_block;
+        std::string held;
+        char const *own;  ///< what the string is told: in doubt, or the loss
+        char const *next; ///< the next session's COMMIT: "lost", "doubt", or "ok" (sent)
+    };
+    for (auto const &row :
+         {Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7)", "doubt", "lost"}, Row{true, "COMMIT AND CHAIN", "doubt", "lost"},
+          Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); COMMIT", "doubt", "doubt"},
+          Row{true, "ROLLBACK; BEGIN; INSERT INTO t VALUES (7)", "loss", "lost"}, Row{true, "INSERT INTO t VALUES (7)", "loss", "lost"},
+          Row{false, "BEGIN; INSERT INTO t VALUES (8)", "loss", "lost"}, Row{false, "begin()", "loss", "lost"},
+          Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "ok"}}) {
+        SCOPED_TRACE((row.in_block ? "in a block: " : "on an idle session: ") + row.held);
+        const int                       held_at = row.in_block ? 2 : 0;
+        startup_error_test::TxResponder first([held_at](std::string const &, int index) {
+            startup_error_test::Wish w;
+            w.hold = index == held_at;
+            return w;
+        }),
+            second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto sent = std::make_shared<bool>(false);
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(
+            startup_error_test::a_string_in_flight_then_commits(db, row.in_block, row.held, second.dsn(), sent, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&first, held_at] { return first.queries() > held_at; }, 5s)) << first.read();
+        qb::pg::test::pump_for(10ms);
+        ASSERT_EQ(*told, "<not told>") << "the premise: the string in flight";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        std::vector<std::string> parts;
+        for (std::size_t from = 0; from <= told->size();) {
+            const auto to = std::min(told->find(" | ", from), told->size());
+            parts.push_back(told->substr(from, to - from));
+            from = to + 3;
+        }
+        ASSERT_EQ(parts.size(), 4u) << *told;
+        if (std::string{row.own} == "doubt")
+            EXPECT_EQ(parts[0].rfind("IN DOUBT: " + loss, 0), 0u) << parts[0];
+        else
+            EXPECT_EQ(parts[0], loss);
+        EXPECT_EQ(parts[1], "connected");
+        if (std::string{row.next} == "lost") {
+            EXPECT_EQ(parts[2], lost) << "the block open at the end: its end never left";
+            EXPECT_EQ(second.read(), "COMMIT") << "refused, never sent; the COMMIT after it goes out";
+        } else if (std::string{row.next} == "doubt") {
+            EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected", 0), 0u) << parts[2];
+            EXPECT_EQ(second.read(), "COMMIT");
+        } else {
+            EXPECT_EQ(parts[2], "ok") << "no block open at the end: sent";
+            EXPECT_EQ(second.read(), "COMMIT | COMMIT");
+        }
+        EXPECT_EQ(parts[3], "ok");
+        first.release();
+        db.disconnect();
+        qb::pg::test::pump_for(5ms);
+    }
 }

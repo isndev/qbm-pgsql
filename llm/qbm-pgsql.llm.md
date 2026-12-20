@@ -323,13 +323,19 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
 - A block lost with its session (the link lost, or `disconnect()` then `connect()`):
   the first string that ends a block before opening one -- any of its statements, a
   COMMIT / COMMIT AND CHAIN / END / PREPARE TRANSACTION (not `PREPARE name AS`), read
-  as the server's scanner reads it -- is refused, never sent, on whatever session or
-  server comes next, once; a BEGIN answered first ends that. Its end never left the
+  as the server's scanner reads it (a literal continued past a newline keeps its mode)
+  and split as psql splits it (a `;` in parentheses or in a CREATE FUNCTION /
+  PROCEDURE's `BEGIN ATOMIC ... END` body ends nothing) -- is refused, never sent, on
+  whatever session or server comes next, once; a BEGIN answered first ends that. The
+  block is the one open at the session's end (a string in flight read to its last
+  statement that ends or opens one: `COMMIT; BEGIN; ...` leaves the BEGIN's; one opened
+  in flight on an idle session, `begin()` included, counts). Its end never left the
   client: `transaction block lost with its session; query rejected (nothing of it
   was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
 - A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
   answered) may have been committed (or prepared): the statement, the unit, the last
-  stream out and that later refusal are told so -- `error().sqlstate ==
+  stream out and -- that end the string's last one that ends or opens a block -- that
+  later refusal are told so -- `error().sqlstate ==
   sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
   committed (its outcome is unknown)"; a `rollback()` is refused too. Never retry
   such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.
@@ -874,10 +880,12 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   cleared where the result is made true and nowhere else: `prepare_reconnect()` and a
   session's `ready` clear it, a reconnection run's new link keeps it; with work queued at
   entry, a failure written in the loop is reported by none, `error()` reset, as 3.3.0 --
-  one written as the program queued its statement, a statement refused at its turn in
-  `execute()`, is reported whatever is queued: 3.3.0 said ok when its callback queued more;
-  so is one written by any code on the connection's thread, a coroutine or a timer: the
-  connection's next `await()` reports it, until a later result replaces it); never a success for a failure recorded on that node (a savepoint's recovery is
+  one written by the program's own call outside the loop's run, a statement refused at its
+  turn in `execute()`, is reported by the `await()` chained on that call whatever is
+  queued: 3.3.0 said ok when its callback queued more; another call before that `await()`
+  (`execute(a).execute(b).await()` is two calls) or a turn of the loop makes it an earlier
+  operation's, and one written while the loop runs -- a coroutine, a timer, a deferred
+  call, a callback -- is told to its own caller only, as 3.3.0); never a success for a failure recorded on that node (a savepoint's recovery is
   none). If what it waits on is destroyed meanwhile (a hook destroying the connection, a
   block awaited outside its callbacks completing), it returns at once: false `the
   connection was destroyed while this await() waited`, or the block's outcome (the first

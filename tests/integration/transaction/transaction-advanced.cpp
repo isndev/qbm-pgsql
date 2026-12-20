@@ -2168,3 +2168,141 @@ TEST_F(AdvancedTransactionTest, ACommitTheServerRanWhileTheSessionEndedIsToldIts
     EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
     EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
 }
+
+namespace transaction_advanced_test {
+/// The answer of a statement, the value 08007 marked "IN DOUBT: ".
+template <typename R>
+std::string
+said(R const &r) {
+    if (r.ok())
+        return "ok";
+    const bool doubt = r.error().sqlstate == qb::pg::sqlstate::transaction_resolution_unknown;
+    return (doubt ? std::string{"IN DOUBT: "} : std::string{}) + r.error().what();
+}
+/// begin(), an INSERT of 42 into `table`, then `sql` -- a string the server runs while the case ends the session --;
+/// connect() again and commit(); once the first backend is done, the table's rows of 42 and of 7. Each answer in `*told`.
+qb::io::async::task<void>
+a_string_in_flight_on_the_server(qb::pg::tcp::database &db, std::string table, std::string sql, std::shared_ptr<bool> sent,
+                                 std::shared_ptr<std::string> told) {
+    std::string out = said(co_await db.begin());
+    out += " | " + said(co_await db.execute("INSERT INTO " + table + " VALUES (42)"));
+    *sent = true;
+    out += " | " + said(co_await db.execute(sql));
+    const bool again = co_await db.connect(qb::pg::test::dsn_tcp_string());
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    out += " | " + said(co_await db.commit());
+    (void) co_await db.execute("SELECT pg_sleep(2)"); // the first backend's string ends meanwhile
+    auto n = co_await db.execute("SELECT count(*) FILTER (WHERE id = 42), count(*) FILTER (WHERE id = 7) FROM " + table);
+    out +=
+        " | rows "
+        + (n.ok() && n.result().size() == 1 ? n.result()[0][0].as<std::string>() + "/" + n.result()[0][1].as<std::string>() : std::string{"?"});
+    *told = out;
+}
+/// begin(), an INSERT of 43 into `table`, the session ended by disconnect(); connect() again, `ddl`, commit(); the table's
+/// rows of 43. Each answer in `*told`.
+qb::io::async::task<void>
+a_lost_block_then(qb::pg::tcp::database &db, std::string table, std::string ddl, std::shared_ptr<std::string> told) {
+    std::string out = said(co_await db.begin());
+    out += " | " + said(co_await db.execute("INSERT INTO " + table + " VALUES (43)"));
+    db.disconnect();
+    const bool again = co_await db.connect(qb::pg::test::dsn_tcp_string());
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    out += " | " + said(co_await db.execute(ddl));
+    out += " | " + said(co_await db.commit());
+    auto n = co_await db.execute("SELECT count(*) FROM " + table + " WHERE id = 43");
+    out += " | rows " + (n.ok() && n.result().size() == 1 ? n.result()[0][0].as<std::string>() : std::string{"?"});
+    *told = out;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A string in flight when the session ends is read as the server reads it, to the last statement that ends or
+ *        opens a block (Huly QB-1283).
+ *
+ * begin(), an INSERT of 42, then a string the server runs while the client ends the session (disconnect() 400 ms in, the
+ * server in a pg_sleep at its tail). A COMMIT after an E'' literal continued past a newline -- the continuation read in
+ * the literal's own mode, a backslash escaping its quote -- is in flight: the string and the next session's commit() are
+ * told the outcome is unknown, and the server committed the row. A string `COMMIT; BEGIN; INSERT 7` leaves the block its
+ * BEGIN opened open at the end, whose end never left: the next session's commit() is refused, nothing of it was
+ * committed -- the row 7 is not there; the row 42 is. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock) {
+    using namespace transaction_advanced_test;
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    struct Row {
+        char const *name;
+        std::string sql;
+        bool        next_in_doubt; ///< the next session's commit(): in doubt, or the lost block's refusal
+    };
+    for (auto const &row :
+         {Row{"a COMMIT after a continued E'' literal", "SELECT E'x'\n'\\' ' ; COMMIT ; SELECT pg_sleep(1.5)", true},
+          Row{"COMMIT; BEGIN; INSERT 7", "COMMIT; BEGIN; INSERT INTO %t VALUES (7); SELECT pg_sleep(1.5)", false}}) {
+        SCOPED_TRACE(row.name);
+        db_ = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::pg::test::pg_try_connect(*db_));
+        const std::string table = "qb_pgsql_at_end_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
+        auto              setup = [this](std::string const &sql) {
+            auto r = qb::io::async::run_sync(db_->execute(sql));
+            ASSERT_TRUE(r.ok()) << sql << ": " << r.error().what();
+        };
+        setup("DROP TABLE IF EXISTS " + table);
+        setup("CREATE TABLE " + table + " (id int)");
+        std::string sql = row.sql;
+        if (const auto at = sql.find("%t"); at != std::string::npos)
+            sql.replace(at, 2, table);
+        auto sent = std::make_shared<bool>(false);
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(a_string_in_flight_on_the_server(*db_, table, sql, sent, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&sent] { return *sent; }, std::chrono::seconds(5)));
+        qb::pg::test::pump_for(std::chrono::milliseconds(400)); // the string left; the server ran its COMMIT and sleeps
+        db_->disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, std::chrono::seconds(15)));
+        (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
+        EXPECT_NE(told->find("| rows 1/0"), std::string::npos) << "the premise: the server committed 42, never 7 -- " << *told;
+        EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
+        if (row.next_in_doubt)
+            EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
+        else
+            EXPECT_NE(told->find("| connected | " + lost + " | rows"), std::string::npos) << *told;
+        db_->disconnect();
+        qb::pg::test::pump_for(std::chrono::milliseconds(20));
+    }
+}
+
+/**
+ * @brief A function or procedure whose body is BEGIN ATOMIC ... END is one statement, as psql splits it: its body's `;`
+ *        and END end no block -- sent after a block lost with its session, it runs, and the record of that block holds
+ *        (Huly QB-1283).
+ *
+ * begin(), an INSERT of 43, the session ended by disconnect(); on the next session the DDL -- a SQL-standard body, one with
+ * a CASE ... END inside it, a procedure's, and the control, a quoted body -- succeeds, and the program's commit() of the
+ * lost block is refused: nothing of it was committed, the row is not there. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd) {
+    using namespace transaction_advanced_test;
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    for (std::string ddl :
+         {std::string{"CREATE OR REPLACE FUNCTION pg_temp.qb_atomic_f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END"},
+          std::string{"create function pg_temp.qb_atomic_g(x int) returns int language sql begin atomic select case when "
+                      "x > 0 then 1 else 0 end; end"},
+          std::string{"CREATE PROCEDURE pg_temp.qb_atomic_p() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END"},
+          std::string{"CREATE OR REPLACE FUNCTION pg_temp.qb_atomic_h() RETURNS int LANGUAGE sql AS 'SELECT 1'"}}) {
+        SCOPED_TRACE(ddl);
+        db_ = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::pg::test::pg_try_connect(*db_));
+        const std::string table = "qb_pgsql_atomic_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
+        auto              setup = [this](std::string const &sql) {
+            auto r = qb::io::async::run_sync(db_->execute(sql));
+            ASSERT_TRUE(r.ok()) << sql << ": " << r.error().what();
+        };
+        setup("DROP TABLE IF EXISTS " + table);
+        setup("CREATE TABLE " + table + " (id int)");
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(a_lost_block_then(*db_, table, ddl, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, std::chrono::seconds(15)));
+        (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
+        EXPECT_EQ(*told, "ok | ok | connected | ok | " + lost + " | rows 0");
+        db_->disconnect();
+        qb::pg::test::pump_for(std::chrono::milliseconds(20));
+    }
+}

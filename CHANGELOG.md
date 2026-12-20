@@ -167,18 +167,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   anything of it left: an unregistered prepared statement, the COMMIT of a block lost with its session -- whose error
   callback queued more work was reported ok by the `await()` that followed: it found work queued at entry, reset the
   connection's result and reported its own window, the queued work's (3.3.0 did the same: run, an unregistered prepared
-  statement whose error callback queues a `SELECT 1`, `await()` true). A failure written in a call of the program on a
-  ready session -- outside the read dispatch and the session's drain -- is now reported by the next `await()` on the
-  connection whatever is queued at entry; a failure written in the loop keeps 3.3.0's rule (reported by an `await()` that
-  finds nothing queued: an `await()` reports its own work, never an earlier operation's), and a chain with no failure is
-  ok as in 3.3.0. The mark is kept beside the connection's found cause and lives as long as it; nothing is added where
-  nothing fails. Case (`tests/system/connection/startup-error.cpp`):
+  statement whose error callback queues a `SELECT 1`, `await()` true). Such a failure, written by the program's own call
+  on a ready session outside the loop's run -- no coroutine drained or resumed, no watcher, timer or deferred call
+  running (libev's depth), no `await()` of the connection, its read dispatch, its drain or its hooks on the stack -- is
+  now reported by the `await()` chained on that call whatever is queued at entry. Everything else keeps 3.3.0's rule, an
+  `await()` reports its own work, never an earlier operation's: another call of the program before that `await()`
+  (`execute(a).execute(b).await()` is two calls, as two statements are), or a turn of the loop -- one event it counts --,
+  makes that failure an earlier operation's; one written while the loop runs -- by a coroutine, a timer, a deferred
+  call, a callback -- is told to its own caller only; a failure found with nothing queued is reported as 3.3.0 did; a
+  chain with no failure is ok. The mark is the loop's count of events at the failure, kept beside the connection's
+  found cause; a statement the program queues pays one test of it. Cases (`tests/system/connection/startup-error.cpp`):
   `AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues` (an unregistered prepared statement and a
   lost block's COMMIT, their callback queuing a `SELECT 1` or nothing; a statement that succeeds and queues one), red
-  before on its two queuing rows; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued` still holds 3.3.0's
-  rule for a failure written in the loop; `AFailureWrittenByACallOnTheLoopIsReportedByTheNextAwaitThenALaterSuccessIsOk`
-  holds one written by a coroutine of the loop or a timer: the connection's next `await()` reports it, queued work or
-  none, and a later success is ok.
+  before on its two queuing rows; `AnAwaitReportsItsOwnCallsWorkNeverAnEarlierCallsHandledRefusal` (a refusal told to its
+  error callback, then another statement or the chain going on, awaited: ok, as 3.3.0) and
+  `AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly` (a coroutine, a timer, a deferred call: main's `await()` of
+  its own SELECT, or of what the error callback queued, ok; another coroutine's in the same turn, ok; an `await()` that
+  finds nothing queued reports it, as 3.3.0), each red on its queued rows when every failure written outside the read
+  dispatch was marked for the connection's next `await()`; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued`
+  still holds 3.3.0's rule.
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
   session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next
   pass -- at once, or deferred from a hook as the hooks' text prescribes -- was read by them when they resumed:
@@ -227,10 +234,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   TRANSACTION: `the prepared transaction may exist on the server`). 3.3.0 told such a statement `database
   disconnected` (code 00000) or `database disconnected by client`, and a unit resumed after its connection's
   destruction was told the refusal of a statement that never left. "Nothing of it was committed" is said only of a
-  block whose end never left the client. The client does not guess: a program that must know reads its data, or ends
+  block whose end never left the client. The block a later refusal speaks of is the one open at the session's end, the
+  string in flight read to its last statement that ends or opens a block: `COMMIT; BEGIN; INSERT ...` leaves the block
+  its BEGIN opened, whose end never left -- the string is told its COMMIT's outcome is unknown, the next session's
+  `commit()` the refusal, nothing of it was committed --, as does an AND CHAIN; a block a string in flight opened on an
+  idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the record before sent that
+  `commit()` and told ok. The client does not guess: a program that must know reads its data, or ends
   the transaction it prepared with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
-  close; END; PREPARE TRANSACTION; a COMMIT later in its string; each red before),
+  close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
+  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (nine strings in
+  a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
+  session red before),
   `AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsOutcomeIsUnknown` (the body's COMMIT, the unit's, the last
   stream out's), `AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing` and
   `AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal` (their COMMIT read by the server:
@@ -238,17 +253,23 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `ACommitTheServerRanWhileTheSessionEndedIsToldItsOutcomeIsUnknown`
   (`tests/integration/transaction/transaction-advanced.cpp`: the client ends the session 300 ms into a COMMIT whose
   deferred trigger sleeps a second; the server commits the row; the COMMIT and the next session's `commit()` are told
-  the outcome is unknown -- before, that `commit()` was told "nothing of it was committed").
+  the outcome is unknown -- before, that `commit()` was told "nothing of it was committed") and
+  `AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock` (a COMMIT after a continued `E''`
+  literal: the server committed the row, told the outcome unknown, where the string's reading missed it; `COMMIT; BEGIN;
+  INSERT 7`: the next `commit()` refused, row 7 absent; both red before).
 - **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
   or by plain SQL -- no unit's, no stream's -- whose session ended (the link lost, or `disconnect()` then `connect()`)
   holds nothing on the next session. 3.3.0 sent the program's `commit()` there: PostgreSQL ended nothing, warned 25P01
   (there is no transaction in progress) and answered COMMIT, and the program was told ok -- its rows, never committed,
   taken for committed. The connection keeps a record of that block at the session's end, when the status said a block
   was open and no unit and no stream owned it, and refuses, never sends, the first string that ends a block before it
-  opens one -- any of its statements, read as PostgreSQL's scanner reads them (literals and E'' strings, the
-  standard_conforming_strings rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return,
-  nested comments, ASCII keywords whatever the program's locale): a COMMIT, COMMIT AND CHAIN, END or PREPARE
-  TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next, once. Its end never left
+  opens one -- any of its statements, read as PostgreSQL's scanner reads them (literals and E'' strings, a literal
+  continued past a newline in its own mode -- an E'' one's backslash escapes on --, the standard_conforming_strings
+  rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return, nested comments, ASCII
+  keywords whatever the program's locale) and split as psql splits them (a `;` inside parentheses, or inside the
+  `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, a CASE ... END in it, ends nothing): a COMMIT, COMMIT
+  AND CHAIN, END or PREPARE TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next,
+  once. Its end never left
   the client: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
   `connection_error` (`detail::pg_block_lost_error()`), and a ROLLBACK goes out and is told ok. Its COMMIT or PREPARE
   TRANSACTION had left and its answer was lost: the outcome unknown (SQLSTATE 08007, above), and a ROLLBACK is refused
@@ -258,10 +279,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`tests/system/connection/startup-error.cpp`): `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT;
   COMMIT twice; ROLLBACK, COMMIT; BEGIN, COMMIT; BEGIN, COMMIT twice), `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone`
   (a unit's own block lost is told to the unit, and the next session's COMMIT goes out),
-  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (15 strings, among them a COMMIT later in its string,
-  behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, and words in
-  literals, identifiers, dollar quotes and comments), `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session,
-  another server), `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing).
+  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (26 strings, among them a COMMIT later in its string,
+  behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, words in
+  literals, identifiers, dollar quotes and comments, literals continued past a newline, `BEGIN ATOMIC` bodies and a `;`
+  in parentheses -- the continued `E''` literals, the bodies and the parentheses red before),
+  `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session, another server),
+  `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing); on PostgreSQL
+  18.7, `AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd`
+  (`tests/integration/transaction/transaction-advanced.cpp`: after a block lost with its session, a function or a
+  procedure whose body is `BEGIN ATOMIC ... END` runs and the record holds, the next `commit()` refused; red before, the
+  DDL refused).
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
@@ -805,7 +832,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   says it, before any callback of the user runs, in every `await()` open on the connection, a block's too), a refusal --
   is recorded at that moment, the cause (3.3.0 reported the last one written), and nothing written later in the same
   loop turn (a callback's refused push, a new attempt's install, the next session's start, a nested `await()`) replaces
-  it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written as the program queued its statement --, its text the connection's word at that time -- or, when that word holds no cause (a throw
+  it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written by the program's own call the `await()` is chained on --, its text the connection's word at that time -- or, when that word holds no cause (a throw
   leaves the connection none), the first cause that reached the connection since its result was last made true, which
   that `await()` reports once and every later failure replaces -- the root's kept cause lives exactly as long as the
   false result it explains: it is cleared where the root's result is made true, and nowhere else (`prepare_reconnect()`
@@ -815,7 +842,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   statement's ERROR, a session's end -- with work queued at entry is reported by no `await()`: the `await()` reports its
   own work, never an earlier operation's, and resets `error()` at its exit, as 3.3.0 did -- the statement it failed
   reports it when it goes: an `await()` opened between a statement's ERROR and its ReadyForQuery reports that ERROR; one
-  written as the program queued its statement is reported whatever is queued, next entry); else success -- never a success for a failure
+  written by the program's own call is reported by the `await()` chained on that call whatever is queued, next entry); else success -- never a success for a failure
   recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()`
   reports its node's outcome, and never changes the state of a node below the connection's root -- a block's result is
   its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a block

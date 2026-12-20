@@ -797,7 +797,7 @@ callback that threw, a session's end (the loss, a FATAL, the client's end, recor
 any callback of the user runs, in every `await()` open on the connection, a block's too), a refusal -- is recorded at
 that moment, the cause (3.3.0 reported the last one written), and nothing written later in the same loop turn (a
 callback's refused push, a new attempt's install, the next session's start, a nested `await()`) replaces it or turns it
-into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written as the program queued its statement --,
+into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written by the program's own call the `await()` is chained on --,
 its text the connection's word at that time -- or, when that word holds no cause (a throw leaves the connection none),
 the first cause that reached the connection since its result was last made true, which that `await()` reports once and
 every later failure replaces -- the root's kept cause lives exactly as long as the false result it explains: it is
@@ -808,11 +808,12 @@ run's new link resets `error()` and keeps the result, and the cause with it: the
 (a failure found at entry and written in the loop -- an earlier statement's ERROR, a session's end -- with work queued
 at entry is that work's await()'s to leave: the await() reports its own work, never an earlier operation's, and resets
 `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened between a
-statement's ERROR and its ReadyForQuery reports that ERROR; one written as the program queued its statement -- a
-statement refused at its turn inside `execute()`, before anything of it left -- is reported whatever is queued at entry:
-3.3.0 reported success when that statement's callback had queued more work; a failure written so by any code on the
-connection's thread -- a coroutine of the loop, a timer -- is the connection's: its next `await()` reports it, until a
-later result replaces it); else success -- never a success for a failure recorded on the awaiting node (a
+statement's ERROR and its ReadyForQuery reports that ERROR; one written by the program's own call outside the loop's
+run -- a statement refused at its turn inside `execute()`, before anything of it left -- is reported by the `await()` chained on that call whatever is queued at entry: 3.3.0 reported success
+when that statement's callback had queued more work; another call of the program before that `await()`
+(`execute(a).execute(b).await()` is two calls), or a turn of the loop, makes it an earlier operation's, and one written
+while the loop runs -- by a coroutine, a timer, a deferred call, a callback -- is told to its own caller only, as 3.3.0
+did); else success -- never a success for a failure recorded on the awaiting node (a
 statement a savepoint recovered is none). The record is per node: an `await()` reports its node's outcome, and never
 changes the state of a node below the connection's root -- a block's result is its accumulated outcome, which its COMMIT
 or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a block that failed (its callback threw, a statement

@@ -2154,14 +2154,22 @@ enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollbac
 
 /// A simple query's text read token by token as PostgreSQL's scanner reads it -- blanks; `--` comments to a newline (\n
 /// or \r) and nested `/* */` ones; '' and E'' strings (a backslash escapes in E'', and in '' when
-/// standard_conforming_strings is off), U&'' B'' X'' N'' strings, "" and U&"" identifiers, $tag$ dollar quotes; a `;`
-/// ends a statement --, keywords folded ASCII only whatever the program's locale, a byte above 0x7F continuing an
-/// identifier as it does there. What decides how a string ends a block, statement by statement (Huly QB-1283).
+/// standard_conforming_strings is off), U&'' B'' X'' N'' strings, each continued past a newline by a next '' in its own
+/// mode (scan.l's quotecontinue), "" and U&"" identifiers, $tag$ dollar quotes --, keywords folded ASCII only whatever the
+/// program's locale, a byte above 0x7F continuing an identifier as it does there; and split into statements as psql's
+/// own splitter splits it (psqlscan.l): a `;` ends one outside parentheses and outside the BEGIN ... END body of a
+/// CREATE [OR REPLACE] FUNCTION / PROCEDURE (BEGIN ATOMIC), a CASE inside that body ending at its own END. What decides how
+/// a string ends a block, statement by statement (Huly QB-1283).
 struct sql_scan {
     enum class tok : std::uint8_t { end, semicolon, word, string, other };
     std::string_view sql;
     bool             scs = true; ///< standard_conforming_strings: a backslash escapes nothing in ''
     std::string_view text{};     ///< the last word's text
+    /// psqlscan.l's state of the statement being read: its first identifiers (c, o, r, f, p for CREATE, OR, REPLACE,
+    /// FUNCTION, PROCEDURE; 0 for any other), how many, the parentheses and the BEGIN ... END depth of a body.
+    unsigned idents = 0;
+    char     ids[4] = {};
+    unsigned parens = 0, begins = 0;
 
     static bool
     blank(char c) noexcept {
@@ -2212,20 +2220,74 @@ struct sql_scan {
             }
         }
     }
-    /// A quoted token whose opening `quote` is sql[at]: a doubled quote stays inside; `backslash`, \ escapes the next byte.
+    /// A `--` comment from sql[at]: where its newline is, or the end.
+    [[nodiscard]] std::size_t
+    comment_end(std::size_t at) const noexcept {
+        while (at < sql.size() && sql[at] != '\n' && sql[at] != '\r')
+            ++at;
+        return at;
+    }
+    /// scan.l's quotecontinue past a closing quote at sql[at - 1]: blanks and `--` comments without a newline, a newline,
+    /// then blanks and `--` comments each ending in a newline, then a quote -- the same literal goes on from it, in its
+    /// mode. Where that quote is, or npos.
+    [[nodiscard]] std::size_t
+    continuation(std::size_t at) const noexcept {
+        while (at < sql.size() && (sql[at] == ' ' || sql[at] == '\t' || sql[at] == '\f' || sql[at] == '\v' || sql.substr(at, 2) == "--"))
+            at = sql[at] == '-' ? comment_end(at) : at + 1;
+        if (at >= sql.size() || (sql[at] != '\n' && sql[at] != '\r'))
+            return std::string_view::npos;
+        for (++at; at < sql.size() && (blank(sql[at]) || sql.substr(at, 2) == "--");) {
+            if (sql[at] != '-') {
+                ++at;
+            } else if ((at = comment_end(at)) < sql.size()) {
+                ++at; // a comment here ends in its newline
+            }
+        }
+        return at < sql.size() && sql[at] == '\'' ? at : std::string_view::npos;
+    }
+    /// A quoted token whose opening `quote` is sql[at]: a doubled quote stays inside; `backslash`, \ escapes the next byte;
+    /// a '' literal continued past a newline goes on in the same mode.
     void
     skip_quoted(std::size_t at, char quote, bool backslash) noexcept {
         for (++at; at < sql.size(); ++at) {
             if (backslash && sql[at] == '\\') {
                 ++at;
             } else if (sql[at] == quote) {
-                if (at + 1 < sql.size() && sql[at + 1] == quote)
+                if (at + 1 < sql.size() && sql[at + 1] == quote) {
                     ++at;
-                else
+                } else if (const auto next = quote == '\'' ? continuation(at + 1) : std::string_view::npos; next != std::string_view::npos) {
+                    at = next; // the continuation's opening quote: the loop goes on past it
+                } else {
                     break;
+                }
             }
         }
         sql.remove_prefix(std::min(at + 1, sql.size()));
+    }
+    /// psqlscan.l's identifier rule: the statement's first four identifiers say whether it is a CREATE [OR REPLACE]
+    /// FUNCTION / PROCEDURE, whose BEGIN ... END body -- a CASE inside it ending at its own END -- keeps its `;`.
+    void
+    identifier(std::string_view word) noexcept {
+        if (idents == 0)
+            ids[0] = ids[1] = ids[2] = ids[3] = '\0';
+        if (idents < sizeof(ids))
+            ids[idents] = is(word, "CREATE")      ? 'c'
+                          : is(word, "OR")        ? 'o'
+                          : is(word, "REPLACE")   ? 'r'
+                          : is(word, "FUNCTION")  ? 'f'
+                          : is(word, "PROCEDURE") ? 'p'
+                                                  : '\0';
+        ++idents;
+        const bool routine =
+            ids[0] == 'c' && (ids[1] == 'f' || ids[1] == 'p' || (ids[1] == 'o' && ids[2] == 'r' && (ids[3] == 'f' || ids[3] == 'p')));
+        if (!routine || parens != 0)
+            return;
+        if (is(word, "BEGIN"))
+            ++begins;
+        else if (is(word, "CASE") && begins >= 1)
+            ++begins;
+        else if (is(word, "END") && begins > 0)
+            --begins;
     }
     tok
     next() noexcept {
@@ -2235,7 +2297,15 @@ struct sql_scan {
         const auto c = static_cast<unsigned char>(sql.front());
         if (c == ';') {
             sql.remove_prefix(1);
+            if (parens != 0 || begins != 0) // inside parentheses or a routine's body: not the statement's end
+                return tok::other;
+            idents = parens = 0;
             return tok::semicolon;
+        }
+        if (c == '(' || c == ')') {
+            parens = c == '(' ? parens + 1 : parens - (parens > 0 ? 1 : 0);
+            sql.remove_prefix(1);
+            return tok::other;
         }
         if (c == '\'') {
             skip_quoted(0, '\'', !scs);
@@ -2275,6 +2345,7 @@ struct sql_scan {
             }
             text = word;
             sql.remove_prefix(n);
+            identifier(word);
             return tok::word;
         }
         if (c >= '0' && c <= '9') {
@@ -2411,6 +2482,38 @@ string_commits(ISqlQuery const &query, bool scs) {
             found = plain_end::commit_in_doubt;
     }
     return found;
+}
+
+/// The block a string in flight leaves at its session's end, read to the last of its statements that ends or opens one
+/// (Huly QB-1283): `opens`, that statement opens one -- BEGIN, START TRANSACTION, AND CHAIN, the library's BEGIN --, whose
+/// end never left; else `how`, the end it sent and never had answered -- a COMMIT, an END (commit_in_doubt), a PREPARE
+/// TRANSACTION (prepare_in_doubt) --, or none: a ROLLBACK, or no such statement (the block open before it is lost).
+struct block_at_end {
+    bool      opens = false;
+    plain_end how   = plain_end::none;
+};
+[[nodiscard]] inline block_at_end
+string_block_at_end(ISqlQuery const &query, bool scs) {
+    const auto info = query.describe();
+    if (info.kind == query_kind::begin)
+        return {true, plain_end::none};
+    if (info.kind == query_kind::commit)
+        return {false, plain_end::commit_in_doubt};
+    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
+        return {};
+    block_at_end last;
+    sql_scan     scan{info.sql, scs};
+    for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
+        if (v.begins || v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain)
+            last = {true, plain_end::none};
+        else if (v.end == txn_end::commit)
+            last = {false, plain_end::commit_in_doubt};
+        else if (v.end == txn_end::prepare)
+            last = {false, plain_end::prepare_in_doubt};
+        else if (v.end == txn_end::rollback)
+            last = {};
+    }
+    return last;
 }
 
 } // namespace qb::pg::detail
