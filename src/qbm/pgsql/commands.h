@@ -2157,9 +2157,10 @@ enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollbac
 /// standard_conforming_strings is off), U&'' B'' X'' N'' strings, each continued past a newline by a next '' in its own
 /// mode (scan.l's quotecontinue), "" and U&"" identifiers, $tag$ dollar quotes --, keywords folded ASCII only whatever the
 /// program's locale, a byte above 0x7F continuing an identifier as it does there; and split into statements as psql's
-/// own splitter splits it (psqlscan.l): a `;` ends one outside parentheses and outside the BEGIN ... END body of a
-/// CREATE [OR REPLACE] FUNCTION / PROCEDURE (BEGIN ATOMIC), a CASE inside that body ending at its own END. What decides how
-/// a string ends a block, statement by statement (Huly QB-1283).
+/// own splitter splits it (psqlscan.l): a `;` ends one outside parentheses and outside the BEGIN ATOMIC ... END body of a
+/// CREATE [OR REPLACE] FUNCTION / PROCEDURE, a CASE inside that body ending at its own END -- the body opening at the two
+/// tokens BEGIN ATOMIC, where psql counts a lone BEGIN (a routine named begin). What decides how a string ends a block,
+/// statement by statement (Huly QB-1283).
 struct sql_scan {
     enum class tok : std::uint8_t { end, semicolon, word, string, other };
     std::string_view sql;
@@ -2265,7 +2266,8 @@ struct sql_scan {
         sql.remove_prefix(std::min(at + 1, sql.size()));
     }
     /// psqlscan.l's identifier rule: the statement's first four identifiers say whether it is a CREATE [OR REPLACE]
-    /// FUNCTION / PROCEDURE, whose BEGIN ... END body -- a CASE inside it ending at its own END -- keeps its `;`.
+    /// FUNCTION / PROCEDURE, whose BEGIN ATOMIC ... END body -- a CASE inside it ending at its own END -- keeps its `;`. The
+    /// body opens at BEGIN followed by ATOMIC, the grammar's two tokens: a BEGIN alone (a routine named begin) opens none.
     void
     identifier(std::string_view word) noexcept {
         if (idents == 0)
@@ -2282,12 +2284,22 @@ struct sql_scan {
             ids[0] == 'c' && (ids[1] == 'f' || ids[1] == 'p' || (ids[1] == 'o' && ids[2] == 'r' && (ids[3] == 'f' || ids[3] == 'p')));
         if (!routine || parens != 0)
             return;
-        if (is(word, "BEGIN"))
+        if (is(word, "BEGIN") && atomic_follows())
             ++begins;
         else if (is(word, "CASE") && begins >= 1)
             ++begins;
         else if (is(word, "END") && begins > 0)
             --begins;
+    }
+    /// Whether the next token is the word ATOMIC, past blanks and comments; nothing is consumed.
+    [[nodiscard]] bool
+    atomic_follows() const noexcept {
+        sql_scan look{sql, scs};
+        look.skip_blanks_and_comments();
+        std::size_t n = 0;
+        while (n < look.sql.size() && ident_cont(static_cast<unsigned char>(look.sql[n])))
+            ++n;
+        return is(look.sql.substr(0, n), "ATOMIC");
     }
     tok
     next() noexcept {

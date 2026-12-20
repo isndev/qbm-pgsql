@@ -13774,7 +13774,10 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           Row{"CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; END", false, nullptr},
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COMMIT", true, nullptr},
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'; END", true, nullptr},
-          Row{"CREATE TABLE b (id int); SELECT CASE WHEN true THEN 1 END; END", true, nullptr}, Row{"SELECT (1; COMMIT)", false, nullptr}}) {
+          Row{"CREATE TABLE b (id int); SELECT CASE WHEN true THEN 1 END; END", true, nullptr}, Row{"SELECT (1; COMMIT)", false, nullptr},
+          // A body opens at the two tokens BEGIN ATOMIC only: a routine named begin opens none.
+          Row{"CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMIT", true, nullptr},
+          Row{"create or replace procedure Begin() language sql begin /* atomic? */ atomic select 1; end; commit", true, nullptr}}) {
         SCOPED_TRACE(row.text + (row.locale ? std::string{" under "} + row.locale : std::string{}));
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());

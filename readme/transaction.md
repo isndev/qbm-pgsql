@@ -409,7 +409,8 @@ one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among it
 scanner reads them (literals, a literal continued past a newline in its own mode -- an `E''` one's backslash escapes on
 --, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a `PREPARE <name> AS ...` is no
 block's end) and split as psql splits them (a `;` inside parentheses, or inside the `BEGIN ATOMIC ... END` body of a
-`CREATE FUNCTION` / `PROCEDURE` -- a `CASE ... END` in it --, ends nothing) --, on whatever session or server comes
+`CREATE FUNCTION` / `PROCEDURE` -- a `CASE ... END` in it; the body opens at the two tokens, never at a routine named
+`begin` --, ends nothing) --, on whatever session or server comes
 next, once. The block is the one open at the session's end, a string in flight read to its last statement that ends or
 opens one: `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened -- the string is told its `COMMIT`'s outcome is
 unknown, that block's end never left --, and a block a string in flight opened on an idle session (a `BEGIN` in it,

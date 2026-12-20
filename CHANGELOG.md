@@ -267,7 +267,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   continued past a newline in its own mode -- an E'' one's backslash escapes on --, the standard_conforming_strings
   rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return, nested comments, ASCII
   keywords whatever the program's locale) and split as psql splits them (a `;` inside parentheses, or inside the
-  `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, a CASE ... END in it, ends nothing): a COMMIT, COMMIT
+  `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, a CASE ... END in it, ends nothing; the body opens at
+  the two tokens BEGIN ATOMIC, where psql counts a lone BEGIN, a routine named `begin`): a COMMIT, COMMIT
   AND CHAIN, END or PREPARE TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next,
   once. Its end never left
   the client: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
@@ -279,10 +280,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`tests/system/connection/startup-error.cpp`): `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT;
   COMMIT twice; ROLLBACK, COMMIT; BEGIN, COMMIT; BEGIN, COMMIT twice), `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone`
   (a unit's own block lost is told to the unit, and the next session's COMMIT goes out),
-  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (26 strings, among them a COMMIT later in its string,
+  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (28 strings, among them a COMMIT later in its string,
   behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, words in
-  literals, identifiers, dollar quotes and comments, literals continued past a newline, `BEGIN ATOMIC` bodies and a `;`
-  in parentheses -- the continued `E''` literals, the bodies and the parentheses red before),
+  literals, identifiers, dollar quotes and comments, literals continued past a newline, `BEGIN ATOMIC` bodies, routines
+  named `begin` and a `;` in parentheses -- the continued `E''` literals, the bodies, the routines named `begin` and
+  the parentheses red before),
   `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session, another server),
   `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing); on PostgreSQL
   18.7, `AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd`
