@@ -97,7 +97,7 @@ function(qpg_itest NAME RELPATH)
             RESOURCE_LOCK qb_pgsql_integration)
 endfunction()
 # qb_register_module_test then applies it via
-# set_tests_properties(... PROPERTIES RESOURCE_LOCK ...) (src: qb/cmake/qbFunctions.cmake:754-756).
+# set_tests_properties(... PROPERTIES RESOURCE_LOCK ...) (src: qb/cmake/qbFunctions.cmake:759-761).
 ```
 
 `connection-ssl` joins the same lock when it is built. CTest will not run two `qb_pgsql_integration` holders
@@ -108,11 +108,11 @@ or across machines — point each runner at its own database, or run them sequen
 
 `qb_register_module_test` names each CTest entry and binary
 `qbm-pgsql-test-<tier>-<name>` — for example `qbm-pgsql-test-integration-connection-lifecycle`
-(<!-- src: qb/cmake/qbFunctions.cmake:1199-1200, qb/cmake/qbFunctions.cmake:1226-1229 -->) — and places the executable in
+(<!-- src: qb/cmake/qbFunctions.cmake:1201-1202, qb/cmake/qbFunctions.cmake:1228-1231 -->) — and places the executable in
 `${CMAKE_BINARY_DIR}/bin/tests` with that directory as its working
-directory (<!-- src: qb/cmake/qbFunctions.cmake:650-651, qb/cmake/qbFunctions.cmake:742-744 -->). Each test carries `tier:<tier>` and
+directory (<!-- src: qb/cmake/qbFunctions.cmake:655-656, qb/cmake/qbFunctions.cmake:747-749 -->). Each test carries `tier:<tier>` and
 `module:qbm-pgsql` CTest labels plus a per-tier timeout (unit 60 s, integration 300 s)
-(<!-- src: qb/cmake/qbFunctions.cmake:382-394, qb/cmake/qbFunctions.cmake:748-753 -->). Each binary runs GoogleTest
+(<!-- src: qb/cmake/qbFunctions.cmake:389-401, qb/cmake/qbFunctions.cmake:753-758 -->). Each binary runs GoogleTest
 from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.hpp`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
 
