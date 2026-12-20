@@ -6492,12 +6492,15 @@ Database<QB_IO_, NotifyDerived>::on_new_command() {
 
 /// The plain block open at the session's end, read to the last statement in flight that ends or opens one
 /// (string_block_at_end()): the one a BEGIN of it opened, lost; else the one open before, lost or in doubt; else none
-/// (Huly QB-1283). A unit's or a stream's BEGIN opens a block its owner watches: its record is that watch.
+/// (Huly QB-1283). A unit's or a stream's BEGIN opens a block its owner watches: its record is that watch. The node of the
+/// query is read only while that query is in flight, which it owns: a session ended by a callback of a node being destroyed
+/// (an error callback run by its destructor) has no current node to read.
 template <typename QB_IO_, typename NotifyDerived>
 plain_end
 Database<QB_IO_, NotifyDerived>::plain_block_at_end_() const {
-    const bool unit = _current_command != nullptr && _current_command->turn_check_();
-    const auto last = _current_query == nullptr || !_query_sent || unit ? block_at_end{} : string_block_at_end(*_current_query, scs_());
+    const bool in_flight = _current_query != nullptr && _query_sent;
+    const bool unit      = in_flight && _current_command != nullptr && _current_command->turn_check_();
+    const auto last      = !in_flight || unit ? block_at_end{} : string_block_at_end(*_current_query, scs_());
     if (last.opens)
         return plain_end::lost;
     if (_txn_status == 'I')
