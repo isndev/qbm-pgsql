@@ -13777,7 +13777,10 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           Row{"CREATE TABLE b (id int); SELECT CASE WHEN true THEN 1 END; END", true, nullptr}, Row{"SELECT (1; COMMIT)", false, nullptr},
           // A body opens at the two tokens BEGIN ATOMIC only: a routine named begin opens none.
           Row{"CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMIT", true, nullptr},
-          Row{"create or replace procedure Begin() language sql begin /* atomic? */ atomic select 1; end; commit", true, nullptr}}) {
+          Row{"create or replace procedure Begin() language sql begin /* atomic? */ atomic select 1; end; commit", true, nullptr},
+          // Bodies do not nest: inside one, `begin atomic` is a column named begin aliased atomic.
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin atomic FROM (SELECT 1 AS begin) s; END; COMMIT", true,
+              nullptr}}) {
         SCOPED_TRACE(row.text + (row.locale ? std::string{" under "} + row.locale : std::string{}));
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());

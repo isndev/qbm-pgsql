@@ -2267,7 +2267,8 @@ struct sql_scan {
     }
     /// psqlscan.l's identifier rule: the statement's first four identifiers say whether it is a CREATE [OR REPLACE]
     /// FUNCTION / PROCEDURE, whose BEGIN ATOMIC ... END body -- a CASE inside it ending at its own END -- keeps its `;`. The
-    /// body opens at BEGIN followed by ATOMIC, the grammar's two tokens: a BEGIN alone (a routine named begin) opens none.
+    /// body opens at BEGIN followed by ATOMIC, the grammar's two tokens: a BEGIN alone (a routine named begin) opens none,
+    /// and bodies do not nest (inside one, `begin atomic` is a column named begin aliased atomic).
     void
     identifier(std::string_view word) noexcept {
         if (idents == 0)
@@ -2284,7 +2285,7 @@ struct sql_scan {
             ids[0] == 'c' && (ids[1] == 'f' || ids[1] == 'p' || (ids[1] == 'o' && ids[2] == 'r' && (ids[3] == 'f' || ids[3] == 'p')));
         if (!routine || parens != 0)
             return;
-        if (is(word, "BEGIN") && atomic_follows())
+        if (is(word, "BEGIN") && begins == 0 && atomic_follows())
             ++begins;
         else if (is(word, "CASE") && begins >= 1)
             ++begins;

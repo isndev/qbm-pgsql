@@ -325,8 +325,8 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   COMMIT / COMMIT AND CHAIN / END / PREPARE TRANSACTION (not `PREPARE name AS`), read
   as the server's scanner reads it (a literal continued past a newline keeps its mode)
   and split as psql splits it (a `;` in parentheses or in a CREATE FUNCTION /
-  PROCEDURE's `BEGIN ATOMIC ... END` body, opened by those two tokens only, ends
-  nothing) -- is refused, never sent, on
+  PROCEDURE's `BEGIN ATOMIC ... END` body, opened by those two tokens only, never
+  nested, ends nothing) -- is refused, never sent, on
   whatever session or server comes next, once; a BEGIN answered first ends that. The
   block is the one open at the session's end (a string in flight read to its last
   statement that ends or opens one: `COMMIT; BEGIN; ...` leaves the BEGIN's; one opened
