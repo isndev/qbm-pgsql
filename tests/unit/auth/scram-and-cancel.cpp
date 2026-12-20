@@ -21,7 +21,7 @@
 #include <gtest/gtest.h>
 #include <string>
 #include <qbm/pgsql/pgsql.h>
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 
 using namespace qb::pg;
 using namespace qb::pg::detail;

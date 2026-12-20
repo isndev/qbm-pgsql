@@ -36,7 +36,7 @@
 
 #include "../../shared/pg_fake_backend.h"
 #include "../../shared/pg_fake_tls.h"
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 #ifdef QB_HAS_SSL
 #include "ssl_fixtures.h"
 #endif

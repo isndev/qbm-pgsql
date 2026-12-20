@@ -31,7 +31,7 @@
 #include <utility>
 #include <vector>
 #include <qbm/pgsql/pgsql.h>
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 namespace {
