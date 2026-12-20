@@ -322,9 +322,9 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   mapped to `Reply::failure(err)` (no rethrow). Any other exception after BEGIN
   → `ROLLBACK` and rethrow. A body that ends its own block and leaves one open by
   plain SQL (`COMMIT; BEGIN; ...`): the unit ends that one by what it answers; lost
-  with the unit's session, it was never committed: `connection is not established`.
-  Limit: resumed after its connection's destruction, the unit reads nothing of it
-  and answers by its own block alone (ok when its body committed it).
+  with the unit's session, it was never committed: `connection is not established`
+  (its COMMIT in flight then: the outcome unknown, SQLSTATE 08007). The unit reads
+  what its own session left, whatever follows, after the connection's destruction too.
 - Isolation/mode: `with_transaction(db, transaction_mode mode, body)`.
   `transaction_mode{ isolation_level::read_committed|repeatable_read|serializable,
   read_only, deferrable }` (defaults: read_committed, false, false).
@@ -335,11 +335,19 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   `[A-Za-z0-9_]`). The name is **quoted as a SQL identifier** (double-quoted,
   embedded `"` doubled) on **both** the coroutine and callback paths before it
   goes into the simple-query string, so a savepoint name can never inject SQL.
-- A block lost with its session (the link lost, or `disconnect()` then `connect()`)
-  was never committed: its `commit()` on the next session -- any COMMIT / END /
-  PREPARE TRANSACTION before a BEGIN there -- is refused, never sent (`transaction
-  block lost with its session; query rejected (nothing of it was committed)`, a
-  `connection_error`), once; a `rollback()` there goes out and is told ok.
+- A block lost with its session (the link lost, or `disconnect()` then `connect()`):
+  the first string that ends a block before opening one -- any of its statements, a
+  COMMIT / COMMIT AND CHAIN / END / PREPARE TRANSACTION (not `PREPARE name AS`), read
+  as the server's scanner reads it -- is refused, never sent, on whatever session or
+  server comes next, once; a BEGIN answered first ends that. Its end never left the
+  client: `transaction block lost with its session; query rejected (nothing of it
+  was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
+- A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
+  answered) may have been committed (or prepared): the statement, the unit, the last
+  stream out and that later refusal are told so -- `error().sqlstate ==
+  sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
+  committed (its outcome is unknown)"; a `rollback()` is refused too. Never retry
+  such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.
 
 **Callback** — `begin(on_success, on_error, mode = {})`; chain on the inner
 `transaction&` with `then` / `success` / `error`; commit is automatic on chain
@@ -662,11 +670,14 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > **Overlapping streams SHARE the self-opened block.** Cursor names are unique per
 > connection (`qb_stream_cursor_<n>`), so streams may overlap on one `database`. A
 > session has one transaction: the first stream `BEGIN`s, later ones only join, and
-> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed; its
-> session ended before that end went out: the refusal, never ok (never committed) —
+> the last one out ends it — `COMMIT`, or `ROLLBACK` if ANY participant failed; the
+> block ended before that end went out: the refusal (its session's end), 08007 (a
+> COMMIT of it in flight), 34000 (another coroutine's ROLLBACK), never ok unless a
+> COMMIT ended it —
 > while the client reads that block as theirs (never a block another coroutine's
-> string opened or chained). An earlier stream's `ok`: its rows delivered and its
-> cursor closed, never the block committed -- that is told to the last one out. A
+> string opened or chained). An earlier stream's `ok`: its rows delivered (its cursor
+> closed, or gone with its session), never the block committed -- that is told to the
+> last one out. A
 > server error in one stream therefore aborts the block for the others that overlap
 > it. Who enters a block -- your own `begin()`'s included --, what an abandoned block
 > (a unit's, or the LAST stream's) leaves, and what a `begin()` meets in a block the

@@ -2084,17 +2084,333 @@ while_alive(liveness const &alive, Op &&op) {
 /// the frame waited: its BEGIN (sent, or dropped at its turn), a FETCH, its body (its abort), its COMMIT (Huly QB-1283).
 [[nodiscard]] inline error::db_error
 resumed_error(liveness const &alive, error::db_error err) {
-    if (alive.finished())
-        return pg_not_connected_error();
+    if (alive.finished() && err.sqlstate != ::qb::pg::sqlstate::transaction_resolution_unknown)
+        return pg_not_connected_error(); // a block's end in doubt stays so: the refusal would say it never left (QB-1283)
     return err;
 }
 
 /// What a statement that would end a block lost with its session is told -- a COMMIT, an END, a PREPARE TRANSACTION on
-/// a later session before any BEGIN there --: refused, never sent; nothing of that block was committed. The family of
-/// pg_not_connected_error(), the refusal a block lost with its session gets, its words naming the cause (QB-1283).
+/// a later session before any BEGIN there --: refused, never sent; nothing of that block was committed, its end never
+/// left the client. The family of pg_not_connected_error(), the refusal a block lost with its session gets, its words
+/// naming the cause (QB-1283).
 [[nodiscard]] inline error::connection_error
 pg_block_lost_error() {
     return error::connection_error("transaction block lost with its session; query rejected (nothing of it was committed)");
+}
+
+/// A block's end that left the client and whose answer the session's end took -- a COMMIT, an END, a PREPARE
+/// TRANSACTION --: its outcome is unknown. The value answers "may it have been processed": yes, maybe -- SQLSTATE 08007
+/// transaction_resolution_unknown, as the SQL standard names it --; the text names the cause (`cause`) and what may
+/// exist: the transaction committed, or prepared and waiting for COMMIT PREPARED / ROLLBACK PREPARED (Huly QB-1283).
+[[nodiscard]] inline error::db_error
+pg_end_in_doubt_error(std::string_view cause, plain_end how) {
+    return error::db_error{
+        std::string{cause}
+            + (how == plain_end::prepare_in_doubt
+                   ? ": the block's PREPARE TRANSACTION left the client and its answer was lost with the session -- the "
+                     "prepared transaction may exist on the server (its outcome is unknown)"
+                   : ": the block's COMMIT left the client and its answer was lost with the session -- the transaction may "
+                     "have been committed (its outcome is unknown)"),
+        "ERROR",
+        "08007",
+        {}
+    };
+}
+
+/// What a unit is told of a block lost with its session: nothing (none), the refusal 3.3.0 told -- its end never left
+/// the client --, or its outcome unknown -- its COMMIT or PREPARE TRANSACTION left and was never answered (QB-1283).
+[[nodiscard]] inline std::optional<error::db_error>
+lost_block_failure(plain_end how) {
+    if (how == plain_end::none)
+        return std::nullopt;
+    if (how == plain_end::lost)
+        return error::db_error{pg_not_connected_error()};
+    return pg_end_in_doubt_error("database disconnected", how);
+}
+
+/// The doubt a watched block's end carries: none unless its end left the client unanswered.
+[[nodiscard]] inline plain_end
+doubt_of(block_watch::end_type how) noexcept {
+    return how == block_watch::end_type::commit_in_doubt    ? plain_end::commit_in_doubt
+           : how == block_watch::end_type::prepare_in_doubt ? plain_end::prepare_in_doubt
+                                                            : plain_end::none;
+}
+/// What a session's end leaves of a watched block: lost -- its end never sent --, or in doubt -- its COMMIT or PREPARE
+/// TRANSACTION sent and never answered (`in_flight`) -- (Huly QB-1283).
+[[nodiscard]] inline block_watch::end_type
+end_of_session(plain_end in_flight) noexcept {
+    return in_flight == plain_end::none               ? block_watch::end_type::lost
+           : in_flight == plain_end::prepare_in_doubt ? block_watch::end_type::prepare_in_doubt
+                                                      : block_watch::end_type::commit_in_doubt;
+}
+/// And back: how a watched block's end reads as a session's end -- none when that end was not the session's.
+[[nodiscard]] inline plain_end
+session_end_of(block_watch::end_type how) noexcept {
+    return how == block_watch::end_type::lost ? plain_end::lost : doubt_of(how);
+}
+
+/// How a statement ends the transaction block (Huly QB-1283).
+enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollback, rollback_chain };
+
+/// A simple query's text read token by token as PostgreSQL's scanner reads it -- blanks; `--` comments to a newline (\n
+/// or \r) and nested `/* */` ones; '' and E'' strings (a backslash escapes in E'', and in '' when
+/// standard_conforming_strings is off), U&'' B'' X'' N'' strings, "" and U&"" identifiers, $tag$ dollar quotes; a `;`
+/// ends a statement --, keywords folded ASCII only whatever the program's locale, a byte above 0x7F continuing an
+/// identifier as it does there. What decides how a string ends a block, statement by statement (Huly QB-1283).
+struct sql_scan {
+    enum class tok : std::uint8_t { end, semicolon, word, string, other };
+    std::string_view sql;
+    bool             scs = true; ///< standard_conforming_strings: a backslash escapes nothing in ''
+    std::string_view text{};     ///< the last word's text
+
+    static bool
+    blank(char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    }
+    static bool
+    ident_start(unsigned char c) noexcept {
+        return ((c | 0x20) >= 'a' && (c | 0x20) <= 'z') || c == '_' || c >= 0x80;
+    }
+    static bool
+    ident_cont(unsigned char c) noexcept {
+        return ident_start(c) || (c >= '0' && c <= '9') || c == '$';
+    }
+    /// `word` is the keyword `upper`, ASCII case folded as PostgreSQL folds a keyword.
+    static bool
+    is(std::string_view word, std::string_view upper) noexcept {
+        if (word.size() != upper.size())
+            return false;
+        for (std::size_t at = 0; at < word.size(); ++at) {
+            const char c = word[at];
+            if ((c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c) != upper[at])
+                return false;
+        }
+        return true;
+    }
+    void
+    skip_blanks_and_comments() noexcept {
+        for (;;) {
+            while (!sql.empty() && blank(sql.front()))
+                sql.remove_prefix(1);
+            if (sql.size() >= 2 && sql[0] == '-' && sql[1] == '-') {
+                const auto eol = sql.find_first_of("\n\r");
+                sql.remove_prefix(eol == std::string_view::npos ? sql.size() : eol + 1);
+            } else if (sql.size() >= 2 && sql[0] == '/' && sql[1] == '*') {
+                std::size_t depth = 1, at = 2;
+                for (; at < sql.size() && depth != 0; ++at) {
+                    if (at + 1 < sql.size() && sql[at] == '/' && sql[at + 1] == '*') {
+                        ++depth;
+                        ++at;
+                    } else if (at + 1 < sql.size() && sql[at] == '*' && sql[at + 1] == '/') {
+                        --depth;
+                        ++at;
+                    }
+                }
+                sql.remove_prefix(std::min(at, sql.size()));
+            } else {
+                return;
+            }
+        }
+    }
+    /// A quoted token whose opening `quote` is sql[at]: a doubled quote stays inside; `backslash`, \ escapes the next byte.
+    void
+    skip_quoted(std::size_t at, char quote, bool backslash) noexcept {
+        for (++at; at < sql.size(); ++at) {
+            if (backslash && sql[at] == '\\') {
+                ++at;
+            } else if (sql[at] == quote) {
+                if (at + 1 < sql.size() && sql[at + 1] == quote)
+                    ++at;
+                else
+                    break;
+            }
+        }
+        sql.remove_prefix(std::min(at + 1, sql.size()));
+    }
+    tok
+    next() noexcept {
+        skip_blanks_and_comments();
+        if (sql.empty())
+            return tok::end;
+        const auto c = static_cast<unsigned char>(sql.front());
+        if (c == ';') {
+            sql.remove_prefix(1);
+            return tok::semicolon;
+        }
+        if (c == '\'') {
+            skip_quoted(0, '\'', !scs);
+            return tok::string;
+        }
+        if (c == '"') {
+            skip_quoted(0, '"', false);
+            return tok::other;
+        }
+        if (c == '$') {
+            std::size_t at = 1;
+            if (at < sql.size() && ident_start(static_cast<unsigned char>(sql[at])))
+                while (at < sql.size() && sql[at] != '$' && ident_cont(static_cast<unsigned char>(sql[at])))
+                    ++at;
+            if (at < sql.size() && sql[at] == '$') { // $tag$ ... $tag$
+                const auto delimiter = sql.substr(0, at + 1);
+                const auto close     = sql.find(delimiter, at + 1);
+                sql.remove_prefix(close == std::string_view::npos ? sql.size() : close + delimiter.size());
+                return tok::string;
+            }
+            sql.remove_prefix(at); // a parameter `$1`, or a lone `$`
+            return tok::other;
+        }
+        if (ident_start(c)) {
+            std::size_t n = 1;
+            while (n < sql.size() && ident_cont(static_cast<unsigned char>(sql[n])))
+                ++n;
+            const auto word = sql.substr(0, n);
+            if (n == 1 && n < sql.size() && sql[n] == '\'' && (is(word, "E") || is(word, "B") || is(word, "X") || is(word, "N"))) {
+                skip_quoted(n, '\'', is(word, "E") || (!scs && is(word, "N")));
+                return tok::string;
+            }
+            if (n == 1 && is(word, "U") && n + 1 < sql.size() && sql[n] == '&' && (sql[n + 1] == '\'' || sql[n + 1] == '"')) {
+                const char quote = sql[n + 1];
+                skip_quoted(n + 1, quote, false);
+                return quote == '\'' ? tok::string : tok::other;
+            }
+            text = word;
+            sql.remove_prefix(n);
+            return tok::word;
+        }
+        if (c >= '0' && c <= '9') {
+            std::size_t n = 1;
+            while (n < sql.size() && (ident_cont(static_cast<unsigned char>(sql[n])) || sql[n] == '.'))
+                ++n;
+            sql.remove_prefix(n);
+            return tok::other;
+        }
+        sql.remove_prefix(1);
+        return tok::other;
+    }
+    /// The rest of the statement, through its `;`.
+    void
+    finish_statement() noexcept {
+        for (tok t = next(); t != tok::end && t != tok::semicolon; t = next()) {
+        }
+    }
+    struct verdict {
+        txn_end end    = txn_end::none;
+        bool    begins = false; ///< BEGIN, START TRANSACTION: it opens a block
+        bool    empty  = true;  ///< no statement was left in the string
+    };
+    /// One statement -- its leading keywords decide --, read through its `;`. COMMIT PREPARED, ROLLBACK PREPARED and
+    /// ROLLBACK TO end no block of this session; AND CHAIN opens the next one; PREPARE TRANSACTION is followed by a string
+    /// constant, `PREPARE name AS ...` prepares a statement.
+    verdict
+    statement() noexcept {
+        verdict v;
+        tok     t = next();
+        while (t == tok::semicolon) // empty statements
+            t = next();
+        if (t == tok::end)
+            return v;
+        v.empty = false;
+        if (t != tok::word) {
+            finish_statement();
+            return v;
+        }
+        const auto first = text;
+        if (is(first, "COMMIT") || is(first, "END")) {
+            v.end = txn_end::commit;
+        } else if (is(first, "ROLLBACK") || is(first, "ABORT")) {
+            v.end = txn_end::rollback;
+        } else if (is(first, "BEGIN")) {
+            v.begins = true;
+            finish_statement();
+            return v;
+        } else if (is(first, "START") || is(first, "PREPARE")) {
+            const bool start = is(first, "START");
+            t                = next();
+            if (t == tok::word && is(text, "TRANSACTION")) {
+                if (start) {
+                    v.begins = true;
+                } else {
+                    t = next();
+                    if (t == tok::string)
+                        v.end = txn_end::prepare;
+                }
+            }
+            if (t != tok::end && t != tok::semicolon)
+                finish_statement();
+            return v;
+        } else {
+            finish_statement();
+            return v;
+        }
+        bool and_seen = false, no_seen = false;
+        for (t = next(); t != tok::end && t != tok::semicolon; t = next()) {
+            if (t != tok::word)
+                continue;
+            if (is(text, "PREPARED") || (v.end == txn_end::rollback && is(text, "TO"))) {
+                v.end = txn_end::none;
+                finish_statement();
+                return v;
+            }
+            if (is(text, "AND")) {
+                and_seen = true;
+                no_seen  = false;
+            } else if (and_seen && is(text, "NO")) {
+                no_seen = true;
+            } else if (and_seen && is(text, "CHAIN") && !no_seen) {
+                v.end = v.end == txn_end::commit ? txn_end::commit_chain : txn_end::rollback_chain;
+            }
+        }
+        return v;
+    }
+};
+
+/// How the first statement of `sql` ends the block: its keywords come before any literal, none is skipped.
+[[nodiscard]] inline txn_end
+first_statement_end(std::string_view sql) noexcept {
+    sql_scan scan{sql, true};
+    return scan.statement().end;
+}
+
+/// How `query` ends a block before it opens one -- every statement of a simple query, a prepared statement's text, the
+/// library's COMMIT and ROLLBACK --: none when it ends none, or opens one first (a BEGIN, a START TRANSACTION). What a
+/// statement sent while the record of a block lost with its session is armed would end (refuse_lost_block_end_()).
+[[nodiscard]] inline txn_end
+string_ends_first(ISqlQuery const &query, bool scs) {
+    const auto info = query.describe();
+    if (info.kind == query_kind::commit)
+        return txn_end::commit;
+    if (info.kind == query_kind::rollback)
+        return txn_end::rollback;
+    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
+        return txn_end::none;
+    sql_scan scan{info.sql, scs};
+    for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
+        if (v.begins)
+            return txn_end::none;
+        if (v.end != txn_end::none)
+            return v.end;
+    }
+    return txn_end::none;
+}
+
+/// Whether `query` holds a COMMIT, an END or a PREPARE TRANSACTION, wherever in its string: what makes a block's end
+/// sent and unanswered when the session ends (Database::end_in_flight_()).
+[[nodiscard]] inline plain_end
+string_commits(ISqlQuery const &query, bool scs) {
+    const auto info = query.describe();
+    if (info.kind == query_kind::commit)
+        return plain_end::commit_in_doubt;
+    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
+        return plain_end::none;
+    plain_end found = plain_end::none;
+    sql_scan  scan{info.sql, scs};
+    for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
+        if (v.end == txn_end::prepare)
+            return plain_end::prepare_in_doubt;
+        if (v.end == txn_end::commit || v.end == txn_end::commit_chain)
+            found = plain_end::commit_in_doubt;
+    }
+    return found;
 }
 
 } // namespace qb::pg::detail

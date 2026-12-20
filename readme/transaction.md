@@ -176,14 +176,16 @@ its own by then. When the body returns: the block open and sound, COMMIT; open a
 the body with a COMMIT, a ROLLBACK or a PREPARE TRANSACTION the server accepted, nothing is sent for it and the body's
 value is the success -- "success" means the body returned and its block did not end against it --; ended against the
 statement meant to end it (an ERROR, a COMMIT answered ROLLBACK), the failure with the server's error; ended by the end
-of the session, the failure. A block that plain SQL opened on the unit's own session after the body ended its own
+of the session, the failure -- and when its end (a COMMIT, a PREPARE TRANSACTION) had left the client and its answer
+was lost with the session, the failure that says its outcome is unknown: SQLSTATE 08007, "the transaction may have been
+committed". A block that plain SQL opened on the unit's own session after the body ended its own
 (`COMMIT; BEGIN; ...`) is ended by what the unit answers: COMMIT when it answers success -- that COMMIT's failure is
 then the unit's --, ROLLBACK when it answers a failure, an exception included; a COMMIT the body sent itself stands; on
 a session it did not begin in the unit's end sends nothing -- such a block, lost with the unit's session, was never
 committed: the unit answers `connection is not established; query rejected (the handle is disconnected)`, as 3.3.0
-did; one limit: a unit resumed after its connection's *destruction* reads nothing of it and answers by its own block
-alone, ok when its body committed it, whatever plain SQL had left open --, while a statement its body sends after the
-loss goes on the
+did, or, that block's COMMIT in flight when the session ended, that its outcome is unknown (08007); the unit reads it
+from what its own session left, whatever later sessions, its body or other coroutines do before it resumes, the
+connection's *destruction* included --, while a statement its body sends after the loss goes on the
 connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
 block is open there, a block it opens left open --, the unit's own failure the loss whatever its body did; a block a
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
@@ -397,14 +399,25 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 `commit()` and `rollback()` are coroutine-only (`co_await` → `Reply<resultset>`); there are no callback twins. Use the
 `End` command (the callback `begin` path) when you want implicit commit/rollback in callback style.
 
-A block whose session ended before its `commit()` -- the link lost, or `disconnect()` then `connect()` -- was never
-committed, and the next session holds nothing of it. Its `commit()` there -- any `COMMIT`, `END` or `PREPARE
-TRANSACTION` sent on that session before a `BEGIN` -- is refused, never sent: `transaction block lost with its session;
-query rejected (nothing of it was committed)`, a `connection_error` as every refusal of a block lost with its session,
-once. A `rollback()` there goes out and is told ok -- nothing was committed --, and ends the refusal, as a `BEGIN`
-answered on that session does. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and answered
-`COMMIT`, and the program was told ok. A block a unit or a stream opened is not this one: the unit or the last stream
-out is told its loss itself (Huly QB-1283).
+A block whose session ended -- the link lost, or `disconnect()` then `connect()` -- holds nothing on the next session.
+The connection keeps a record of it and refuses, never sends, the first string that would end a block before it opens
+one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among its statements, read as PostgreSQL's
+scanner reads them (literals, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a
+`PREPARE <name> AS ...` is no block's end) --, on whatever session or server comes next, once:
+
+- its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
+  block lost with its session; query rejected (nothing of it was committed)`, a `connection_error`; a `rollback()` goes
+  out and is told ok;
+- its `COMMIT` or `PREPARE TRANSACTION` left the client and its answer was lost with the session: its outcome is unknown
+  -- the transaction may have been committed, a prepared transaction may exist on the server --; that statement was
+  told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`), and the refusal says the same, a `rollback()`
+  refused as well: it would be told ok for a block it ends nothing of. The client does not guess: a program that must
+  know reads its data, or ends the transaction it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`.
+
+A `BEGIN` answered first ends the record. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and
+answered `COMMIT`, and the program was told ok. The refused statement's failure is recorded before its callback runs:
+`await()` reports it whatever the callback does. A block a unit or a stream opened is not this one: the unit or the last
+stream out is told its loss itself (Huly QB-1283).
 
 ### `with_transaction` (coroutine sugar)
 
@@ -453,7 +466,8 @@ it has no effect on autocommit statements run outside a block.
 > plain SQL left open on its own session -- another coroutine's `begin()` after the body ended the unit's own block
 > included (rule 4 above); when it answers a failure, what is open is rolled back -- a COMMIT its body
 > sent itself stands --; on a session it did not begin in its end sends nothing, and a block plain SQL left open on
-> its own session, lost with it, is the unit's failure: never committed. The body holds the connection's own
+> its own session, lost with it, is the unit's failure: never committed, or its outcome unknown when its COMMIT was in
+> flight. The body holds the connection's own
 > handle: what it sends after its link was lost goes on the next session, outside the unit -- the first statement on
 > the lost link was answered with the loss, and a body that reads its replies stops there. A unit or a stream begun
 > while another block is open or being opened never sends its BEGIN into it: at that BEGIN's turn the server's word

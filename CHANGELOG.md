@@ -183,33 +183,68 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   connection destroyed in the same loop turn: no body runs),
   `AReceiverHandedAGapResumedAfterItsConsumersDestructionReadsNothingOfIt` (a gap marker handed to a parked receiver,
   the consumer destroyed before its turn).
-- **A stream whose session ends before the streams' block is committed is told the failure, never ok (Huly QB-1283).**
-  The last stream out of the streams' own block reads the block's record at its sync point: open, it sends the COMMIT
-  (or the ROLLBACK); ended, nothing. A block its session lost before that COMMIT went out -- every row delivered, the
-  CLOSE answered by nobody, the session ended by `disconnect()` or a lost link -- was never committed, and the stream
-  was told `ok`. It is told `connection is not established; query rejected (the handle is disconnected)` now: the
-  words 3.3.0 told for that play (its COMMIT, queued on the handle that was down, refused), and those
-  `with_transaction` tells for its own block lost the same way. Case (`tests/system/connection/startup-error.cpp`):
-  `AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal`, red before (told `ok`, the server reading
-  BEGIN DECLARE FETCH CLOSE and no COMMIT). A stream that is not the last one out returns once its own work is done,
-  as in 3.3.0: its `ok` says its rows were delivered and its cursor closed, never that the block was committed -- the
-  block's fate is told to the last one out (`readme/queries.md`).
-- **A COMMIT of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
-  or by plain SQL -- no unit's, no stream's -- whose session ended before its end went out (the link lost, or
-  `disconnect()` then `connect()`) was never committed, and the next session holds nothing of it. 3.3.0 sent the
-  program's `commit()` on that next session: PostgreSQL ended nothing, warned 25P01 (there is no transaction in
-  progress) and answered COMMIT, and the program was told ok -- its rows, never committed, taken for committed. A
-  COMMIT, COMMIT AND CHAIN, END or PREPARE TRANSACTION at its turn on that session, before any BEGIN there, is now
-  refused, never sent: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
-  `connection_error` -- the family of the refusal a unit or the last stream out is told for its own block lost the
-  same way (`detail::pg_block_lost_error()`) --, once. A ROLLBACK goes out and is told ok (nothing was committed),
-  and a BEGIN answered on that session ends the refusal. The connection keeps the trace at the session's end, when
-  the status said a block was open and no unit and no stream owned it; a statement sent pays one test more, where it
-  leaves the client. Cases (`tests/system/connection/startup-error.cpp`):
-  `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT; COMMIT twice; ROLLBACK, COMMIT; BEGIN,
-  COMMIT; BEGIN, COMMIT twice), red before on its first two rows (told ok, the new session reading COMMIT);
-  `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone` (a unit's own block lost is told to the unit, and the
-  next session's COMMIT goes out).
+- **A stream whose block ends before the streams end it is told how it ended, never ok for a block the streams did not
+  see committed (Huly QB-1283).** The last stream out of the streams' own block reads the block's record at its sync
+  point: open, it sends the COMMIT (or the ROLLBACK); ended by a COMMIT, it is told ok. Ended otherwise before that end
+  went out, the block was not committed by the streams, and the stream was told `ok`. Its session's end -- every row
+  delivered, the CLOSE answered by nobody, `disconnect()` or a lost link -- is told `connection is not established;
+  query rejected (the handle is disconnected)`: the words 3.3.0 told for that play (its COMMIT, queued on the handle
+  that was down, refused), and those `with_transaction` tells for its own block lost the same way. A COMMIT of that
+  block in flight when the session ended: its outcome is unknown (SQLSTATE 08007, below). A ROLLBACK or a failed end
+  of another coroutine: the stream's end was not sent (SQLSTATE 34000, `the block of this stream's cursor ... ended
+  before the stream did`), where 3.3.0 sent its COMMIT on an idle session, warned 25P01, and told ok. Cases
+  (`tests/system/connection/startup-error.cpp`): `AStreamWhoseSessionEndsBeforeItsBlockIsCommittedIsToldTheRefusal`,
+  `AStreamsBlockEndedByAStatementNotOfTheStreamsIsToldItsEnd` (another coroutine's ROLLBACK: told 34000; its COMMIT:
+  ok). A stream that is not the last one out returns once its own work is done, as in 3.3.0: its `ok` says its rows
+  were delivered -- its cursor closed, or gone with its session when its CLOSE was not answered --, never that the block
+  was committed: the block's fate is told to the last one out (`readme/queries.md`;
+  `AnEarlierStreamWhoseCloseIsLostWithTheSessionIsToldItsRowsTheLastOneOutTheBlock`).
+- **A block's end in flight when its session ends is told its outcome is unknown, never that nothing was committed
+  (Huly QB-1283).** A COMMIT, END or PREPARE TRANSACTION -- alone, or anywhere in its string -- that left the client and
+  whose answer the session's end took (the link lost, `disconnect()`, the connection destroyed) may have been committed
+  on the server, or prepared: a prepared transaction survives its session. The statement, the unit whose end it was,
+  the last stream out, and the refusal of that block's end on a later session (below) are told so: SQLSTATE 08007 --
+  `sqlstate::transaction_resolution_unknown`, the SQL standard's code for it --, severity ERROR, the text naming the
+  cause and what may exist, `database disconnected by client: the block's COMMIT left the client and its answer was
+  lost with the session -- the transaction may have been committed (its outcome is unknown)` (for a PREPARE
+  TRANSACTION: `the prepared transaction may exist on the server`). 3.3.0 told such a statement `database
+  disconnected` (code 00000) or `database disconnected by client`, and a unit resumed after its connection's
+  destruction was told the refusal of a statement that never left. "Nothing of it was committed" is said only of a
+  block whose end never left the client. The client does not guess: a program that must know reads its data, or ends
+  the transaction it prepared with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
+  `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
+  close; END; PREPARE TRANSACTION; a COMMIT later in its string; each red before),
+  `AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsOutcomeIsUnknown` (the body's COMMIT, the unit's, the last
+  stream out's), `AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing` and
+  `AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal` (their COMMIT read by the server:
+  the outcome unknown, no longer the refusal); on PostgreSQL 18.7,
+  `ACommitTheServerRanWhileTheSessionEndedIsToldItsOutcomeIsUnknown`
+  (`tests/integration/transaction/transaction-advanced.cpp`: the client ends the session 300 ms into a COMMIT whose
+  deferred trigger sleeps a second; the server commits the row; the COMMIT and the next session's `commit()` are told
+  the outcome is unknown -- before, that `commit()` was told "nothing of it was committed").
+- **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
+  or by plain SQL -- no unit's, no stream's -- whose session ended (the link lost, or `disconnect()` then `connect()`)
+  holds nothing on the next session. 3.3.0 sent the program's `commit()` there: PostgreSQL ended nothing, warned 25P01
+  (there is no transaction in progress) and answered COMMIT, and the program was told ok -- its rows, never committed,
+  taken for committed. The connection keeps a record of that block at the session's end, when the status said a block
+  was open and no unit and no stream owned it, and refuses, never sends, the first string that ends a block before it
+  opens one -- any of its statements, read as PostgreSQL's scanner reads them (literals and E'' strings, the
+  standard_conforming_strings rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return,
+  nested comments, ASCII keywords whatever the program's locale): a COMMIT, COMMIT AND CHAIN, END or PREPARE
+  TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next, once. Its end never left
+  the client: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
+  `connection_error` (`detail::pg_block_lost_error()`), and a ROLLBACK goes out and is told ok. Its COMMIT or PREPARE
+  TRANSACTION had left and its answer was lost: the outcome unknown (SQLSTATE 08007, above), and a ROLLBACK is refused
+  the same way -- it would be told ok for a block it ends nothing of. A BEGIN answered first ends the record. The
+  refused statement's failure is recorded on its node before its callback runs: the connection's `await()` reports it,
+  whatever the callback does, a throw included. A statement sent pays one test more, where it leaves the client. Cases
+  (`tests/system/connection/startup-error.cpp`): `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT;
+  COMMIT twice; ROLLBACK, COMMIT; BEGIN, COMMIT; BEGIN, COMMIT twice), `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone`
+  (a unit's own block lost is told to the unit, and the next session's COMMIT goes out),
+  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (15 strings, among them a COMMIT later in its string,
+  behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, and words in
+  literals, identifiers, dollar quotes and comments), `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session,
+  another server), `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing).
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
@@ -249,14 +284,23 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   leaves its block to the rule of an abandoned block (Fixed, below). What a connection with no wrapper and no stream
   pays for the blocks' records, their count of ends and the status the client keeps, read in the source against v3.3.0,
   not measured: at each statement it sends, the callback-depth test, the walk of its node's ancestors -- for a node
-  under the root, three calls of the out-of-line `parent()`, one virtual `failed_block()` call and the loop's tests --
+  under the root, three reads of a node's parent, one virtual `failed_block()` call and the loop's tests --
   and the test of what it found, the test of its node's turn flag and one store (the next tag is its first); at each
   CommandComplete, the first-tag exchange, one null test (a kept block), a live-session test on the LISTEN line and
   another on the BEGIN line, the BEGIN test (a length, then up to two comparisons) and, on its string's first tag with a
   query in flight, up to three comparisons (ROLLBACK, COMMIT, PREPARE TRANSACTION; an 8-byte tag such as `SELECT 1`
   reaches the byte comparison with `ROLLBACK`) -- on a later tag, two length compares instead; at each ErrorResponse,
   one null test and the live-session, status and query tests; at each ReadyForQuery (the re-preparation path's
-  included), one null test, two comparisons of the statuses with `I`, and one exchange (an end's error owed). Cases
+  included), one null test, two comparisons of the statuses with `I`, and one exchange (an end's error owed). The sync
+  point after a unit's body and before the last stream's end is reached at once when nothing is queued on the
+  connection -- every statement queued before has had its ReadyForQuery: a statement completes there, its node goes in
+  the same handler --, with no node and no pass of the scheduler; a body that awaited its statements reaches it so, and
+  a unit queues its COMMIT before a coroutine its body began and did not await runs, as 3.3.0 did. Measured on macOS
+  (AppleClang, Release; instructions the client process retired per operation, user and kernel, against a local
+  PostgreSQL 18.7; medians of 18 interleaved runs of 4000 to 20000 operations each, the same probe built at each ref):
+  a `with_transaction` of one statement 221.9k against 221.0k at v3.3.0 (226.7k with that sync point always awaited),
+  a one-row `query_stream` 371.5k against 370.9k (375.4k), a plain statement 78.6k against 78.6k and a
+  `begin()`/`execute()`/`commit()` 219.0k against 218.8k -- every difference inside the runs' spread (about 1 %). Cases
   (`tests/system/connection/startup-error.cpp`, on the suite's responder):
   `AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock`, `ABodysOwnCommitThatFailedIsTheFailure`,
   `ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit`, `TwoWithTransactionsBegunInOneDrainRunOneAtATime`,
@@ -277,9 +321,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failed; a COMMIT its body sent itself stands. On a session it did not begin in -- its link lost, the connection
   connected again -- the unit's END sends nothing, and a block plain SQL left open on the unit's session, lost with
   it, was never committed: the unit answers `connection is not established; query rejected (the handle is
-  disconnected)`, as 3.3.0 did (its COMMIT refused on the handle that was down); one limit, written: a unit resumed
-  after its connection's destruction reads nothing of it and answers by its own block alone -- ok when its body
-  committed it, whatever plain SQL had left open. Its BODY holds the connection's own
+  disconnected)`, as 3.3.0 did (its COMMIT refused on the handle that was down) -- or, that block's COMMIT in flight
+  when the session ended, that its outcome is unknown (SQLSTATE 08007). The unit reads it from what its own session
+  left, in the record its copy of the connection's liveness holds: whatever later sessions, its body or other
+  coroutines do before it resumes, and after the connection's destruction as well. Its BODY holds the connection's own
   handle: a statement it sends after the loss goes on the connection's next session like any statement of the
   connection -- outside the unit, committed alone, or inside whatever block is open there, a block it opens there left
   open, ended by no unit. The first statement the body sent on the lost link was answered with the loss: a body that
@@ -288,8 +333,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `ABodysCommitThatFailsIsTheUnitsFailure`, `AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOwn`,
   `AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn`;
   `ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted` and
-  `AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal` and
-  `AUnitResumedAfterItsConnectionsDestructionAnswersByItsOwnBlock` (`tests/system/connection/startup-error.cpp`).
+  `AUnitWhosePlainBlockIsLostWithItsSessionIsToldTheRefusal`, `AUnitsLostPlainBlockIsToldWhateverFollowsBeforeTheUnitEnds`
+  (nothing on the next session, the body's SELECT, its BEGIN and INSERT, its refused COMMIT, another coroutine's unit,
+  another plain block lost) and `AUnitResumedAfterItsConnectionsDestructionIsToldItsLostPlainBlock` (the session ended
+  by `disconnect()` then the connection destroyed, or ended by the destruction itself)
+  (`tests/system/connection/startup-error.cpp`).
 - **A unit of work no longer ends a stream's transaction (Huly QB-1283).** In 3.3.0 a unit whose body ended its block,
   then began a `query_stream` it did not wait for, committed at its end the block that stream had opened: the stream
   failed, "DECLARE CURSOR can only be used in transaction blocks" (PostgreSQL 18.7, run). A block a stream or another

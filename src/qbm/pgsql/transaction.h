@@ -13,10 +13,9 @@
  * - Asynchronous operation support with completion callbacks
  * - Result handling and error management
  *
- * The implementation uses template methods to provide type safety and flexibility
- * when working with database operations. The Transaction class serves as a base class
- * that provides a fluent API allowing operations to be chained together in a
- * natural, readable syntax.
+ * The implementation uses template methods to provide type safety and flexibility when working with database
+ * operations. The Transaction class serves as a base class that provides a fluent API allowing operations to be
+ * chained together in a natural, readable syntax.
  *
  * Key features:
  * - Fluent interface for chaining database operations
@@ -38,6 +37,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <queue>
 #include <string_view>
@@ -125,9 +125,9 @@ struct await_frame {
 /// run: by then the block may have ended and another unit begun one of its own (Huly QB-1283).
 struct block_watch {
     enum class state_type : std::uint8_t { queued, open, failed, ended }; // queued: not opened (yet)
-    /// How it ended: by a statement the server accepted -- COMMIT, ROLLBACK, PREPARE TRANSACTION --; against the statement
-    /// meant to end it -- answered with an ERROR, or a COMMIT answered ROLLBACK --; by the end of the session.
-    enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost };
+    /// How it ended: by a statement the server accepted (COMMIT, ROLLBACK, PREPARE TRANSACTION); against the statement meant
+    /// to end it (an ERROR, a COMMIT answered ROLLBACK); by the session's end, its end never sent or sent unanswered (doubt).
+    enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost, commit_in_doubt, prepare_in_doubt };
     state_type state      = state_type::queued;
     end_type   how        = end_type::none; ///< once ended
     end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
@@ -514,8 +514,8 @@ protected:
     /// The connection's liveness, read on the root, held by value by with_transaction, the only maker of the key: the
     /// connection's destruction finishes it; with no connection above, the empty holder (Huly QB-1283). Defined below.
     [[nodiscard]] virtual liveness liveness_(liveness_key key) const;
-    /// The trace of a plain block lost with its session, read on the root as liveness_() is (Huly QB-1283). Below.
-    [[nodiscard]] virtual std::uint64_t plain_block_lost_(liveness_key key) const noexcept;
+    /// A connection with nothing queued on it: a sync point on it is reached at once (Huly QB-1283). Defined below.
+    [[nodiscard]] bool idle_connection_() const noexcept;
 
 public:
     /// How many sessions of the connection have ended, read on the root: a unit acts on the session it began in only
@@ -1234,36 +1234,83 @@ public:
     status await();
 };
 
+/// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent
+/// Begin, `COMMIT; BEGIN` in a body) --: its end never left the client (lost: nothing of it was committed), or its COMMIT
+/// or PREPARE TRANSACTION left and was never answered (its outcome unknown) (Huly QB-1283).
+enum class plain_end : std::uint8_t { none, lost, commit_in_doubt, prepare_in_doubt };
+
 /**
  * @brief A connection's liveness, held by value by what may outlive the connection: alive() until the connection is
- *        destroyed, finished() from then on (Huly QB-1283).
+ *        destroyed, finished() from then on; and what the session the copy was taken in left of a plain block (Huly
+ *        QB-1283).
  * @details A coroutine of this module -- with_transaction, query_stream, a notify consumer's receive() -- and an awaiter
  *          of the connection's own flows hold one, and read it after each resumption before they touch anything of the
  *          connection. Only the connection makes one (Database), and finishes it as it is destroyed; the empty holder --
  *          what Transaction::liveness_() answers on a node with no connection above it -- is never finished. A copy
- *          costs no atomic operation: the copies share a plain count (qb-io's cancellation_token, which no other place
- *          of this module names), where a std::shared_ptr's count is a locked read-modify-write in every program that
- *          has started a thread. There is no move: no holder is ever left empty by one.
+ *          costs no atomic operation: the copies share a plain count, where a std::shared_ptr's count is a locked
+ *          read-modify-write in every program that has started a thread. There is no move: no holder is ever left empty
+ *          by one.
+ *
+ *          The copies share a record. A session that ends with a plain block open writes in the record the copies of
+ *          that session hold -- the count of sessions ended, and how the block ended (plain_end) -- and the connection
+ *          takes a new record for the sessions after it (end_session_()): a record names one session, so a unit reads
+ *          what ITS session left, whatever later sessions, its body or other coroutines did since, and reads it after
+ *          the connection's destruction as well (lost_in_session()). A record taken by nothing else costs nothing more:
+ *          the new record is made only where a session ends with a plain block open.
  *
  * THE THREAD RULE: a connection, its queue and every frame of its coroutines live on the thread of its loop. Every
  * holder is made, copied, read and destroyed on that thread, as the connection itself is, and none is handed to another
  * thread: nothing a program can name returns one (its two accessors take a liveness_key, which a program cannot make).
  */
 class liveness {
+    /// Shared by the copies taken in the sessions it names; `newer` holds the record that took over, the last one
+    /// holds whether the connection is finished.
+    struct record {
+        unsigned      refs = 1;
+        bool          finished{false};
+        plain_end     how{plain_end::none};
+        std::uint64_t ended = 0; ///< sessions ended, counted at the end of the session `how` names; 0: none
+        record       *newer = nullptr;
+    };
+
 public:
-    liveness(liveness const &) noexcept            = default;
-    liveness &operator=(liveness const &) noexcept = default;
-    ~liveness()                                    = default;
+    liveness(liveness const &other) noexcept
+        : _r(other._r) {
+        if (_r != nullptr)
+            ++_r->refs;
+    }
+    liveness &
+    operator=(liveness const &other) noexcept {
+        if (other._r != nullptr)
+            ++other._r->refs;
+        release(_r);
+        _r = other._r;
+        return *this;
+    }
+    ~liveness() {
+        release(_r);
+    }
 
     /// The connection lives (the empty holder: always).
     [[nodiscard]] bool
     alive() const noexcept {
-        return !_state.is_cancelled();
+        return !finished();
     }
     /// The connection was destroyed: nothing of it may be read.
     [[nodiscard]] bool
     finished() const noexcept {
-        return _state.is_cancelled();
+        record const *r = _r;
+        if (r == nullptr)
+            return false;
+        while (r->newer != nullptr) [[unlikely]]
+            r = r->newer;
+        return r->finished;
+    }
+    /// How the session `session` counts -- the sessions ended when it began -- ended a plain block, read from this copy:
+    /// none if it did not, or if this copy was not taken in that session (Huly QB-1283).
+    [[nodiscard]] plain_end
+    lost_in_session(std::uint64_t session) const noexcept {
+        return _r != nullptr && _r->ended == session + 1 ? _r->how : plain_end::none;
     }
 
 private:
@@ -1272,26 +1319,50 @@ private:
     friend class Database;
 
     liveness() noexcept = default; ///< the empty holder: no state, alive for ever
-    explicit liveness(qb::io::async::cancellation_token state) noexcept
-        : _state(std::move(state)) {}
-    /// A connection's own: one state, alive until finish().
+    explicit liveness(record *r) noexcept
+        : _r(r) {}
+    /// A connection's own: one record, alive until finish().
     [[nodiscard]] static liveness
     made() {
-        return liveness{qb::io::async::cancellation_token{}};
+        return liveness{new record{}};
     }
-    /// The connection is destroyed: every holder reads finished() from now on.
+    /// The connection is destroyed: every holder reads finished() from now on. The connection holds the newest record.
     void
-    finish() {
-        _state.cancel();
+    finish() noexcept {
+        if (_r != nullptr)
+            _r->finished = true;
+    }
+    /// The session that ends now -- `ended` sessions counted with it -- left a plain block `how`: written in the record
+    /// its copies hold, and a new record takes over for the sessions after it. Cold: a session's end with a plain block.
+    /// No record to take over (the allocation failed): this one goes on, written, and a later loss writes over it.
+    void
+    end_session_(std::uint64_t ended, plain_end how) noexcept {
+        record *const old  = _r;
+        record *const next = new (std::nothrow) record{};
+        old->ended         = ended;
+        old->how           = how;
+        if (next == nullptr) [[unlikely]]
+            return;
+        old->newer = next; // the old record's holders read finished() through it: it holds a reference
+        ++next->refs;
+        _r = next;    // the connection's reference: the new record's first
+        release(old); // and no longer the old one's
+    }
+    static void
+    release(record *r) noexcept {
+        while (r != nullptr && --r->refs == 0) {
+            record *const newer = r->newer;
+            delete r;
+            r = newer;
+        }
     }
 
-    qb::io::async::cancellation_token _state{qb::io::async::null_token};
+    record *_r = nullptr;
 };
 
-/// What only the module's own coroutines can make -- with_transaction (Transaction::liveness_(), plain_block_lost_())
-/// and a notify consumer's receive() (Database::connection_liveness_()) --: the accessors of a connection's liveness and
-/// of the trace of a plain block lost with its session take one, so a class derived from the connection, which could
-/// call them, cannot (Huly QB-1283).
+/// What only the module's own coroutines can make -- with_transaction (Transaction::liveness_()) and a notify consumer's
+/// receive() (Database::connection_liveness_()) --: the accessors of a connection's liveness take one, so a class
+/// derived from the connection, which could call them, cannot (Huly QB-1283).
 class liveness_key {
     liveness_key() noexcept = default;
 
@@ -1307,9 +1378,12 @@ Transaction::liveness_(liveness_key key) const {
     return p != nullptr ? p->liveness_(key) : liveness{};
 }
 
-inline std::uint64_t
-Transaction::plain_block_lost_(liveness_key key) const noexcept {
-    return _parent != nullptr ? _parent->plain_block_lost_(key) : 0;
+/// Nothing queued on the connection: every statement queued before has had its ReadyForQuery -- a statement completes at
+/// its ReadyForQuery, and its node goes in the same handler, before any coroutine it resumed runs --, so a sync point on it
+/// would be reached at once. A node below the root never is one (a unit is given the connection itself).
+inline bool
+Transaction::idle_connection_() const noexcept {
+    return _parent == nullptr && _sub_commands.empty() && _queries.empty();
 }
 
 } // namespace qb::pg::detail

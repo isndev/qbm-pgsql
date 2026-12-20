@@ -292,10 +292,12 @@ only for that call — copy out anything you keep.
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
 session has only **one** transaction, so they do not each open one: the first stream issues the `BEGIN`, later ones only
 **join** it, and the **last one to finish** ends it — `COMMIT` normally, `ROLLBACK` if *any* participant failed.
-Should the session end before that end goes out, the block was never committed: the last one out is told
-`connection is not established; query rejected (the handle is disconnected)`, never `ok`. A stream that is not the
-last one out returns once its own work is done: its `ok` says its rows were delivered and its cursor closed, never
-that the block was committed -- the block's fate is told to the last one out. Every
+Should the block end otherwise before that end goes out, the last one out is told how, never `ok`: its session's end,
+`connection is not established; query rejected (the handle is disconnected)` -- a COMMIT of it in flight then, that
+its outcome is unknown (SQLSTATE 08007) --; another coroutine's ROLLBACK or failed end, that its end was not sent
+(SQLSTATE 34000); another coroutine's COMMIT, `ok`. A stream that is not the last one out returns once its own work is
+done: its `ok` says its rows were delivered -- its cursor closed, or gone with its session when its CLOSE was not
+answered --, never that the block was committed: the block's fate is told to the last one out. Every
 statement the streams send for that block — each `DECLARE`, `FETCH` and `CLOSE`, the last one out's `COMMIT` or
 `ROLLBACK`, and the `ROLLBACK` the connection sends when the last stream's frame is destroyed (its block open, or its
 `BEGIN` not answered yet) — goes out at its turn only while the client still reads the block as the streams': no block

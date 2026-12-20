@@ -26,6 +26,8 @@
  */
 
 #include <chrono>
+#include <cstdint>
+#include <memory>
 #include <gtest/gtest.h>
 #include <optional>
 #include <stdexcept>
@@ -1498,7 +1500,12 @@ TEST_F(AdvancedTransactionTest, AStreamSendsNothingForACursorWhoseBlockTheClient
             EXPECT_EQ(stream, "ok");
             EXPECT_EQ(rows, 50);
         } else {
-            EXPECT_EQ(stream, seen_end(cursor, rows)) << sent;
+            // The stream's cursor as the wire shows it; a stream whose block ended before its DECLARE's turn sent none -- a
+            // unit whose body did not await it queues its COMMIT before the stream runs, as in 3.3.0 --: its own name then.
+            const auto        at = stream.find("cursor \"");
+            const std::string named =
+                !cursor.empty() || at == std::string::npos ? cursor : stream.substr(at + 8, stream.find('"', at + 8) - at - 8);
+            EXPECT_EQ(stream, seen_end(named, rows)) << sent;
             EXPECT_LT(rows, 50);
             EXPECT_EQ(wire.after("COMMIT", cursor), 0) << "a statement of the stream after its block's end: " << sent;
         }
@@ -2097,4 +2104,67 @@ TEST_F(AdvancedTransactionTest, AStreamRetriedAfterItsDeadlineWhileItFetchedDeli
     EXPECT_EQ(words.rfind("BEGIN DECLARE FETCH", 0), 0u) << all;
     const std::string tail = " ROLLBACK BEGIN DECLARE FETCH CLOSE COMMIT";
     EXPECT_TRUE(words.size() > tail.size() && words.compare(words.size() - tail.size(), tail.size(), tail) == 0) << all;
+}
+
+namespace transaction_advanced_test {
+/// begin(), an INSERT of 42 into `table`, then commit() -- its deferred trigger sleeps a second on the server, the case
+/// ends the session meanwhile --; connect() again and commit() again; once the first backend is done, how many rows of
+/// 42 the table holds. Each answer in `*told`, the value 08007 marked "IN DOUBT: ".
+qb::io::async::task<void>
+a_commit_in_flight_on_the_server(qb::pg::tcp::database &db, std::string table, std::shared_ptr<bool> sent, std::shared_ptr<std::string> told) {
+    auto said = [](auto const &r) {
+        if (r.ok())
+            return std::string{"ok"};
+        const bool doubt = r.error().sqlstate == qb::pg::sqlstate::transaction_resolution_unknown;
+        return (doubt ? std::string{"IN DOUBT: "} : std::string{}) + r.error().what();
+    };
+    std::string out = said(co_await db.begin());
+    out += " | " + said(co_await db.execute("INSERT INTO " + table + " VALUES (42)"));
+    *sent = true;
+    out += " | " + said(co_await db.commit());
+    const bool again = co_await db.connect(qb::pg::test::dsn_tcp_string());
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    out += " | " + said(co_await db.commit());
+    (void) co_await db.execute("SELECT pg_sleep(1.5)"); // the first backend's COMMIT ends meanwhile
+    auto n = co_await db.execute("SELECT count(*) FROM " + table + " WHERE id = 42");
+    out += " | rows " + (n.ok() && n.result().size() == 1 ? n.result()[0][0].as<std::string>() : std::string{"?"});
+    *told = out;
+}
+} // namespace transaction_advanced_test
+
+/**
+ * @brief A COMMIT the server ran while the client ended the session is told its outcome is unknown, never that nothing
+ *        was committed (Huly QB-1283).
+ *
+ * The block's INSERT fires a deferred constraint trigger that sleeps a second at COMMIT; the client ends the session
+ * (disconnect()) 300 ms into that COMMIT. PostgreSQL commits the row. The COMMIT is told the outcome is unknown (SQLSTATE
+ * 08007, "may have been committed"), and so is the next session's commit(), refused, never sent -- before, that one was
+ * told "nothing of it was committed" while the row was there. PostgreSQL 18.7.
+ */
+TEST_F(AdvancedTransactionTest, ACommitTheServerRanWhileTheSessionEndedIsToldItsOutcomeIsUnknown) {
+    using namespace transaction_advanced_test;
+    const std::string table = "qb_pgsql_in_doubt_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
+    auto              setup = [this](std::string const &sql) {
+        auto r = qb::io::async::run_sync(db_->execute(sql));
+        ASSERT_TRUE(r.ok()) << sql << ": " << r.error().what();
+    };
+    setup("DROP TABLE IF EXISTS " + table);
+    setup("CREATE TABLE " + table + " (id int)");
+    setup("CREATE OR REPLACE FUNCTION " + table
+          + "_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$");
+    setup("CREATE CONSTRAINT TRIGGER " + table + "_t AFTER INSERT ON " + table + " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "
+          + table + "_slow()");
+    auto sent = std::make_shared<bool>(false);
+    auto told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(a_commit_in_flight_on_the_server(*db_, table, sent, told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&sent] { return *sent; }, std::chrono::seconds(5)));
+    qb::pg::test::pump_for(std::chrono::milliseconds(300)); // the COMMIT left; the server sleeps in its deferred trigger
+    db_->disconnect();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, std::chrono::seconds(15)));
+    (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
+    (void) qb::io::async::run_sync(db_->execute("DROP FUNCTION " + table + "_slow()"));
+    EXPECT_NE(told->find("| rows 1"), std::string::npos) << "the premise: the server committed the row -- " << *told;
+    EXPECT_EQ(told->find("nothing of it was committed"), std::string::npos) << *told;
+    EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
+    EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
 }

@@ -101,8 +101,8 @@ body_ended_failure(block_watch const &watch) {
     using end_type = block_watch::end_type;
     if (watch.how == end_type::committed || watch.how == end_type::rolled_back || watch.how == end_type::prepared)
         return std::nullopt;
-    if (watch.how == end_type::lost)
-        return pg_not_connected_error();
+    if (watch.how == end_type::lost || doubt_of(watch.how) != plain_end::none) // never sent, or sent and never answered
+        return lost_block_failure(watch.how == end_type::lost ? plain_end::lost : doubt_of(watch.how));
     return watch.error ? *watch.error : failed_transaction_error();
 }
 
@@ -176,8 +176,9 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
             return ::qb::pg::Reply<T>::success(std::move(*value));
     };
 
-    // Every statement queued before this point has had its ReadyForQuery: the record says where THIS block stands.
-    (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
+    // Every statement queued before this point has had its ReadyForQuery (at once: nothing queued): the record says where.
+    if (!owner.alive.alive() || !tr.idle_connection_())
+        (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
     if (which != Catch::none) {
         // Never a ROLLBACK to a block a unit or a stream owns: another unit's may be open by now. Its own block, or one
         // plain SQL left open after the body ended it, is rolled back, as through 3.3.0.
@@ -193,10 +194,9 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
         // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
         // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
-        // stands. On a session it did not begin in, nothing is sent: a block plain SQL left open on the unit's session when
-        // that session ended (the connection's trace names it) was never committed -- the unit's failure, the refusal
-        // 3.3.0 told when its COMMIT met the handle down. A block a unit or a stream opened is its owner's. Its connection
-        // destroyed, the unit reads nothing of it, that trace included: it answers by its own block (the written limit).
+        // stands. On a session it did not begin in, nothing is sent: a block plain SQL left open there when that session
+        // ended -- its record says, whatever came after, its connection destroyed too -- was never committed (3.3.0's
+        // refusal) or its COMMIT was in flight: the unit's failure. A block a unit or a stream opened is its owner's.
         if (plain_block_open(tr, session, owner.alive.alive())) {
             if (failure) {
                 (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
@@ -206,8 +206,8 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
                     (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
                 failure = c.error();
             }
-        } else if (!failure && owner.alive.alive() && tr.plain_block_lost_(liveness_key{}) == session + 1) {
-            failure = pg_not_connected_error();
+        } else if (!failure) { // what the unit's own session left of a plain block, in its record
+            failure = lost_block_failure(owner.alive.lost_in_session(session));
         }
         if (failure)
             co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*failure)));
