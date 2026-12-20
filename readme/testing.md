@@ -113,7 +113,7 @@ or across machines — point each runner at its own database, or run them sequen
 directory (<!-- src: qb/cmake/qbFunctions.cmake:650-651, qb/cmake/qbFunctions.cmake:742-744 -->). Each test carries `tier:<tier>` and
 `module:qbm-pgsql` CTest labels plus a per-tier timeout (unit 60 s, integration 300 s)
 (<!-- src: qb/cmake/qbFunctions.cmake:382-394, qb/cmake/qbFunctions.cmake:748-753 -->). Each binary runs GoogleTest
-from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.hpp`), so it
+from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.h`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
@@ -196,7 +196,7 @@ ctest --test-dir build -R '^qbm-pgsql-test-' -j --output-on-failure
 
 `-R '^qbm-pgsql-test-'` selects exactly the module's suites by their registered prefix. CTest reports each suite as
 Passed, Failed, or -- when no case of it ran, the server absent -- Skipped, by qb's no-case-ran exit code: qb's test
-`main()` returns it, and so does every `main()` of the module's own, through `tests/shared/pg_test_main.hpp`, which
+`main()` returns it, and so does every `main()` of the module's own, through `tests/shared/pg_test_main.h`, which
 requires qb's `qb_test_no_case_ran.h` with no fallback -- the module's tests build against a qb of the same train only.
 
 ### Run a single suite or test

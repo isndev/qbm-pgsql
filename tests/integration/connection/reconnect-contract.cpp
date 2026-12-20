@@ -37,7 +37,7 @@
 #include "../../shared/pg_pump.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 
 using namespace qb::pg;
 using qb::io::connection_state;

@@ -16,7 +16,7 @@
  * missing daemon: if the daemon is unreachable the test is
  * `GTEST_SKIP`-ped (never `ASSERT_TRUE(false)` / thrown), printing `QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE` for a
  * reader. CTest reads no printed phrase: a binary of which no case ran exits with qb's no-case-ran code, its entry's
- * `SKIP_RETURN_CODE` (tests/shared/pg_test_main.hpp), so a daemon-down run reports **Skipped, not Failed**, and
+ * `SKIP_RETURN_CODE` (tests/shared/pg_test_main.h), so a daemon-down run reports **Skipped, not Failed**, and
  * `ctest -LE live` stays green; a binary of which a case ran reads Passed or Failed by its cases.
  *
  * Replaces the legacy mix (some fixtures `ASSERT_TRUE(connect)` hard-fail, some skip).
@@ -40,7 +40,7 @@
 namespace qb::pg::test {
 
 /// The phrase a skip prints when the binary's daemon is unreachable, for a reader. No verdict is read from it: a binary
-/// of which no case ran reads Skipped by qb's no-case-ran code (tests/shared/pg_test_main.hpp).
+/// of which no case ran reads Skipped by qb's no-case-ran code (tests/shared/pg_test_main.h).
 inline constexpr const char *kDaemonUnreachableSentinel = "QBM_INTEGRATION_SKIP_DAEMON_UNREACHABLE";
 
 /**

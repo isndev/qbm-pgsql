@@ -153,7 +153,7 @@
 #include "../../shared/pg_fake_tls.h"
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 
 using namespace std::chrono_literals;
 using namespace qb::pg::test::fake;

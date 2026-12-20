@@ -43,7 +43,7 @@
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/test_config.hpp"
 #include <qbm/pgsql/pgsql.h>
-#include "../../shared/pg_test_main.hpp"
+#include "../../shared/pg_test_main.h"
 
 using namespace qb::pg;
 using qb::pg::detail::numeric; // exact-decimal marker type (lives in detail)
