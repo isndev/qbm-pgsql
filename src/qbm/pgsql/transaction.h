@@ -1232,6 +1232,12 @@ public:
     [[nodiscard]] pg_reply_awaiter<resultset> rollback();
 
     status await();
+
+protected:
+    /// On the ROOT: a failure was written in a call of the program -- a statement refused at its turn before anything of
+    /// it left, as execute() queued it -- since the result was last made true: the next await() reports it, whatever that
+    /// statement's callback queued after it (Huly QB-1283). Kept by the connection (keep_found_cause_()).
+    bool _failed_in_call{false};
 };
 
 /// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent

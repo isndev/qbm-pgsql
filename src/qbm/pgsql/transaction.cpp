@@ -392,10 +392,10 @@ Transaction::status
 Transaction::await() {
     // `push_transaction` → `on_new_command` → `process_if_query_ready` can finish the whole
     // operation (including errors) synchronously before `execute()`/`prepare()` returns.
-    // If we always reset `_result`/`_error` here, `await()` then sees an empty queue, runs
-    // zero loop iterations, and incorrectly reports success (prepared-statement
-    // client validation, etc.). When the queue is already empty at entry, snapshot outcome
-    // before resetting if that snapshot is not a clean success.
+    // If we always reset `_result`/`_error` here, `await()` reports success for a statement that failed before it
+    // began (prepared-statement client validation, a refusal) -- and its callback may have queued more work since.
+    // A failure found at entry is snapshotted before resetting: one written in a call of the program -- the statement this
+    // await() covers, refused as execute() queued it -- whatever is queued; any other when nothing is (QB-1283).
     if (_parent == nullptr)
         results() = {};
     // Decided on the CONNECTION, whatever node awaits (Huly QB-1283). Under a completion callback or a read-dispatch
@@ -425,8 +425,8 @@ Transaction::await() {
     else if (is_root)
         _error_kept.reset();
 
-    // Found at entry (3.3.0's snapshot): a failure no await() has reported yet -- with error()'s text, or, when error()
-    // holds no cause (a throw leaves the connection no word), with the first cause that reached the root (QB-1283).
+    // Found at entry: a failure no await() has reported yet -- with error()'s text, or, when error() holds no cause (a
+    // throw leaves the connection no word), with the first cause that reached the root (QB-1283).
     const bool                     empty_at_entry = _sub_commands.empty() && _queries.empty();
     const bool                     pre_success    = _result && (_error.sqlstate == sqlstate::unknown_code || _reported);
     std::optional<error::db_error> pre_failure_error;
@@ -435,7 +435,7 @@ Transaction::await() {
         if (auto const *const kept_cause = found_cause_())
             found_cause = *kept_cause;
     }
-    if (empty_at_entry && !pre_success)
+    if ((empty_at_entry || (is_root && !_result && _failed_in_call)) && !pre_success) // written in a call: whatever is queued
         pre_failure_error = is_root && holds_no_cause_() && found_cause ? *found_cause : _error;
 
     if (is_root) {
@@ -485,12 +485,12 @@ Transaction::await() {
                                 : status{result_impl{}, error::db_error{no_error_yet}, true};
     }
 
-    // The status: the failure recorded in its window, else a failure found at entry, else what the node holds -- never a
-    // success for a failure recorded on the awaiting node.
+    // The status: a failure found at entry -- the first, the statement the await() covers --, else the failure recorded
+    // in its window, else what the node holds -- never a success for a failure recorded on the awaiting node.
     // A block's status carries no rows: they are its callbacks'.
-    status out = frame.failed        ? status{is_root ? std::move(results()) : result_impl{}, std::move(*frame.error), false}
-                 : pre_failure_error ? status{is_root ? std::move(results()) : result_impl{}, std::move(*pre_failure_error), false}
-                                     : status{is_root ? std::move(results()) : result_impl{}, _error, _result};
+    status out = pre_failure_error ? status{is_root ? std::move(results()) : result_impl{}, std::move(*pre_failure_error), false}
+                 : frame.failed    ? status{is_root ? std::move(results()) : result_impl{}, std::move(*frame.error), false}
+                                   : status{is_root ? std::move(results()) : result_impl{}, _error, _result};
     if (!is_root)
         return out;
 

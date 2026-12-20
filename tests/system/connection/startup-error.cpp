@@ -13897,3 +13897,65 @@ TEST(PgsqlStartupError, AnEarlierStreamWhoseCloseIsLostWithTheSessionIsToldItsRo
     EXPECT_EQ(first_words(s.backend.read()), "BEGIN DECLARE DECLARE FETCH FETCH CLOSE") << s.backend.read();
     s.backend.release();
 }
+
+namespace startup_error_test {
+/// What an await() on the connection reports for a statement whose callback queues a SELECT (when `requeue`), the
+/// statement refused at its turn, inside execute(): an unregistered prepared statement, or -- `lost_block` -- the COMMIT
+/// of a block lost with its session; or, `succeeds`, a SELECT that succeeds. "told N | ok" or "told N | <error>".
+inline std::string
+an_await_over(qb::pg::tcp::database &db, std::string const &shape, bool requeue) {
+    int  told  = 0;
+    auto queue = [&db, requeue] {
+        if (requeue)
+            db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+    };
+    auto on_fail = [&told, queue](qb::pg::error::db_error const &) {
+        ++told;
+        queue();
+    };
+    qb::pg::detail::Transaction::status st =
+        shape == "succeeds"
+            ? db.execute(
+                    "SELECT 1", [&told, queue](qb::pg::detail::Transaction &, qb::pg::resultset) { ++told, queue(); }, qb::pg::discard_error)
+                  .await()
+        : shape == "refused" ? db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_fail).await()
+                             : db.execute("COMMIT", qb::pg::discard_query, on_fail).await();
+    return "told " + std::to_string(told) + " | " + (st ? std::string{"ok"} : std::string{st.error().what()});
+}
+} // namespace startup_error_test
+
+// execute(...).await() reports the failure of the statement it covers, whatever that statement's callback queues after
+// it: a statement refused at its turn inside execute() -- an unregistered prepared statement, the COMMIT of a block lost
+// with its session -- whose error callback queues a SELECT. 3.3.0 reported ok: the await() found work queued, reset the
+// connection's result and reported its own window, the SELECT's. A statement that succeeds and queues a SELECT is ok, as
+// in 3.3.0 (Huly QB-1283).
+TEST(PgsqlStartupError, AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues) {
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    for (std::string shape : {"refused", "lost block", "succeeds"})
+        for (const bool requeue : {false, true}) {
+            SCOPED_TRACE(shape + (requeue ? ", its callback queues a SELECT" : ", its callback queues nothing"));
+            startup_error_test::TxResponder first;
+            ASSERT_TRUE(first.listening());
+            qb::pg::tcp::database db;
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+            std::unique_ptr<startup_error_test::TxResponder> second; // a server only that row meets: an idle one waits to be met
+            if (shape == "lost block") {
+                second = std::make_unique<startup_error_test::TxResponder>();
+                ASSERT_TRUE(second->listening());
+                startup_error_test::lose_a_plain_block(db);
+                ASSERT_TRUE(qb::io::async::run_sync(db.connect(second->dsn())));
+            }
+            const std::string got = startup_error_test::an_await_over(db, shape, requeue);
+            if (shape == "succeeds") {
+                EXPECT_EQ(got, "told 1 | ok");
+            } else {
+                EXPECT_EQ(got.rfind("told 1 | ", 0), 0u) << got;
+                EXPECT_NE(got, "told 1 | ok") << "the refused statement's failure lost to the await() of what its callback queued";
+                if (shape == "lost block") {
+                    EXPECT_EQ(got, "told 1 | " + lost);
+                }
+            }
+            db.disconnect();
+            qb::pg::test::pump_for(5ms);
+        }
+}

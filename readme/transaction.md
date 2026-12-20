@@ -96,9 +96,9 @@ if (st) {                       // explicit operator bool
 }
 ```
 
-`await()` is careful about work that completed *synchronously* before it was called: if the queues were already empty on
-entry but a failure was recorded (for example client-side validation of a prepared statement), it restores that failure
-into the snapshot instead of reporting a false success. `qb::pg::await(db)` is a free-function forwarder to
+`await()` is careful about work that completed *synchronously* before it was called: a failure recorded as the program
+queued its statement (for example client-side validation of a prepared statement, a refused COMMIT) is restored into the
+snapshot instead of reporting a false success -- whatever that statement's callback queued after it. `qb::pg::await(db)` is a free-function forwarder to
 `db.await()`.
 
 An `await()` -- on the connection or through a block -- reports in its `status` the failures of its own window (Huly
@@ -108,17 +108,18 @@ recover it; a node below the connection keeps it in its `error()`), the error of
 (the loss, a FATAL, the client's end, recorded as the connection says it, before any callback of the user runs, in every
 `await()` open on the connection, a block's too), a refusal -- is recorded at that moment, the cause (3.3.0 reported the
 last one written), and nothing written later in the same loop turn (a callback's refused push, a new attempt's install,
-the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing recorded and nothing
-queued at entry, a failure found there that no `await()` reported yet, its text the connection's word at that time --
+the next session's start, a nested `await()`) replaces it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written as the program queued its statement --, its text the connection's word at that time --
 or, when that word holds no cause (a throw leaves the connection none), the first cause that reached the connection
 since its result was last made true, which that `await()` reports once and every later failure replaces -- the root's
 kept cause lives exactly as long as the false result it explains: it is cleared where the root's result is made true,
 and nowhere else (`prepare_reconnect()` makes it true: a new attempt owes nothing of the old session, whose statements
 were each told their outcome; so does a session's `ready`; a reconnection run's new link resets `error()` and keeps the
-result, and the cause with it: the loss it follows is still owed to an `await()`, in its own words) (with work queued at
-entry, it is reported by no
-`await()`, and that `await()` resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it
-goes: an `await()` opened between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never a
+result, and the cause with it: the loss it follows is still owed to an `await()`, in its own words) (a failure found at entry and written in the loop -- an earlier statement's ERROR, a session's end -- with work queued
+at entry is that work's await()'s to leave: the await() reports its own work, never an earlier operation's, and resets
+`error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened between a
+statement's ERROR and its ReadyForQuery reports that ERROR; one written as the program queued its statement -- a
+statement refused at its turn inside `execute()`, before anything of it left -- is reported whatever is queued at entry:
+3.3.0 reported success when that statement's callback had queued more work); else success -- never a
 success for a failure recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node:
 an `await()` reports its node's outcome, and never changes the state of a node below the connection's root -- a block's
 result is its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a

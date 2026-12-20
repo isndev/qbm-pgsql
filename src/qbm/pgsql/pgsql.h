@@ -1058,15 +1058,15 @@ private:
         return _ready_times;
     }
 
-    /// The first cause that reached the connection since its result was last made true; error() is left alone: an
-    /// await() reads it only when it finds a failure while error() holds no cause. The invariant: the root's kept cause
-    /// lives exactly as long as the false result it explains -- it is cleared where the root's result is made true (an
-    /// await()'s exit, result(true), a session's ready, prepare_reconnect()), and nowhere else: a reconnection run's new
-    /// link resets error() and keeps the result, and the cause with it (Huly QB-1283).
+    /// The first cause that reached the connection since its result was last made true (error() left alone), and whether a
+    /// failure was written in a call of the program on a ready session -- outside the read dispatch and the drain: a
+    /// statement refused at its turn (`_failed_in_call`). Both live as long as the false result they explain: cleared where
+    /// the root's result is made true (an await()'s exit, result(true), a session's ready, prepare_reconnect()) (QB-1283).
     void
     keep_found_cause_(error::db_error const &why) override {
         if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
             _found_cause = why;
+        _failed_in_call |= _dispatching == dispatch_state::off && _drain_depth == 0 && _state == qb::io::connection_state::ready;
     }
     [[nodiscard]] error::db_error const *
     found_cause_() const noexcept override {
@@ -1075,8 +1075,8 @@ private:
     void
     forget_found_cause_() noexcept override {
         _found_cause.reset();
+        _failed_in_call = false;
     }
-
     /// A session's end, recorded before any callback of the user runs: in EVERY await() frame open on the connection (Huly
     /// QB-1283); its status, a plain block's trace and record, its last block's failure mark, a unit's record, the gate.
     void

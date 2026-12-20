@@ -162,6 +162,21 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
+  after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
+  anything of it left: an unregistered prepared statement, the COMMIT of a block lost with its session -- whose error
+  callback queued more work was reported ok by the `await()` that followed: it found work queued at entry, reset the
+  connection's result and reported its own window, the queued work's (3.3.0 did the same: run, an unregistered prepared
+  statement whose error callback queues a `SELECT 1`, `await()` true). A failure written in a call of the program on a
+  ready session -- outside the read dispatch and the session's drain -- is now reported by the next `await()` on the
+  connection whatever is queued at entry; a failure written in the loop keeps 3.3.0's rule (reported by an `await()` that
+  finds nothing queued: an `await()` reports its own work, never an earlier operation's), and a chain with no failure is
+  ok as in 3.3.0. The mark is kept beside the connection's found cause and lives as long as it; nothing is added where
+  nothing fails. Case (`tests/system/connection/startup-error.cpp`):
+  `AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues` (an unregistered prepared statement and a
+  lost block's COMMIT, their callback queuing a `SELECT 1` or nothing; a statement that succeeds and queues one), red
+  before on its two queuing rows; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued` still holds 3.3.0's
+  rule for a failure written in the loop.
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
   session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next
   pass -- at once, or deferred from a hook as the hooks' text prescribes -- was read by them when they resumed:
@@ -788,17 +803,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   says it, before any callback of the user runs, in every `await()` open on the connection, a block's too), a refusal --
   is recorded at that moment, the cause (3.3.0 reported the last one written), and nothing written later in the same
   loop turn (a callback's refused push, a new attempt's install, the next session's start, a nested `await()`) replaces
-  it or turns it into a success; with nothing recorded and nothing queued at entry, a failure found there that no
-  `await()` reported yet, its text the connection's word at that time -- or, when that word holds no cause (a throw
+  it or turns it into a success; with nothing recorded, a failure found at entry that no `await()` reported yet -- nothing queued then, or written as the program queued its statement --, its text the connection's word at that time -- or, when that word holds no cause (a throw
   leaves the connection none), the first cause that reached the connection since its result was last made true, which
   that `await()` reports once and every later failure replaces -- the root's kept cause lives exactly as long as the
   false result it explains: it is cleared where the root's result is made true, and nowhere else (`prepare_reconnect()`
   makes it true: a new attempt owes nothing of the old session, whose statements were each told their outcome; so does a
   session's `ready`; a reconnection run's new link resets `error()` and keeps the result, and the cause with it: the
-  loss it follows is still owed to an `await()`, in its own words) (with work queued at entry, it is reported by no
-  `await()`, and that `await()`
-  resets `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened
-  between a statement's ERROR and its ReadyForQuery reports that ERROR); else success -- never a success for a failure
+  loss it follows is still owed to an `await()`, in its own words) (a failure written in the loop -- an earlier
+  statement's ERROR, a session's end -- with work queued at entry is reported by no `await()`: the `await()` reports its
+  own work, never an earlier operation's, and resets `error()` at its exit, as 3.3.0 did -- the statement it failed
+  reports it when it goes: an `await()` opened between a statement's ERROR and its ReadyForQuery reports that ERROR; one
+  written as the program queued its statement is reported whatever is queued, next entry); else success -- never a success for a failure
   recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node: an `await()`
   reports its node's outcome, and never changes the state of a node below the connection's root -- a block's result is
   its accumulated outcome, which its COMMIT or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a block
