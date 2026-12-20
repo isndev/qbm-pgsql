@@ -6454,13 +6454,14 @@ Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexce
     return _alive;
 }
 
-/// Whether the thread's loop runs code now: a watcher, a timer or a deferred call it drains inside its run (libev's depth), a
-/// coroutine its scheduler drains or resumes inline (Huly QB-1283).
+/// Whether the thread's loop runs code now: a watcher or a timer (libev's depth), a deferred call -- drained inside the loop
+/// or at the tail of a run, after libev's run returned (`listener::is_draining_deferred()`) --, a coroutine its scheduler
+/// drains or resumes inline (Huly QB-1283).
 [[nodiscard]] inline bool
 loop_runs() noexcept {
     auto const &thread = qb::io::async::detail::thread_loop();
     return thread.inline_resumes != 0 || (thread.scheduler != nullptr && thread.scheduler->is_draining_ready())
-           || (thread.raw != nullptr && ev_depth(thread.raw) != 0);
+           || (thread.raw != nullptr && ev_depth(thread.raw) != 0) || qb::io::async::listener::current.is_draining_deferred();
 }
 
 /// The failure's mark is the loop's count of events at that moment, + 1: an event it counts since -- a watcher, a timer, a

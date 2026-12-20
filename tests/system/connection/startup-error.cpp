@@ -14008,20 +14008,25 @@ an_await_of_another_coroutine(qb::pg::tcp::database &db, std::shared_ptr<std::st
 
 // A statement refused at its turn inside a call made while the loop runs -- by a coroutine, a timer, a deferred call --
 // is told to its own caller, its error callback, only, as in 3.3.0: main's next await() reports its own work -- its
-// own SELECT, or what that callback queued, ok --, and so does another coroutine's await() in the same turn of the loop.
+// own SELECT, or what that callback queued, ok --, and so does another coroutine's await() in the same turn of the loop,
+// or another deferred call's in the same drain, which the loop's event count does not separate.
 // An await() that finds nothing queued reports the failure it finds, as 3.3.0 did; a later success is ok (Huly QB-1283).
 TEST(PgsqlStartupError, AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly) {
-    enum class Await { empty, own_select, what_its_callback_queued, another_coroutine };
+    enum class Await { empty, own_select, what_its_callback_queued, another_coroutine, another_deferred_call };
     for (std::string from : {"a coroutine", "a timer", "a deferred call"})
-        for (const Await awaits : {Await::empty, Await::own_select, Await::what_its_callback_queued, Await::another_coroutine}) {
-            if (awaits == Await::another_coroutine && from != "a coroutine")
+        for (const Await awaits :
+             {Await::empty, Await::own_select, Await::what_its_callback_queued, Await::another_coroutine, Await::another_deferred_call}) {
+            if ((awaits == Await::another_coroutine && from != "a coroutine")
+                || (awaits == Await::another_deferred_call && from != "a deferred call"))
                 continue;
             SCOPED_TRACE(from
                          + (awaits == Await::empty                      ? ", main's empty await()"
                             : awaits == Await::own_select               ? ", main's await() over its own SELECT"
                             : awaits == Await::what_its_callback_queued ? ", main's await() over what the error callback queued"
-                                                                        : ", another coroutine's await() in the same turn"));
-            const bool                    requeue = awaits == Await::what_its_callback_queued || awaits == Await::another_coroutine;
+                            : awaits == Await::another_coroutine        ? ", another coroutine's await() in the same turn"
+                                                                        : ", another deferred call's await() in the same drain"));
+            const bool requeue =
+                awaits == Await::what_its_callback_queued || awaits == Await::another_coroutine || awaits == Await::another_deferred_call;
             startup_error_test::TxSession s([requeue](std::string const &text, int) {
                 startup_error_test::Wish w;
                 w.hold = requeue && text == "SELECT 2"; // queued at the await()'s entry, its answer not read yet
@@ -14047,12 +14052,19 @@ TEST(PgsqlStartupError, AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly)
                 qb::io::async::callback(refused, 1ms);
             } else {
                 qb::io::async::defer(refused);
+                if (awaits == Await::another_deferred_call) { // drained after it, in the same drain, SELECT 2 queued and not answered
+                    s.backend.release();
+                    qb::io::async::defer([&s, other] {
+                        auto st = s.db.await();
+                        *other  = st ? std::string{"ok"} : std::string{st.error().what()};
+                    });
+                }
             }
             ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
             ASSERT_NE(*told, "ok") << "the premise: the statement was refused at its turn";
-            if (awaits == Await::another_coroutine) {
+            if (awaits == Await::another_coroutine || awaits == Await::another_deferred_call) {
                 ASSERT_TRUE(qb::pg::test::pump_until([&other] { return *other != "<not told>"; }, 5s));
-                EXPECT_EQ(*other, "ok") << "another coroutine's await() reported a failure told to its own caller";
+                EXPECT_EQ(*other, "ok") << "another caller's await() reported a failure told to its own caller";
                 continue;
             }
             if (requeue) {
@@ -14075,12 +14087,17 @@ TEST(PgsqlStartupError, AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly)
 
 // The program's own calls, outside the loop: a statement refused inside execute() and told to its error callback, then
 // another call and its await() -- a second statement, or the same chain going on (`execute(...).execute(...).await()`, the
-// same two calls) -- reports that call's own work: ok, as 3.3.0 did. The await() chained on the refused call itself
+// same two calls) -- reports that call's own work: ok, as 3.3.0 did; so does a bare await() after the loop ran an event
+// of its own between, over what the refused statement's callback queued. The await() chained on the refused call itself
 // reports the refusal, whatever its callback queued (Huly QB-1283).
 TEST(PgsqlStartupError, AnAwaitReportsItsOwnCallsWorkNeverAnEarlierCallsHandledRefusal) {
-    for (std::string shape : {"two statements", "one chain", "the refused call's own await()"}) {
+    for (std::string shape : {"two statements", "one chain", "the loop ran between", "the refused call's own await()"}) {
         SCOPED_TRACE(shape);
-        startup_error_test::TxSession s;
+        startup_error_test::TxSession s([shape](std::string const &text, int) {
+            startup_error_test::Wish w;
+            w.hold = shape == "the loop ran between" && text == "SELECT 1"; // queued at the await()'s entry, its answer not read yet
+            return w;
+        });
         int                           handled    = 0;
         bool                          selected   = false;
         auto                          on_refused = [&handled](qb::pg::error::db_error const &) {
@@ -14092,10 +14109,22 @@ TEST(PgsqlStartupError, AnAwaitReportsItsOwnCallsWorkNeverAnEarlierCallsHandledR
         qb::pg::detail::Transaction::status st =
             shape == "two statements" ? (s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused),
                                          s.db.execute("SELECT 1", on_select, qb::pg::discard_error).await())
-            : shape == "one chain"
-                ? s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused)
-                      .execute("SELECT 1", on_select, qb::pg::discard_error)
-                      .await()
+            : shape == "one chain"    ? s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused)
+                                            .execute("SELECT 1", on_select, qb::pg::discard_error)
+                                            .await()
+            : shape == "the loop ran between"
+                ? [&] {
+                      s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
+                                   [&](qb::pg::error::db_error const &e) {
+                                       on_refused(e);
+                                       s.db.execute("SELECT 1", on_select, qb::pg::discard_error);
+                                   });
+                      bool fired = false;
+                      qb::io::async::callback([&fired] { fired = true; }, 1ms); // an event of the loop's own
+                      EXPECT_TRUE(qb::pg::test::pump_until([&] { return fired && s.backend.saw("SELECT 1"); }, 5s));
+                      s.backend.release();
+                      return s.db.await();
+                  }()
                 : s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, on_refused).await();
         EXPECT_EQ(handled, 1) << "the premise: refused inside the call, told to its error callback";
         if (shape == "the refused call's own await()") {

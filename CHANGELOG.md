@@ -168,8 +168,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   callback queued more work was reported ok by the `await()` that followed: it found work queued at entry, reset the
   connection's result and reported its own window, the queued work's (3.3.0 did the same: run, an unregistered prepared
   statement whose error callback queues a `SELECT 1`, `await()` true). Such a failure, written by the program's own call
-  on a ready session outside the loop's run -- no coroutine drained or resumed, no watcher, timer or deferred call
-  running (libev's depth), no `await()` of the connection, its read dispatch, its drain or its hooks on the stack -- is
+  on a ready session outside the loop's run -- no coroutine drained or resumed, no watcher or timer running (libev's
+  depth), no deferred call drained, inside the loop or at a run's tail (qb's `listener::is_draining_deferred()`, the same
+  train), no `await()` of the connection, its read dispatch, its drain or its hooks on the stack -- is
   now reported by the `await()` chained on that call whatever is queued at entry. Everything else keeps 3.3.0's rule, an
   `await()` reports its own work, never an earlier operation's: another call of the program before that `await()`
   (`execute(a).execute(b).await()` is two calls, as two statements are), or a turn of the loop -- one event it counts --,
@@ -180,11 +181,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues` (an unregistered prepared statement and a
   lost block's COMMIT, their callback queuing a `SELECT 1` or nothing; a statement that succeeds and queues one), red
   before on its two queuing rows; `AnAwaitReportsItsOwnCallsWorkNeverAnEarlierCallsHandledRefusal` (a refusal told to its
-  error callback, then another statement or the chain going on, awaited: ok, as 3.3.0) and
+  error callback, then another statement or the chain going on, awaited: ok, as 3.3.0; a bare `await()` after an event
+  of the loop's own: ok) and
   `AFailureWrittenWhileTheLoopRunsIsToldToItsOwnCallerOnly` (a coroutine, a timer, a deferred call: main's `await()` of
-  its own SELECT, or of what the error callback queued, ok; another coroutine's in the same turn, ok; an `await()` that
-  finds nothing queued reports it, as 3.3.0), each red on its queued rows when every failure written outside the read
-  dispatch was marked for the connection's next `await()`; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued`
+  its own SELECT, or of what the error callback queued, ok; another coroutine's in the same turn, another deferred
+  call's in the same drain, ok; an `await()` that finds nothing queued reports it, as 3.3.0), each red on its queued
+  rows when every failure written outside the read dispatch was marked for the connection's next `await()`, the
+  same-drain row red too when a deferred call drained at a run's tail was not read as the loop's; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued`
   still holds 3.3.0's rule.
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
   session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next
