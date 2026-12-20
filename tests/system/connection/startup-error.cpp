@@ -13749,6 +13749,16 @@ TEST(PgsqlStartupError, AUnitsLostPlainBlockIsToldWhateverFollowsBeforeTheUnitEn
 // program's locale (a byte above 0x7F continues an identifier, keywords fold ASCII only). Each row after a plain block
 // lost with its session, on a connection to another server: refused, never sent, or sent (Huly QB-1283).
 TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes) {
+    // Locale names and installed locales vary. Try the Turkish single-byte locale (POSIX, then Windows)
+    // for the dotted i, but exercise every statement even on a host with only the guaranteed C locale.
+    struct RestoreCtype {
+        std::string previous;
+        ~RestoreCtype() {
+            if (!previous.empty()) {
+                EXPECT_NE(std::setlocale(LC_CTYPE, previous.c_str()), nullptr);
+            }
+        }
+    };
     struct Row {
         std::string text;
         bool        refused;
@@ -13759,8 +13769,9 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
          {Row{"INSERT INTO t VALUES (5); COMMIT", true, nullptr}, Row{"SELECT 1; -- c\rCOMMIT", true, nullptr},
           Row{"select 1;; end work", true, nullptr}, Row{"COMMIT AND CHAIN", true, nullptr},
           Row{"PREPARE transaction AS SELECT 1", false, nullptr}, Row{"PREPARE transaction (int) AS SELECT $1", false, nullptr},
-          Row{"COMMIT\xE9", false, nullptr}, Row{"COMMIT\xE9", false, "tr_TR.ISO8859-9"}, Row{"SELECT 'x;COMMIT'", false, nullptr},
-          Row{"SELECT E'\\';COMMIT'", false, nullptr}, Row{"SELECT $q$;COMMIT$q$", false, nullptr}, Row{"SELECT \"a;COMMIT\"", false, nullptr},
+          Row{"COMMIT\xE9", false, nullptr}, Row{"COMMIT\x80", false, "C"}, Row{"COMMIT\xE9", false, "tr_TR.ISO8859-9"},
+          Row{"commit", true, "tr_TR.ISO8859-9"}, Row{"SELECT 'x;COMMIT'", false, nullptr}, Row{"SELECT E'\\';COMMIT'", false, nullptr},
+          Row{"SELECT $q$;COMMIT$q$", false, nullptr}, Row{"SELECT \"a;COMMIT\"", false, nullptr},
           Row{"SELECT 1 /* ; COMMIT /* nested */ ; */", false, nullptr}, Row{"BEGIN; INSERT INTO t VALUES (6); COMMIT", false, nullptr},
           Row{"SELECT 1; ROLLBACK; COMMIT", false, nullptr},
           // A '' literal continued past a newline goes on in its own mode (E: a backslash escapes the quote), a `--` comment
@@ -13781,21 +13792,26 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           // Bodies do not nest: inside one, `begin atomic` is a column named begin aliased atomic.
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin atomic FROM (SELECT 1 AS begin) s; END; COMMIT", true,
               nullptr}}) {
-        SCOPED_TRACE(row.text + (row.locale ? std::string{" under "} + row.locale : std::string{}));
+        SCOPED_TRACE(row.text);
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());
         qb::pg::tcp::database db;
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
         startup_error_test::lose_a_plain_block(db);
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
-        std::string previous;
-        if (row.locale) {
-            previous = std::setlocale(LC_CTYPE, nullptr);
-            ASSERT_NE(std::setlocale(LC_CTYPE, row.locale), nullptr) << "the premise: the locale exists";
-        }
-        auto r = qb::io::async::run_sync(db.execute(row.text));
-        if (row.locale)
-            std::setlocale(LC_CTYPE, previous.c_str());
+        std::string active;
+        auto        r = [&] {
+            RestoreCtype restore;
+            if (row.locale) {
+                restore.previous = std::setlocale(LC_CTYPE, nullptr);
+                if (!std::setlocale(LC_CTYPE, row.locale) && !std::setlocale(LC_CTYPE, "tr-TR")) {
+                    EXPECT_NE(std::setlocale(LC_CTYPE, "C"), nullptr);
+                }
+                active = std::setlocale(LC_CTYPE, nullptr);
+            }
+            return qb::io::async::run_sync(db.execute(row.text));
+        }();
+        SCOPED_TRACE(active);
         if (row.refused) {
             EXPECT_EQ(startup_error_test::said(r), lost);
             EXPECT_EQ(second.read(), "") << "refused, never sent";
@@ -13823,8 +13839,9 @@ TEST(PgsqlStartupError, TheRecordOfALostBlockHoldsUntilItsEndIsTold) {
         ASSERT_TRUE(qb::io::async::run_sync(db.execute("SELECT 1")).ok());
         db.disconnect();
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(third.dsn())));
-        if (begin_first)
+        if (begin_first) {
             ASSERT_TRUE(qb::io::async::run_sync(db.begin()).ok());
+        }
         auto c = qb::io::async::run_sync(db.commit());
         EXPECT_EQ(startup_error_test::said(c), begin_first ? std::string{"ok"} : std::string{qb::pg::detail::pg_block_lost_error().what()});
         EXPECT_EQ(third.read().empty() ? std::string{} : first_words(third.read()), begin_first ? "BEGIN COMMIT" : "") << third.read();
