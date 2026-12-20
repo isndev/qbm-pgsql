@@ -176,7 +176,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues` (an unregistered prepared statement and a
   lost block's COMMIT, their callback queuing a `SELECT 1` or nothing; a statement that succeeds and queues one), red
   before on its two queuing rows; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued` still holds 3.3.0's
-  rule for a failure written in the loop.
+  rule for a failure written in the loop; `AFailureWrittenByACallOnTheLoopIsReportedByTheNextAwaitThenALaterSuccessIsOk`
+  holds one written by a coroutine of the loop or a timer: the connection's next `await()` reports it, queued work or
+  none, and a later success is ok.
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
   session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next
   pass -- at once, or deferred from a hook as the hooks' text prescribes -- was read by them when they resumed:

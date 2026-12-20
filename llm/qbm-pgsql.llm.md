@@ -875,7 +875,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   session's `ready` clear it, a reconnection run's new link keeps it; with work queued at
   entry, a failure written in the loop is reported by none, `error()` reset, as 3.3.0 --
   one written as the program queued its statement, a statement refused at its turn in
-  `execute()`, is reported whatever is queued: 3.3.0 said ok when its callback queued more); never a success for a failure recorded on that node (a savepoint's recovery is
+  `execute()`, is reported whatever is queued: 3.3.0 said ok when its callback queued more;
+  so is one written by any code on the connection's thread, a coroutine or a timer: the
+  connection's next `await()` reports it, until a later result replaces it); never a success for a failure recorded on that node (a savepoint's recovery is
   none). If what it waits on is destroyed meanwhile (a hook destroying the connection, a
   block awaited outside its callbacks completing), it returns at once: false `the
   connection was destroyed while this await() waited`, or the block's outcome (the first

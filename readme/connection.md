@@ -810,7 +810,9 @@ at entry is that work's await()'s to leave: the await() reports its own work, ne
 `error()` at its exit, as 3.3.0 did -- the statement it failed reports it when it goes: an `await()` opened between a
 statement's ERROR and its ReadyForQuery reports that ERROR; one written as the program queued its statement -- a
 statement refused at its turn inside `execute()`, before anything of it left -- is reported whatever is queued at entry:
-3.3.0 reported success when that statement's callback had queued more work); else success -- never a success for a failure recorded on the awaiting node (a
+3.3.0 reported success when that statement's callback had queued more work; a failure written so by any code on the
+connection's thread -- a coroutine of the loop, a timer -- is the connection's: its next `await()` reports it, until a
+later result replaces it); else success -- never a success for a failure recorded on the awaiting node (a
 statement a savepoint recovered is none). The record is per node: an `await()` reports its node's outcome, and never
 changes the state of a node below the connection's root -- a block's result is its accumulated outcome, which its COMMIT
 or ROLLBACK, its fluent `.then()` / `.error()` and the queue read: a block that failed (its callback threw, a statement

@@ -13959,3 +13959,43 @@ TEST(PgsqlStartupError, AnAwaitReportsTheFailureOfTheStatementItCoversWhateverIt
             qb::pg::test::pump_for(5ms);
         }
 }
+
+namespace startup_error_test {
+/// A coroutine of the loop whose statement is refused at its turn, inside its own call: an unregistered prepared
+/// statement. What it was told in `*told`.
+qb::io::async::task<void>
+a_coroutine_refused_at_its_turn(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
+    auto r = co_await db.execute("startup_error_no_such_statement", qb::pg::params{});
+    *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
+}
+} // namespace startup_error_test
+
+// A failure written by a call on a ready session from any code on the connection's thread -- a coroutine of the loop, a
+// timer -- is the connection's: the next await() of that connection reports it, with nothing queued at entry as 3.3.0
+// did, and with work queued at entry too (main's own statement queued, then awaited); the await() that reported it
+// leaves the result made true, and a later success is ok (Huly QB-1283).
+TEST(PgsqlStartupError, AFailureWrittenByACallOnTheLoopIsReportedByTheNextAwaitThenALaterSuccessIsOk) {
+    for (std::string from : {"a coroutine", "a timer"})
+        for (const bool queued : {false, true}) {
+            SCOPED_TRACE(from + (queued ? ", main's await() over a statement it queued" : ", main's empty await()"));
+            startup_error_test::TxSession s;
+            auto                          told = std::make_shared<std::string>("<not told>");
+            if (from == "a coroutine") {
+                qb::io::async::coro_scheduler().spawn(startup_error_test::a_coroutine_refused_at_its_turn(s.db, told));
+            } else {
+                qb::io::async::callback(
+                    [&s, told] {
+                        s.db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query,
+                                     [told](qb::pg::error::db_error const &e) { *told = e.what(); });
+                    },
+                    1ms);
+            }
+            ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s));
+            ASSERT_NE(*told, "ok") << "the premise: the statement was refused at its turn";
+            auto reported = queued ? s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await() : s.db.await();
+            EXPECT_FALSE(static_cast<bool>(reported)) << "a failure of the connection lost by its next await()";
+            EXPECT_EQ(std::string{reported.error().what()}, *told);
+            auto later = s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await();
+            EXPECT_TRUE(static_cast<bool>(later)) << "a later success reported the failure again: " << later.error().what();
+        }
+}
