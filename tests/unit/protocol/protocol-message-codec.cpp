@@ -58,9 +58,9 @@ namespace protocol_message_codec_test {
 struct FramingProbeIO {
     using base_io_t = FramingProbeIO;
 
-    qb::allocator::pipe<char> input;
-    int                       delivered = 0;
-    char                      status    = 0;
+    qb::allocator::pipe<char>                input;
+    std::unique_ptr<qb::pg::detail::message> delivered;
+    int                                      count = 0;
 
     qb::allocator::pipe<char> &
     in() noexcept {
@@ -68,10 +68,9 @@ struct FramingProbeIO {
     }
 
     void
-    on(std::unique_ptr<qb::pg::detail::message> msg) {
-        ++delivered;
-        EXPECT_EQ(msg->tag(), ready_for_query_tag);
-        EXPECT_TRUE(msg->read(status));
+    on(std::unique_ptr<qb::pg::detail::message> msg) noexcept {
+        ++count;
+        delivered = std::move(msg);
     }
 };
 
@@ -100,8 +99,95 @@ TEST(ProtocolMessageFraming, ReadyForQueryCompletesAcrossHeaderAndBodyFragments)
                     framing.onMessage(size);
             }
         }
-        EXPECT_EQ(io.delivered, 1) << "split after " << parts[0] << " bytes";
-        EXPECT_EQ(io.status, 'I');
+        EXPECT_EQ(io.count, 1);
+        ASSERT_TRUE(io.delivered);
+        EXPECT_EQ(io.delivered->tag(), ready_for_query_tag);
+        char status = 0;
+        ASSERT_TRUE(io.delivered->read(status));
+        EXPECT_EQ(status, 'I');
+    }
+}
+
+TEST(ProtocolMessageFraming, AFragmentedBinaryMessageKeepsItsBytesAndLeavesTheNextMessageIntact) {
+    using protocol_message_codec_test::FramingProbeIO;
+    FramingProbeIO                      io;
+    qb::protocol::pgsql<FramingProbeIO> framing{io};
+    // 257 bytes of CopyData, including NULs, then an empty CopyDone message.
+    constexpr std::array<char, 5> head = {'d', 0, 0, 1, 5};
+    constexpr std::array<char, 5> next = {'c', 0, 0, 0, 4};
+    constexpr std::size_t         body = 257;
+    for (char c : head) {
+        *io.in().allocate_back(1) = c;
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+    }
+    for (std::size_t i = 0; i + 1 < body; ++i) {
+        *io.in().allocate_back(1) = static_cast<char>(i % 127);
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+    }
+    *io.in().allocate_back(1) = '\0';
+    std::memcpy(io.in().allocate_back(next.size()), next.data(), next.size());
+    const auto count = framing.getMessageSize();
+    ASSERT_EQ(count, head.size() + body);
+    ASSERT_EQ(framing.getMessageSize(), count);
+    framing.onMessage(count);
+    auto first = std::move(io.delivered);
+    ASSERT_TRUE(first);
+    std::memset(io.in().begin(), 0, count);
+    io.in().free_front(count);
+    ASSERT_EQ(framing.getMessageSize(), next.size());
+    framing.onMessage(next.size());
+    ASSERT_TRUE(io.delivered);
+    EXPECT_EQ(io.count, 2);
+    EXPECT_EQ(io.delivered->tag(), copy_done_tag);
+    EXPECT_EQ(io.delivered->buffer_size(), next.size());
+    io.in().free_front(next.size());
+    ASSERT_EQ(first->tag(), copy_data_tag);
+    ASSERT_EQ(first->buffer_size(), count);
+    char c = 0;
+    for (std::size_t i = 0; i + 1 < body; ++i) {
+        ASSERT_TRUE(first->read(c));
+        EXPECT_EQ(c, static_cast<char>(i % 127));
+    }
+    ASSERT_TRUE(first->read(c));
+    EXPECT_EQ(c, '\0');
+    EXPECT_TRUE(framing.ok());
+}
+
+TEST(ProtocolMessageFraming, ResetDiscardsThePartialFrameFromThePreviousStream) {
+    using protocol_message_codec_test::FramingProbeIO;
+    FramingProbeIO                      io;
+    qb::protocol::pgsql<FramingProbeIO> framing{io};
+    constexpr std::array<char, 6>       partial = {'d', 0, 0, 1, 5, 'x'};
+    constexpr std::array<char, 6>       ready   = {'Z', 0, 0, 0, 5, 'I'};
+    std::memcpy(io.in().allocate_back(partial.size()), partial.data(), partial.size());
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+    io.in().reset();
+    framing.reset();
+    std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
+    ASSERT_EQ(framing.getMessageSize(), ready.size());
+    framing.onMessage(ready.size());
+    ASSERT_TRUE(io.delivered);
+    EXPECT_EQ(io.delivered->tag(), ready_for_query_tag);
+    char status = 0;
+    ASSERT_TRUE(io.delivered->read(status));
+    EXPECT_EQ(status, 'I');
+}
+
+TEST(ProtocolMessageFraming, ChecksBothLengthBoundsAsSoonAsTheHeaderArrives) {
+    using protocol_message_codec_test::FramingProbeIO;
+    for (const std::uint32_t length :
+         std::array<std::uint32_t, 5>{0u, 3u, PG_PROTOCOL_MAX_MESSAGE_BYTES, PG_PROTOCOL_MAX_MESSAGE_BYTES + 1u, 0xffffffffu}) {
+        SCOPED_TRACE(length);
+        FramingProbeIO                      io;
+        qb::protocol::pgsql<FramingProbeIO> framing{io};
+        const auto                          network = htonl(length);
+        auto                               *header  = io.in().allocate_back(1 + sizeof(network));
+        *header                                     = 'd';
+        std::memcpy(header + 1, &network, sizeof(network));
+        EXPECT_EQ(framing.getMessageSize(), 0u);
+        EXPECT_EQ(framing.ok(), length == PG_PROTOCOL_MAX_MESSAGE_BYTES);
+        EXPECT_FALSE(io.delivered);
     }
 }
 

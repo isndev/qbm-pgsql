@@ -33,6 +33,10 @@
 #include "error.h"
 
 namespace qb {
+namespace protocol {
+template <typename IO_>
+class pgsql;
+} // namespace protocol
 namespace pg {
 namespace detail {
 
@@ -368,6 +372,14 @@ public:
     static tag_set_type const &backend_tags();
 
 private:
+    template <typename IO_>
+    friend class qb::protocol::pgsql;
+
+    // The framer validated the header. Own the available prefix, which may be the whole frame.
+    message(const char *first, const char *last)
+        : payload(first, last)
+        , packed_(false) {}
+
     mutable buffer_type payload;
     const_iterator      curr_;
     bool                packed_;

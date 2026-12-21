@@ -84,11 +84,13 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -107,7 +109,8 @@
 #include <qb/io/tcp/ssl/socket.h>
 #endif
 #include <qb/system/allocator/pipe.h>
-#include <qb/system/cpu.h>   // qb::scope_guard
+#include <qb/system/cpu.h> // qb::scope_guard
+#include <qb/system/endian.h>
 #include <qb/system/parse.h> // qb::to_number (locale-free, non-throwing)
 
 // P1-1: Socket includes for keepalive support
@@ -210,8 +213,8 @@ public:
     using message = std::unique_ptr<pg::detail::message>;
 
 private:
-    message     message_;    ///< Current message being processed
-    std::size_t offset_ = 0; ///< Current offset in the input buffer
+    message     message_;        ///< Current message being processed
+    std::size_t frame_size_ = 0; ///< Validated size including the tag, or zero while waiting for the header
 
 public:
     pgsql() = delete;
@@ -253,79 +256,46 @@ public:
     /**
      * @brief Calculate the size of a complete PostgreSQL message
      *
-     * Inspects the input buffer to determine if a complete message is available.
-     * This method implements the PostgreSQL message framing protocol by:
+     * The pipe retains the entire prefix until a complete frame is consumed. Decode
+     * the length once and copy only newly arrived bytes, bounded by this frame.
+     * Never reserve a body from the wire length alone. A handler can retain its
+     * message after the pipe advances.
      *
-     * 1. Reading the message type byte and length field
-     * 2. Creating a new message object if needed
-     * 3. Reading message payload data up to the expected length
-     * 4. Determining if the message is complete
-     *
-     * If a message is complete, returns its size in bytes. If incomplete,
-     * returns 0 to indicate more data is needed from the network.
-     *
-     * @return std::size_t Size of the complete message, or 0 if incomplete
+     * @return The frame size including the tag, or zero if the frame is incomplete or invalid.
      */
     std::size_t
     getMessageSize() noexcept final {
-        constexpr const size_t header_size = sizeof(qb::pg::integer) + sizeof(qb::pg::byte);
-
-        const auto &in = this->_io.in();
+        constexpr std::size_t tag_size    = sizeof(qb::pg::byte);
+        constexpr std::size_t header_size = tag_size + sizeof(qb::pg::uinteger);
+        const auto           &in          = this->_io.in();
         if (!message_) {
             if (in.size() < header_size)
-                return 0; // header incomplete
-        } else if (in.size() <= offset_) {
-            return 0; // no new body bytes
-        }
+                return 0;
 
-        auto max_bytes = in.size() - offset_;
-
-        if (!message_) {
-            message_ = std::make_unique<pg::detail::message>();
-
-            // OPTIMIZED: Use std::copy_n for batch copy instead of byte-by-byte
-            // This provides ~10x performance improvement for large messages
-            auto header_begin = in.begin();
-            auto out          = message_->output();
-            std::copy_n(header_begin, header_size, out);
-            offset_ += header_size;
-            max_bytes -= header_size;
-
-            const qb::pg::uinteger wire_len = static_cast<qb::pg::uinteger>(message_->length());
-            if (wire_len < 4u || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
+            // The wire length includes its own field, but excludes the preceding tag.
+            qb::pg::uinteger network_len;
+            std::memcpy(&network_len, in.begin() + tag_size, sizeof(network_len));
+            const auto wire_len = qb::endian::from_big_endian(network_len);
+            if (wire_len < sizeof(network_len) || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
                 QB_LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " (must be 4.." << qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES
                                                                    << "); dropping connection");
-                message_.reset();
-                offset_ = 0;
-                // Mark the protocol invalid (the documented contract for a malformed size
-                // field): the I/O layer then disposes and fires event::disconnected, whose
-                // handler fails every pending query and resumes any pending connect awaiter.
-                // The previous prepare_reconnect() tore the transport down synchronously from
-                // inside the read handler WITHOUT firing on(disconnected) — so queued query
-                // awaiters (and a pending co_await connect(), whose handle it cleared without
-                // resuming) hung forever, and it left the read watcher on a closed fd.
+                // The I/O layer disposes the connection and notifies pending queries and connect awaiters.
                 this->not_ok();
                 return 0;
             }
+            frame_size_         = tag_size + wire_len;
+            const auto received = std::min(in.size(), frame_size_);
+            message_.reset(new pg::detail::message(in.begin(), in.begin() + received));
+            return received == frame_size_ ? frame_size_ : 0;
         }
 
-        if (message_->length() > message_->size()) {
-            // Read the message body
-            auto              out     = message_->output();
-            const std::size_t to_copy = std::min(message_->length() - message_->size(), max_bytes);
-
-            // OPTIMIZED: Use std::copy_n for batch copy instead of byte-by-byte
-            auto data_begin = in.begin() + offset_;
-            std::copy_n(data_begin, to_copy, out);
-
-            offset_ += to_copy;
-        }
-
-        if (message_->length() == message_->size()) {
-            return message_->buffer_size();
-        }
-
-        return 0;
+        // Grow with the data on fragmented reads, even when the last read also
+        // contains the next frame. The pipe can move between callbacks.
+        auto      &payload  = message_->payload;
+        const auto received = std::min(in.size(), frame_size_);
+        if (payload.size() < received)
+            payload.insert(payload.end(), in.begin() + payload.size(), in.begin() + received);
+        return received == frame_size_ ? frame_size_ : 0;
     }
 
     /**
@@ -377,7 +347,8 @@ public:
      */
     void
     reset() noexcept final {
-        offset_ = 0;
+        frame_size_ = 0;
+        message_.reset();
     }
 };
 

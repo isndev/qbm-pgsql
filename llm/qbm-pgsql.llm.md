@@ -627,7 +627,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2676-2715,2723-2740,3915-3931,5016-5025)_
+_(src/qbm/pgsql/pgsql.h:2647-2686,2694-2711,3886-3902,4987-4996)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -700,7 +700,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5433-5444`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5404-5415`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

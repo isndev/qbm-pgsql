@@ -128,7 +128,7 @@ if (!r.ok() && r.error().sqlstate == qb::pg::sqlstate::unique_violation) {
 
 The fields are shared by the error's copies and allocated only for a server error: `db_error`, and so every `Reply<T>`,
 grows by one `std::shared_ptr` (16 bytes on a 64-bit target).
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:50,147,159,230 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:3341-3342 (on_error_response keeps them) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:50,147,159,230 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:3312-3313 (on_error_response keeps them) -->
 
 ### Notices
 
@@ -137,7 +137,7 @@ nothing. `db.on_notice([](qb::pg::notice const &n) { ... })` receives each one w
 `server_error_fields`): `n.severity_nonlocalized`, `n.sqlstate`, `n.message`, `n.hint`, ... It runs on the connection's
 thread as the message is read, must not drive the connection, and an exception escaping it is contained and logged.
 Without a handler a notice is logged at INFO, as before.
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:74 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:4596-4599,3538-3547 (in that order: on_notice; on_notice_response) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:74 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:4567-4570,3509-3518 (in that order: on_notice; on_notice_response) -->
 
 ### What each path fills
 
@@ -326,7 +326,7 @@ them tells you what to expect when a connection misbehaves.
 
 ### The `noexcept` `onMessage` boundary (pre-auth DoS containment)
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:345-369 (onMessage) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:315-339 (onMessage) -->
 
 `qb::protocol::pgsql<IO_>::onMessage` is declared `noexcept final` — it is the qb-io seam that hands each decoded frame
 to the message handler. Because it is `noexcept`, any exception thrown by a handler would call `std::terminate` and kill
@@ -362,21 +362,25 @@ pending `connect()` awaiter with an error** rather than crashing. The supported 
 
 ### Malformed-frame drop via `not_ok()`
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:269-309 (getMessageSize) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:266-299 (getMessageSize) -->
 
-The frame-length check is the other containment point. `getMessageSize` reads the wire length from the message header
-and validates it against the protocol bounds — the decoded length must satisfy
-`4 <= wire_len <= PG_PROTOCOL_MAX_MESSAGE_BYTES` (256 MiB). A length outside that range is a fatal framing error (a
-truncated header, a corrupt stream, or a hostile server claiming an enormous body to exhaust memory). The handler logs
-`LOG_CRIT`, resets the partial message, and calls `not_ok()`:
+The input pipe keeps the prefix until the entire message is consumed. After all five header bytes arrive,
+`getMessageSize()` decodes the big-endian length once. The length includes its own four bytes and excludes the
+one-byte tag. Values from 4 through 256 MiB are valid. A shorter header simply waits for the next read.
+
+The framer copies the available bytes of the current frame into an owned message. Each later read appends only the
+new bytes up to that frame's end. The next frame stays in the pipe, and a declared length alone never allocates
+space for a missing body. Resetting the protocol discards the partial message.
+
+An invalid length marks the protocol for disposal before any part of the message is copied.
 
 ```cpp
-const qb::pg::uinteger wire_len = static_cast<qb::pg::uinteger>(message_->length());
-if (wire_len < 4u || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
-    LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " ...; dropping connection");
-    message_.reset();
-    offset_ = 0;
-    this->not_ok();   // I/O layer disposes + fires event::disconnected
+const auto wire_len = qb::endian::from_big_endian(network_len);
+if (wire_len < sizeof(network_len) || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
+    QB_LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " (must be 4.." << qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES
+                                                       << "); dropping connection");
+    // The I/O layer disposes the connection and notifies pending queries and connect awaiters.
+    this->not_ok();
     return 0;
 }
 ```

@@ -92,6 +92,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **PostgreSQL reads now copy each incoming fragment as a range (Huly QB-1283).** The client decodes the frame
+  length once and copies only bytes that have arrived, up to the end of that frame. A handler can still retain the
+  message after the next read.
+
 - **`with_transaction`'s refusal at its entry has words true wherever it is given (Huly QB-1283).** Its `client_error`
   reads `with_transaction: a transaction block is open, being begun or being rolled back on this connection; units do
   not nest (a SAVEPOINT inside a unit); after a deadline, retry once the abandoned block has ended -- with the session,
@@ -161,6 +165,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   says the new behaviour (`llm/qbm-pgsql.llm.api.md`, `disconnect()`).
 
 ### Fixed
+
+- **Resetting the protocol now discards a partial message (Huly QB-1283).** After a reset during a fragmented read,
+  the first message of the next stream could be mistaken for part of the previous one.
 
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
   after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
