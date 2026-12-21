@@ -22,6 +22,7 @@
  */
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <iosfwd>
 #include <iterator>
@@ -374,6 +375,8 @@ public:
 private:
     template <typename IO_>
     friend class qb::protocol::pgsql;
+
+    static constexpr std::size_t initial_capacity = 256;
 
     // The framer validated the header. Own the available prefix, which may be the whole frame.
     message(const char *first, const char *last)

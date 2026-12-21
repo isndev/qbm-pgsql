@@ -257,7 +257,7 @@ public:
      * @brief Calculate the size of a complete PostgreSQL message
      *
      * The pipe retains the entire prefix until a complete frame is consumed. Decode
-     * the length once and copy only newly arrived bytes, bounded by this frame.
+     * the length once and copy only bytes received for this frame, in ranges.
      * Never reserve a body from the wire length alone. A handler can retain its
      * message after the pipe advances.
      *
@@ -268,7 +268,7 @@ public:
         constexpr std::size_t tag_size    = sizeof(qb::pg::byte);
         constexpr std::size_t header_size = tag_size + sizeof(qb::pg::uinteger);
         const auto           &in          = this->_io.in();
-        if (!message_) {
+        if (!frame_size_) {
             if (in.size() < header_size)
                 return 0;
 
@@ -283,18 +283,18 @@ public:
                 this->not_ok();
                 return 0;
             }
-            frame_size_         = tag_size + wire_len;
-            const auto received = std::min(in.size(), frame_size_);
-            message_.reset(new pg::detail::message(in.begin(), in.begin() + received));
-            return received == frame_size_ ? frame_size_ : 0;
+            frame_size_ = tag_size + wire_len;
         }
 
-        // Grow with the data on fragmented reads, even when the last read also
-        // contains the next frame. The pipe can move between callbacks.
-        auto      &payload  = message_->payload;
         const auto received = std::min(in.size(), frame_size_);
-        if (payload.size() < received)
+        if (!message_) {
+            // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
+            if (received < frame_size_ && received < pg::detail::message::initial_capacity)
+                return 0;
+            message_.reset(new pg::detail::message(in.begin(), in.begin() + received));
+        } else if (auto &payload = message_->payload; payload.size() < received) {
             payload.insert(payload.end(), in.begin() + payload.size(), in.begin() + received);
+        }
         return received == frame_size_ ? frame_size_ : 0;
     }
 

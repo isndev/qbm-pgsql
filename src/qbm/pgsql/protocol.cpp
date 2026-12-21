@@ -79,7 +79,7 @@ message::backend_tags() {
 message::message()
     : payload()
     , packed_(false) {
-    payload.reserve(256);
+    payload.reserve(initial_capacity);
 }
 
 /**

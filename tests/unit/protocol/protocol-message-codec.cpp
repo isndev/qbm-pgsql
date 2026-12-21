@@ -156,22 +156,26 @@ TEST(ProtocolMessageFraming, AFragmentedBinaryMessageKeepsItsBytesAndLeavesTheNe
 
 TEST(ProtocolMessageFraming, ResetDiscardsThePartialFrameFromThePreviousStream) {
     using protocol_message_codec_test::FramingProbeIO;
-    FramingProbeIO                      io;
-    qb::protocol::pgsql<FramingProbeIO> framing{io};
-    constexpr std::array<char, 6>       partial = {'d', 0, 0, 1, 5, 'x'};
-    constexpr std::array<char, 6>       ready   = {'Z', 0, 0, 0, 5, 'I'};
-    std::memcpy(io.in().allocate_back(partial.size()), partial.data(), partial.size());
-    ASSERT_EQ(framing.getMessageSize(), 0u);
-    io.in().reset();
-    framing.reset();
-    std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
-    ASSERT_EQ(framing.getMessageSize(), ready.size());
-    framing.onMessage(ready.size());
-    ASSERT_TRUE(io.delivered);
-    EXPECT_EQ(io.delivered->tag(), ready_for_query_tag);
-    char status = 0;
-    ASSERT_TRUE(io.delivered->read(status));
-    EXPECT_EQ(status, 'I');
+    // A cached length alone, then a prefix already copied to the owned message.
+    for (const auto received : {6u, 256u, 261u}) {
+        SCOPED_TRACE(received);
+        FramingProbeIO                      io;
+        qb::protocol::pgsql<FramingProbeIO> framing{io};
+        constexpr std::array<char, 262>     partial = {'d', 0, 0, 1, 5, 'x'};
+        constexpr std::array<char, 6>       ready   = {'Z', 0, 0, 0, 5, 'I'};
+        std::memcpy(io.in().allocate_back(received), partial.data(), received);
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+        io.in().reset();
+        framing.reset();
+        std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
+        ASSERT_EQ(framing.getMessageSize(), ready.size());
+        framing.onMessage(ready.size());
+        ASSERT_TRUE(io.delivered);
+        EXPECT_EQ(io.delivered->tag(), ready_for_query_tag);
+        char status = 0;
+        ASSERT_TRUE(io.delivered->read(status));
+        EXPECT_EQ(status, 'I');
+    }
 }
 
 TEST(ProtocolMessageFraming, ChecksBothLengthBoundsAsSoonAsTheHeaderArrives) {

@@ -368,9 +368,10 @@ The input pipe keeps the prefix until the entire message is consumed. After all 
 `getMessageSize()` decodes the big-endian length once. The length includes its own four bytes and excludes the
 one-byte tag. Values from 4 through 256 MiB are valid. A shorter header simply waits for the next read.
 
-The framer copies the available bytes of the current frame into an owned message. Each later read appends only the
-new bytes up to that frame's end. The next frame stays in the pipe, and a declared length alone never allocates
-space for a missing body. Resetting the protocol discards the partial message.
+The pipe collects the first 256 bytes or the entire frame, whichever comes first. The framer then copies the available
+bytes into an owned message. Each later read appends only new bytes up to that frame's end. The next frame stays in the
+pipe. A declared length alone never allocates space for a missing body. Resetting the protocol discards the partial
+message.
 
 An invalid length marks the protocol for disposal before any part of the message is copied.
 
