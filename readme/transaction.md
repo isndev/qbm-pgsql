@@ -346,7 +346,7 @@ A two-argument `begin(on_success, mode)` overload exists; it installs an empty e
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1115-1143, src/qbm/pgsql/commands.h:649-893 -->
+<!-- src: src/qbm/pgsql/transaction.h:1115-1143, src/qbm/pgsql/commands.h:639-755 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
