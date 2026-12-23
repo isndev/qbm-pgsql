@@ -154,6 +154,7 @@
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
 #include "../../shared/pg_test_main.h"
+#include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 using namespace std::chrono_literals;
 using namespace qb::pg::test::fake;
@@ -14594,4 +14595,81 @@ TEST(PgsqlStartupError, APreparedStatementInFlightIsReadAsTheOneStatementItIs) {
         db.disconnect();
         qb::pg::test::pump_for(5ms);
     }
+}
+
+namespace startup_error_test {
+
+/// What the thread that counts asked of the global allocator: every allocation of this binary is shown to admit() first
+/// (qb's qb_test_global_allocation.h), on the thread that makes it -- a backend's thread counts nothing here.
+struct Asked {
+    std::size_t calls = 0, bytes = 0, largest = 0;
+};
+inline thread_local bool  counting = false;
+inline thread_local Asked asked;
+
+/// A 32-byte value for a unit of work to answer.
+struct FourWords {
+    std::uint64_t a = 0, b = 0, c = 0, d = 0;
+};
+
+/// `units` units of work on `db`, one after the other, the body of each one statement and a `T`; how many succeeded.
+template <typename T>
+qb::io::async::task<int>
+units_of_work(qb::pg::tcp::database &db, int units, std::string statement) {
+    int ok = 0;
+    for (int i = 0; i < units; ++i) {
+        auto r = co_await qb::pg::with_transaction(db, [&statement](qb::pg::detail::Transaction &tr) -> qb::io::async::task<T> {
+            (void) co_await tr.execute(statement);
+            if constexpr (std::is_void_v<T>)
+                co_return;
+            else
+                co_return T{};
+        });
+        ok += r.ok() ? 1 : 0;
+    }
+    co_return ok;
+}
+
+} // namespace startup_error_test
+
+bool
+qb::test::global_allocation::admit(std::size_t bytes) noexcept {
+    if (startup_error_test::counting) {
+        ++startup_error_test::asked.calls;
+        startup_error_test::asked.bytes += bytes;
+        if (bytes > startup_error_test::asked.largest)
+            startup_error_test::asked.largest = bytes;
+    }
+    return true;
+}
+
+// A unit of work takes its frames from the coroutine frame pool, whatever its body answers -- nothing, an int, a 32-byte
+// value -- and when it rolls back: once two units have filled the pool's lists and the connection's buffers, no unit asks
+// the global allocator for a block larger than the largest frame the pool keeps. A frame past it is an aligned
+// ::operator new and its delete at every unit: 3.3.0's unit made none, and the frame of `with_transaction` had grown
+// past the pool's 4,096 bytes since (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
+    using qb::io::async::detail::CoroutineFrameAllocator;
+    constexpr std::size_t pooled = CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket;
+    constexpr int         units  = 32;
+    TxSession             s;
+    const auto            counted = [&](char const *what, auto &&run, int each) {
+        SCOPED_TRACE(what);
+        ASSERT_EQ(run(2), 2 * each) << "the premise: the two units that fill the pool's lists";
+        asked        = {};
+        counting     = true;
+        const int ok = run(units);
+        counting     = false;
+        EXPECT_EQ(ok, units * each) << "the premise: every unit ended as its body did";
+        EXPECT_LE(asked.largest, pooled) << "a unit asked the global allocator for a block of " << asked.largest
+                                         << " bytes: past the largest frame the pool keeps, taken and given back at every unit";
+        std::cout << "a unit of work, " << what << ": " << asked.calls / units << " allocations and " << asked.bytes / units
+                  << " bytes a unit, the largest block " << asked.largest << " bytes" << std::endl;
+    };
+    counted("its body answers nothing", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, insert(1))); }, 1);
+    counted("its body answers an int", [&](int n) { return qb::io::async::run_sync(units_of_work<int>(s.db, n, insert(1))); }, 1);
+    counted("its body answers 32 bytes", [&](int n) { return qb::io::async::run_sync(units_of_work<FourWords>(s.db, n, insert(1))); }, 1);
+    counted("its body's statement fails: rolled back", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, kBad)); }, 0);
 }
