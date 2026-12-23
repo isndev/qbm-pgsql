@@ -14365,15 +14365,15 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClien
     }
 }
 
-// A string in flight when its session ends is read with the settings the server read it with. In a client encoding whose
-// characters hold bytes under 0x80, a COMMIT behind a literal that ends in such a character is in flight: the string and
-// the next session's COMMIT are told the outcome is unknown, never "nothing of it was committed"; a COMMIT inside the
-// literal is none. A setting the string is read with, reported changed during the flight -- the string set
-// standard_conforming_strings, or the client encoding, and the server said so before the link went: a server of 13 and
-// before at once, a later one at the string's end --: the server read the whole string when it arrived, with the values
-// before; a reload of its own reads the same to the client, so the answer is the reading that tells less, in doubt when
-// either holds a COMMIT. A string that only sets it carries no end (Huly QB-1283).
-TEST(PgsqlStartupError, AStringInFlightIsReadWithTheSettingsTheServerReadItWith) {
+// A string in flight when its session ends is read under every setting the server may have read it with: the module
+// knows the ones the session reported, not the ones in force when the server parsed the string -- a string that sets one
+// is read whole with the value before, and a configuration reload changes one under the session, unreported until the
+// end of the next string. Where the text holds a backslash it is read with standard_conforming_strings on and off; where
+// it holds a byte above 0x7F, in each client encoding whose characters hold bytes under 0x80. A COMMIT that one of those
+// readings finds is in flight: the string and the next session's COMMIT are told the outcome is unknown, never "nothing
+// of it was committed". Where every reading agrees -- no backslash and no such byte, or none that changes where a
+// literal ends -- the answer is exact (Huly QB-1283).
+TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith) {
     using namespace startup_error_test;
     const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
     const std::string loss = "database disconnected by client";
@@ -14387,17 +14387,29 @@ TEST(PgsqlStartupError, AStringInFlightIsReadWithTheSettingsTheServerReadItWith)
     };
     for (auto const &row :
          {Row{"SJIS: a COMMIT behind E'<83 5C>'", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
-          Row{"SJIS: a COMMIT inside E'<83 5C>\\'...'", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C\\'; COMMIT; --'", {}, "loss", "lost"},
           Row{"BIG5: a COMMIT behind E'<A4 5C>'", {{"client_encoding", "BIG5"}}, "SELECT E'\xA4\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
-          Row{"standard_conforming_strings off: a COMMIT inside 'a\\'...'",
-              {{"standard_conforming_strings", "off"}},
-              "SELECT 'a\\'; COMMIT; --'",
+          Row{"nothing reported, the bytes of a session a reload made SJIS", {}, "SELECT E'\x83\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
+          Row{"SJIS: a COMMIT inside E'<83 5C>\\'...', behind it for a session read as UTF8",
+              {{"client_encoding", "SJIS"}},
+              "SELECT E'\x83\x5C\\'; COMMIT; --'",
               {},
-              "loss",
-              "lost"},
+              "doubt",
+              "doubt"},
           Row{"standard_conforming_strings off: a COMMIT behind 'a\\\\'",
               {{"standard_conforming_strings", "off"}},
               "SELECT 'a\\\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"standard_conforming_strings off: a COMMIT inside 'a\\'...', behind it when on",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT 'a\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"nothing reported, a COMMIT inside the literal unless a reload turned it off",
+              {},
+              "SELECT 'a\\' || '; COMMIT; --'",
               {},
               "doubt",
               "doubt"},
@@ -14413,12 +14425,23 @@ TEST(PgsqlStartupError, AStringInFlightIsReadWithTheSettingsTheServerReadItWith)
               {"client_encoding", "UTF8"},
               "doubt",
               "doubt"},
-          Row{"standard_conforming_strings reported on in flight: either reading",
-              {{"standard_conforming_strings", "off"}},
-              "SELECT 'a\\'; COMMIT; --'",
-              {"standard_conforming_strings", "on"},
+          // The price: a quote one rule takes, a COMMIT inside a literal for the session and behind it for that rule.
+          Row{"SJIS: one single-byte katakana before a quote, which a two-byte rule takes",
+              {{"client_encoding", "SJIS"}},
+              "SELECT '\xB1'; SELECT '; COMMIT; --'",
+              {},
               "doubt",
               "doubt"},
+          // Every reading agrees: exact.
+          Row{"no backslash, no byte above 0x7F: a COMMIT inside a literal", {}, "SELECT 'a'; SELECT '; COMMIT; --'", {}, "loss", "lost"},
+          Row{"an E'' literal escapes its quote whatever the setting", {}, "SELECT E'a\\'; COMMIT; --'", {}, "loss", "lost"},
+          Row{"a UTF-8 character before a quote no rule takes", {}, "SELECT '\xC3\xA9'; SELECT '; COMMIT; --'", {}, "loss", "lost"},
+          Row{"SJIS: a single-byte katakana before a quote no rule takes",
+              {{"client_encoding", "SJIS"}},
+              "SELECT '\xB1\xB2'; SELECT '; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
           Row{"a string that only sets it",
               {{"standard_conforming_strings", "on"}},
               "SET standard_conforming_strings = off",
