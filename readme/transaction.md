@@ -195,8 +195,9 @@ block is open there, a block it opens left open --, the unit's own failure the l
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline
-(`with_deadline()`), which destroys the wrapper. A wrapper whose frame is destroyed leaves its block to the rule of an
-abandoned block (rule 3 of "One connection, one block").
+(`with_deadline()`), which destroys the wrapper -- never by the connection's destruction, which resumes no coroutine
+that waits on the server ([Destruction](./connection.md#destruction-and-a-database-kept-in-static-storage)). A wrapper
+whose frame is destroyed leaves its block to the rule of an abandoned block (rule 3 of "One connection, one block").
 A server that holds a
 ReadyForQuery holds the wrapper as it holds any statement; once the answer comes, the connection ends the block by that
 rule and the next `with_transaction` runs (Huly QB-1283). On the connection it then leaves `error()` and the result:
@@ -247,9 +248,10 @@ nothing queued made during a later handshake reports the earlier drain's failure
    destroyed before the frame's turn): resumed, it is told `connection is not established; query rejected (the handle is
    disconnected)` wherever it waited -- the gate, its `BEGIN` (sent, or dropped at its turn), a `FETCH`, its body (its
    `transaction_abort` too), its `COMMIT` or `ROLLBACK` --, never the words the session's end failed its statement with
-   (`database disconnected by client`). A stream destroyed while another
-   stream still shares the block abandons nothing: the block lives on with its sharer, and rule 1 holds for whatever
-   anyone queues -- the destroyed stream's own coroutine included.
+   (`database disconnected by client`). A frame that still waited on the server at the destruction, its session live,
+   is not resumed at all ([Destruction](./connection.md#destruction-and-a-database-kept-in-static-storage)). A stream
+   destroyed while another stream still shares the block abandons nothing: the block lives on with its sharer, and rule 1
+   holds for whatever anyone queues -- the destroyed stream's own coroutine included.
    While that `ROLLBACK` is to come, whoever owned the block: a stream begun waits for its answer, then opens its own
    block or is the guest of a block the caller opened since (the session ending meanwhile, the waiting stream is told
    `connection is not established; query rejected (the handle is disconnected)`, as a statement queued after that end

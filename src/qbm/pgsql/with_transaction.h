@@ -287,8 +287,14 @@ namespace qb::pg {
  * aborted transaction.
  *
  * @param tr The connection (`tcp::database&`, etc.), never a statement's node -- a callback's `Transaction&` --, which
- *           may end before the unit resumes and would be read after (Huly QB-1283); the connection itself may be
- *           destroyed while the unit waits: the unit then touches nothing of it and answers the refusal.
+ *           may end before the unit resumes and would be read after (Huly QB-1283). The connection itself may be
+ *           destroyed while the unit waits. A unit that waits on the server then, its session live -- for its BEGIN,
+ *           a statement of its body or its COMMIT, sent or queued -- is never resumed and answers nothing: the
+ *           destruction discards what is queued, runs none of its callbacks and resumes no coroutine that awaits one
+ *           (`disconnect()` first when the unit must answer). Resumed after the destruction is only a unit that an
+ *           answer or the session's end had handed to the scheduler before it: that one touches nothing of the
+ *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
+ *           is unknown; its COMMIT answered, that answer.
  * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`).
  */
 template <detail::pg_with_transaction_fn F>

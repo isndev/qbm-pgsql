@@ -952,6 +952,20 @@ coroutines of the engine that are still suspended, settles the wait of a handsha
 socket: the server reads a clean end of stream -- a reset only when the database goes with bytes of the server still
 unread, as any TCP close gives.
 
+A coroutine that waits on the server when its connection is destroyed, the session live, is **never resumed**, as in
+3.3.0: one that awaits a statement, in flight or queued; a unit of work (`with_transaction`) at its `BEGIN`, at a
+statement of its body or at its `COMMIT`; a stream (`query_stream`) at its `BEGIN` or at a `FETCH`, alone in its block
+or joined to another's. It is told nothing, its frame stays parked, and what owns the frame destroys it -- the
+scheduler, for a spawned coroutine, when it is recycled or destroyed. A caller that destroys a connection to stop a unit
+and awaits that unit's answer waits for ever: `disconnect()` first, which fails every statement in flight or queued and
+resumes the coroutine that awaits it. Resumed after the destruction is only a frame that something had handed to the
+scheduler BEFORE it -- an answer, or the session's end: the link lost, a `disconnect()` --, the connection destroyed
+before the frame's turn: a unit or a stream then reads nothing of the connection and is told `connection is not
+established; query rejected (the handle is disconnected)`, or, the end of its block in flight when the session ended,
+that its outcome is unknown (SQLSTATE 08007), or, that end answered before the destruction, its answer -- rule 3 of
+[One connection, one block](./transaction.md#one-connection-one-block). Two waits ARE ended by the destruction: a
+`connect()` in progress answers `false`, and a co-consumer's `receive()` answers `nullopt`.
+
 It asks nothing of the event loop, and that is what makes a `static` database safe. `exit()` -- and the return from
 `main` -- destroys the main thread's thread-locals before the objects with static storage, and the loop of qb-io is a
 thread-local: such a database is destroyed after the loop it ran on, where a request for the loop stops the process on
