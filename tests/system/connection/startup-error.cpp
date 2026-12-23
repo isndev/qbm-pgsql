@@ -14645,17 +14645,31 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
 
 // A unit of work takes its frames from the coroutine frame pool, whatever its body answers -- nothing, an int, a 32-byte
 // value -- and when it rolls back: once two units have filled the pool's lists and the connection's buffers, no unit asks
-// the global allocator for a block larger than the largest frame the pool keeps. A frame past it is an aligned
-// ::operator new and its delete at every unit: 3.3.0's unit made none, and the frame of `with_transaction` had grown
-// past the pool's 4,096 bytes since (Huly QB-1283).
+// the global allocator for a block larger than the largest frame the pool keeps -- or than the largest its statements
+// ask by themselves, the connection's read blocks. A frame past the pool is an aligned ::operator new and its delete at
+// every unit: 3.3.0's unit made none, and the frame of `with_transaction` had grown past the pool's 4,096 bytes since
+// (Huly QB-1283).
 TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
     using qb::io::async::detail::CoroutineFrameAllocator;
-    constexpr std::size_t pooled = CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket;
-    constexpr int         units  = 32;
-    TxSession             s;
-    const auto            counted = [&](char const *what, auto &&run, int each) {
+    constexpr int units = 32;
+    TxSession     s;
+    const auto    statements = [&s](int n) {
+        return qb::io::async::run_sync([](qb::pg::tcp::database &db, int count) -> qb::io::async::task<int> {
+            int ok = 0;
+            for (int i = 0; i < count; ++i)
+                ok += (co_await db.execute(insert(1))).ok() ? 1 : 0;
+            co_return ok;
+        }(s.db, n));
+    };
+    ASSERT_EQ(statements(2), 2);
+    asked    = {};
+    counting = true;
+    ASSERT_EQ(statements(units), units);
+    counting                  = false;
+    const std::size_t bound   = std::max(CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket, asked.largest);
+    const auto        counted = [&](char const *what, auto &&run, int each) {
         SCOPED_TRACE(what);
         ASSERT_EQ(run(2), 2 * each) << "the premise: the two units that fill the pool's lists";
         asked        = {};
@@ -14663,8 +14677,8 @@ TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
         const int ok = run(units);
         counting     = false;
         EXPECT_EQ(ok, units * each) << "the premise: every unit ended as its body did";
-        EXPECT_LE(asked.largest, pooled) << "a unit asked the global allocator for a block of " << asked.largest
-                                         << " bytes: past the largest frame the pool keeps, taken and given back at every unit";
+        EXPECT_LE(asked.largest, bound) << "a unit asked the global allocator for a block of " << asked.largest
+                                        << " bytes: past the largest frame the pool keeps, taken and given back at every unit";
         std::cout << "a unit of work, " << what << ": " << asked.calls / units << " allocations and " << asked.bytes / units
                   << " bytes a unit, the largest block " << asked.largest << " bytes" << std::endl;
     };
