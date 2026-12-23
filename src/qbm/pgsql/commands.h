@@ -2159,25 +2159,12 @@ enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollbac
 /// other byte above 0x7F two. Every other encoding keeps all the bytes of such a character above 0x7F (ascii_safe).
 enum class scan_encoding : std::uint8_t { ascii_safe, sjis, two, gb18030, johab };
 
-/// What a string is read with, as the session reported it: standard_conforming_strings (off: a backslash escapes in '')
-/// and the client encoding. held() packs them in a byte above 1 for the string in flight they were changed under.
+/// What a string is read with: standard_conforming_strings (off: a backslash escapes in '') and the client encoding --
+/// the two settings that change where the server's scanner ends a literal.
 struct scan_settings {
     bool          scs      = true;
     scan_encoding encoding = scan_encoding::ascii_safe;
-    [[nodiscard]] std::uint8_t
-    held() const noexcept {
-        return static_cast<std::uint8_t>(2u | (scs ? 4u : 0u) | (static_cast<unsigned>(encoding) << 3));
-    }
-    [[nodiscard]] static scan_settings
-    of_held(std::uint8_t held) noexcept {
-        return {(held & 4u) != 0, static_cast<scan_encoding>(held >> 3)};
-    }
 };
-/// `key` names one of them.
-[[nodiscard]] inline bool
-is_scan_setting(std::string_view key) noexcept {
-    return key == "standard_conforming_strings" || key == "client_encoding";
-}
 
 /// A simple query's text read token by token as PostgreSQL's scanner reads it -- blanks; `--` comments to a newline (\n
 /// or \r) and nested `/* */` ones; '' and E'' strings (a backslash escapes in E'', and in '' when
@@ -2546,8 +2533,10 @@ first_statement_end(std::string_view sql) noexcept {
 /// statement sent while the record of a block lost with its session is armed would end (refuse_lost_block_end_()). No
 /// answer here is the safe one -- a string that ends nothing refused, or an end sent --: it is the server's reading of the
 /// string with `read`, the settings the session reported when the string leaves. A prepared statement is one statement,
-/// parsed when it was prepared: its leading keywords decide, which no setting changes. Not read: a setting the server
-/// changed by itself (a configuration reload) and has not reported yet -- no client knows it.
+/// parsed when it was prepared: its leading keywords decide, which no setting changes. Not known here, nor to any
+/// client: a setting a configuration reload changed under the session since its last answer -- the server reads the next
+/// string with the new value and reports it at that string's end; a string whose reading depends on it is then read
+/// with the old one.
 [[nodiscard]] inline txn_end
 string_ends_first(ISqlQuery const &query, scan_settings read) {
     const auto info = query.describe();
@@ -2570,8 +2559,8 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
     return txn_end::none;
 }
 
-/// What a string in flight leaves at its session's end, its statements read in order as the server runs them (Huly
-/// QB-1283). `how`: an end it sent that may have ended something, and was never answered -- a PREPARE TRANSACTION
+/// What a string in flight leaves at its session's end under one reading, its statements in order as the server runs
+/// them (Huly QB-1283). `how`: an end it sent that may have ended something, and was never answered -- a PREPARE TRANSACTION
 /// (prepare_in_doubt, whatever else the string holds), else a COMMIT, an END or a COMMIT AND CHAIN reached with work to
 /// end (commit_in_doubt): the block open before the string, or any statement since the last end that is not a BEGIN --;
 /// none when no statement of it committed anything: no such end, or each one right behind a ROLLBACK or another end. A
@@ -2614,11 +2603,41 @@ string_block_at_end(ISqlQuery const &query, scan_settings read) {
     return last;
 }
 
-/// Whether a statement of `query` may have committed, or prepared, a transaction -- string_block_at_end()'s `how` --:
-/// what makes a block's end sent and unanswered when the session ends (Database::end_in_flight_()).
+/// Every reading a server may have made of a string in flight, `f(scan_settings)` once for each. The session's reported
+/// settings are not the ones the server read the string with: a string that sets one is read whole with the value before,
+/// and a configuration reload changes one under the session, unreported until the end of the next string, which the
+/// server reads with the new value. So a simple query is read with backslash escapes off and on where its text holds a
+/// backslash, and by each rule of scan_encoding where it holds a byte above 0x7F; once when it holds neither, as is any
+/// other query (a prepared statement is its first statement, which no setting changes).
+template <typename F>
+inline void
+each_reading(ISqlQuery const &query, F &&f) {
+    const auto info  = query.describe();
+    bool       slash = false, high = false;
+    if (info.kind == query_kind::simple)
+        for (const char c : info.sql) {
+            slash |= c == '\\';
+            high |= static_cast<unsigned char>(c) > 0x7F;
+        }
+    for (unsigned rule = 0; rule <= (high ? static_cast<unsigned>(scan_encoding::johab) : 0u); ++rule) {
+        f(scan_settings{true, static_cast<scan_encoding>(rule)});
+        if (slash)
+            f(scan_settings{false, static_cast<scan_encoding>(rule)});
+    }
+}
+
+/// Whether a statement of `query` may have committed, or prepared, a transaction -- string_block_at_end()'s `how` under
+/// any reading of each_reading(): where the readings differ the module does not know which the server made, and the
+/// answer is the one that tells less, in doubt --: what makes a block's end sent and unanswered when the session ends
+/// (Database::end_in_flight_()).
 [[nodiscard]] inline plain_end
-string_commits(ISqlQuery const &query, scan_settings read) {
-    return string_block_at_end(query, read).how;
+string_commits(ISqlQuery const &query) {
+    plain_end worst = plain_end::none;
+    each_reading(query, [&](scan_settings read) {
+        if (const plain_end how = string_block_at_end(query, read).how; worst < how)
+            worst = how;
+    });
+    return worst;
 }
 
 } // namespace qb::pg::detail
