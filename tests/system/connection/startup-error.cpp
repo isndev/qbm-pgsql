@@ -14496,10 +14496,11 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
         auto told = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(a_string_in_flight_then_commits(db, true, row.held, second.dsn(), sent, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 3; }, 5s));
-        if (!row.reported.first.empty())
+        if (!row.reported.first.empty()) {
             ASSERT_TRUE(
                 qb::pg::test::pump_until([&] { return db.parameter_status(row.reported.first) == std::string_view{row.reported.second}; }, 5s))
                 << "the premise: the client read the report";
+        }
         ASSERT_EQ(*told, "<not told>") << "the premise: the string in flight";
         db.disconnect();
         ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
