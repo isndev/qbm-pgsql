@@ -2491,30 +2491,15 @@ string_ends_first(ISqlQuery const &query, bool scs) {
     return txn_end::none;
 }
 
-/// Whether `query` holds a COMMIT, an END or a PREPARE TRANSACTION, wherever in its string: what makes a block's end
-/// sent and unanswered when the session ends (Database::end_in_flight_()).
-[[nodiscard]] inline plain_end
-string_commits(ISqlQuery const &query, bool scs) {
-    const auto info = query.describe();
-    if (info.kind == query_kind::commit)
-        return plain_end::commit_in_doubt;
-    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
-        return plain_end::none;
-    plain_end found = plain_end::none;
-    sql_scan  scan{info.sql, scs};
-    for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
-        if (v.end == txn_end::prepare)
-            return plain_end::prepare_in_doubt;
-        if (v.end == txn_end::commit || v.end == txn_end::commit_chain)
-            found = plain_end::commit_in_doubt;
-    }
-    return found;
-}
-
-/// The block a string in flight leaves at its session's end, read to the last of its statements that ends or opens one
-/// (Huly QB-1283): `opens`, that statement opens one -- BEGIN, START TRANSACTION, AND CHAIN, the library's BEGIN --, whose
-/// end never left; else `how`, the end it sent and never had answered -- a COMMIT, an END (commit_in_doubt), a PREPARE
-/// TRANSACTION (prepare_in_doubt) --, or none: a ROLLBACK, or no such statement (the block open before it is lost).
+/// What a string in flight leaves at its session's end, its statements read in order as the server runs them (Huly
+/// QB-1283). `how`: an end it sent that may have ended something, and was never answered -- a PREPARE TRANSACTION
+/// (prepare_in_doubt, whatever else the string holds), else a COMMIT, an END or a COMMIT AND CHAIN reached with work to
+/// end (commit_in_doubt): the block open before the string, or any statement since the last end that is not a BEGIN --;
+/// none when no statement of it committed anything: no such end, or each one right behind a ROLLBACK or another end. A
+/// later ROLLBACK takes nothing back from it: `INSERT; COMMIT; ROLLBACK` committed. The answer is in doubt, never "the
+/// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
+/// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN, the library's
+/// BEGIN --, the block open at the end, whose own end never left.
 struct block_at_end {
     bool      opens = false;
     plain_end how   = plain_end::none;
@@ -2528,19 +2513,31 @@ string_block_at_end(ISqlQuery const &query, bool scs) {
         return {false, plain_end::commit_in_doubt};
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return {};
-    block_at_end last;
     sql_scan     scan{info.sql, scs};
+    block_at_end last;
+    bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
     for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
-        if (v.begins || v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain)
-            last = {true, plain_end::none};
-        else if (v.end == txn_end::commit)
-            last = {false, plain_end::commit_in_doubt};
-        else if (v.end == txn_end::prepare)
-            last = {false, plain_end::prepare_in_doubt};
-        else if (v.end == txn_end::rollback)
-            last = {};
+        if (v.begins) {
+            last.opens = true;
+        } else if (v.end == txn_end::none) {
+            work = true;
+        } else {
+            if (v.end == txn_end::prepare)
+                last.how = plain_end::prepare_in_doubt;
+            else if (work && last.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
+                last.how = plain_end::commit_in_doubt;
+            work       = false;
+            last.opens = v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain;
+        }
     }
     return last;
+}
+
+/// Whether a statement of `query` may have committed, or prepared, a transaction -- string_block_at_end()'s `how` --:
+/// what makes a block's end sent and unanswered when the session ends (Database::end_in_flight_()).
+[[nodiscard]] inline plain_end
+string_commits(ISqlQuery const &query, bool scs) {
+    return string_block_at_end(query, scs).how;
 }
 
 } // namespace qb::pg::detail
