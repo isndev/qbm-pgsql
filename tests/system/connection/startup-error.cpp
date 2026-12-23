@@ -14277,3 +14277,232 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
         qb::pg::test::pump_for(5ms);
     }
 }
+
+namespace startup_error_test {
+/// The settings a session reports before its first ReadyForQuery (ParameterStatus).
+using Settings = std::vector<std::pair<std::string, std::string>>;
+/// A session that reports `settings`, then: `ahead` statements answered inside a block, one string read and never
+/// answered -- `reported` said during its flight (a ParameterStatus; none when its key is empty) --, the link held until
+/// the client closes it.
+inline Script
+a_session_holding_a_string(Settings const &settings, int ahead, std::pair<std::string, std::string> const &reported = {}) {
+    Script script{say(authentication_ok())};
+    for (auto const &[key, value] : settings)
+        script.push_back(say(parameter_status(key, value)));
+    script.push_back(say(ready_for_query()));
+    for (int at = 0; at < ahead; ++at) {
+        script.push_back(read_query());
+        script.push_back(say(together({command_complete(at == 0 ? "BEGIN" : "SELECT 1"), backend_msg('Z', {'T'})})));
+    }
+    script.push_back(read_query());
+    if (!reported.first.empty())
+        script.push_back(say(parameter_status(reported.first, reported.second)));
+    script.push_back(read_until_closed());
+    return script;
+}
+} // namespace startup_error_test
+
+// A string is read with the settings its session reported, as the server reads it: in a client encoding whose
+// characters hold bytes under 0x80 after their first (SJIS, SHIFT_JIS_2004, BIG5, GBK, GB18030), the byte 0x5C that ends
+// such a character is no backslash -- it escapes no quote in an E'' literal, nor in a '' one with
+// standard_conforming_strings off --, and one inside a dollar quote's tag ends no tag; a single-byte katakana of SJIS takes
+// no byte after it. After a plain block lost with its session, on a session that reports the encoding: a string whose
+// COMMIT stands behind such a literal is refused, never sent; one whose COMMIT is inside the literal, or inside the dollar
+// quote, ends nothing and is sent. The same bytes on a session that reports UTF8 hold a backslash (Huly QB-1283).
+TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClientEncoding) {
+    using namespace startup_error_test;
+    struct Row {
+        char const *name;
+        Settings    settings;
+        std::string text;
+        bool        refused;
+    };
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    for (auto const &row :
+         {Row{"SJIS: the trail byte 0x5C escapes no quote", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C'; COMMIT; --'", true},
+          Row{"SJIS: a backslash after that character escapes the quote",
+              {{"client_encoding", "SJIS"}},
+              "SELECT E'\x83\x5C\\'; COMMIT; --'",
+              false},
+          Row{"SJIS: the trail byte 0x5C in a dollar quote's tag",
+              {{"client_encoding", "SJIS"}},
+              "SELECT $t\x83\x5C$ ; COMMIT; $t\x83\x5C$",
+              false},
+          Row{"SJIS: a single-byte katakana, then a backslash", {{"client_encoding", "SJIS"}}, "SELECT E'\xB1\\'; COMMIT; --'", false},
+          Row{"SHIFT_JIS_2004", {{"client_encoding", "SHIFT_JIS_2004"}}, "SELECT E'\x83\x5C'; COMMIT; --'", true},
+          Row{"BIG5", {{"client_encoding", "BIG5"}}, "SELECT E'\xA4\x5C'; COMMIT; --'", true},
+          Row{"GBK, standard_conforming_strings off",
+              {{"client_encoding", "GBK"}, {"standard_conforming_strings", "off"}},
+              "SELECT '\x81\x5C'; COMMIT; --'",
+              true},
+          Row{"GB18030", {{"client_encoding", "GB18030"}}, "SELECT E'\x81\x5C'; COMMIT; --'", true},
+          Row{"the same bytes in UTF8: a backslash", {{"client_encoding", "UTF8"}}, "SELECT E'\x83\x5C'; COMMIT; --'", false}}) {
+        SCOPED_TRACE(row.name);
+        Backend first({a_session_holding_a_string({}, 2)}); // BEGIN, SELECT 1: a plain block, lost with the session
+        Script  next{say(authentication_ok())};
+        for (auto const &[key, value] : row.settings)
+            next.push_back(say(parameter_status(key, value)));
+        next.insert(next.end(), {say(ready_for_query()), read_query(), say(together({command_complete("SELECT 1"), ready_for_query()}))});
+        Backend second({next});
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        lose_a_plain_block(db);
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
+        auto r = qb::io::async::run_sync(db.execute(row.text));
+        if (row.refused) {
+            EXPECT_EQ(said(r), lost);
+            EXPECT_EQ(second.queries(), 0) << "refused, never sent";
+        } else {
+            EXPECT_EQ(said(r), "ok");
+            EXPECT_EQ(second.queries(), 1) << "sent";
+        }
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return first.ended() && second.ended(); }, 5s));
+    }
+}
+
+// A string in flight when its session ends is read with the settings the server read it with. In a client encoding whose
+// characters hold bytes under 0x80, a COMMIT behind a literal that ends in such a character is in flight: the string and
+// the next session's COMMIT are told the outcome is unknown, never "nothing of it was committed"; a COMMIT inside the
+// literal is none. A setting the string is read with, reported changed during the flight -- the string set
+// standard_conforming_strings, or the client encoding, and the server said so before the link went: a server of 13 and
+// before at once, a later one at the string's end --: the server read the whole string when it arrived, with the values
+// before; a reload of its own reads the same to the client, so the answer is the reading that tells less, in doubt when
+// either holds a COMMIT. A string that only sets it carries no end (Huly QB-1283).
+TEST(PgsqlStartupError, AStringInFlightIsReadWithTheSettingsTheServerReadItWith) {
+    using namespace startup_error_test;
+    const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
+    const std::string loss = "database disconnected by client";
+    struct Row {
+        char const                         *name;
+        Settings                            settings;
+        std::string                         held;
+        std::pair<std::string, std::string> reported; ///< during the flight; no key: nothing
+        char const                         *own;      ///< what the string is told: in doubt, or the loss
+        char const                         *next;     ///< the next session's COMMIT: "lost" or "doubt"
+    };
+    for (auto const &row :
+         {Row{"SJIS: a COMMIT behind E'<83 5C>'", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
+          Row{"SJIS: a COMMIT inside E'<83 5C>\\'...'", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C\\'; COMMIT; --'", {}, "loss", "lost"},
+          Row{"BIG5: a COMMIT behind E'<A4 5C>'", {{"client_encoding", "BIG5"}}, "SELECT E'\xA4\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
+          Row{"standard_conforming_strings off: a COMMIT inside 'a\\'...'",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT 'a\\'; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
+          Row{"standard_conforming_strings off: a COMMIT behind 'a\\\\'",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT 'a\\\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"the string sets standard_conforming_strings off, reported in flight",
+              {{"standard_conforming_strings", "on"}},
+              "SET standard_conforming_strings = off; SELECT 'a\\'; COMMIT; --'",
+              {"standard_conforming_strings", "off"},
+              "doubt",
+              "doubt"},
+          Row{"the string sets the client encoding, reported in flight",
+              {{"client_encoding", "SJIS"}},
+              "SET client_encoding = 'UTF8'; SELECT E'\x83\x5C'; COMMIT; --'",
+              {"client_encoding", "UTF8"},
+              "doubt",
+              "doubt"},
+          Row{"standard_conforming_strings reported on in flight: either reading",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT 'a\\'; COMMIT; --'",
+              {"standard_conforming_strings", "on"},
+              "doubt",
+              "doubt"},
+          Row{"a string that only sets it",
+              {{"standard_conforming_strings", "on"}},
+              "SET standard_conforming_strings = off",
+              {"standard_conforming_strings", "off"},
+              "loss",
+              "lost"}}) {
+        SCOPED_TRACE(row.name);
+        Backend     first({a_session_holding_a_string(row.settings, 2, row.reported)});
+        TxResponder second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto sent = std::make_shared<bool>(false);
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(a_string_in_flight_then_commits(db, true, row.held, second.dsn(), sent, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 3; }, 5s));
+        if (!row.reported.first.empty())
+            ASSERT_TRUE(
+                qb::pg::test::pump_until([&] { return db.parameter_status(row.reported.first) == std::string_view{row.reported.second}; }, 5s))
+                << "the premise: the client read the report";
+        ASSERT_EQ(*told, "<not told>") << "the premise: the string in flight";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        std::vector<std::string> parts;
+        for (std::size_t from = 0; from <= told->size();) {
+            const auto to = std::min(told->find(" | ", from), told->size());
+            parts.push_back(told->substr(from, to - from));
+            from = to + 3;
+        }
+        ASSERT_EQ(parts.size(), 4u) << *told;
+        if (std::string{row.own} == "doubt")
+            EXPECT_EQ(parts[0].rfind("IN DOUBT: " + loss, 0), 0u) << parts[0];
+        else
+            EXPECT_EQ(parts[0], loss);
+        EXPECT_EQ(parts[1], "connected");
+        if (std::string{row.next} == "lost")
+            EXPECT_EQ(parts[2], lost) << "no statement of the string committed anything";
+        else
+            EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected", 0), 0u) << parts[2];
+        EXPECT_EQ(second.read(), "COMMIT") << "refused, never sent; the COMMIT after it goes out";
+        EXPECT_EQ(parts[3], "ok");
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 5s));
+    }
+}
+
+namespace startup_error_test {
+/// A plain block lost with its session on `first`; on `second`, `text` prepared as a statement, then executed: what its
+/// execution is told.
+qb::io::async::task<void>
+a_prepared_statement_after_a_lost_block(qb::pg::tcp::database &db, std::string first, std::string second, std::string text,
+                                        std::shared_ptr<std::string> told) {
+    (void) co_await db.connect(first);
+    (void) co_await db.begin();
+    (void) co_await db.execute("SELECT 1");
+    db.disconnect();
+    (void) co_await db.connect(second);
+    db.prepare("startup_error_one_statement", text, qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error);
+    *told = said(co_await db.execute("startup_error_one_statement", qb::pg::detail::QueryParams{}));
+}
+} // namespace startup_error_test
+
+// A prepared statement is one statement, parsed by the server when it was prepared: its first statement's leading
+// keywords say how it ends a block, and nothing behind its first `;` is read -- the tail of a literal that was one token
+// under the setting it was prepared with (a '' literal with a backslash before its quote, standard_conforming_strings
+// off then) is no COMMIT. Executed after a plain block lost with its session: such a statement ends nothing and is sent; a
+// prepared COMMIT is refused (Huly QB-1283).
+TEST(PgsqlStartupError, APreparedStatementIsReadAsTheOneStatementItIs) {
+    using namespace startup_error_test;
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    struct Row {
+        std::string text;
+        bool        refused;
+    };
+    for (auto const &row : {Row{"SELECT 'a\\'; COMMIT; --'", false}, Row{"COMMIT", true}, Row{"; ; end", true}, Row{"SELECT 1", false}}) {
+        SCOPED_TRACE(row.text);
+        TxResponder first, second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        auto                  told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(a_prepared_statement_after_a_lost_block(db, first.dsn(), second.dsn(), row.text, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        if (row.refused)
+            EXPECT_EQ(*told, lost);
+        else
+            EXPECT_EQ(*told, "ok") << "a statement that ends nothing: sent";
+        db.disconnect();
+        qb::pg::test::pump_for(5ms);
+    }
+}
