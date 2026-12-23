@@ -13733,6 +13733,152 @@ TEST(PgsqlStartupError, AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsO
     }
 }
 
+namespace startup_error_test {
+/// How a block ends in flight, for a session the server has ended already: by a statement of the program, by commit(),
+/// or by the unit that owns the block.
+enum class EndBy { statement, commit, unit };
+/// A block with one INSERT, its session open; then, once `*go`, its end -- `sql`, commit(), or the return of its unit.
+qb::io::async::task<void>
+a_block_ended_once(qb::pg::tcp::database &db, EndBy by, std::string sql, std::shared_ptr<bool> go, std::shared_ptr<std::string> open,
+                   std::shared_ptr<std::string> told) {
+    auto wait = [go]() -> qb::io::async::task<void> {
+        while (!*go)
+            co_await qb::io::async::sleep(std::chrono::milliseconds(1));
+    };
+    if (by == EndBy::unit) {
+        auto r = co_await qb::pg::with_transaction(db, [open, &wait](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+            *open = said(co_await tr.execute(insert(4)));
+            co_await wait();
+        });
+        *told  = said(r);
+        co_return;
+    }
+    const std::string begun = said(co_await db.begin());
+    *open                   = begun == "ok" ? said(co_await db.execute(insert(4))) : begun;
+    co_await wait();
+    *told = by == EndBy::commit ? said(co_await db.commit()) : said(co_await db.execute(sql));
+}
+/// A hook that accepts the session and leaves a COMMIT queued on it, awaited by a coroutine of its own.
+qb::io::async::task<void>
+a_commit_of_the_hook(qb::pg::handshake_session hs, std::shared_ptr<std::string> told) {
+    *told = said(co_await hs.execute("COMMIT"));
+}
+qb::io::async::task<bool>
+a_hook_leaving_a_commit(qb::pg::handshake_session &hs, std::shared_ptr<std::string> told) {
+    qb::io::async::coro_scheduler().spawn(a_commit_of_the_hook(hs, told));
+    co_return true;
+}
+} // namespace startup_error_test
+
+// The server ends a session no query is in flight on -- an idle timeout, an administrator, a shutdown: its FATAL, then the
+// link's close --, and the program's next statement leaves between the two: the FATAL read, the close not read yet. That
+// statement is in flight when the link goes, and it is told once, by its own error, whatever it is and whoever sent it. A
+// block's end -- COMMIT, commit(), a unit's COMMIT, a COMMIT later in its string, a PREPARE TRANSACTION -- reads as in
+// doubt, the client not knowing whether the server read it; any other statement reads the loss. error() stays the
+// server's FATAL, and the next session's COMMIT reads what became of the block, once (Huly QB-1283).
+TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) {
+    struct Server {
+        char const *name, *code, *text;
+    };
+    struct Row {
+        char const *name;
+        EndBy       by;
+        std::string sql;  ///< the statement, where the program writes it
+        std::string told; ///< what it is told
+        std::string next; ///< what the next session's COMMIT is told; empty: ok
+    };
+    const std::string in_doubt = "may have been committed", prepared = "prepared transaction may exist on the server";
+    for (auto const &server :
+         {Server{"idle in a transaction", "25P03", "terminating connection due to idle-in-transaction timeout"},
+          Server{"an administrator, or a shutdown", "57P01", "terminating connection due to administrator command"},
+          Server{"an idle session", "57P05", "terminating connection due to idle-session timeout"}}) {
+        for (auto const &row :
+             {Row{"COMMIT", EndBy::statement, "COMMIT", in_doubt, in_doubt}, Row{"commit()", EndBy::commit, "", in_doubt, in_doubt},
+              Row{"INSERT; COMMIT", EndBy::statement, "INSERT INTO t VALUES (5); COMMIT", in_doubt, in_doubt},
+              Row{"PREPARE TRANSACTION", EndBy::statement, "PREPARE TRANSACTION 'g'", prepared, prepared},
+              Row{"a unit", EndBy::unit, "", in_doubt, ""},
+              Row{"SELECT", EndBy::statement, "SELECT 1", "database disconnected", "nothing of it was committed"}}) {
+            SCOPED_TRACE(std::string{server.name} + ", " + row.name);
+            Backend first(
+                {{say(authentication_ok()), say(ready_for_query()), read_query(),
+                  say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})), read_query(),
+                  say(together({command_complete("INSERT 0 1"), backend_msg('Z', {'T'})})), say(fatal(server.code, server.text)),
+                  read_query()}});
+            TxResponder second;
+            ASSERT_TRUE(first.listening() && second.listening());
+            auto                  go   = std::make_shared<bool>(false);
+            auto                  open = std::make_shared<std::string>("<not told>"), told = std::make_shared<std::string>("<not told>");
+            int                   lost = 0, completed = 0;
+            qb::pg::tcp::database db;
+            db.on_disconnected([&lost](qb::io::down_reason) { ++lost; });
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+            qb::io::async::coro_scheduler().spawn(a_block_ended_once(db, row.by, row.sql, go, open, told));
+            ASSERT_TRUE(
+                qb::pg::test::pump_until([&] { return *open != "<not told>" && std::string_view{db.error().code} == server.code; }, 10s))
+                << "the premise: the block open, the FATAL read with no query in flight: " << *open << ", " << db.error().what();
+            ASSERT_EQ(*open, "ok");
+            ASSERT_TRUE(db.in_transaction()) << "the premise: the client has not read the link's end";
+            db.on_query_complete([&completed](qb::pg::query_info const &) { ++completed; });
+            *go = true;
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>" && lost != 0; }, 10s)) << *told;
+            EXPECT_NE(told->find(row.told), std::string::npos) << *told;
+            EXPECT_EQ(told->rfind("IN DOUBT: ", 0) == 0, row.by != EndBy::statement || row.sql != "SELECT 1") << *told;
+            EXPECT_EQ(completed, 1) << "one query completed after the FATAL, once";
+            EXPECT_EQ(std::string{db.error().code}, server.code) << "error() is the server's FATAL: " << db.error().what();
+            EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 10s));
+            first.join();
+            EXPECT_TRUE(first.scripted()) << "the server read the statement, then closed the link";
+
+            db.on_query_complete(nullptr);
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
+            const std::string next = said(qb::io::async::run_sync(db.execute("COMMIT")));
+            if (row.next.empty()) {
+                EXPECT_EQ(next, "ok") << "the unit was told: nothing is left for the next session";
+            } else {
+                EXPECT_NE(next.find(row.next), std::string::npos) << next;
+                EXPECT_EQ(said(qb::io::async::run_sync(db.execute("COMMIT"))), "ok") << "once";
+            }
+            EXPECT_EQ(second.read(), "COMMIT");
+            db.disconnect();
+            qb::pg::test::pump_for(1ms);
+        }
+    }
+}
+
+// The same end of a session, by the client: the server refuses the LISTEN a reconnection replays, and the attempt drops
+// its link with a COMMIT the handshake hook left queued in flight on it. That COMMIT is told once, in doubt, and the run
+// goes on to its next attempt with the replay's error (Huly QB-1283).
+TEST(PgsqlStartupError, AStatementOfTheHookInFlightWhenTheReplayFailsIsToldOnce) {
+    Backend backend(
+        {{say(authentication_ok()), say(ready_for_query()), read_query(), say(command_complete("LISTEN")), say(ready_for_query())},
+         {say(authentication_ok()), say(ready_for_query()), read_query(), until_released(),
+          say(together({error_response("ERROR", "25006", "cannot execute LISTEN during recovery"), ready_for_query()})), read_query(),
+          read_until_closed()}});
+    ASSERT_TRUE(backend.listening());
+    std::vector<std::string>         between;
+    std::vector<qb::io::down_reason> downs;
+    auto                             told = std::make_shared<std::string>("<not told>");
+    qb::pg::tcp::database            db;
+    db.enable_auto_reconnect(two_attempts(db, between, 1));
+    db.on_down([&downs](qb::io::down_reason r) { downs.push_back(r); });
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool hooked = false;
+    db.set_handshake([told, &hooked](qb::pg::handshake_session &hs) {
+        hooked = true;
+        return a_hook_leaving_a_commit(hs, told);
+    });
+    ASSERT_TRUE(db.listen(std::string("startup_error_channel"), qb::pg::discard_query, qb::pg::discard_error).await())
+        << "the first session's LISTEN failed: " << db.error().what();
+    ASSERT_TRUE(qb::pg::test::pump_until([&hooked] { return hooked; }, 15s)) << "the hook of the second session never ran";
+    qb::pg::test::pump_for(5ms); // the coroutine the hook spawned queues its COMMIT behind the LISTEN, unanswered until then
+    backend.release();
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return !downs.empty() && *told != "<not told>"; }, 15s)) << *told;
+    const auto o = outcome_of(backend, db, false);
+    ASSERT_TRUE(o.scripted) << "the backend's script did not run whole: the COMMIT was not sent behind the replay";
+    EXPECT_NE(told->find("may have been committed"), std::string::npos) << *told;
+    EXPECT_EQ(o.what, "reconnection attempts exhausted -- the last attempt: cannot execute LISTEN during recovery (SQLSTATE 25006)");
+}
+
 // A unit answers for the block plain SQL left open on its own session from what that session left, whatever follows
 // before it resumes: its body ended its own block, opened another by plain SQL and inserted 3 there (every reply ok),
 // then did other work while the session ended (disconnect()) and the connection was connected to another server. There,
