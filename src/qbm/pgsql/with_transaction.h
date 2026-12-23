@@ -114,6 +114,59 @@ plain_block_open(Transaction const &tr, std::uint64_t session, bool alive) noexc
     return alive && tr.sessions_ended_now() == session && tr.in_transaction() && !tr.block_owned();
 }
 
+/// The ROLLBACK of a block the unit ends, awaited; nothing is sent once the connection is gone (while_alive). This and
+/// the three below keep out of the unit's own frame what few units reach: a coroutine's frame holds what every one of
+/// its waits may keep, whichever a run takes, and with the waits of a failed BEGIN, of a block its body ended and of a
+/// failed COMMIT the unit's frame had outgrown the frame pool -- an aligned ::operator new and its delete at every unit,
+/// which 3.3.0's did not make. The unit's frame holds BEGIN, the body and COMMIT; these take theirs from the pool, on
+/// the paths that need them (Huly QB-1283).
+inline qb::io::async::task<void>
+unit_rollback(Transaction &tr, liveness const &alive) {
+    (void) co_await while_alive<resultset>(alive, [&tr] { return tr.rollback(); });
+}
+
+/// At a sync point, the ROLLBACK of the unit's block if the server's word leaves it open: after a BEGIN whose string
+/// opened the block then failed, after a COMMIT that failed.
+inline qb::io::async::task<void>
+unit_rollback_at_sync_point(Transaction &tr, block_owner const &owner) {
+    (void) co_await while_alive<void>(owner.alive, [&tr] { return sync_point(tr); });
+    if (owner.watch->live())
+        (void) co_await while_alive<resultset>(owner.alive, [&tr] { return tr.rollback(); });
+}
+
+/// The end of a unit whose body ended the block itself: how it ended is its outcome (body_ended_failure()).
+/// A block open now that plain SQL opened on the unit's own session -- the body's `COMMIT; BEGIN`, or another
+/// coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
+/// 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
+/// when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
+/// stands. On a session it did not begin in, nothing is sent: a block plain SQL left open there when that session
+/// ended -- its record says, whatever came after, its connection destroyed too -- was never committed (3.3.0's
+/// refusal) or its COMMIT was in flight: the unit's failure. A block a unit or a stream opened is its owner's.
+inline qb::io::async::task<std::optional<error::db_error>>
+unit_end_after_its_body_ended_the_block(Transaction &tr, block_owner const &owner, std::uint64_t session) {
+    auto failure = body_ended_failure(*owner.watch);
+    if (plain_block_open(tr, session, owner.alive.alive())) {
+        if (failure) {
+            (void) co_await while_alive<resultset>(owner.alive, [&tr] { return tr.rollback(); });
+        } else if (auto c = co_await while_alive<resultset>(owner.alive, [&tr] { return tr.commit(); }); !c.ok()) {
+            (void) co_await while_alive<void>(owner.alive, [&tr] { return sync_point(tr); });
+            if (plain_block_open(tr, session, owner.alive.alive()))
+                (void) co_await while_alive<resultset>(owner.alive, [&tr] { return tr.rollback(); });
+            failure = c.error();
+        }
+    } else if (!failure) { // what the unit's own session left of a plain block, in its record
+        failure = lost_block_failure(owner.alive.lost_in_session(session));
+    }
+    co_return failure;
+}
+
+/// The unit's failure, as its frame is told it once resumed (resumed_error()): built out of the unit's frame.
+template <typename T>
+[[nodiscard]] QB_NOINLINE ::qb::pg::Reply<T>
+unit_failed(liveness const &alive, error::db_error err) {
+    return ::qb::pg::Reply<T>::failure(resumed_error(alive, std::move(err)));
+}
+
 /**
  * @brief Shared implementation: BEGIN, the body, then what the server said of THIS block decides (Huly QB-1283).
  * @details The unit's BEGIN arms the record of the block it opens (block_watch); every decision after the body, after
@@ -137,19 +190,16 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     const std::uint64_t session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
     auto                b       = co_await begin_watched(tr, mode, owner.watch);
     if (watch.not_opened) // its BEGIN found a block open: another unit's, begun since the test above
-        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, nested_transaction_error()));
+        co_return unit_failed<T>(owner.alive, nested_transaction_error());
     if (!b.ok() || owner.alive.finished()) { // its BEGIN failed, or its connection is gone: the body never runs
-        if (watch.live()) {                  // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
-            (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
-            if (watch.live())
-                (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-        }
-        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, b.error())); // ok only with the connection gone
+        if (watch.live())                    // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
+            co_await unit_rollback_at_sync_point(tr, owner);
+        co_return unit_failed<T>(owner.alive, b.error()); // ok only with the connection gone
     }
 
     enum class Catch : std::uint8_t { none, transaction_abort, rethrow };
     Catch                          which = Catch::none;
-    std::optional<error::db_error> abort_err;
+    std::optional<error::db_error> failure; // what the unit answers where it fails after its BEGIN: one answer, at the end
     std::exception_ptr             rethrow_ex;
     using held_type = std::conditional_t<std::is_void_v<T>, bool, T>;
     std::optional<held_type> value;
@@ -162,8 +212,8 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
             value.emplace(co_await std::invoke(std::forward<F>(f), tr));
         }
     } catch (::qb::pg::transaction_abort const &ab) {
-        which     = Catch::transaction_abort;
-        abort_err = ab.err;
+        which   = Catch::transaction_abort;
+        failure = ab.err;
     } catch (...) {
         which      = Catch::rethrow;
         rethrow_ex = std::current_exception();
@@ -183,49 +233,23 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // Never a ROLLBACK to a block a unit or a stream owns: another unit's may be open by now. Its own block, or one
         // plain SQL left open after the body ended it, is rolled back, as through 3.3.0.
         if (watch.live() || plain_block_open(tr, session, owner.alive.alive()))
-            (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-        if (which == Catch::transaction_abort)
-            co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*abort_err)));
-        std::rethrow_exception(rethrow_ex);
+            co_await unit_rollback(tr, owner.alive);
+        if (which == Catch::rethrow)
+            std::rethrow_exception(rethrow_ex);
+    } else if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how is its outcome
+        failure = co_await unit_end_after_its_body_ended_the_block(tr, owner, session);
+    } else if (watch.state == block_watch::state_type::failed) { // a statement of the body failed and the body went on
+        co_await unit_rollback(tr, owner.alive);
+        failure = failed_transaction_error();
+    } else if (auto c = co_await while_alive<resultset>(owner.alive, [&] { return tr.commit(); }); !c.ok()) {
+        // Its COMMIT failed: the status of that COMMIT's ReadyForQuery decides. E -- the block open and failed, nobody
+        // else can have begun --: ROLLBACK. I -- the server ended the block --: nothing is sent.
+        co_await unit_rollback_at_sync_point(tr, owner);
+        failure = c.error();
     }
-    if (watch.state == block_watch::state_type::ended) { // the body ended the block itself: how it ended is its outcome
-        auto failure = body_ended_failure(watch);
-        // A block open now that plain SQL opened on the unit's own session -- the body's `COMMIT; BEGIN`, or another
-        // coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
-        // 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
-        // when it answers a failure -- what the unit sends commits nothing of a failed unit; a COMMIT its body sent itself
-        // stands. On a session it did not begin in, nothing is sent: a block plain SQL left open there when that session
-        // ended -- its record says, whatever came after, its connection destroyed too -- was never committed (3.3.0's
-        // refusal) or its COMMIT was in flight: the unit's failure. A block a unit or a stream opened is its owner's.
-        if (plain_block_open(tr, session, owner.alive.alive())) {
-            if (failure) {
-                (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-            } else if (auto c = co_await while_alive<resultset>(owner.alive, [&] { return tr.commit(); }); !c.ok()) {
-                (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
-                if (plain_block_open(tr, session, owner.alive.alive()))
-                    (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-                failure = c.error();
-            }
-        } else if (!failure) { // what the unit's own session left of a plain block, in its record
-            failure = lost_block_failure(owner.alive.lost_in_session(session));
-        }
-        if (failure)
-            co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, std::move(*failure)));
-        co_return succeed();
-    }
-    if (watch.state == block_watch::state_type::failed) { // a statement of the body failed and the body went on
-        (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-        co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, failed_transaction_error()));
-    }
-    auto c = co_await while_alive<resultset>(owner.alive, [&] { return tr.commit(); });
-    if (c.ok())
-        co_return succeed();
-    // Its COMMIT failed: the status of that COMMIT's ReadyForQuery decides. E -- the block open and failed, nobody else
-    // can have begun --: ROLLBACK. I -- the server ended the block --: nothing is sent.
-    (void) co_await while_alive<void>(owner.alive, [&] { return sync_point(tr); });
-    if (watch.live())
-        (void) co_await while_alive<resultset>(owner.alive, [&] { return tr.rollback(); });
-    co_return ::qb::pg::Reply<T>::failure(resumed_error(owner.alive, c.error()));
+    if (failure)
+        co_return unit_failed<T>(owner.alive, std::move(*failure));
+    co_return succeed();
 }
 
 } // namespace qb::pg::detail
