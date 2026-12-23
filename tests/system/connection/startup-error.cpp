@@ -13315,11 +13315,12 @@ TEST(PgsqlStartupError, AReceiverHandedAGapResumedAfterItsConsumersDestructionRe
     EXPECT_EQ((*got)->kind, qb::pg::notification_kind::gap);
 }
 
-// A hold of the streams' gate goes back with its owner at the session's end, and the next session's gate is open: the
-// last one out of the streams' block (its COMMIT held by the server), or the point behind an abandoned unit's ROLLBACK
-// (its INSERT held), holds the gate while a stream waits there; disconnect() ends the session -- the point is drained,
-// the last one out resumed by its failed COMMIT, each gives its hold back in that pass --: the waiting stream is told the
-// refusal; the connection connects again, and a stream there opens its block and delivers its rows (Huly QB-1283).
+// No hold of the streams' gate is left on it when the next session's stream begins: the last one out of the streams'
+// block (its COMMIT held by the server), or the point behind an abandoned unit's ROLLBACK (its INSERT held), holds the
+// gate while a stream waits there; disconnect() ends the session: the waiting stream is told the refusal, and the last
+// one out its COMMIT's outcome, before any session follows; the connection connects again, and a stream there opens its
+// block and delivers its rows. Red when the drained point gives nothing back. It does not tell a hold its owner gave
+// back from one the session's end would clear: no program was found in which the two differ (Huly QB-1283).
 TEST(PgsqlStartupError, AHoldOfAnEndedSessionLeavesTheNextSessionsGateOpen) {
     const std::string refusal = qb::pg::detail::pg_not_connected_error().what();
     for (const bool unit : {false, true}) {
@@ -13349,6 +13350,10 @@ TEST(PgsqlStartupError, AHoldOfAnEndedSessionLeavesTheNextSessionsGateOpen) {
         db.disconnect();
         ASSERT_TRUE(qb::pg::test::pump_until([&waiter] { return *waiter != "<not told>"; }, 5s)) << "the waiter never told";
         EXPECT_EQ(*waiter, refusal);
+        if (!unit) { // the last one out waits on nothing a later session gives: told with no server behind it
+            EXPECT_TRUE(qb::pg::test::pump_until([&holder] { return *holder != "<not told>"; }, 5s)) << "the last one out never told";
+            EXPECT_NE(holder->find("its outcome is unknown"), std::string::npos) << *holder;
+        }
         first.release();
         TxResponder second;
         ASSERT_TRUE(second.listening());
