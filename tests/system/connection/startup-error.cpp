@@ -13817,7 +13817,11 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           // The grammar takes a routine's definition as a statement of a body, a body in it (the server refuses the outer
           // definition once it has parsed the whole string): what follows the inner END is the outer body's.
           Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; END; COMMIT; END", false, nullptr},
-          Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; END; END; COMMIT", true, nullptr}}) {
+          Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; END; END; COMMIT", true, nullptr},
+          // Each statement of a body is read from its own first word: behind a definition, `begin atomic` is a column again.
+          Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int RETURN 1; SELECT begin atomic FROM (SELECT 1 AS begin) s; "
+              "END; COMMIT",
+              true, nullptr}}) {
         SCOPED_TRACE(row.text);
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());
