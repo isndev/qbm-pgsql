@@ -2224,7 +2224,8 @@ a_lost_block_then(qb::pg::tcp::database &db, std::string table, std::string ddl,
  * the literal's own mode, a backslash escaping its quote -- is in flight: the string and the next session's commit() are
  * told the outcome is unknown, and the server committed the row. A string `COMMIT; BEGIN; INSERT 7` leaves the block its
  * BEGIN opened open at the end, whose end never left: the next session's commit() is refused, nothing of it was
- * committed -- the row 7 is not there; the row 42 is. PostgreSQL 18.7.
+ * committed -- the row 7 is not there; the row 42 is. A COMMIT after a routine's body that labels a column `case` is a
+ * statement: the string and the next session's commit() are told the outcome is unknown. PostgreSQL 18.7.
  */
 TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock) {
     using namespace transaction_advanced_test;
@@ -2233,10 +2234,15 @@ TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLast
         char const *name;
         std::string sql;
         bool        next_in_doubt; ///< the next session's commit(): in doubt, or the lost block's refusal
+        char const *rows;          ///< the rows of 42 and of 7 the server committed
     };
     for (auto const &row :
-         {Row{"a COMMIT after a continued E'' literal", "SELECT E'x'\n'\\' ' ; COMMIT ; SELECT pg_sleep(1.5)", true},
-          Row{"COMMIT; BEGIN; INSERT 7", "COMMIT; BEGIN; INSERT INTO %t VALUES (7); SELECT pg_sleep(1.5)", false}}) {
+         {Row{"a COMMIT after a continued E'' literal", "SELECT E'x'\n'\\' ' ; COMMIT ; SELECT pg_sleep(1.5)", true, "1/0"},
+          Row{"COMMIT; BEGIN; INSERT 7", "COMMIT; BEGIN; INSERT INTO %t VALUES (7); SELECT pg_sleep(1.5)", false, "1/0"},
+          Row{"a COMMIT after a body that labels a column case",
+              "CREATE FUNCTION pg_temp.qb_at_end_label() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT; SELECT "
+              "pg_sleep(1.5)",
+              true, "1/0"}}) {
         SCOPED_TRACE(row.name);
         db_ = std::make_unique<qb::pg::tcp::database>();
         ASSERT_TRUE(qb::pg::test::pg_try_connect(*db_));
@@ -2258,7 +2264,7 @@ TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLast
         db_->disconnect();
         ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, std::chrono::seconds(15)));
         (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
-        EXPECT_NE(told->find("| rows 1/0"), std::string::npos) << "the premise: the server committed 42, never 7 -- " << *told;
+        EXPECT_NE(told->find(std::string{"| rows "} + row.rows), std::string::npos) << "the premise: what the server committed -- " << *told;
         EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
         if (row.next_in_doubt)
             EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
@@ -2270,13 +2276,14 @@ TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLast
 }
 
 /**
- * @brief A function or procedure whose body is BEGIN ATOMIC ... END is one statement, as psql splits it: its body's `;`
- *        and END end no block -- sent after a block lost with its session, it runs, and the record of that block holds
- *        (Huly QB-1283).
+ * @brief A function or procedure whose body is BEGIN ATOMIC ... END is one statement, as the server's grammar splits it:
+ *        its body's `;` and END end no block -- sent after a block lost with its session, it runs, and the record of that
+ *        block holds (Huly QB-1283).
  *
  * begin(), an INSERT of 43, the session ended by disconnect(); on the next session the DDL -- a SQL-standard body, one with
- * a CASE ... END inside it, a procedure's, and the control, a quoted body -- succeeds, and the program's commit() of the
- * lost block is refused: nothing of it was committed, the row is not there. PostgreSQL 18.7.
+ * a CASE ... END inside it, a procedure's, one that labels a column `end`, one with a label `end` behind a CASE ... END and
+ * a label `case`, and the control, a quoted body -- succeeds, and the program's commit() of the lost block is refused:
+ * nothing of it was committed, the row is not there. PostgreSQL 18.7.
  */
 TEST_F(AdvancedTransactionTest, AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd) {
     using namespace transaction_advanced_test;
@@ -2286,6 +2293,9 @@ TEST_F(AdvancedTransactionTest, AFunctionWhoseBodyIsBeginAtomicIsOneStatementNev
           std::string{"create function pg_temp.qb_atomic_g(x int) returns int language sql begin atomic select case when "
                       "x > 0 then 1 else 0 end; end"},
           std::string{"CREATE PROCEDURE pg_temp.qb_atomic_p() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END"},
+          std::string{"CREATE OR REPLACE FUNCTION pg_temp.qb_atomic_e() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END"},
+          std::string{"create procedure pg_temp.qb_atomic_q() language sql begin atomic select case when true then 1 end end; "
+                      "select 2 case; end"},
           std::string{"CREATE OR REPLACE FUNCTION pg_temp.qb_atomic_h() RETURNS int LANGUAGE sql AS 'SELECT 1'"}}) {
         SCOPED_TRACE(ddl);
         db_ = std::make_unique<qb::pg::tcp::database>();

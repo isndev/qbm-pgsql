@@ -13779,7 +13779,7 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           Row{"SELECT E'x'\n'\\' ' ; COMMIT", true, nullptr}, Row{"SELECT E'x' -- c\n -- d\n'\\' ' ; COMMIT", true, nullptr},
           Row{"SELECT E'x'\n'\\' ; COMMIT '", false, nullptr}, Row{"SELECT 'x'\n'\\' ; COMMIT", true, nullptr},
           // A CREATE [OR REPLACE] FUNCTION / PROCEDURE whose body is BEGIN ATOMIC ... END -- a CASE ... END inside it -- is one
-          // statement, as psql splits it; a `;` inside parentheses ends nothing.
+          // statement, as the server's grammar splits it; a `;` inside parentheses ends nothing.
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END", false, nullptr},
           Row{"create or replace procedure p() begin atomic insert into t values (1); end", false, nullptr},
           Row{"CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END; END", false, nullptr},
@@ -13789,9 +13789,33 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           // A body opens at the two tokens BEGIN ATOMIC only: a routine named begin opens none.
           Row{"CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMIT", true, nullptr},
           Row{"create or replace procedure Begin() language sql begin /* atomic? */ atomic select 1; end; commit", true, nullptr},
-          // Bodies do not nest: inside one, `begin atomic` is a column named begin aliased atomic.
+          // A statement of a body that is no routine's definition opens none: `begin atomic` there is a column named begin
+          // labelled atomic.
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin atomic FROM (SELECT 1 AS begin) s; END; COMMIT", true,
-              nullptr}}) {
+              nullptr},
+          // The body closes at the END that stands where one of its statements would begin, and nowhere else: a column
+          // labelled `case` or `end` in it -- bare, after AS, qualified, in RETURNING, beside a real CASE ... END -- is a name.
+          // A COMMIT after such a body is refused; a string that is only such a definition ends nothing and is sent.
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT", true, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 case; END; END", true, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END", false, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 end; END", false, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT s.case FROM (SELECT 1 AS \"case\") s; END; COMMIT", true,
+              nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT s.end FROM (SELECT 1 AS \"end\") s; END", false, nullptr},
+          Row{"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1) RETURNING id case; END; COMMIT", true, nullptr},
+          Row{"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC INSERT INTO t VALUES (1) RETURNING id end; END", false, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END end; END", false, nullptr},
+          Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END case; END; COMMIT", true, nullptr},
+          Row{"create procedure p() language sql begin atomic select 1 end; select 2 case;\n/* c */ end -- c\n; commit", true, nullptr},
+          Row{"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC END; COMMIT", true, nullptr},
+          Row{"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC ; ; END", false, nullptr},
+          // The two tokens BEGIN ATOMIC inside parentheses open no body: a parameter named begin of a type named atomic.
+          Row{"CREATE FUNCTION g(begin atomic) RETURNS int LANGUAGE sql RETURN begin; COMMIT", true, nullptr},
+          // The grammar takes a routine's definition as a statement of a body, a body in it (the server refuses the outer
+          // definition once it has parsed the whole string): what follows the inner END is the outer body's.
+          Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; END; COMMIT; END", false, nullptr},
+          Row{"CREATE PROCEDURE p() BEGIN ATOMIC CREATE FUNCTION g() RETURNS int BEGIN ATOMIC SELECT 1; END; END; COMMIT", true, nullptr}}) {
         SCOPED_TRACE(row.text);
         startup_error_test::TxResponder first, second;
         ASSERT_TRUE(first.listening() && second.listening());
@@ -14193,7 +14217,10 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); COMMIT", "doubt", "doubt"},
           Row{true, "ROLLBACK; BEGIN; INSERT INTO t VALUES (7)", "loss", "lost"}, Row{true, "INSERT INTO t VALUES (7)", "loss", "lost"},
           Row{false, "BEGIN; INSERT INTO t VALUES (8)", "loss", "lost"}, Row{false, "begin()", "loss", "lost"},
-          Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "ok"}}) {
+          Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "ok"},
+          // A label `case` or `end` in a routine's body hides nothing of what follows the body, and ends nothing.
+          Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT", "doubt", "doubt"},
+          Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END; SELECT 1", "loss", "lost"}}) {
         SCOPED_TRACE((row.in_block ? "in a block: " : "on an idle session: ") + row.held);
         const int                       held_at = row.in_block ? 2 : 0;
         startup_error_test::TxResponder first([held_at](std::string const &, int index) {
