@@ -787,7 +787,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   not wrong: when it woke it made no attempt and touched nothing. What supersedes the run now ends that wait, and the
   run answers `false` at the caller's next loop pass. The delays, `on_retry` and the order of the hooks are unchanged,
   and a run that is not superseded allocates nothing more: the wait is qb-io's `sleep()` as before, held in the run's
-  frame, which the connection lets go through qb-io's `timer_awaiter::wake()`.
+  frame, which the connection lets go through qb-io's `timer_awaiter::wake()`. A thread that tracks its suspensions
+  reads `pgsql back-off` for a run parked there in qb's `CoroutineScheduler::dump()`, where 3.3.0's run read `sleep`
+  as any sleep of the program does (`ADumpSaysARunBetweenTwoAttemptsWaitsOnItsBackOff`).
   `tests/system/connection/startup-error.cpp` holds it with four cases, the back-off 10 s in three of them: a
   `disconnect()` between two attempts of `connect_with_retry()` (answered at the next pass, where it waited the 10 s)
   and of a reconnection run (no coroutine left parked, where one stayed for the back-off; `is_reconnecting()` false at

@@ -945,10 +945,10 @@ private:
         }
 
         void
-        await_suspend(std::coroutine_handle<> h) {
-            qb::io::async::track_suspension(h, "pgsql back-off");
+        await_suspend(std::coroutine_handle<> h) { // awaiter-tracking: recorded last, over the record of the sleep
             _db._backoff = this;
-            _sleep.await_suspend(h);
+            _sleep.await_suspend(h); // records "sleep" and resumes nothing inline: a timer armed, or the frame queued
+            qb::io::async::track_suspension(h, "pgsql back-off"); // what a dump reads of a run between two attempts
         }
 
         void
