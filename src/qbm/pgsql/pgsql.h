@@ -2248,7 +2248,7 @@ private:
     ::qb::pg::stats                                   _stats{};                 ///< The counts kept here; prepared_* are storage_'s
     std::function<void(::qb::pg::query_info const &)> _query_hook{};            ///< on_query_complete; empty: nothing is reported
     qb::mono_time                                     _query_sent_at{};         ///< When the current query's message was written
-    bool                                              _query_sent = false;      ///< The current query left the client
+    std::uint8_t                                      _query_sent = 0;          ///< It left the client: 1, or scan_settings::held()
     qb::mono_time                                     _ready_clock{};           ///< The clock, read once per ReadyForQuery handler
     bool                                              _ready_clock_set = false; ///< Inside that handler: _ready_clock is the time
 
@@ -3164,11 +3164,13 @@ public:
             return txn_end::none;
         return first_statement_end(info.sql);
     }
-    /// standard_conforming_strings as the session reported it: on unless the server said off (on since PostgreSQL 9.1).
-    [[nodiscard]] bool
-    scs_() const {
-        const auto v = parameter_status("standard_conforming_strings");
-        return !v || *v != "off";
+    /// What a string is read with, as the session reports it now: standard_conforming_strings (on unless the server said
+    /// off; on since PostgreSQL 9.1) and the client encoding, by the rule its characters are cut with -- the two settings
+    /// that change where the server's scanner ends a literal (Huly QB-1283).
+    [[nodiscard]] detail::scan_settings
+    scan_settings_() const {
+        const auto scs = parameter_status("standard_conforming_strings"), encoding = parameter_status("client_encoding");
+        return {!scs || *scs != "off", encoding ? detail::scan_encoding_of(*encoding) : detail::scan_encoding::ascii_safe};
     }
 
 private:
@@ -3185,12 +3187,10 @@ private:
         const plain_end in_flight = end_in_flight_();
         return in_flight == plain_end::none ? loss : pg_end_in_doubt_error(loss.what(), in_flight);
     }
-    /// A block's end the query in flight carries -- a COMMIT, END, PREPARE TRANSACTION anywhere in its string, sent and not
-    /// answered: the transaction may have been committed, or prepared --; none when nothing is in flight (Huly QB-1283).
-    [[nodiscard]] plain_end
-    end_in_flight_() const {
-        return _current_query == nullptr || !_query_sent ? plain_end::none : string_commits(*_current_query, scs_());
-    }
+    /// A block's end the query in flight carries -- string_commits(): a COMMIT, END, PREPARE TRANSACTION of its string that
+    /// may have ended something, sent and not answered: the transaction may have been committed, or prepared --; none when
+    /// nothing is in flight, or no statement of it committed anything (Huly QB-1283).
+    [[nodiscard]] plain_end end_in_flight_() const;
     /// The destruction ends a live session: a plain block open in it is lost (or in doubt) for its units, which read their
     /// record after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
     void
@@ -3213,7 +3213,7 @@ private:
     refuse_lost_block_end_() {
         if (!_session_live)
             return false;
-        const auto end = string_ends_first(*_current_query, scs_());
+        const auto end = string_ends_first(*_current_query, scan_settings_());
         if (end == txn_end::none)
             return false;
         const plain_end how = std::exchange(_lost_how, plain_end::none);
@@ -3489,11 +3489,9 @@ public:
         _startup->settle(startup_outcome::failed);
     }
 
-    /**
-     * @brief Handles parameter status messages
-     *
-     * @param msg Parameter status message
-     */
+    /// Handles a parameter status message. A setting a string is read with (scan_settings_()) reported while a string is in
+    /// flight: the values before it are kept with that string, which the server may have read with them (Huly QB-1283).
+    /// @param msg Parameter status message
     void
     on_parameter_status(message &msg) {
         std::string key;
@@ -3511,6 +3509,8 @@ public:
         // 55P02 ("parameter ... cannot be changed") if sent back in a StartupMessage.
         // Echoing them on reconnect (see create_startup_message) used to abort the
         // re-handshake right after authentication.
+        if (_query_sent == 1 && detail::is_scan_setting(key)) [[unlikely]]
+            _query_sent = scan_settings_().held();
         server_params_[key] = value;
     }
 
@@ -6487,12 +6487,31 @@ plain_end
 Database<QB_IO_, NotifyDerived>::plain_block_at_end_() const {
     const bool in_flight = _current_query != nullptr && _query_sent;
     const bool unit      = in_flight && _current_command != nullptr && _current_command->turn_check_();
-    const auto last      = !in_flight || unit ? block_at_end{} : string_block_at_end(*_current_query, scs_());
-    if (last.opens)
-        return plain_end::lost;
-    if (_txn_status == 'I')
+    const auto open      = [this](block_at_end last) {
+        if (last.opens)
+            return plain_end::lost;
+        if (_txn_status == 'I')
+            return plain_end::none;
+        return last.how == plain_end::none ? plain_end::lost : last.how;
+    };
+    if (!in_flight || unit)
+        return open({});
+    const plain_end now = open(string_block_at_end(*_current_query, scan_settings_()));
+    return _query_sent == 1 ? now : std::max(now, open(string_block_at_end(*_current_query, detail::scan_settings::of_held(_query_sent))));
+}
+
+/// The end the query in flight carries, read with the settings the session reports. One of them was reported changed
+/// during the flight (_query_sent holds the values before, on_parameter_status()): the server read the whole string when it
+/// arrived, with the values before -- the string changed the setting -- or with the new ones -- a reload of its own, told
+/// at once by a server of 13 and before --; the module does not know which, and answers the reading that tells less: in
+/// doubt before lost, lost before none (plain_block_at_end_() the same) (Huly QB-1283).
+template <typename QB_IO_, typename NotifyDerived>
+plain_end
+Database<QB_IO_, NotifyDerived>::end_in_flight_() const {
+    if (_current_query == nullptr || !_query_sent)
         return plain_end::none;
-    return last.how == plain_end::none ? plain_end::lost : last.how;
+    const plain_end now = string_commits(*_current_query, scan_settings_());
+    return _query_sent == 1 ? now : std::max(now, string_commits(*_current_query, detail::scan_settings::of_held(_query_sent)));
 }
 
 /// The query in flight told its outcome at the session's end, its error callback's exception contained as the drain's are:

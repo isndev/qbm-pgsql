@@ -2152,6 +2152,33 @@ session_end_of(block_watch::end_type how) noexcept {
 /// How a statement ends the transaction block (Huly QB-1283).
 enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollback, rollback_chain };
 
+/// How the characters of a string's client encoding are cut, where one of them may hold a byte under 0x80 after its first
+/// -- a backslash, a letter, a digit --: PostgreSQL's client-only encodings (pg_wchar.h, after PG_ENCODING_BE_LAST), by
+/// libpq's PQmblen. sjis (SJIS, SHIFT_JIS_2004): 0xA1..0xDF stands alone, any other byte above 0x7F leads two; two (BIG5,
+/// GBK, UHC): a byte above 0x7F leads two; gb18030: two, four when the second is a digit; johab: 0x8F leads three, any
+/// other byte above 0x7F two. Every other encoding keeps all the bytes of such a character above 0x7F (ascii_safe).
+enum class scan_encoding : std::uint8_t { ascii_safe, sjis, two, gb18030, johab };
+
+/// What a string is read with, as the session reported it: standard_conforming_strings (off: a backslash escapes in '')
+/// and the client encoding. held() packs them in a byte above 1 for the string in flight they were changed under.
+struct scan_settings {
+    bool          scs      = true;
+    scan_encoding encoding = scan_encoding::ascii_safe;
+    [[nodiscard]] std::uint8_t
+    held() const noexcept {
+        return static_cast<std::uint8_t>(2u | (scs ? 4u : 0u) | (static_cast<unsigned>(encoding) << 3));
+    }
+    [[nodiscard]] static scan_settings
+    of_held(std::uint8_t held) noexcept {
+        return {(held & 4u) != 0, static_cast<scan_encoding>(held >> 3)};
+    }
+};
+/// `key` names one of them.
+[[nodiscard]] inline bool
+is_scan_setting(std::string_view key) noexcept {
+    return key == "standard_conforming_strings" || key == "client_encoding";
+}
+
 /// A simple query's text read token by token as PostgreSQL's scanner reads it -- blanks; `--` comments to a newline (\n
 /// or \r) and nested `/* */` ones; '' and E'' strings (a backslash escapes in E'', and in '' when
 /// standard_conforming_strings is off), U&'' B'' X'' N'' strings, each continued past a newline by a next '' in its own
@@ -2462,6 +2489,51 @@ struct sql_scan {
     }
 };
 
+/// The name the server reports for a client encoding (its canonical one, whatever alias the session asked with), as the
+/// rule its characters are cut by. A name this list does not hold reads ascii_safe: an encoding a later server adds
+/// whose characters hold bytes under 0x80 is not read.
+[[nodiscard]] inline scan_encoding
+scan_encoding_of(std::string_view name) noexcept {
+    const auto is = [name](std::string_view upper) {
+        return sql_scan::is(name, upper);
+    };
+    return is("SJIS") || is("SHIFT_JIS_2004")     ? scan_encoding::sjis
+           : is("BIG5") || is("GBK") || is("UHC") ? scan_encoding::two
+           : is("GB18030")                        ? scan_encoding::gb18030
+           : is("JOHAB")                          ? scan_encoding::johab
+                                                  : scan_encoding::ascii_safe;
+}
+
+/// The text sql_scan reads: `sql` itself, or, in an encoding whose characters hold bytes under 0x80, a copy where every
+/// byte of a character after its first is 0xFF -- as psql's scanner prepares its buffer for such an encoding (psqlscan.l,
+/// its "safe encoding" flag), and as the server reads it after converting the string to its own encoding: no byte of a
+/// multibyte character is a backslash, a quote's neighbour, a letter of a keyword or of a prefix. A string the server
+/// refuses for its bytes runs nothing.
+struct scan_text {
+    std::string      copy{};
+    std::string_view sql;
+    scan_text(scan_text const &) = delete;
+    scan_text(std::string_view text, scan_encoding encoding)
+        : sql(text) {
+        if (encoding == scan_encoding::ascii_safe) [[likely]]
+            return;
+        copy = text;
+        for (std::size_t at = 0; at < copy.size();) {
+            const auto  c = static_cast<unsigned char>(copy[at]);
+            std::size_t n = 1;
+            if (c >= 0x80 && encoding == scan_encoding::sjis)
+                n = c >= 0xA1 && c <= 0xDF ? 1 : 2;
+            else if (c >= 0x80 && encoding == scan_encoding::gb18030)
+                n = at + 1 < copy.size() && copy[at + 1] >= '0' && copy[at + 1] <= '9' ? 4 : 2;
+            else if (c >= 0x80)
+                n = encoding == scan_encoding::johab && c == 0x8F ? 3 : 2;
+            for (++at; --n != 0 && at < copy.size(); ++at)
+                copy[at] = '\xFF';
+        }
+        sql = copy;
+    }
+};
+
 /// How the first statement of `sql` ends the block: its keywords come before any literal, none is skipped.
 [[nodiscard]] inline txn_end
 first_statement_end(std::string_view sql) noexcept {
@@ -2471,17 +2543,24 @@ first_statement_end(std::string_view sql) noexcept {
 
 /// How `query` ends a block before it opens one -- every statement of a simple query, a prepared statement's text, the
 /// library's COMMIT and ROLLBACK --: none when it ends none, or opens one first (a BEGIN, a START TRANSACTION). What a
-/// statement sent while the record of a block lost with its session is armed would end (refuse_lost_block_end_()).
+/// statement sent while the record of a block lost with its session is armed would end (refuse_lost_block_end_()). No
+/// answer here is the safe one -- a string that ends nothing refused, or an end sent --: it is the server's reading of the
+/// string with `read`, the settings the session reported when the string leaves. A prepared statement is one statement,
+/// parsed when it was prepared: its leading keywords decide, which no setting changes. Not read: a setting the server
+/// changed by itself (a configuration reload) and has not reported yet -- no client knows it.
 [[nodiscard]] inline txn_end
-string_ends_first(ISqlQuery const &query, bool scs) {
+string_ends_first(ISqlQuery const &query, scan_settings read) {
     const auto info = query.describe();
     if (info.kind == query_kind::commit)
         return txn_end::commit;
     if (info.kind == query_kind::rollback)
         return txn_end::rollback;
-    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
+    if (info.kind == query_kind::execute)
+        return first_statement_end(info.sql);
+    if (info.kind != query_kind::simple)
         return txn_end::none;
-    sql_scan scan{info.sql, scs};
+    const scan_text text{info.sql, read.encoding};
+    sql_scan        scan{text.sql, read.scs};
     for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
         if (v.begins)
             return txn_end::none;
@@ -2499,13 +2578,13 @@ string_ends_first(ISqlQuery const &query, bool scs) {
 /// later ROLLBACK takes nothing back from it: `INSERT; COMMIT; ROLLBACK` committed. The answer is in doubt, never "the
 /// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
 /// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN, the library's
-/// BEGIN --, the block open at the end, whose own end never left.
+/// BEGIN --, the block open at the end, whose own end never left. A prepared statement is one statement: its first.
 struct block_at_end {
     bool      opens = false;
     plain_end how   = plain_end::none;
 };
 [[nodiscard]] inline block_at_end
-string_block_at_end(ISqlQuery const &query, bool scs) {
+string_block_at_end(ISqlQuery const &query, scan_settings read) {
     const auto info = query.describe();
     if (info.kind == query_kind::begin)
         return {true, plain_end::none};
@@ -2513,10 +2592,12 @@ string_block_at_end(ISqlQuery const &query, bool scs) {
         return {false, plain_end::commit_in_doubt};
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return {};
-    sql_scan     scan{info.sql, scs};
-    block_at_end last;
-    bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
-    for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
+    const bool      one = info.kind == query_kind::execute;
+    const scan_text text{info.sql, one ? scan_encoding::ascii_safe : read.encoding};
+    sql_scan        scan{text.sql, read.scs};
+    block_at_end    last;
+    bool            work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
+    for (auto v = scan.statement(); !v.empty; v = one ? sql_scan::verdict{} : scan.statement()) {
         if (v.begins) {
             last.opens = true;
         } else if (v.end == txn_end::none) {
@@ -2536,8 +2617,8 @@ string_block_at_end(ISqlQuery const &query, bool scs) {
 /// Whether a statement of `query` may have committed, or prepared, a transaction -- string_block_at_end()'s `how` --:
 /// what makes a block's end sent and unanswered when the session ends (Database::end_in_flight_()).
 [[nodiscard]] inline plain_end
-string_commits(ISqlQuery const &query, bool scs) {
-    return string_block_at_end(query, scs).how;
+string_commits(ISqlQuery const &query, scan_settings read) {
+    return string_block_at_end(query, read).how;
 }
 
 } // namespace qb::pg::detail
