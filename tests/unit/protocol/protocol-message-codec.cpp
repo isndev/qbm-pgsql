@@ -48,6 +48,7 @@
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 #include "../../shared/pg_test_main.h"
+#include "qb_test_global_allocation.h"
 
 using namespace qb::pg;
 using namespace qb::pg::detail;
@@ -75,6 +76,143 @@ struct FramingProbeIO {
 };
 
 } // namespace protocol_message_codec_test
+
+namespace {
+thread_local bool        counting = false;
+thread_local std::size_t largest  = 0;
+} // namespace
+
+bool
+qb::test::global_allocation::admit(std::size_t bytes) noexcept {
+    if (counting && bytes > largest)
+        largest = bytes;
+    return true;
+}
+
+namespace protocol_message_codec_test {
+
+template <typename Buffer>
+struct ContainerIO : FramingProbeIO {
+    using base_io_t = ContainerIO;
+    Buffer bytes;
+
+    Buffer &
+    in() noexcept {
+        return bytes;
+    }
+};
+
+struct LimitedIO : FramingProbeIO {
+    using base_io_t = LimitedIO;
+    std::size_t limit;
+
+    std::size_t
+    max_message_size() const noexcept {
+        return limit;
+    }
+};
+
+template <typename Buffer>
+void
+check_container() {
+    ContainerIO<Buffer>                      io;
+    qb::protocol::pgsql<ContainerIO<Buffer>> framing{io};
+    for (unsigned tag = 0x80; tag <= 0xff; ++tag) {
+        io.bytes = {static_cast<char>(tag), 0, 0, 0, 5};
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+        io.bytes.push_back('I');
+        ASSERT_EQ(framing.getMessageSize(), 6u);
+        framing.onMessage(6);
+        ASSERT_TRUE(io.delivered);
+        EXPECT_EQ(static_cast<unsigned>(io.delivered->tag()), tag);
+    }
+    EXPECT_EQ(io.count, 128);
+}
+
+} // namespace protocol_message_codec_test
+
+TEST(ProtocolMessageFraming, ContiguousContainersPreserveEveryHighTagByte) {
+    protocol_message_codec_test::check_container<std::string>();
+    protocol_message_codec_test::check_container<std::vector<char>>();
+}
+
+TEST(ProtocolMessageFraming, CountsTheTagAgainstTheCurrentLimitFromTheFirstCompleteHeader) {
+    using protocol_message_codec_test::LimitedIO;
+    constexpr std::array<char, 262> wire = {'d', 0, 0, 1, 5, 'x'};
+    for (const auto lower_at : {0u, 5u, 256u, 262u}) {
+        SCOPED_TRACE(lower_at);
+        LimitedIO                      io;
+        qb::protocol::pgsql<LimitedIO> framing{io};
+        io.limit = wire.size();
+        if (lower_at) {
+            std::memcpy(io.in().allocate_back(lower_at), wire.data(), lower_at);
+            ASSERT_EQ(framing.getMessageSize(), lower_at == wire.size() ? wire.size() : 0u);
+            ASSERT_TRUE(framing.ok());
+        }
+        if (lower_at == wire.size()) {
+            framing.onMessage(wire.size());
+            EXPECT_EQ(io.count, 1);
+            continue;
+        }
+        if (!lower_at)
+            std::memcpy(io.in().allocate_back(5), wire.data(), 5);
+        --io.limit;
+        EXPECT_EQ(framing.getMessageSize(), 0u);
+        EXPECT_FALSE(framing.ok());
+        EXPECT_EQ(io.count, 0);
+    }
+}
+
+TEST(ProtocolMessageFraming, DecodesOnceAndCopiesOnlyTheNewRange) {
+    using protocol_message_codec_test::FramingProbeIO;
+    FramingProbeIO                      io;
+    qb::protocol::pgsql<FramingProbeIO> framing{io};
+    constexpr std::array<char, 262>     wire = {'d', 0, 0, 1, 5, 'x'};
+    std::memcpy(io.in().allocate_back(5), wire.data(), 5);
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+    // Change the already decoded length for one call. A second decode would end the frame here.
+    io.in().begin()[3] = 0;
+    io.in().begin()[4] = 4;
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+    ASSERT_TRUE(framing.ok());
+    io.in().begin()[3] = 1;
+    io.in().begin()[4] = 5;
+    std::memcpy(io.in().allocate_back(252), wire.data() + 5, 252);
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+    // The first range is now owned by the message. Re-reading it would pick up this marker.
+    io.in().begin()[5] = 'y';
+    std::memcpy(io.in().allocate_back(5), wire.data() + 257, 5);
+    ASSERT_EQ(framing.getMessageSize(), wire.size());
+    framing.onMessage(wire.size());
+    ASSERT_TRUE(io.delivered);
+    char first = 0;
+    ASSERT_TRUE(io.delivered->read(first));
+    EXPECT_EQ(first, 'x');
+}
+
+TEST(ProtocolMessageFraming, BatchesSmallFragmentsAndAllocatesOnlyForReceivedBytes) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "The sanitizer runtime owns global allocation";
+    using protocol_message_codec_test::FramingProbeIO;
+    FramingProbeIO                      io;
+    qb::protocol::pgsql<FramingProbeIO> framing{io};
+    constexpr std::size_t               batch = 256;
+    constexpr std::array<char, batch>   wire  = {'d', 1, 0, 0, 0}; // 16 MiB announced
+    for (std::size_t i = 0; i < batch; ++i) {
+        *io.in().allocate_back(1) = wire[i];
+        largest                   = 0;
+        counting                  = true;
+        const auto size           = framing.getMessageSize();
+        counting                  = false;
+        ASSERT_TRUE(framing.ok());
+        ASSERT_EQ(size, 0u);
+        if (i + 1 < batch) {
+            ASSERT_EQ(largest, 0u);
+        }
+    }
+    EXPECT_GE(largest, batch);
+    EXPECT_LT(largest, 4 * batch);
+}
 
 TEST(ProtocolMessageFraming, ReadyForQueryCompletesAcrossHeaderAndBodyFragments) {
     constexpr std::array<char, 6>                       wire       = {'Z', 0, 0, 0, 5, 'I'};

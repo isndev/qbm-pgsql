@@ -92,9 +92,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
-- **PostgreSQL reads now copy each incoming fragment as a range (Huly QB-1283).** The client decodes the frame
-  length once and copies only bytes that have arrived, up to the end of that frame. A handler can still retain the
-  message after the next read.
+- **PostgreSQL reads group small fragments (Huly QB-1283).** The client decodes the length once, checks the
+  connection's limit as soon as the header arrives and waits for 256 bytes or the complete frame, whichever comes
+  first. It copies that prefix and appends only new bytes up to the end of the frame. A handler can retain the
+  message after the next read. A reset, a rejected frame or a disconnected session releases the partial copy.
+  A contiguous string or vector also works as the input buffer. Every tag byte keeps its unsigned value and the
+  client treats an unassigned tag as an unknown message.
+
+- **Rebuild users of the PostgreSQL client (Huly QB-1283).** With TLS and logging enabled in x86-64 Release
+  builds, `sizeof(qb::pg::connection_options)` grew from 320 to 352 bytes since 3.3.0 on both platforms measured.
+  `sizeof(qb::pg::tcp::database)` grew from 2328 to 2888 bytes on Linux (GCC 14) and from 2488 to 3064 bytes on
+  Windows (MSVC). These sizes depend on the toolchain and build configuration.
 
 - **`with_transaction`'s refusal at its entry has words true wherever it is given (Huly QB-1283).** Its `client_error`
   reads `with_transaction: a transaction block is open, being begun or being rolled back on this connection; units do
@@ -165,9 +173,6 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   says the new behaviour (`llm/qbm-pgsql.llm.api.md`, `disconnect()`).
 
 ### Fixed
-
-- **Resetting the protocol now discards a partial message (Huly QB-1283).** After a reset during a fragmented read,
-  the first message of the next stream could be mistaken for part of the previous one.
 
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
   after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
@@ -1007,7 +1012,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   a query stream's shared block whose COMMIT is answered ROLLBACK; a found cause reported once, never to a later
   failure, never over error()'s, forgotten where the result is made true (a new session, `prepare_reconnect()`) and kept
   through a reconnection run's new link (the empty `await()` in its handshake hook reads `database disconnected`;
-  1ba1d75 read `unknown error`); a statement queued on the
+  the previous implementation reported `unknown error`); a statement queued on the
   connection after a failure, beside one queued on the failed handle; a kept block's statement at a session's end told
   the connection's word; an `await()` across the session's start; a loss reported once, then put back; a session ending
   under a top-level `await()` (the loss, a FATAL, a timer's `disconnect()`); an `await()` between two attempts; under a

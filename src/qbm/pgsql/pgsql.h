@@ -268,32 +268,44 @@ public:
         constexpr std::size_t tag_size    = sizeof(qb::pg::byte);
         constexpr std::size_t header_size = tag_size + sizeof(qb::pg::uinteger);
         const auto           &in          = this->_io.in();
+        // A pipe returns a pointer. A contiguous standard container may return a checked iterator.
+        const char *const first = std::to_address(in.begin());
         if (!frame_size_) {
             if (in.size() < header_size)
                 return 0;
 
             // The wire length includes its own field, but excludes the preceding tag.
             qb::pg::uinteger network_len;
-            std::memcpy(&network_len, in.begin() + tag_size, sizeof(network_len));
+            std::memcpy(&network_len, first + tag_size, sizeof(network_len));
             const auto wire_len = qb::endian::from_big_endian(network_len);
             if (wire_len < sizeof(network_len) || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
                 QB_LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " (must be 4.." << qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES
                                                                    << "); dropping connection");
                 // The I/O layer disposes the connection and notifies pending queries and connect awaiters.
+                reset();
                 this->not_ok();
                 return 0;
             }
             frame_size_ = tag_size + wire_len;
         }
 
+        // qb-io counts the tag too. Check as soon as the length is known and again if the
+        // application lowers the limit while the frame is arriving. Standalone framers may have no limit.
+        if constexpr (requires { static_cast<std::size_t>(this->_io.max_message_size()); }) {
+            if (frame_size_ > static_cast<std::size_t>(this->_io.max_message_size())) {
+                reset();
+                this->not_ok();
+                return 0;
+            }
+        }
         const auto received = std::min(in.size(), frame_size_);
         if (!message_) {
             // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
             if (received < frame_size_ && received < pg::detail::message::initial_capacity)
                 return 0;
-            message_.reset(new pg::detail::message(in.begin(), in.begin() + received));
+            message_.reset(new pg::detail::message(first, first + received));
         } else if (auto &payload = message_->payload; payload.size() < received) {
-            payload.insert(payload.end(), in.begin() + payload.size(), in.begin() + received);
+            payload.insert(payload.end(), first + payload.size(), first + received);
         }
         return received == frame_size_ ? frame_size_ : 0;
     }
@@ -314,8 +326,10 @@ public:
      */
     void
     onMessage(std::size_t) noexcept final {
-        if (!this->ok())
+        if (!this->ok()) {
+            reset();
             return;
+        }
 
         message_->reset_read();
         // This is a noexcept boundary: a message handler that throws would call
@@ -5664,7 +5678,8 @@ public:
      */
     void
     on(qb::io::async::event::disconnected const &ev) {
-        _link_ending         = true; // a loss the peer or the socket caused begins its teardown here
+        _link_ending = true;       // a loss the peer or the socket caused begins its teardown here
+        this->protocol()->reset(); // release the framer's partial copy before calling any teardown hook
         const bool was_ready = _session_ready;
         const bool was_live  = _session_live;
         _session_ready       = false;

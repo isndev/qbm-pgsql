@@ -97,6 +97,7 @@ enum message_tag {
     row_description_tag       = 'T',  /**< (B) Row description for query results */
     sync_tag                  = 'S',  /**< (F) Synchronize command sequence */
     terminate_tag             = 'X',  /**< (F) Terminate session */
+    max_tag_byte              = 0xff, /**< Upper bound of the tag byte, including unassigned values. */
 };
 typedef std::set<message_tag> tag_set_type;
 

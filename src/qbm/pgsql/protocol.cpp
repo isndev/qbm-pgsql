@@ -114,8 +114,7 @@ message::message(message &&rhs)
 message_tag
 message::tag() const {
     if (!payload.empty()) {
-        message_tag t = static_cast<message_tag>(payload.front());
-        return t;
+        return static_cast<message_tag>(static_cast<unsigned char>(payload.front()));
     }
     return empty_tag;
 }

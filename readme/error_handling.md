@@ -366,7 +366,11 @@ pending `connect()` awaiter with an error** rather than crashing. The supported 
 
 The input pipe keeps the prefix until the entire message is consumed. After all five header bytes arrive,
 `getMessageSize()` decodes the big-endian length once. The length includes its own four bytes and excludes the
-one-byte tag. Values from 4 through 256 MiB are valid. A shorter header simply waits for the next read.
+one-byte tag. A wire length must be between 4 bytes and 256 MiB inclusive. The client also checks the entire
+frame, including the tag, against `max_message_size()` as soon as the header arrives. The default limit is
+100 MiB. For larger rows, call `db.set_max_message_size(bytes)` before reading them. Allow one extra byte for
+the tag when sizing that limit. Lowering the limit also affects a frame still arriving. A shorter header waits
+for the next read.
 
 The pipe collects the first 256 bytes or the entire frame, whichever comes first. The framer then copies the available
 bytes into an owned message. Each later read appends only new bytes up to that frame's end. The next frame stays in the
