@@ -4146,6 +4146,34 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsLetsTheRunAnswerAtTheNextPa
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user}));
 }
 
+// A run between two attempts says so in the scheduler's dump. Its wait is qb-io's sleep, whose awaiter records its own
+// kind when it suspends the frame: the back-off's awaiter writes the module's label AFTER it, over that record. Written
+// first, the label was replaced two statements later, and a dump read "sleep", as any sleep of the program reads.
+TEST(PgsqlStartupError, ADumpSaysARunBetweenTwoAttemptsWaitsOnItsBackOff) {
+    const auto dead_port = a_port_nobody_listens_on();
+    ASSERT_NE(dead_port, 0);
+    (void) quiet_frames();
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
+    std::set<void const *> before; // what the thread's earlier cases left listed
+    for (auto const &parked : qb::io::async::coro_scheduler().dump())
+        before.insert(parked.frame);
+    std::vector<std::string> between;
+    auto                     said = std::make_shared<Said>();
+    qb::pg::tcp::database    db;
+    qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(db, dsn_of(dead_port), two_attempts(db, between).with_initial_delay(10s), said));
+    ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the first attempt never failed";
+    ASSERT_EQ(db.state(), qb::io::connection_state::connecting) << "the run is not between two attempts";
+    std::vector<std::string> waits; // what each coroutine of the run that awaits no other coroutine waits on
+    for (auto const &parked : qb::io::async::coro_scheduler().dump())
+        if (parked.waits_on == nullptr && before.count(parked.frame) == 0)
+            waits.emplace_back(parked.kind != nullptr ? parked.kind : "(nothing recorded)");
+    EXPECT_EQ(waits, (std::vector<std::string>{"pgsql back-off"})) << "what a dump reads of a run parked between two attempts";
+    db.disconnect();
+    qb::io::async::run(EVRUN_NOWAIT);
+    EXPECT_TRUE(said->answered) << "the run did not answer at the caller's next loop pass";
+}
+
 // The same for a reconnection run, whose coroutine nobody awaits. What was true already: `is_reconnecting()` is false
 // at once, and no attempt is made once the back-off is over -- the run saw that it was superseded when it woke. What
 // was not: its coroutine stayed parked on the back-off until then.
