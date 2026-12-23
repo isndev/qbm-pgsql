@@ -2156,21 +2156,25 @@ enum class txn_end : std::uint8_t { none, commit, commit_chain, prepare, rollbac
 /// or \r) and nested `/* */` ones; '' and E'' strings (a backslash escapes in E'', and in '' when
 /// standard_conforming_strings is off), U&'' B'' X'' N'' strings, each continued past a newline by a next '' in its own
 /// mode (scan.l's quotecontinue), "" and U&"" identifiers, $tag$ dollar quotes --, keywords folded ASCII only whatever the
-/// program's locale, a byte above 0x7F continuing an identifier as it does there; and split into statements as psql's
-/// own splitter splits it (psqlscan.l): a `;` ends one outside parentheses and outside the BEGIN ATOMIC ... END body of a
-/// CREATE [OR REPLACE] FUNCTION / PROCEDURE, a CASE inside that body ending at its own END -- the body opening at the two
-/// tokens BEGIN ATOMIC, where psql counts a lone BEGIN (a routine named begin). What decides how a string ends a block,
-/// statement by statement (Huly QB-1283).
+/// program's locale, a byte above 0x7F continuing an identifier as it does there; and split into statements as its
+/// grammar splits the one Query message the string is sent in (gram.y): a `;` ends one outside parentheses and outside the
+/// BEGIN ATOMIC ... END body of a CREATE [OR REPLACE] FUNCTION / PROCEDURE. The body opens at the two tokens BEGIN ATOMIC
+/// and closes at the END that stands where one of its statements would begin -- after ATOMIC, after a `;` of the body --,
+/// where no statement begins with END (BEGIN and END are statements at the top level only) and no label stands: an `end`
+/// or a `case` anywhere else in it is a CASE's own or a name. What decides how a string ends a block, statement by
+/// statement (Huly QB-1283).
 struct sql_scan {
     enum class tok : std::uint8_t { end, semicolon, word, string, other };
     std::string_view sql;
     bool             scs = true; ///< standard_conforming_strings: a backslash escapes nothing in ''
     std::string_view text{};     ///< the last word's text
-    /// psqlscan.l's state of the statement being read: its first identifiers (c, o, r, f, p for CREATE, OR, REPLACE,
-    /// FUNCTION, PROCEDURE; 0 for any other), how many, the parentheses and the BEGIN ... END depth of a body.
+    /// The statement being read -- of the string, or of a body --: its first identifiers (c, o, r, f, p for CREATE, OR,
+    /// REPLACE, FUNCTION, PROCEDURE; 0 for any other), how many, the parentheses, the bodies open around it, and whether
+    /// the next token is its first inside a body.
     unsigned idents = 0;
     char     ids[4] = {};
     unsigned parens = 0, begins = 0;
+    bool     body_start = false;
 
     static bool
     blank(char c) noexcept {
@@ -2265,12 +2269,19 @@ struct sql_scan {
         }
         sql.remove_prefix(std::min(at + 1, sql.size()));
     }
-    /// psqlscan.l's identifier rule: the statement's first four identifiers say whether it is a CREATE [OR REPLACE]
-    /// FUNCTION / PROCEDURE, whose BEGIN ATOMIC ... END body -- a CASE inside it ending at its own END -- keeps its `;`. The
-    /// body opens at BEGIN followed by ATOMIC, the grammar's two tokens: a BEGIN alone (a routine named begin) opens none,
-    /// and bodies do not nest (inside one, `begin atomic` is a column named begin aliased atomic).
+    /// A word; `first`, it is the first token of a body's statement: an END there is the body's own, and nowhere else (the
+    /// grammar's body is statements each closed by `;`, then END; a statement begins with END at the top level only). Else
+    /// the statement's first four identifiers say whether it is a CREATE [OR REPLACE] FUNCTION / PROCEDURE, whose body opens
+    /// at BEGIN followed by ATOMIC, the grammar's two tokens: a BEGIN alone (a routine or a type named begin) opens none,
+    /// nor does the pair inside parentheses (a parameter named begin of a type named atomic). A body's statement is read the
+    /// same way: the grammar takes a routine's definition there, a body in it (the server then refuses the outer
+    /// definition, 0A000, once the whole string is parsed).
     void
-    identifier(std::string_view word) noexcept {
+    identifier(std::string_view word, bool first) noexcept {
+        if (first && is(word, "END")) {
+            --begins;
+            return;
+        }
         if (idents == 0)
             ids[0] = ids[1] = ids[2] = ids[3] = '\0';
         if (idents < sizeof(ids))
@@ -2283,14 +2294,13 @@ struct sql_scan {
         ++idents;
         const bool routine =
             ids[0] == 'c' && (ids[1] == 'f' || ids[1] == 'p' || (ids[1] == 'o' && ids[2] == 'r' && (ids[3] == 'f' || ids[3] == 'p')));
-        if (!routine || parens != 0)
+        if (!routine || parens != 0 || !is(word, "BEGIN") || !atomic_follows())
             return;
-        if (is(word, "BEGIN") && begins == 0 && atomic_follows())
-            ++begins;
-        else if (is(word, "CASE") && begins >= 1)
-            ++begins;
-        else if (is(word, "END") && begins > 0)
-            --begins;
+        skip_blanks_and_comments();
+        sql.remove_prefix(6); // ATOMIC
+        ++begins;
+        idents     = 0;
+        body_start = true;
     }
     /// Whether the next token is the word ATOMIC, past blanks and comments; nothing is consumed.
     [[nodiscard]] bool
@@ -2307,13 +2317,17 @@ struct sql_scan {
         skip_blanks_and_comments();
         if (sql.empty())
             return tok::end;
-        const auto c = static_cast<unsigned char>(sql.front());
+        const bool first = std::exchange(body_start, false);
+        const auto c     = static_cast<unsigned char>(sql.front());
         if (c == ';') {
             sql.remove_prefix(1);
-            if (parens != 0 || begins != 0) // inside parentheses or a routine's body: not the statement's end
+            if (parens != 0) // inside parentheses (a rule's actions): not the statement's end
                 return tok::other;
-            idents = parens = 0;
-            return tok::semicolon;
+            idents = 0;
+            if (begins == 0)
+                return tok::semicolon;
+            body_start = true; // a statement of a routine's body ends: the next token begins one, or is the body's END
+            return tok::other;
         }
         if (c == '(' || c == ')') {
             parens = c == '(' ? parens + 1 : parens - (parens > 0 ? 1 : 0);
@@ -2358,7 +2372,7 @@ struct sql_scan {
             }
             text = word;
             sql.remove_prefix(n);
-            identifier(word);
+            identifier(word, first);
             return tok::word;
         }
         if (c >= '0' && c <= '9') {
