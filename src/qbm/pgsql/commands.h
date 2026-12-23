@@ -2135,6 +2135,18 @@ doubt_of(block_watch::end_type how) noexcept {
            : how == block_watch::end_type::prepare_in_doubt ? plain_end::prepare_in_doubt
                                                             : plain_end::none;
 }
+/// The doubt of a watched block whose string was answered by a COMMIT's or a PREPARE TRANSACTION's tag (`noted`), the
+/// ReadyForQuery that would say whether it ended the block, or chained another, not read (Huly QB-1283).
+[[nodiscard]] inline plain_end
+noted_doubt_of(block_watch::end_type noted) noexcept {
+    return noted == block_watch::end_type::committed  ? plain_end::commit_in_doubt
+           : noted == block_watch::end_type::prepared ? plain_end::prepare_in_doubt
+                                                      : plain_end::none;
+}
+/// What a session's end finds of its blocks: the end the query in flight carries, and the plain block it leaves.
+struct ends_found {
+    plain_end in_flight = plain_end::none, open = plain_end::none;
+};
 /// What a session's end leaves of a watched block: lost -- its end never sent --, or in doubt -- its COMMIT or PREPARE
 /// TRANSACTION sent and never answered (`in_flight`) -- (Huly QB-1283).
 [[nodiscard]] inline block_watch::end_type

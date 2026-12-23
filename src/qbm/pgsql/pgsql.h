@@ -804,8 +804,9 @@ private:
     std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: block_ends_()
     std::uint64_t              _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
     plain_end                  _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
-    unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
-    bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
+    std::optional<ends_found>  _ends_answered{};                           ///< what a FATAL's answer left of a block, for the session's end
+    unsigned                   _hooks_told = 0;                            ///< hooks of this connection on the stack (tell_())
+    bool                       _ever_ready = false;                        ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
     std::uint64_t                   _epoch           = 0;
@@ -1062,17 +1063,29 @@ private:
     }
     [[nodiscard]] bool      failed_in_call_() const noexcept override;
     [[nodiscard]] plain_end plain_block_at_end_() const;
+    /// What a session's end finds of its blocks: what the answer of the server's FATAL left, read there with its query still
+    /// in flight -- a string that FATAL cut is one the link cut --; else what is in flight now. Nothing in flight: a watched
+    /// block whose string a COMMIT's or a PREPARE TRANSACTION's tag answered, its ReadyForQuery not read, is in doubt.
+    [[nodiscard]] ends_found
+    ends_at_session_end_() const {
+        if (_ends_answered) [[unlikely]]
+            return *_ends_answered;
+        if (_block)
+            return {_current_query != nullptr ? end_in_flight_() : noted_doubt_of(_block->noted), plain_end::none};
+        return {end_in_flight_(), plain_block_at_end_()};
+    }
     /// A session's end, recorded before any callback of the user runs: in EVERY await() frame open on the connection (Huly
     /// QB-1283); its status, a plain block's trace and record, its last block's failure mark, a unit's record, the gate.
     void
     note_session_end_() {
         ++_block_ends; // whatever block was open ended with the session
-        const plain_end in_flight = end_in_flight_(), open = _block ? plain_end::none : plain_block_at_end_();
-        if (open != plain_end::none) [[unlikely]] // a plain block open at the end: the trace, the record its session's units read
-            lose_plain_block_(_session_ends, open);
+        const ends_found found = ends_at_session_end_();
+        _ends_answered.reset();
+        if (found.open != plain_end::none) [[unlikely]] // a plain block open at the end: the trace, the record its session's units read
+            lose_plain_block_(_session_ends, found.open);
         _txn_status      = 'I';
         _last_txn_failed = false;
-        let_go_block_(in_flight);
+        let_go_block_(found.in_flight);
         _streams->end_session(); // the waiters let go, told what every statement is; each hold goes back with its owner
         for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
             if (!frame->failed) {
@@ -1543,7 +1556,7 @@ private:
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
-        _end_error_owed        = false;
+        _owed                  = owed_word::none;
         serverPid_             = 0;
         serverSecret_          = 0;
         this->transport()      = std::forward<Sock_>(sock);
@@ -2743,8 +2756,11 @@ private:
         }};
     }
     char _txn_status{'I'}; ///< Last ReadyForQuery transaction status: 'I' idle, 'T' in a block, 'E' failed block
-    /// An ERROR answered a statement that would end the block: whether it ran is the ReadyForQuery's word (QB-1283).
-    bool _end_error_owed = false;
+    /// What the string being answered leaves to its ReadyForQuery's word: an ERROR answered the statement meant to end the
+    /// block (whether it ran), or a later COMMIT or PREPARE TRANSACTION of it was answered by its tag (the block it ended,
+    /// or one it chained: `_txn_status` still reads the block before it) (Huly QB-1283).
+    enum class owed_word : std::uint8_t { none, end_error, committed, prepared };
+    owed_word _owed = owed_word::none;
     /// The record of the block a unit of work opened, while that block is open (block_watch) (Huly QB-1283).
     std::shared_ptr<detail::block_watch> _block;
 
@@ -3195,14 +3211,15 @@ private:
     /// record after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
     void
     end_session_by_destruction_() noexcept {
-        plain_end in_flight = plain_end::none;
+        ends_found found;
         try {
-            in_flight = _session_live ? end_in_flight_() : plain_end::none;
-            if (const plain_end open = _session_live && !_block ? plain_block_at_end_() : plain_end::none; open != plain_end::none)
-                _alive.end_session_(_session_ends + 1, open);
+            if (_session_live)
+                found = ends_at_session_end_();
+            if (found.open != plain_end::none)
+                _alive.end_session_(_session_ends + 1, found.open);
         } catch (...) {
         }
-        let_go_block_(in_flight);
+        let_go_block_(found.in_flight);
     }
     /// A statement about to be sent while the trace is armed (process_query()'s one test): read statement by statement, one
     /// that ends a block before any BEGIN of its string ends nothing of the lost one -- the session is idle (the BEGIN tag's
@@ -3266,13 +3283,17 @@ public:
                 _current_command->on_block_begin_();
             _txn_status      = 'T';
             _last_txn_failed = false;
+            _owed            = owed_word::none; // the block open now is this one, whatever its string ended before it
             _lost_block      = 0; // invariant: while the trace is armed no block is open -- a block opens on a BEGIN answered here
         } else if (!first_tag) {
             // A later statement of its string: a COMMIT or a PREPARE TRANSACTION there can only have ended the block a
             // stream holds the count of -- outside a block nobody holds one. A ROLLBACK's tag is ROLLBACK TO SAVEPOINT's
             // too: the one end not seen here ("...; ROLLBACK; BEGIN ..."), its ReadyForQuery reading T (Huly QB-1283).
-            if (is_tag_(cmpl.command_tag, "COMMIT") || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION")) [[unlikely]]
+            if (const bool commit = is_tag_(cmpl.command_tag, "COMMIT"); commit || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION"))
+                [[unlikely]] {
                 ++_block_ends;
+                _owed = commit ? owed_word::committed : owed_word::prepared;
+            }
         } else if (_current_query
                    && (is_tag_(cmpl.command_tag, "ROLLBACK") || is_tag_(cmpl.command_tag, "COMMIT")
                        || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION"))) [[unlikely]] {
@@ -3333,6 +3354,8 @@ public:
         if (_session_live && is_fatal_(err)) [[unlikely]] {
             _server_failed = true; // the backend exits after it: it ends the session, its link's loss keeps it (QB-1283)
             _server_error  = err;
+            if (_current_query != nullptr) // its answer takes the string: what that string leaves of a block is read here
+                _ends_answered = ends_at_session_end_();
         }
         if (is_stale_cached_plan(err)) [[unlikely]] {
             if (keep_for_replan_())
@@ -3346,7 +3369,7 @@ public:
             _block->error = err;
         if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
             if (_first_tag && ends_transaction_(*_current_query) != txn_end::none)
-                _end_error_owed = true;
+                _owed = owed_word::end_error;
             else
                 _txn_status = 'E';
         }
@@ -3446,7 +3469,7 @@ public:
             ++_block_ends; // a block ended that no tag counted (Huly QB-1283)
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
-        if (std::exchange(_end_error_owed, false) && stat == 'I')
+        if (std::exchange(_owed, owed_word::none) == owed_word::end_error && stat == 'I')
             _last_txn_failed = true;
         if (_block) [[unlikely]]
             block_ready_(stat);
@@ -3547,9 +3570,12 @@ public:
         // A ReadyForQuery after a FATAL on a ready session: the peer goes on (PostgreSQL never does -- its backend has
         // exited): that FATAL ended nothing, and the link's later loss reads as the loss (QB-1283). A handshake's attempt
         // ended at the FATAL whatever follows (handshake_).
-        if (_server_failed && _session_ready) [[unlikely]] {
-            _server_failed = false;
-            _server_error  = error::db_error{no_error_yet};
+        if (_server_failed) [[unlikely]] {
+            _ends_answered.reset(); // the string it answered: this message's status is the word on its block
+            if (_session_ready) {
+                _server_failed = false;
+                _server_error  = error::db_error{no_error_yet};
+            }
         }
         if (_replan == replan_phase::owed || _replan == replan_phase::parsing) [[unlikely]] {
             if (_current_query && _session_live) {
@@ -3558,20 +3584,25 @@ public:
             }
             _replan = replan_phase::none;
         }
+        char stat(0);
+        msg.read(stat);
+        // A later COMMIT of this string ended the block, and the session is idle: the status says so before the string's
+        // callback, which may end the session, as a COMMIT sent alone says it by its tag (Huly QB-1283).
+        const owed_word owed = std::exchange(_owed, owed_word::none);
+        if (owed > owed_word::end_error && stat == 'I') [[unlikely]]
+            _txn_status = 'I';
         on_success_query();
         if (_raw_listen_seen) [[unlikely]]
             note_raw_listen_();
         if (!_session_live)
             return; // a success callback may have disconnected this session
-        char stat(0);
-        msg.read(stat);
         // I = idle, T = in transaction block, E = failed transaction (must ROLLBACK). A status that leaves a block no tag
         // counted ended it -- a later statement of a string, a COMMIT that failed (Huly QB-1283).
         if (_txn_status != 'I' && stat == 'I') [[unlikely]]
             ++_block_ends;
         if (stat == 'I' || stat == 'T' || stat == 'E')
             _txn_status = stat;
-        if (std::exchange(_end_error_owed, false) && stat == 'I')
+        if (owed == owed_word::end_error && stat == 'I')
             _last_txn_failed = true; // the statement that would end the block failed and ended it, rolled back
         if (_block) [[unlikely]]
             block_ready_(stat);
@@ -6494,8 +6525,13 @@ Database<QB_IO_, NotifyDerived>::plain_block_at_end_() const {
             return plain_end::none;
         return last.how == plain_end::none ? plain_end::lost : last.how;
     };
-    if (!in_flight || unit)
+    if (unit)
         return open({});
+    if (!in_flight) // a later COMMIT's tag was read, or a PREPARE TRANSACTION's, and no ReadyForQuery after it
+        return open(
+            {.how = _owed == owed_word::committed  ? plain_end::commit_in_doubt
+                    : _owed == owed_word::prepared ? plain_end::prepare_in_doubt
+                                                   : plain_end::none});
     // Under every reading the server may have made of the string (each_reading()): the one that tells less -- in doubt
     // before lost, lost before none.
     plain_end worst = plain_end::none;
