@@ -13810,7 +13810,11 @@ TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) 
             auto                  open = std::make_shared<std::string>("<not told>"), told = std::make_shared<std::string>("<not told>");
             int                   lost = 0, completed = 0;
             qb::pg::tcp::database db;
-            db.on_disconnected([&lost](qb::io::down_reason) { ++lost; });
+            std::string           at_loss;
+            db.on_disconnected([&](qb::io::down_reason) {
+                ++lost;
+                at_loss = db.error().code;
+            });
             ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
             qb::io::async::coro_scheduler().spawn(a_block_ended_once(db, row.by, row.sql, go, open, told));
             ASSERT_TRUE(
@@ -13824,7 +13828,7 @@ TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) 
             EXPECT_NE(told->find(row.told), std::string::npos) << *told;
             EXPECT_EQ(told->rfind("IN DOUBT: ", 0) == 0, row.by != EndBy::statement || row.sql != "SELECT 1") << *told;
             EXPECT_EQ(completed, 1) << "one query completed after the FATAL, once";
-            EXPECT_EQ(std::string{db.error().code}, server.code) << "error() is the server's FATAL: " << db.error().what();
+            EXPECT_EQ(at_loss, server.code) << "error() at the loss is the server's FATAL";
             EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 10s));
             first.join();
             EXPECT_TRUE(first.scripted()) << "the server read the statement, then closed the link";

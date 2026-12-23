@@ -2296,7 +2296,7 @@ private:
         }
     }
 
-    /// Counts the queries a disconnect drains; the in-flight one keeps its send time.
+    /// Counts the queries a disconnect drains: the one in flight, failed before them, is not among them.
     struct drain_counter final : drained_query_observer {
         Database &db;
 
@@ -2309,8 +2309,7 @@ private:
             // where it is put back -- before each callback of the drain, at the drain's end, around a hook --: on a live
             // session what a fluent callback threw is that block's failure, which error() and await() report, and stays.
             db.restore_error_();
-            const bool sent = &query == db._current_query && std::exchange(db._query_sent, false);
-            db.count_query(query, sent, &err);
+            db.count_query(query, false, &err);
         }
 
         void
@@ -2341,18 +2340,20 @@ private:
         return &_refusals;
     }
 
-    /// Fail every queued query, each counted and reported (QB-115), a block's end in flight told its outcome unknown first; its
-    /// callbacks are completion callbacks (no link installed under one); what waited goes on after them (finish_query_callback()).
+    /// Fail every queued query, each counted and reported (QB-115): one still in flight -- sent after a FATAL read with none in
+    /// flight, or beside a LISTEN replay that failed -- through the node that owns it, a block's end told its outcome unknown;
+    /// then the others, whose drain destroys the nodes: the root is current before it. Their callbacks are completion
+    /// callbacks (no link installed under one); what waited goes on after them (finish_query_callback()) (Huly QB-1283).
     void
     fail_all_pending_counted(error::db_error const &err) {
-        if (end_in_flight_() != plain_end::none) [[unlikely]] // sent, never answered: not the drain's word (QB-1283)
+        if (_current_query != nullptr) [[unlikely]]
             fail_query_in_flight_contained_(err);
+        _current_command = root_transaction();
         drain_counter counter{*this};
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
-        // The block a unit watched was let go at the session's end (note_session_end_()), before what waits for it runs.
-        root_transaction()->fail_all_pending(err, &counter);
-        restore_error_(); // nor what the last one did
+        root_transaction()->fail_all_pending(err, &counter); // a unit's watched block was let go before: note_session_end_()
+        restore_error_();                                    // nor what the last one did
         _query_sent = false;
     }
     /// The query in flight failed by the drain, its error callback's exception contained as the drain's are (QB-1283).
@@ -2382,8 +2383,7 @@ private:
             } else {
                 fail_all_pending_counted(error::client_error("database disconnected"));
             }
-            _current_command = root_transaction();
-            _current_query   = nullptr;
+            // Nothing is in flight, and the root is current: fail_all_pending_counted().
             _replan          = replan_phase::none;
             _ready_for_query = false;
         }
@@ -5756,10 +5756,10 @@ public:
             if (_deferred_disconnect == DeferredDisconnect::none)
                 _deferred_disconnect = cause == qb::io::down_reason::user ? DeferredDisconnect::client : DeferredDisconnect::transport;
         } else {
-            // The current command first, as in end_session_(): the drain destroys the Transaction it may point to.
-            _current_command = root_transaction();
+            // The query in flight among them, where the server's error that ended the session had not answered it: it was sent
+            // after that error was read and before the link's end was. It is told its loss first, through the node that owns
+            // it, and the root is current before the drain destroys that node.
             fail_all_pending_counted(error::client_error("database disconnected"));
-            _current_query   = nullptr;
             _replan          = replan_phase::none;
             _ready_for_query = false;
         }
@@ -5996,9 +5996,9 @@ private:
             } catch (...) {
                 thrown = std::current_exception();
             }
-            // Before the drain, which destroys the Transaction of the query just failed while the link is still open:
-            // that query's answer, read under a drained callback that runs the loop, finds no command (QB-1283).
-            _current_command = root_transaction();
+            // The drain destroys the Transaction of the query just failed while the link is still open: the root is current
+            // before it (fail_all_pending_counted()), and that query's answer, read under a drained callback that runs the
+            // loop, finds no command (QB-1283).
             fail_all_pending_counted(error::connection_error("database disconnected by client"));
         }
         return thrown;
