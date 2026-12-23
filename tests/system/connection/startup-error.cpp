@@ -14218,6 +14218,14 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "ROLLBACK; BEGIN; INSERT INTO t VALUES (7)", "loss", "lost"}, Row{true, "INSERT INTO t VALUES (7)", "loss", "lost"},
           Row{false, "BEGIN; INSERT INTO t VALUES (8)", "loss", "lost"}, Row{false, "begin()", "loss", "lost"},
           Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "ok"},
+          // An end after the block's COMMIT, or after its PREPARE TRANSACTION, takes nothing back from it.
+          Row{true, "INSERT INTO t VALUES (7); COMMIT; ROLLBACK", "doubt", "doubt"}, Row{true, "COMMIT; ROLLBACK", "doubt", "doubt"},
+          Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); ROLLBACK", "doubt", "doubt"},
+          Row{true, "PREPARE TRANSACTION 'g'; ROLLBACK", "doubt", "doubt"}, Row{true, "COMMIT AND CHAIN; ROLLBACK", "doubt", "doubt"},
+          // A COMMIT right behind a ROLLBACK has nothing to commit, a BEGIN between them or not; a statement between them
+          // may have written: the module does not know, in doubt.
+          Row{true, "ROLLBACK; COMMIT", "loss", "lost"}, Row{true, "ROLLBACK; BEGIN; COMMIT", "loss", "lost"},
+          Row{true, "ROLLBACK AND CHAIN; COMMIT", "loss", "lost"}, Row{true, "ROLLBACK; SELECT f(); COMMIT", "doubt", "doubt"},
           // A label `case` or `end` in a routine's body hides nothing of what follows the body, and ends nothing.
           Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT", "doubt", "doubt"},
           Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END; SELECT 1", "loss", "lost"}}) {

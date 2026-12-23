@@ -2224,8 +2224,9 @@ a_lost_block_then(qb::pg::tcp::database &db, std::string table, std::string ddl,
  * the literal's own mode, a backslash escaping its quote -- is in flight: the string and the next session's commit() are
  * told the outcome is unknown, and the server committed the row. A string `COMMIT; BEGIN; INSERT 7` leaves the block its
  * BEGIN opened open at the end, whose end never left: the next session's commit() is refused, nothing of it was
- * committed -- the row 7 is not there; the row 42 is. A COMMIT after a routine's body that labels a column `case` is a
- * statement: the string and the next session's commit() are told the outcome is unknown. PostgreSQL 18.7.
+ * committed -- the row 7 is not there; the row 42 is. A ROLLBACK after the block's COMMIT takes nothing back from it --
+ * both rows are there --, and a COMMIT after a routine's body that labels a column `case` is a statement: each time the
+ * string and the next session's commit() are told the outcome is unknown. PostgreSQL 18.7.
  */
 TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock) {
     using namespace transaction_advanced_test;
@@ -2239,6 +2240,7 @@ TEST_F(AdvancedTransactionTest, AStringInFlightIsReadAsTheServerReadsItToItsLast
     for (auto const &row :
          {Row{"a COMMIT after a continued E'' literal", "SELECT E'x'\n'\\' ' ; COMMIT ; SELECT pg_sleep(1.5)", true, "1/0"},
           Row{"COMMIT; BEGIN; INSERT 7", "COMMIT; BEGIN; INSERT INTO %t VALUES (7); SELECT pg_sleep(1.5)", false, "1/0"},
+          Row{"INSERT 7; COMMIT; ROLLBACK", "INSERT INTO %t VALUES (7); COMMIT; ROLLBACK; SELECT pg_sleep(1.5)", true, "1/1"},
           Row{"a COMMIT after a body that labels a column case",
               "CREATE FUNCTION pg_temp.qb_at_end_label() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT; SELECT "
               "pg_sleep(1.5)",
