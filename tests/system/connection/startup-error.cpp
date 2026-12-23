@@ -13982,10 +13982,26 @@ a_unit_reading_no_reply(qb::pg::tcp::database &db, std::string sql, std::shared_
         db, [sql](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(sql); });
     *told = said(r);
 }
+/// A unit whose body sends `sql` and disconnects under its callback, whatever the answer.
+qb::io::async::task<void>
+a_unit_disconnecting_under_its_answer(qb::pg::tcp::database &db, std::string sql, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [sql, &db](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        auto answered = std::make_shared<bool>(false);
+        auto end      = [answered, &db] {
+            *answered = true;
+            db.disconnect();
+        };
+        tr.execute(sql, [end](qb::pg::detail::Transaction &, qb::pg::results) { end(); }, [end](qb::pg::error::db_error const &) { end(); });
+        while (!*answered)
+            co_await qb::io::async::sleep(std::chrono::milliseconds(1));
+    });
+    *told  = said(r);
+}
 } // namespace startup_error_test
 
 // The same string sent by a unit's body that reads no reply: the unit answers for its block, and a COMMIT of it the server
-// may have run -- its FATAL answered the string -- is in doubt, never "nothing of it was committed" (Huly QB-1283).
+// may have run -- its FATAL answered the string, or the body disconnected under the string's answer, before its
+// ReadyForQuery was read -- is in doubt, never "nothing of it was committed" (Huly QB-1283).
 TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringLeaves) {
     const auto inserted = command_complete("INSERT 0 1"), committed = command_complete("COMMIT"), end = fatal("57P01", kAdminText);
     struct Row {
@@ -13994,22 +14010,32 @@ TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringL
         std::vector<std::uint8_t> answer;
         std::string               told;
         bool                      in_doubt;
+        bool                      disconnects = false; ///< the body disconnects under the answer
     };
     for (auto const &row :
          {Row{"after the COMMIT's tag", "INSERT INTO t VALUES (5); COMMIT; SELECT 1", together({inserted, committed, end}),
               "may have been committed", true},
           Row{"COMMIT first, its tag read", "COMMIT; SELECT 1", together({committed, end}), "may have been committed", true},
           Row{"no tag before it", "INSERT INTO t VALUES (5); COMMIT; SELECT 1", end, "may have been committed", true},
-          Row{"no end in the string", "INSERT INTO t VALUES (5); SELECT 1", end, "query rejected", false}}) {
+          Row{"no end in the string", "INSERT INTO t VALUES (5); SELECT 1", end, "query rejected", false},
+          Row{"an ERROR after the COMMIT's tag, disconnect()", "COMMIT; SELECT 1",
+              together({committed, error_response("ERROR", "22012", "division by zero"), backend_msg('Z', {'I'})}), "may have been committed",
+              true, true},
+          Row{"its success, disconnect()", "INSERT INTO t VALUES (5); COMMIT", together({inserted, committed, backend_msg('Z', {'I'})}),
+              "may have been committed", true, true},
+          Row{"success, no end in the string, disconnect()", "INSERT INTO t VALUES (5); SELECT 1",
+              together({inserted, command_complete("SELECT 1"), backend_msg('Z', {'T'})}), "query rejected", false, true}}) {
         SCOPED_TRACE(row.name);
         Backend backend(
             {{say(authentication_ok()), say(ready_for_query()), read_query(),
-              say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})), read_query(), say(row.answer)}});
+              say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})), read_query(), say(row.answer),
+              row.disconnects ? read_until_closed() : say({})}});
         ASSERT_TRUE(backend.listening());
         qb::pg::tcp::database db;
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
         auto told = std::make_shared<std::string>("<not told>");
-        qb::io::async::coro_scheduler().spawn(a_unit_reading_no_reply(db, row.sql, told));
+        qb::io::async::coro_scheduler().spawn(row.disconnects ? a_unit_disconnecting_under_its_answer(db, row.sql, told)
+                                                              : a_unit_reading_no_reply(db, row.sql, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
         EXPECT_NE(told->find(row.told), std::string::npos) << *told;
         EXPECT_EQ(told->rfind("IN DOUBT: ", 0) == 0, row.in_doubt) << *told;
