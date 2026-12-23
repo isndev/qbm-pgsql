@@ -13793,6 +13793,8 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServer
           // labelled atomic.
           Row{"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT begin atomic FROM (SELECT 1 AS begin) s; END; COMMIT", true,
               nullptr},
+          Row{"CREATE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT begin atomic FROM (SELECT 1 AS begin) s; END; COMMIT", true,
+              nullptr},
           // The body closes at the END that stands where one of its statements would begin, and nowhere else: a column
           // labelled `case` or `end` in it -- bare, after AS, qualified, in RETURNING, beside a real CASE ... END -- is a name.
           // A COMMIT after such a body is refused; a string that is only such a definition ends nothing and is sent.
@@ -14201,8 +14203,9 @@ a_string_in_flight_then_commits(qb::pg::tcp::database &db, bool in_block, std::s
 // The plain block open when the session ends with a string in flight is read to the string's last statement that ends or
 // opens one: a BEGIN, an AND CHAIN after the block's COMMIT opened the block open at the end, whose end never left -- the
 // next session's COMMIT is refused, nothing of it was committed --, from a block or from an idle session, the library's
-// own BEGIN too; a COMMIT last leaves it in doubt; a string that opens nothing on an idle session leaves no block. The
-// string itself is told what its own statements may have done (Huly QB-1283).
+// own BEGIN too; a string that opens nothing on an idle session leaves no block. A COMMIT that had something to end, or
+// a PREPARE TRANSACTION, leaves it in doubt whatever follows it in the string: the string itself is told what its own
+// statements may have done, in their order (Huly QB-1283).
 TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne) {
     const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
     const std::string loss = "database disconnected by client";
@@ -14502,6 +14505,65 @@ TEST(PgsqlStartupError, APreparedStatementIsReadAsTheOneStatementItIs) {
             EXPECT_EQ(*told, lost);
         else
             EXPECT_EQ(*told, "ok") << "a statement that ends nothing: sent";
+        db.disconnect();
+        qb::pg::test::pump_for(5ms);
+    }
+}
+
+namespace startup_error_test {
+/// A plain block, then `text` prepared and executed -- held by the server --, the session ended under it: what the
+/// execution is told, then, on `second`, the program's COMMIT of the block.
+qb::io::async::task<void>
+a_prepared_statement_in_flight_then_commits(qb::pg::tcp::database &db, std::string text, std::string second,
+                                            std::shared_ptr<std::string> told) {
+    (void) co_await db.begin();
+    db.prepare("startup_error_in_flight", text, qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error);
+    std::string out   = said(co_await db.execute("startup_error_in_flight", qb::pg::detail::QueryParams{}));
+    const bool  again = co_await db.connect(second);
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    out += " | " + said(co_await db.execute("COMMIT"));
+    *told = out;
+}
+} // namespace startup_error_test
+
+// A prepared statement in flight when its session ends is the one statement the server parsed: the tail of its text
+// behind a `;` -- inside a literal for the server, under the setting it was prepared with -- is no COMMIT in flight; the
+// execution is told the loss and the next session's COMMIT that nothing of the block was committed. A prepared COMMIT
+// in flight leaves both in doubt (Huly QB-1283).
+TEST(PgsqlStartupError, APreparedStatementInFlightIsReadAsTheOneStatementItIs) {
+    using namespace startup_error_test;
+    const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
+    const std::string loss = "database disconnected by client";
+    struct Row {
+        std::string text;
+        std::string held; ///< how the server's record of it begins (upper case)
+        bool        doubt;
+    };
+    for (auto const &row :
+         {Row{"SELECT 'a\\'; COMMIT; --'", "SELECT 'A", false}, Row{"COMMIT", "COMMIT", true}, Row{"ROLLBACK", "ROLLBACK", false}}) {
+        SCOPED_TRACE(row.text);
+        TxResponder first([&row](std::string const &text, int) { return Wish{.hold = text.rfind(row.held, 0) == 0}; });
+        TxResponder second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(a_prepared_statement_in_flight_then_commits(db, row.text, second.dsn(), told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return first.saw(row.held); }, 5s)) << "the premise: the execution reached the server";
+        ASSERT_EQ(*told, "<not told>") << "the premise: the execution in flight";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        first.release();
+        const auto connected = told->find(" | connected | ");
+        ASSERT_NE(connected, std::string::npos) << *told;
+        const std::string own = told->substr(0, connected), next = told->substr(connected + 15);
+        if (row.doubt) {
+            EXPECT_EQ(own.rfind("IN DOUBT: " + loss, 0), 0u) << own;
+            EXPECT_EQ(next.rfind("IN DOUBT: query rejected", 0), 0u) << next;
+        } else {
+            EXPECT_EQ(own, loss);
+            EXPECT_EQ(next, lost) << "no statement of it committed anything";
+        }
         db.disconnect();
         qb::pg::test::pump_for(5ms);
     }
