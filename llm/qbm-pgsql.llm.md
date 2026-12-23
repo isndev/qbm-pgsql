@@ -324,10 +324,15 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   the first string that ends a block before opening one -- any of its statements, a
   COMMIT / COMMIT AND CHAIN / END / PREPARE TRANSACTION (not `PREPARE name AS`), read
   as the server's scanner reads it (a literal continued past a newline keeps its mode)
-  and split as psql splits it (a `;` in parentheses or in a CREATE FUNCTION /
-  PROCEDURE's `BEGIN ATOMIC ... END` body, opened by those two tokens only, never
-  nested, ends nothing) -- is refused, never sent, on
-  whatever session or server comes next, once; a BEGIN answered first ends that. The
+  and split as its grammar splits it (a `;` in parentheses or in a CREATE FUNCTION /
+  PROCEDURE's `BEGIN ATOMIC ... END` body ends nothing; the body opens at those two
+  tokens outside parentheses and closes at the END standing where a statement of it
+  would begin -- a column labelled `case` or `end` is a name) -- is refused, never sent, on
+  whatever session or server comes next, once; a BEGIN answered first ends that. That
+  string is read with the settings the session reported (standard_conforming_strings;
+  the client encoding where a character's later byte may be 0x5C: SJIS, BIG5, GBK,
+  GB18030 ...), a prepared statement by its first statement; a setting a configuration
+  reload changed and the server has not reported yet is not known to the client. The
   block is the one open at the session's end (a string in flight read to its last
   statement that ends or opens one: `COMMIT; BEGIN; ...` leaves the BEGIN's; one opened
   in flight on an idle session, `begin()` included, counts). Its end never left the
@@ -335,8 +340,9 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
 - A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
   answered) may have been committed (or prepared): the statement, the unit, the last
-  stream out and -- that end the string's last one that ends or opens a block -- that
-  later refusal are told so -- `error().sqlstate ==
+  stream out and -- that end one that had something to end under a reading the server
+  may have made of the string (backslash escapes on or off, each client encoding whose
+  characters hold bytes under 0x80) -- that later refusal are told so -- `error().sqlstate ==
   sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
   committed (its outcome is unknown)"; a `rollback()` is refused too. Never retry
   such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.

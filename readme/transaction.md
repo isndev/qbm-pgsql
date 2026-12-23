@@ -408,19 +408,32 @@ The connection keeps a record of it and refuses, never sends, the first string t
 one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among its statements, read as PostgreSQL's
 scanner reads them (literals, a literal continued past a newline in its own mode -- an `E''` one's backslash escapes on
 --, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a `PREPARE <name> AS ...` is no
-block's end) and split as psql splits them (a `;` inside parentheses, or inside the `BEGIN ATOMIC ... END` body of a
-`CREATE FUNCTION` / `PROCEDURE` -- a `CASE ... END` in it; the body opens at the two tokens, never at a routine named
-`begin`, and bodies do not nest --, ends nothing) --, on whatever session or server comes
-next, once. The block is the one open at the session's end, a string in flight read to its last statement that ends or
+block's end) and split as its grammar splits the one Query message (a `;` inside parentheses, or inside the
+`BEGIN ATOMIC ... END` body of a `CREATE FUNCTION` / `PROCEDURE`, ends nothing; the body opens at the two tokens outside
+parentheses, never at a routine named `begin`, and closes at the `END` that stands where one of its statements would
+begin -- a column labelled `case` or `end` in it is a name) --, on whatever session or server comes
+next, once. The string about to leave is read with the settings the session reported -- `standard_conforming_strings`,
+and the client encoding where its characters hold bytes under 0x80 (`SJIS`, `SHIFT_JIS_2004`, `BIG5`, `GBK`, `UHC`,
+`GB18030`, `JOHAB`): the second byte 0x5C of such a character is no backslash --, a prepared statement by its first
+statement. No client knows a setting a configuration reload changed and the server has not reported yet (PostgreSQL
+reads the next string with the new value and reports it at that string's end): a string whose reading depends on it is
+then read with the reported value.
+
+The block is the one open at the session's end, a string in flight read to its last statement that ends or
 opens one: `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened -- the string is told its `COMMIT`'s outcome is
 unknown, that block's end never left --, and a block a string in flight opened on an idle session (a `BEGIN` in it,
-`begin()` itself) is recorded too:
+`begin()` itself) is recorded too. A `COMMIT` or a `PREPARE TRANSACTION` of the string that had something to end stays
+in doubt whatever follows it (`INSERT ...; COMMIT; ROLLBACK` committed); a `COMMIT` right behind a `ROLLBACK` commits
+nothing. A string in flight is read under every setting the server may have read it with -- backslash escapes on and
+off where it holds a backslash, each of those client encodings' rules where it holds a byte above 0x7F --: where a
+reading finds a `COMMIT`, the outcome is unknown; where every reading agrees, the answer is exact.
+
 
 - its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
   block lost with its session; query rejected (nothing of it was committed)`, a `connection_error`; a `rollback()` goes
   out and is told ok;
-- its `COMMIT` or `PREPARE TRANSACTION` -- the string's last statement that ends or opens a block -- left the client and
-  its answer was lost with the session: its outcome is unknown
+- its `COMMIT` or `PREPARE TRANSACTION` -- a statement of the string in flight that had something to end, under a
+  reading the server may have made of it -- left the client and its answer was lost with the session: its outcome is unknown
   -- the transaction may have been committed, a prepared transaction may exist on the server --; that statement was
   told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`), and the refusal says the same, a `rollback()`
   refused as well: it would be told ok for a block it ends nothing of. The client does not guess: a program that must

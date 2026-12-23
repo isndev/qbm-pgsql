@@ -254,13 +254,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   its BEGIN opened, whose end never left -- the string is told its COMMIT's outcome is unknown, the next session's
   `commit()` the refusal, nothing of it was committed --, as does an AND CHAIN; a block a string in flight opened on an
   idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the record before sent that
-  `commit()` and told ok. The client does not guess: a program that must know reads its data, or ends
+  `commit()` and told ok. A COMMIT or a PREPARE TRANSACTION of the string that had something to end stays in doubt
+  whatever follows it -- `INSERT ...; COMMIT; ROLLBACK` committed --; a COMMIT right behind a ROLLBACK commits nothing.
+  A string in flight is read under every setting the server may have read it with: the session's reported settings are
+  not the ones in force when the server parsed it -- a string that sets one is read whole with the value before, and a
+  configuration reload changes one unreported until the end of the next string (PostgreSQL 18.7) --, so it is read with
+  backslash escapes on and off where it holds a backslash, and by the rule of each client encoding whose characters
+  hold bytes under 0x80 (SJIS, SHIFT_JIS_2004, BIG5, GBK, UHC, GB18030, JOHAB) where it holds a byte above 0x7F; where
+  a reading finds a COMMIT the outcome is unknown, and where every reading agrees the answer is exact. A prepared
+  statement is the one statement the server parsed. The client does not guess: a program that must know reads its data, or ends
   the transaction it prepared with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
   close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
-  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (nine strings in
-  a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
-  session red before),
+  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (twenty strings
+  in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
+  session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
+  routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`
+  (fifteen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
+  setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
+  `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
   `AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsOutcomeIsUnknown` (the body's COMMIT, the unit's, the last
   stream out's), `AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing` and
   `AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal` (their COMMIT read by the server:
@@ -271,7 +283,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the outcome is unknown -- before, that `commit()` was told "nothing of it was committed") and
   `AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock` (a COMMIT after a continued `E''`
   literal: the server committed the row, told the outcome unknown, where the string's reading missed it; `COMMIT; BEGIN;
-  INSERT 7`: the next `commit()` refused, row 7 absent; both red before).
+  INSERT 7`: the next `commit()` refused, row 7 absent; both red before; `INSERT 7; COMMIT; ROLLBACK`: both rows
+  committed, the outcome unknown; a COMMIT behind a body that labels a column `case`: the outcome unknown).
 - **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
   or by plain SQL -- no unit's, no stream's -- whose session ended (the link lost, or `disconnect()` then `connect()`)
   holds nothing on the next session. 3.3.0 sent the program's `commit()` there: PostgreSQL ended nothing, warned 25P01
@@ -281,12 +294,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   opens one -- any of its statements, read as PostgreSQL's scanner reads them (literals and E'' strings, a literal
   continued past a newline in its own mode -- an E'' one's backslash escapes on --, the standard_conforming_strings
   rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return, nested comments, ASCII
-  keywords whatever the program's locale) and split as psql splits them (a `;` inside parentheses, or inside the
-  `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, a CASE ... END in it, ends nothing; the body opens at
-  the two tokens BEGIN ATOMIC outside a body -- bodies do not nest --, where psql counts a lone BEGIN, a routine named
-  `begin`): a COMMIT, COMMIT
+  keywords whatever the program's locale) and split as its grammar splits the one Query message (a `;` inside
+  parentheses, or inside the `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, ends nothing; the body
+  opens at the two tokens BEGIN ATOMIC outside parentheses, never at a routine named `begin`, and closes at the END
+  that stands where one of its statements would begin: a column labelled `case` or `end` in it is a name, and a
+  routine's definition written inside a body has a body of its own): a COMMIT, COMMIT
   AND CHAIN, END or PREPARE TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next,
-  once. Its end never left
+  once. The string about to leave is read with the settings the session reported: standard_conforming_strings, and
+  the client encoding where its characters hold bytes under 0x80 -- the second byte 0x5C of an SJIS, BIG5, GBK or
+  GB18030 character is no backslash and ends no dollar quote's tag --; a prepared statement is read by its first
+  statement, the one the server parsed. No client knows a setting a configuration reload changed and the server has
+  not reported yet: a string whose reading depends on it is then read with the reported value. Its end never left
   the client: `transaction block lost with its session; query rejected (nothing of it was committed)`, a
   `connection_error` (`detail::pg_block_lost_error()`), and a ROLLBACK goes out and is told ok. Its COMMIT or PREPARE
   TRANSACTION had left and its answer was lost: the outcome unknown (SQLSTATE 08007, above), and a ROLLBACK is refused
@@ -296,11 +314,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (`tests/system/connection/startup-error.cpp`): `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT;
   COMMIT twice; ROLLBACK, COMMIT; BEGIN, COMMIT; BEGIN, COMMIT twice), `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone`
   (a unit's own block lost is told to the unit, and the next session's COMMIT goes out),
-  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (29 strings, among them a COMMIT later in its string,
+  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (49 strings, among them a COMMIT later in its string,
   behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, words in
   literals, identifiers, dollar quotes and comments, literals continued past a newline, `BEGIN ATOMIC` bodies, a column
-  named begin aliased atomic in one, routines named `begin` and a `;` in parentheses -- the continued `E''` literals, the
-  bodies, that column, the routines named `begin` and the parentheses red before),
+  named begin aliased atomic in one, columns labelled `case` and `end` in others, a definition inside a body, routines
+  named `begin`, a parameter named begin of a type named atomic and a `;` in parentheses -- the continued `E''`
+  literals, the bodies, that column, the routines named `begin` and the parentheses red before),
+  `TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClientEncoding` (nine strings in SJIS, SHIFT_JIS_2004, BIG5, GBK,
+  GB18030 and UTF8), `APreparedStatementIsReadAsTheOneStatementItIs`,
   `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session, another server),
   `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing); on PostgreSQL
   18.7, `AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd`
