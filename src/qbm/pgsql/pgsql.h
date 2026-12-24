@@ -2303,12 +2303,15 @@ private:
         }
     }
 
-    /// Counts the queries a disconnect drains: the one in flight, failed before them, is not among them.
+    /// Counts the queries a disconnect drains. The one in flight, failed before them, is among them only where that threw
+    /// before its pop: `sent`, which left the client.
     struct drain_counter final : drained_query_observer {
-        Database &db;
+        Database              &db;
+        ISqlQuery const *const sent;
 
-        explicit drain_counter(Database &owner) noexcept
-            : db(owner) {}
+        drain_counter(Database &owner, ISqlQuery const *left) noexcept
+            : db(owner)
+            , sent(left) {}
 
         void
         on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept override {
@@ -2316,7 +2319,7 @@ private:
             // where it is put back -- before each callback of the drain, at the drain's end, around a hook --: on a live
             // session what a fluent callback threw is that block's failure, which error() and await() report, and stays.
             db.restore_error_();
-            db.count_query(query, false, &err);
+            db.count_query(query, &query == sent, &err);
         }
 
         void
@@ -2349,19 +2352,21 @@ private:
 
     /// Fail every queued query, each counted and reported (QB-115): one still in flight -- sent after a FATAL read with none in
     /// flight, or beside a LISTEN replay that failed -- through the node that owns it, a block's end told its outcome unknown;
-    /// then the others, whose drain destroys the nodes: the root is current before it. Their callbacks are completion
-    /// callbacks (no link installed under one); what waited goes on after them (finish_query_callback()) (Huly QB-1283).
+    /// then the others, whose drain destroys the nodes: the root is current and nothing is in flight before it, whatever
+    /// threw -- a query its node could not be told through (the text of its outcome, an allocation refused) is still queued
+    /// there, and is told with them. Their callbacks are completion callbacks (no link installed under one); what waited
+    /// goes on after them (finish_query_callback()) (Huly QB-1283).
     void
     fail_all_pending_counted(error::db_error const &err) {
         if (_current_query != nullptr) [[unlikely]]
             fail_query_in_flight_contained_(err);
-        _current_command = root_transaction();
-        drain_counter counter{*this};
+        _current_command       = root_transaction();
+        auto const *const left = std::exchange(_current_query, nullptr);
+        drain_counter     counter{*this, std::exchange(_query_sent, false) ? left : nullptr};
         ++_drain_depth;
         auto drained = qb::scope_guard([this] { --_drain_depth; });
         root_transaction()->fail_all_pending(err, &counter); // a unit's watched block was let go before: note_session_end_()
         restore_error_();                                    // nor what the last one did
-        _query_sent = false;
     }
     /// The query in flight failed by the drain, its error callback's exception contained as the drain's are (QB-1283).
     void fail_query_in_flight_contained_(error::db_error const &err) noexcept;
@@ -3228,7 +3233,8 @@ private:
     /// that ends a block before any BEGIN of its string ends nothing of the lost one -- the session is idle (the BEGIN tag's
     /// clearing) -- and is refused, never sent (true), once: pg_block_lost_error() (its end never left), pg_end_in_doubt_error()
     /// (it left, unanswered); recorded on its node, then counted and told, contained. A ROLLBACK goes out only if nothing was
-    /// committed. Either ends the trace (Huly QB-1283).
+    /// committed. Either ends the trace -- unless the refusal's text cannot be built: that throws with the statement queued,
+    /// the trace armed and the session ready, as before the call (Huly QB-1283).
     QB_NOINLINE QB_COLD bool
     refuse_lost_block_end_() {
         if (!_session_live)
@@ -3236,15 +3242,21 @@ private:
         const auto end = string_ends_first(*_current_query, scan_settings_());
         if (end == txn_end::none)
             return false;
-        const plain_end how = std::exchange(_lost_how, plain_end::none);
-        _lost_block         = 0;
-        if ((end == txn_end::rollback || end == txn_end::rollback_chain) && how == plain_end::lost)
+        const plain_end how = _lost_how;
+        if ((end == txn_end::rollback || end == txn_end::rollback_chain) && how == plain_end::lost) {
+            _lost_how   = plain_end::none;
+            _lost_block = 0;
             return false; // nothing of that block was committed: what its ROLLBACK says is so
-        ++_completion_callback_depth;
-        auto                  callback_guard = qb::scope_guard([this] { finish_query_callback(); });
+        }
+        _ready_for_query = true; // nothing was sent: what throws here leaves the session taking the next call
         const error::db_error why =
             how == plain_end::lost ? error::db_error{pg_block_lost_error()} : pg_end_in_doubt_error("query rejected", how);
         _current_command->query_failed(why); // recorded before its callback runs, as a statement's failure is
+        _ready_for_query = false;
+        _lost_how        = plain_end::none;
+        _lost_block      = 0;
+        ++_completion_callback_depth;
+        auto callback_guard    = qb::scope_guard([this] { finish_query_callback(); });
         auto refused           = _current_command->pop_query();
         _current_query         = nullptr;
         _active_copy_operation = nullptr;
