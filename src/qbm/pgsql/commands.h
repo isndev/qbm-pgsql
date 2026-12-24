@@ -1606,33 +1606,39 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
     return execute_file(file_path, std::forward<CB_SUCCESS>(on_success), [](error::db_error const &) {});
 }
 
-template <typename CB_SUCCESS, typename CB_ERROR>
-Transaction &
-Transaction::notify(std::string_view channel, std::string_view payload, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    // The SQL is built inside the try and used after it: a refused channel is told to on_error; what execute() throws
-    // as it takes its callables -- a copy that throws -- is not, and propagates as it is (Huly QB-1284).
-    std::string sql;
+namespace detail_subscription {
+
+/**
+ * @brief The SQL of a NOTIFY, a LISTEN or an UNLISTEN, as `build` gives it: a channel it refuses is told to
+ *        `on_error` and thrown again.
+ * @details Apart from the queuing of the statement, on purpose: what execute() throws as it takes its callables -- a
+ *          copy that throws -- is no refused channel, is told to no callback and propagates as it is (Huly QB-1284).
+ *          The string is built in its caller's place, as through 3.3.0: this costs a call no move of it.
+ */
+template <typename Build, typename CB_ERROR>
+[[nodiscard]] std::string
+sql_or_tell(Build &&build, CB_ERROR &on_error) {
     try {
-        sql = build_notify_sql(channel, payload);
+        return build();
     } catch (error::db_error const &e) {
         on_error(e);
         throw;
     }
+}
+
+} // namespace detail_subscription
+
+template <typename CB_SUCCESS, typename CB_ERROR>
+Transaction &
+Transaction::notify(std::string_view channel, std::string_view payload, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    const std::string sql = detail_subscription::sql_or_tell([&] { return build_notify_sql(channel, payload); }, on_error);
     return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::notify(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    // The SQL is built inside the try and used after it: a refused channel is told to on_error; what execute() throws
-    // as it takes its callables -- a copy that throws -- is not, and propagates as it is (Huly QB-1284).
-    std::string sql;
-    try {
-        sql = build_notify_sql(channel, {});
-    } catch (error::db_error const &e) {
-        on_error(e);
-        throw;
-    }
+    const std::string sql = detail_subscription::sql_or_tell([&] { return build_notify_sql(channel, {}); }, on_error);
     return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
@@ -1659,13 +1665,7 @@ recording(Transaction::subscription_change change, std::string_view channel, CB_
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::listen(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    std::string sql; // built inside the try, used after it: as notify()
-    try {
-        sql = build_listen_sql(channel);
-    } catch (error::db_error const &e) {
-        on_error(e);
-        throw;
-    }
+    const std::string sql = detail_subscription::sql_or_tell([&] { return build_listen_sql(channel); }, on_error);
     return execute(std::string_view(sql),
                    detail_subscription::recording(subscription_change::listen, channel, std::forward<CB_SUCCESS>(on_success)),
                    std::forward<CB_ERROR>(on_error));
@@ -1674,13 +1674,7 @@ Transaction::listen(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR 
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::unlisten(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    std::string sql; // built inside the try, used after it: as notify()
-    try {
-        sql = build_unlisten_sql(channel);
-    } catch (error::db_error const &e) {
-        on_error(e);
-        throw;
-    }
+    const std::string sql = detail_subscription::sql_or_tell([&] { return build_unlisten_sql(channel); }, on_error);
     return execute(std::string_view(sql),
                    detail_subscription::recording(subscription_change::unlisten, channel, std::forward<CB_SUCCESS>(on_success)),
                    std::forward<CB_ERROR>(on_error));
