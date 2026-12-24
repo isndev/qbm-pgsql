@@ -21,14 +21,19 @@
  * Licensed under the Apache License, Version 2.0 (the "License").
  */
 
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <concepts>
+#include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include "../../shared/pg_wire_ground_truth.hpp"
@@ -77,6 +82,168 @@ TEST(TypeConverterScalarToText, FloatDoubleSpecialValues) {
     // to_text -> from_text is exact for an awkward value.
     const double awkward = 0.1 + 0.2; // 0.30000000000000004
     EXPECT_EQ(TypeConverter<double>::from_text(TypeConverter<double>::to_text(awkward)), awkward);
+}
+
+TEST(TypeConverterScalarToText, PostgreSQLFloatText) {
+    // Input literals and output from PostgreSQL 18.7 with default extra_float_digits.
+    const std::pair<const char *, const char *> float8[] = {
+        {"0", "0"},
+        {"-0", "-0"},
+        {"1", "1"},
+        {"-1", "-1"},
+        {"0.1", "0.1"},
+        {"0.5", "0.5"},
+        {"1.5", "1.5"},
+        {"-42", "-42"},
+        {"100", "100"},
+        {"99999", "99999"},
+        {"100000", "100000"},
+        {"123456", "123456"},
+        {"1000000", "1000000"},
+        {"1e14", "100000000000000"},
+        {"999999999999999", "999999999999999"},
+        {"1e15", "1e+15"},
+        {"1234567890123456", "1.234567890123456e+15"},
+        {"123456789012345678", "1.2345678901234568e+17"},
+        {"9007199254740993", "9.007199254740992e+15"},
+        {"1e22", "1e+22"},
+        {"1e100", "1e+100"},
+        {"1.7976931348623157e308", "1.7976931348623157e+308"},
+        {"0.001", "0.001"},
+        {"0.0001", "0.0001"},
+        {"0.00012345", "0.00012345"},
+        {"0.0001234", "0.0001234"},
+        {"0.00001", "1e-05"},
+        {"9.9999e-5", "9.9999e-05"},
+        {"2.5e-5", "2.5e-05"},
+        {"1e-9", "1e-09"},
+        {"5e-324", "5e-324"},
+        {"2.2250738585072014e-308", "2.2250738585072014e-308"},
+        {"0.30000000000000004", "0.30000000000000004"},
+        {"0.3333333333333333", "0.3333333333333333"},
+        {"1234.56789012345", "1234.56789012345"},
+        {"9.999e14", "999900000000000"},
+        {"99999999999999.9", "99999999999999.9"},
+        {"NaN", "NaN"},
+        {"Infinity", "Infinity"},
+        {"-Infinity", "-Infinity"},
+    };
+    for (auto [input, expected] : float8)
+        EXPECT_EQ(TypeConverter<double>::to_text(TypeConverter<double>::from_text(input)), expected) << input;
+    const std::pair<const char *, const char *> float4[] = {
+        {"0", "0"},
+        {"-0", "-0"},
+        {"1", "1"},
+        {"0.1", "0.1"},
+        {"1.5", "1.5"},
+        {"2.25", "2.25"},
+        {"99999", "99999"},
+        {"100000", "100000"},
+        {"123456.7", "123456.7"},
+        {"999999", "999999"},
+        {"1000000", "1e+06"},
+        {"1234567", "1.234567e+06"},
+        {"16777216", "1.6777216e+07"},
+        {"3.4028235e38", "3.4028235e+38"},
+        {"1e-45", "1e-45"},
+        {"1.17549435e-38", "1.1754944e-38"},
+        {"0.001", "0.001"},
+        {"0.0001", "0.0001"},
+        {"0.00012345", "0.00012345"},
+        {"0.00001", "1e-05"},
+        {"1e5", "100000"},
+        {"1e6", "1e+06"},
+        {"NaN", "NaN"},
+        {"Infinity", "Infinity"},
+        {"-Infinity", "-Infinity"},
+    };
+    for (auto [input, expected] : float4)
+        EXPECT_EQ(TypeConverter<float>::to_text(TypeConverter<float>::from_text(input)), expected) << input;
+}
+
+TEST(TypeConverterScalarToText, FloatArrayParameters) {
+    EXPECT_EQ(TypeConverter<std::vector<float>>::to_text({100000.0f, 0.0001f, 1234567.0f}), "{100000,0.0001,1.234567e+06}");
+    EXPECT_EQ(TypeConverter<std::vector<double>>::to_text({-0.0, 0.0001, 1e15, 0.30000000000000004}), "{-0,0.0001,1e+15,0.30000000000000004}");
+}
+
+// Read the exponent of the shortest scientific decimal. Inside the plain range,
+// place the point among its significant digits, padding either end as needed.
+template <typename T>
+static std::string
+expected_float_text(T value) {
+    if (std::isnan(value))
+        return "NaN";
+    if (std::isinf(value))
+        return value < 0 ? "-Infinity" : "Infinity";
+    if (value == 0)
+        return std::signbit(value) ? "-0" : "0";
+    if (value < 0) {
+        auto text = expected_float_text(-value);
+        text.insert(0, 1, '-');
+        return text;
+    }
+
+    char              buf[32];
+    const auto        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
+    const std::string scientific(buf, result.ptr);
+    const auto        e        = scientific.find('e');
+    int               exponent = 0;
+    std::from_chars(buf + e + 2, result.ptr, exponent);
+    if (scientific[e + 1] == '-')
+        exponent = -exponent;
+    if (exponent < -4 || exponent > (std::is_same_v<T, float> ? 5 : 14))
+        return scientific;
+
+    std::string digits = scientific.substr(0, e);
+    if (digits.size() > 1)
+        digits.erase(1, 1);
+    if (exponent < 0)
+        return "0." + std::string(static_cast<std::size_t>(-1 - exponent), '0') + digits;
+    const auto point = static_cast<std::size_t>(exponent + 1);
+    if (point < digits.size())
+        digits.insert(point, 1, '.');
+    else
+        digits.resize(point, '0');
+    return digits;
+}
+
+template <typename T>
+static void
+check_float_text() {
+    using Converter  = TypeConverter<T>;
+    using Limits     = std::numeric_limits<T>;
+    using Bits       = std::conditional_t<std::is_same_v<T, float>, std::uint32_t, std::uint64_t>;
+    const auto check = [](T value) {
+        const auto text = Converter::to_text(value);
+        ASSERT_EQ(text, expected_float_text(value)) << std::bit_cast<Bits>(value);
+        if (std::isfinite(value)) {
+            ASSERT_EQ(std::bit_cast<Bits>(Converter::from_text(text)), std::bit_cast<Bits>(value)) << text;
+        }
+    };
+    for (T value : {T(0), Limits::denorm_min(), std::nextafter(Limits::min(), T(0)), Limits::min(), Limits::max()}) {
+        ASSERT_NO_FATAL_FAILURE(check(value));
+        ASSERT_NO_FATAL_FAILURE(check(-value));
+    }
+    // Use decimal input to avoid accumulated multiplication error. Include both
+    // neighbours of every power, in particular each change in notation.
+    for (int e = std::is_same_v<T, float> ? -45 : -323; e <= Limits::max_exponent10; ++e) {
+        const T power = Converter::from_text("1e" + std::to_string(e));
+        for (T value : {std::nextafter(power, T(0)), power, std::nextafter(power, Limits::infinity())}) {
+            ASSERT_NO_FATAL_FAILURE(check(value));
+            ASSERT_NO_FATAL_FAILURE(check(-value));
+        }
+    }
+    std::mt19937_64 random(0xbadc0ffeeULL);
+    for (int i = 0; i < 1'000'000; ++i)
+        ASSERT_NO_FATAL_FAILURE(check(std::bit_cast<T>(static_cast<Bits>(random()))));
+}
+
+TEST(TypeConverterScalarToText, Float4LayoutAndRoundTrip) {
+    check_float_text<float>();
+}
+
+TEST(TypeConverterScalarToText, Float8LayoutAndRoundTrip) {
+    check_float_text<double>();
 }
 
 // bytea hex ("\\x...") and UUID canonical form.

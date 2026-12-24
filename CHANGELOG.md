@@ -174,6 +174,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **Floating-point text uses PostgreSQL's default notation.** Binary `results.json()` cells and text parameters,
+  including array elements, use plain decimal for exponents −4 through 5 for `float4` and −4 through 14 for
+  `float8`. Other exponents use scientific notation. For example, `100000::float8` reads as `100000` where
+  3.3.0 writes `1e+05`, and `1234567::float4` reads as `1.234567e+06` where 3.3.0 writes `1234567`.
+
 - **`results.json()` preserves the shape of every supported binary array.** It writes up to six dimensions,
   including all lower bounds when any differs from 1. For example, a binary `int4[]` can read as
   `[1:2][0:1]={{1,NULL},{3,4}}` where 3.3.0 throws `field_type_mismatch`. Typed vectors remain one-dimensional.

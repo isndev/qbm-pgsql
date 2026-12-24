@@ -438,7 +438,7 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place, appending bounds and elements to one output string without a typed vector or
 a string per element (Huly QB-1087). For `text[]` and `varchar[]` it preserves each dimension
 and quotes only empty strings, case-insensitive `NULL` and elements with whitespace or array syntax.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1740-1759 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
