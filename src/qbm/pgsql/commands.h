@@ -24,10 +24,24 @@
 #include "./result_impl.h"
 #include "./resultset.h"
 #include "./transaction.h"
+#include <concepts>
 #include <optional>
+#include <type_traits>
 
 namespace qb::pg::detail {
 using namespace qb::pg;
+
+/**
+ * @brief What a function keeps of a callable it calls after it has returned (Huly QB-1284).
+ *
+ * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
+ * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call --, and a
+ * reference to it would be called dead. `std::ref(cb)` shares the caller's object. A name whose type cannot be copied
+ * is kept by reference, as through 3.3.0, so that what compiled compiles: its caller keeps it alive until its last
+ * call, or moves it in.
+ */
+template <typename F>
+using kept_callable_t = std::conditional_t<std::is_lvalue_reference_v<F> && !std::copy_constructible<std::decay_t<F>>, F, std::decay_t<F>>;
 
 /**
  * @brief Command for ending a transaction
@@ -39,7 +53,7 @@ using namespace qb::pg;
  */
 template <typename CB_ERROR>
 class End final : public Transaction {
-    CB_ERROR                     _on_error; ///< Error callback
+    kept_callable_t<CB_ERROR>    _on_error; ///< Error callback
     std::unique_ptr<Transaction> _kept;     ///< The block that failed in its callback's turn, until this node goes
 
 public:
@@ -70,9 +84,9 @@ public:
     /**
      * @brief Gets the error callback
      *
-     * @return CB_ERROR& Reference to the error callback
+     * @return The error callback this node keeps
      */
-    CB_ERROR &
+    kept_callable_t<CB_ERROR> &
     get_error_callback() {
         return _on_error;
     }
@@ -110,10 +124,10 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class Begin final : public Transaction {
-    End<CB_ERROR>   *_end;            ///< End command for this transaction
-    transaction_mode _mode;           ///< Transaction mode (isolation level, etc.)
-    CB_SUCCESS       _on_success;     ///< Success callback
-    bool             _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
+    End<CB_ERROR>              *_end;            ///< End command for this transaction
+    transaction_mode            _mode;           ///< Transaction mode (isolation level, etc.)
+    kept_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
+    bool                        _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
 
     void
     failed_() noexcept override {
@@ -201,7 +215,7 @@ public:
 template <typename CB_ERROR>
 class EndSavePoint final : public Transaction {
     const std::string              _name;                  ///< Savepoint name
-    CB_ERROR                       _on_error;              ///< Error callback
+    kept_callable_t<CB_ERROR>      _on_error;              ///< Error callback
     bool                           _force_rollback{false}; ///< Flag to force rollback
     bool                           _error_reported{false}; ///< The savepoint terminal callback fires once
     std::optional<error::db_error> _rollback_cause;        ///< Callback error held until cleanup finishes
@@ -247,9 +261,9 @@ public:
     /**
      * @brief Gets the error callback
      *
-     * @return CB_ERROR& Reference to the error callback
+     * @return The error callback this node keeps
      */
-    CB_ERROR &
+    kept_callable_t<CB_ERROR> &
     get_error_callback() {
         return _on_error;
     }
@@ -356,10 +370,10 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class SavePoint final : public Transaction {
-    EndSavePoint<CB_ERROR> *_end;            ///< End command for this savepoint
-    CB_SUCCESS              _on_success;     ///< Success callback
-    bool                    _created{false}; ///< A failed SAVEPOINT cannot be rolled back to
-    bool                    _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
+    EndSavePoint<CB_ERROR>     *_end;            ///< End command for this savepoint
+    kept_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
+    bool                        _created{false}; ///< A failed SAVEPOINT cannot be rolled back to
+    bool                        _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
 
     void
     failed_() noexcept override {
@@ -469,8 +483,8 @@ class Query final : public Transaction {
         return !_result;
     }
 
-    CB_SUCCESS _on_success; ///< Success callback
-    CB_ERROR   _on_error;   ///< Error callback
+    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
 
 public:
     /**
@@ -523,10 +537,10 @@ class ResultQuery final : public Transaction {
         return !_result;
     }
 
-    CB_SUCCESS  _on_success;          ///< Success callback
-    CB_ERROR    _on_error;            ///< Error callback
-    result_impl _results;             ///< Result data storage
-    bool        _mixed_shapes{false}; ///< rows were collected under a RowDescription a later one differs from
+    kept_callable_t<CB_SUCCESS> _on_success;          ///< Success callback
+    kept_callable_t<CB_ERROR>   _on_error;            ///< Error callback
+    result_impl                 _results;             ///< Result data storage
+    bool                        _mixed_shapes{false}; ///< rows were collected under a RowDescription a later one differs from
 
     /// Same column count, types and formats: rows of the two statements decode the same way.
     [[nodiscard]] static bool
@@ -637,7 +651,7 @@ public:
  */
 template <typename CB_SUCCESS>
 class Then final : public Transaction {
-    CB_SUCCESS _on_success; ///< Success callback
+    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
 
 public:
     /**
@@ -833,7 +847,7 @@ public:
  */
 template <typename CB_ERROR>
 class Error final : public Transaction {
-    CB_ERROR _on_error; ///< Error callback
+    kept_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -884,9 +898,9 @@ class Prepare final : public Transaction {
         return !_result;
     }
 
-    PreparedQuery _query;      ///< Query to prepare
-    CB_SUCCESS    _on_success; ///< Success callback
-    CB_ERROR      _on_error;   ///< Error callback
+    PreparedQuery               _query;      ///< Query to prepare
+    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
 
 public:
     /**
@@ -953,9 +967,9 @@ class ExecutePrepared final : public Transaction {
         return !_result;
     }
 
-    const std::string _query_name; ///< Name of the prepared query
-    CB_SUCCESS        _on_success; ///< Success callback
-    CB_ERROR          _on_error;   ///< Error callback
+    const std::string           _query_name; ///< Name of the prepared query
+    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
 
 public:
     /**
@@ -1011,10 +1025,10 @@ class QueryPrepared final : public Transaction {
         return !_result;
     }
 
-    CB_SUCCESS        _on_success; ///< Success callback
-    CB_ERROR          _on_error;   ///< Error callback
-    const std::string _query_name; ///< Name of the prepared query
-    result_impl       _results;    ///< Result data storage
+    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
+    const std::string           _query_name; ///< Name of the prepared query
+    result_impl                 _results;    ///< Result data storage
 
 public:
     /**
@@ -1118,6 +1132,13 @@ public:
 #include "./transaction.h"
 
 namespace qb::pg::detail {
+
+// --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
+// unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
+// QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
+// object may be gone before the answer. `std::ref(cb)` shares the caller's object instead: it must then live until the
+// last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or
+// move it in. A callable is destroyed with its statement: answered, refused, or dropped with the connection.
 
 /**
  * @brief Begins a new transaction with success and error callbacks

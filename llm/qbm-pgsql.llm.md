@@ -566,7 +566,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1546-1553,2028-2030`).
+`src/qbm/pgsql/commands.h:1567-1574,2049-2051`).
 
 For a queue-based consumer use the dedicated client:
 
