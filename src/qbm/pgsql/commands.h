@@ -2642,8 +2642,8 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
 
 /// What a string in flight leaves at its session's end under one reading, its statements in order as the server runs
 /// them (Huly QB-1283). `how`: an end it sent that may have ended something, and was never answered -- a PREPARE TRANSACTION
-/// (prepare_in_doubt, whatever else the string holds), else a COMMIT, an END or a COMMIT AND CHAIN reached with work to
-/// end (commit_in_doubt): the block open before the string, or any statement since the last end that is not a BEGIN --;
+/// (prepare_in_doubt, whatever else the string holds), else a COMMIT, an END or, in a block, a COMMIT AND CHAIN reached with
+/// work to end (commit_in_doubt): the block open before the string, or any statement since the last end that is not a BEGIN --;
 /// none when no statement of it committed anything: no such end, or each one right behind a ROLLBACK or another end. A
 /// later ROLLBACK takes nothing back from it: `INSERT; COMMIT; ROLLBACK` committed. The answer is in doubt, never "the
 /// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
@@ -2662,7 +2662,7 @@ struct block_at_end {
 string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_block, bool rolled_back, std::size_t last) noexcept {
     sql_scan     scan{sql, read.scs, read.encoding};
     block_at_end left;
-    bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
+    bool         work = in_block; // what a COMMIT would end: the block open before the string, then the statements since an end
     while (sql.size() - scan.sql.size() <= last) {
         const auto v = scan.statement();
         if (v.empty)
@@ -2677,7 +2677,8 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_
                 ;
             else if (v.end == txn_end::prepare)
                 left.how = plain_end::prepare_in_doubt;
-            else if (work && left.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
+            else if (work && left.how == plain_end::none
+                     && (v.end == txn_end::commit || (v.end == txn_end::commit_chain && in_block))) // no chain elsewhere: refused
                 left.how = plain_end::commit_in_doubt;
             work       = false;
             left.opens = in_block = in_block && (v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain);
@@ -2780,7 +2781,8 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// What `query`, sent and not answered, leaves at its session's end (Huly QB-1283): the end it may have run -- a COMMIT, an
 /// END or a PREPARE TRANSACTION, string_block_at_end()'s `how` --, and the plain block open once it ran: the one a BEGIN of
 /// it opened, lost -- in a watched block, the one a BEGIN opened behind that block's end, which no unit and no stream
-/// watches --; else the one open before it, lost, or in doubt with that end. `rolled_back`: the block it was sent in had
+/// watches --; else the last one it ended, in doubt with that end, one it opened itself too: told 08007, the program that
+/// sends its COMMIT again is not told ok --; else the one open before it, lost. `rolled_back`: the block it was sent in had
 /// failed, and ended at the string's first end, answered ROLLBACK (string_block_at_end()).
 ///
 /// Whether a backslash escapes in '' is the session's own word: `scs`, standard_conforming_strings as the server had reported
@@ -2802,13 +2804,13 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     const bool plain = before == block_before::plain && !rolled_back; // one was open: one is, or its end is in flight, by every reading
     const auto left  = [before, plain](block_at_end last) {
         const bool lost = last.opens ? before != block_before::watched || last.begun : plain && last.how == plain_end::none;
-        return ends_found{last.how, lost ? plain_end::lost : plain ? last.how : plain_end::none};
+        return ends_found{last.how, lost ? plain_end::lost : before == block_before::watched ? plain_end::none : last.how};
     };
     const auto info = query.describe();
     if (info.kind == query_kind::begin)
         return left({true, before == block_before::none, plain_end::none});
     if (info.kind == query_kind::commit)
-        return left({false, false, rolled_back ? plain_end::none : plain_end::commit_in_doubt});
+        return left({false, false, rolled_back || before == block_before::none ? plain_end::none : plain_end::commit_in_doubt});
     ends_found found = left({});
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return found;
