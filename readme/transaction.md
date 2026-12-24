@@ -435,7 +435,8 @@ was one is unknown; where every reading agrees, the answer is exact.
 
 
 - its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
-  block lost with its session; query rejected (nothing of it was committed)`, a `connection_error`; a `rollback()` goes
+  block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)`, a `connection_error`
+  -- a COMMIT before the BEGIN of its string is another block's --; a `rollback()` goes
   out and is told ok;
 - its `COMMIT` or `PREPARE TRANSACTION` -- a statement of the string in flight that had something to end, under a
   reading the server may have made of it -- left the client and its answer was lost with the session: its outcome is unknown

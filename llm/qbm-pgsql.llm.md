@@ -337,8 +337,8 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   block is the one open at the session's end (a string in flight read to its last
   statement that ends or opens one: `COMMIT; BEGIN; ...` leaves the BEGIN's; one opened
   in flight on an idle session, `begin()` included, counts). Its end never left the
-  client: `transaction block lost with its session; query rejected (nothing of it
-  was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
+  client: `transaction block lost with its session; query rejected (its end was never
+  sent; nothing done since it began was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
 - A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
   answered -- or its string answered by the FATAL that ended the session: that string
   is told the FATAL) may have been committed (or prepared): the statement, the unit,
