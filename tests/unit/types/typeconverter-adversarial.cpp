@@ -678,7 +678,7 @@ TEST(TCAdversarialTimestamp, BinaryShortPrefixedFieldRejected) {
         EXPECT_THROW(TypeConverter<qb::wall_time>::from_binary(buf), std::runtime_error) << "size " << sz;
     }
     EXPECT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(std::vector<byte>(8, byte{0})));
-    EXPECT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(std::vector<byte>(12, byte{0})));
+    EXPECT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(hex_to_bytes("000000080000000000000000")));
     // 8-byte ground truth still decodes to the known instant.
     EXPECT_EQ(qb::unix_micros(TypeConverter<qb::wall_time>::from_binary(hex_to_bytes(gt::temporal::ts_2024_03_15))),
               gt::temporal::ts_2024_03_15_unix_micros);
@@ -686,28 +686,35 @@ TEST(TCAdversarialTimestamp, BinaryShortPrefixedFieldRejected) {
 
 // ============================================================================
 // SECTION 6 — DATE / TIME / TIMETZ from_binary truncated/oversized buffers; TIMETZ
-// text offset variants. The civil converters DEGRADE to a default-constructed value
-// on a short span (not a throw) — pin that, and prove no OOB on odd sizes.
+// text offset variants. The civil converters refuse a span of another width, and read none out of bounds.
 // ============================================================================
 
-TEST(TCAdversarialTemporal, ShortSpansDefaultNotThrow) {
-    // 3 bytes is shorter than every fixed temporal field -> default value, no throw, no OOB.
+TEST(TCAdversarialTemporal, SpansOfAnotherWidthAreRefused) {
+    // 3 bytes is shorter than every fixed temporal field -> refused, no default value, no OOB.
     std::vector<byte> three(3, byte{0x7F});
-    EXPECT_EQ(TypeConverter<qb::date>::from_binary(three), qb::date{});
-    EXPECT_EQ(TypeConverter<qb::time_of_day>::from_binary(three), qb::time_of_day{});
-    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_binary(three), qb::time_of_day_tz{});
-    EXPECT_EQ(TypeConverter<qb::calendar_interval>::from_binary(three), qb::calendar_interval{});
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_binary(three), error::client_error);
 
-    // DATE accepts exactly 4 (value) or >= 8 (4-byte prefix + 4 value); 5..7 fall to default.
-    for (std::size_t sz : {5u, 6u, 7u}) {
-        std::vector<byte> b(sz, byte{0});
-        EXPECT_EQ(TypeConverter<qb::date>::from_binary(b), qb::date{}) << "date size " << sz;
-    }
-    // TIME accepts 8 or >= 12; a 9..11-byte span is the default (no OOB read past offset 4).
-    for (std::size_t sz : {9u, 10u, 11u}) {
-        std::vector<byte> b(sz, byte{0});
-        EXPECT_EQ(TypeConverter<qb::time_of_day>::from_binary(b), qb::time_of_day{}) << "time size " << sz;
-    }
+    // Each accepts its width, or its width after a length that says it: no other size, and no other length.
+    const auto expect_only = []<typename T>(std::size_t width) {
+        for (std::size_t size = 0; size <= width + 6; ++size) {
+            SCOPED_TRACE(size);
+            const std::vector<byte> zeros(size, byte{0});
+            if (size == width)
+                EXPECT_NO_THROW((void) TypeConverter<T>::from_binary(zeros));
+            else
+                EXPECT_THROW((void) TypeConverter<T>::from_binary(zeros), error::client_error);
+        }
+        std::vector<byte> prefixed(4 + width, byte{0});
+        prefixed[3] = static_cast<byte>(width);
+        EXPECT_NO_THROW((void) TypeConverter<T>::from_binary(prefixed));
+    };
+    expect_only.template operator()<qb::date>(4);
+    expect_only.template operator()<qb::time_of_day>(8);
+    expect_only.template operator()<qb::time_of_day_tz>(12);
+    expect_only.template operator()<qb::calendar_interval>(16);
 }
 
 // DATE Unix-epoch / before-epoch decode via externally-known day counts (NOT a self
@@ -729,7 +736,7 @@ TEST(TCAdversarialTemporal, TimetzTextOffsetForms) {
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("12:00:00+00").offset.count(), 0);
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("12:00:00Z").offset.count(), 0);
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("12:00:00z").offset.count(), 0);
-    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("12:00:00").offset.count(), 0);
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_text("12:00:00"), error::client_error); // a TIME: no offset, not a zero one
 
     // "+02:00" / "-05" / "+05:30" / seconds-bearing "+02:00:00".
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("14:30:45.123456+02:00").offset.count(), 7200);

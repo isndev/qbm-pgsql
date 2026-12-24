@@ -355,7 +355,7 @@ Binary `timestamptz` values, including elements of `timestamptz[]`, render in UT
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
 The UTC formatter uses a stack buffer for years 1970–9999 and retains the previous path outside that interval;
-the text format and microsecond precision are unchanged. <!-- src: src/qbm/pgsql/type_converter.cpp:138-212 -->
+the text format and microsecond precision are unchanged. <!-- src: src/qbm/pgsql/type_converter.cpp:392-410 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---

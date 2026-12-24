@@ -44,7 +44,7 @@
 #include <list>
 #include <map>
 #include <optional>
-#include <regex>
+#include <ratio>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -53,6 +53,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <qb/io.h>
 #include <qb/io/crypto.h> // qb::crypto::to_hex_string / hex_to_string (bytea hex codec)
@@ -109,6 +110,72 @@ safe_timegm(const std::tm &in) noexcept {
     return qb::safe_timegm(in); // canonical impl in <qb/system/time.h>
 }
 
+/// PostgreSQL counts a timestamp in microseconds from 2000-01-01 00:00:00 UTC, this many after the Unix epoch.
+inline constexpr std::int64_t pg_epoch_usecs = 946684800LL * 1000000LL;
+
+/// The two ends of its int64 are no instants: they spell `infinity` and `-infinity`.
+inline constexpr std::int64_t pg_timestamp_infinity       = std::numeric_limits<std::int64_t>::max();
+inline constexpr std::int64_t pg_timestamp_minus_infinity = std::numeric_limits<std::int64_t>::min();
+
+/// The microseconds from the Unix epoch of the first and the last timestamp `qb::wall_time` holds. Its range is the C++
+/// library's: 1677 to 2262 with libstdc++, where '9999-12-31' is past it. One that counts microseconds holds instants before the
+/// first int64 of them counted from 2000; that first one is `-infinity`.
+inline constexpr std::int64_t first_wall_usecs = [] {
+    constexpr std::int64_t clock = std::chrono::duration_cast<std::chrono::microseconds>(qb::wall_time::min().time_since_epoch()).count();
+    constexpr std::int64_t wire  = pg_timestamp_minus_infinity + pg_epoch_usecs + 1;
+    return clock > wire ? clock : wire;
+}();
+inline constexpr std::int64_t last_wall_usecs =
+    std::chrono::duration_cast<std::chrono::microseconds>(qb::wall_time::max().time_since_epoch()).count();
+
+/// Throw an `error::client_error`, which names the value and how to read it, when no `qb::wall_time` holds the timestamp
+/// @p pg_usecs microseconds after PostgreSQL's epoch: `infinity`, `-infinity`, or a date past the clock.
+void check_wall_time(std::int64_t pg_usecs);
+
+/// The instant @p pg_usecs microseconds after PostgreSQL's epoch; throws when `qb::wall_time` does not hold it.
+[[nodiscard]] inline qb::wall_time
+wall_time_from_pg(std::int64_t pg_usecs) {
+    // 2^52 microseconds are 142 years: an instant from 1857 to 2142 is on every clock, and one comparison says so. Another is compared
+    // with the clock's own ends, out of line.
+    constexpr std::int64_t every_clock = std::int64_t{1} << 52;
+    static_assert(first_wall_usecs <= pg_epoch_usecs - every_clock && last_wall_usecs >= pg_epoch_usecs + every_clock);
+    if (pg_usecs < -every_clock || pg_usecs >= every_clock)
+        check_wall_time(pg_usecs);
+    return qb::wall_time{std::chrono::duration_cast<qb::wall_time::duration>(std::chrono::microseconds{pg_usecs + pg_epoch_usecs})};
+}
+
+/// Throw the error of a binary timestamp of @p size bytes, which is none.
+[[noreturn]] void throw_malformed_timestamp(std::size_t size);
+
+/// The microseconds of a binary TIMESTAMP or TIMESTAMPTZ value, whatever they stand for.
+[[nodiscard]] inline std::int64_t
+pg_timestamp_from_binary(std::span<const byte> buffer) {
+    // The field value is normally EXACTLY 8 bytes — the protocol layer strips
+    // any length prefix. A legacy/defensive path also accepts a 4-byte prefix
+    // (>= 12 bytes total). A size of 9..11 would make the prefixed read run
+    // 1..3 bytes past the buffer on attacker-controlled col_size, so reject it
+    // rather than read out of bounds.
+    std::int64_t pg_usecs = 0;
+    if (buffer.size() == 8)
+        std::memcpy(&pg_usecs, buffer.data(), 8);
+    else if (buffer.size() >= 12 && std::memcmp(buffer.data(), "\0\0\0\x08", 4) == 0)
+        std::memcpy(&pg_usecs, buffer.data() + 4, 8);
+    else
+        throw_malformed_timestamp(buffer.size());
+    return qb::endian::from_big_endian(pg_usecs);
+}
+
+/**
+ * @brief Append the text `results::json()` gives a binary TIMESTAMPTZ value: "YYYY-MM-DD HH:MM:SS[.ffffff]+00".
+ *
+ * Written from the value itself, not through `qb::wall_time`, so that every row has its text on every platform: a year past 9999
+ * with all its digits, one before the year 1 as `qb::date` counts it (`-043` is 44 BC), `infinity` and `-infinity` as such.
+ */
+void append_pg_timestamp(std::string &out, std::span<const byte> buffer);
+
+/// Append the text `results::json()` gives a binary DATE value: "YYYY-MM-DD", or `infinity` and `-infinity`.
+void append_pg_date(std::string &out, std::span<const byte> buffer);
+
 /**
  * @brief Decode the shared binary contract for a possibly qualified wall_time.
  *
@@ -119,43 +186,34 @@ template <typename T>
 inline std::decay_t<T>
 wall_time_from_binary(std::span<const byte> buffer) {
     static_assert(std::is_same_v<std::decay_t<T>, qb::wall_time>);
-    // PostgreSQL timestamp is in microseconds since 2000-01-01
-    if (buffer.size() < 8) { // at least 8 bytes for timestamp
-        throw std::runtime_error("Buffer too small for timestamp");
-    }
+    return wall_time_from_pg(pg_timestamp_from_binary(buffer));
+}
 
-    // Difference between PostgreSQL epoch (2000-01-01) and Unix epoch (1970-01-01)
-    constexpr int64_t POSTGRES_EPOCH_DIFF = 946684800LL; // seconds
-
-    // Create a temporary variable to hold the timestamp
-    int64_t pg_usecs = 0;
-
-    // The field value is normally EXACTLY 8 bytes — the protocol layer strips
-    // any length prefix. A legacy/defensive path also accepts a 4-byte prefix
-    // (>= 12 bytes total). A size of 9..11 would make the prefixed read run
-    // 1..3 bytes past the buffer on attacker-controlled col_size, so reject it
-    // rather than read out of bounds.
-    if (buffer.size() == 8) {
-        std::memcpy(&pg_usecs, buffer.data(), 8);
-    } else if (buffer.size() >= 12) {
-        std::memcpy(&pg_usecs, buffer.data() + 4, 8);
+/**
+ * @brief @p span as a @p To, or the `error::client_error` that @p refuse() words when @p To does not hold it.
+ *
+ * `std::chrono::duration_cast` checks nothing: 300 years of microseconds, read as nanoseconds, came back negative.
+ */
+template <typename To, typename Rep, typename Period, typename Refuse>
+[[nodiscard]] To
+checked_duration_cast(const std::chrono::duration<Rep, Period> &span, Refuse &&refuse) {
+    using factor = std::ratio_divide<Period, typename To::period>;
+    if constexpr (std::is_floating_point_v<typename To::rep>) {
+        return std::chrono::duration_cast<To>(span);
+    } else if constexpr (std::is_floating_point_v<Rep>) {
+        const double     count = std::chrono::duration<double, typename To::period>(span).count();
+        constexpr double end   = static_cast<double>(std::numeric_limits<typename To::rep>::max());
+        if (!(count > -end && count < end)) // so that what is not a number is refused too
+            throw error::client_error(refuse());
+        return std::chrono::duration_cast<To>(span);
     } else {
-        throw std::runtime_error("Malformed timestamp buffer size");
+        // The cast multiplies in 64 bits, then divides: both the product and the result must fit.
+        if (std::cmp_greater(span.count(), std::numeric_limits<std::int64_t>::max() / factor::num)
+            || std::cmp_less(span.count(), std::numeric_limits<std::int64_t>::min() / factor::num)
+            || !std::in_range<typename To::rep>(static_cast<std::int64_t>(span.count()) * factor::num / factor::den))
+            throw error::client_error(refuse());
+        return std::chrono::duration_cast<To>(span);
     }
-
-    // Convert big-endian to native order
-    pg_usecs = qb::endian::from_big_endian(pg_usecs);
-
-    // Convert to Unix seconds and microseconds
-    int64_t unix_secs  = (pg_usecs / 1000000) + POSTGRES_EPOCH_DIFF;
-    int64_t unix_usecs = pg_usecs % 1000000;
-
-    if (unix_usecs < 0) {
-        unix_secs--;
-        unix_usecs += 1000000;
-    }
-
-    return qb::wall_from_unix_seconds(unix_secs) + std::chrono::microseconds(unix_usecs);
 }
 
 /**
@@ -283,22 +341,8 @@ public:
 
             buffer.insert(buffer.end(), bytes.begin(), bytes.end());
         } else if constexpr (std::is_same_v<value_type, qb::wall_time>) {
-            // PostgreSQL timestamptz: length (8) + microseconds since 2000-01-01 UTC
-            write_integer(buffer, 8);
-
-            // PostgreSQL epoch is 2000-01-01, Unix epoch is 1970-01-01
-            // Difference is 30 years = 946684800 seconds
-            constexpr int64_t POSTGRES_EPOCH_DIFF_SECONDS = 946684800;
-
-            // Exact integer micros since the PostgreSQL epoch (no double rounding).
-            int64_t pg_timestamp = qb::unix_micros(value) - POSTGRES_EPOCH_DIFF_SECONDS * 1000000LL;
-
-            // Convert to network byte order using the endian utility
-            int64_t network_timestamp = qb::endian::to_big_endian(pg_timestamp);
-
-            // Copy the bytes to the buffer
-            const byte *bytes = reinterpret_cast<const byte *>(&network_timestamp);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(int64_t));
+            // A qualified qb::wall_time: the converter of the plain type has the one form.
+            TypeConverter<value_type>::to_binary(value, buffer);
         } else if constexpr (detail::ParamUnserializer::is_optional<value_type>::value) {
             // std::optional - delegate to contained type or write NULL
             using inner_type = typename value_type::value_type;
@@ -370,28 +414,7 @@ public:
             // UUID to string in standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
             return uuids::to_string(value);
         } else if constexpr (std::is_same_v<value_type, qb::wall_time>) {
-            // Format: YYYY-MM-DD HH:MM:SS.MMMMMM (UTC). Floored seconds/fraction
-            // split: system_clock is signed, so a pre-1970 instant with a
-            // sub-second part must borrow a second rather than truncate toward
-            // zero (else the seconds field is one too high).
-            const int64_t total_us  = qb::unix_micros(value);
-            int64_t       whole_sec = total_us / 1000000;
-            int64_t       frac      = total_us % 1000000;
-            if (frac < 0) {
-                frac += 1000000;
-                --whole_sec;
-            }
-            std::time_t timestamp = static_cast<std::time_t>(whole_sec);
-            std::tm     tm_data{};
-            if (!safe_gmtime(timestamp, tm_data))
-                throw error::client_error("timestamp out of range for text conversion");
-
-            std::ostringstream os;
-            os << std::setfill('0') << std::setw(4) << (tm_data.tm_year + 1900) << '-' << std::setw(2) << (tm_data.tm_mon + 1) << '-'
-               << std::setw(2) << tm_data.tm_mday << ' ' << std::setw(2) << tm_data.tm_hour << ':' << std::setw(2) << tm_data.tm_min << ':'
-               << std::setw(2) << tm_data.tm_sec << '.' << std::setw(6) << frac;
-
-            return os.str();
+            return TypeConverter<value_type>::to_text(value);
         } else if constexpr (detail::ParamUnserializer::is_optional<value_type>::value) {
             if (value.has_value()) {
                 return TypeConverter<typename value_type::value_type>::to_text(*value);
@@ -604,75 +627,7 @@ public:
             // Parse UUID from standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
             return qb::uuid::from_string(text).value_or(qb::uuid{});
         } else if constexpr (std::is_same_v<value_type, qb::wall_time>) {
-            // Parse PostgreSQL timestamp format: YYYY-MM-DD HH:MM:SS[.MMMMMM]
-            std::tm tm = {};
-            int     year, month, day, hour, minute, second, microsecond = 0;
-
-            // Regular expression to match PostgreSQL timestamp / timestamptz text.
-            // The optional trailing timezone (e.g. "+00", "+02:00", "-0530") is
-            // tolerated so timestamptz values parse via std::regex_match.
-            std::regex timestamp_regex(
-                R"((\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{1,2}):(\d{1,2})(?:\.(\d{1,6}))?([+-]\d{2}(?::?\d{2})?)?)");
-
-            std::smatch matches;
-            if (std::regex_match(text, matches, timestamp_regex)) {
-                // Each capture group is a bounded run of digits (\d{4}, \d{1,2}, ...),
-                // so it is a WHOLE numeric field — strict parse. The regex bounds keep
-                // every group within int range, so nullopt is unreachable here; we
-                // still surface it as the same domain error the no-match path throws
-                // rather than risk a bad_optional_access on hostile wire input.
-                auto field = [&](const std::ssub_match &m) -> int {
-                    const std::string s = m.str();
-                    const auto        v = qb::to_number<int>(s);
-                    if (!v)
-                        throw std::runtime_error("Invalid timestamp format");
-                    return *v;
-                };
-                year   = field(matches[1]);
-                month  = field(matches[2]);
-                day    = field(matches[3]);
-                hour   = field(matches[4]);
-                minute = field(matches[5]);
-                second = field(matches[6]);
-
-                // Parse microseconds if present
-                if (matches.size() > 7 && matches[7].matched) {
-                    // Pad with zeros if less than 6 digits, then strict-parse the WHOLE
-                    // (now 6-digit) field. ".5" -> "500000" -> 500000.
-                    std::string micro_str = matches[7].str();
-                    micro_str.append(6 - micro_str.length(), '0');
-                    const auto v = qb::to_number<int>(micro_str);
-                    if (!v)
-                        throw std::runtime_error("Invalid timestamp format");
-                    microsecond = *v;
-                }
-
-                // Set tm structure
-                tm.tm_year  = year - 1900; // Years since 1900
-                tm.tm_mon   = month - 1;   // Months since January (0-11)
-                tm.tm_mday  = day;         // Day of month (1-31)
-                tm.tm_hour  = hour;        // Hours (0-23)
-                tm.tm_min   = minute;      // Minutes (0-59)
-                tm.tm_sec   = second;      // Seconds (0-61)
-                tm.tm_isdst = 0;           // UTC-native: no DST
-
-                // Convert the broken-down time to an epoch (UTC-native, portable:
-                // handles instants before 1970 that the Windows CRT _mkgmtime rejects).
-                std::time_t unix_timestamp = safe_timegm(tm);
-
-                // Apply the timestamptz offset, if printed (group 8, east-positive):
-                // the broken-down fields are local to that zone, so the UTC instant is
-                // (local - offset). Without this, "12:00:00+02" decoded as "12:00:00Z".
-                if (matches.size() > 8 && matches[8].matched) {
-                    if (auto off = qb::parse_utc_offset(matches[8].str()))
-                        unix_timestamp -= *off;
-                }
-
-                // Create timestamp from seconds and microseconds
-                return qb::wall_from_unix_seconds(unix_timestamp) + std::chrono::microseconds(microsecond);
-            }
-
-            throw std::runtime_error("Invalid timestamp format");
+            return TypeConverter<value_type>::from_text(text);
         } else if constexpr (detail::ParamUnserializer::is_optional<value_type>::value) {
             using inner_type = typename value_type::value_type;
 
@@ -1067,14 +1022,15 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
 
     static void
     to_binary(const value_type &value, std::vector<byte> &buffer) {
+        // Convert to microseconds
+        const auto micros = checked_duration_cast<std::chrono::microseconds>(value, [] {
+            return std::string("a span of more microseconds than an int64 counts, about 292 277 years, is no PostgreSQL interval");
+        });
         // Write total length (16 bytes for interval)
         buffer.resize(buffer.size() + sizeof(integer));
         byte   *dest = &buffer[buffer.size() - sizeof(integer)];
         integer nbo  = qb::endian::to_big_endian(16);
         memcpy(dest, &nbo, sizeof(integer));
-
-        // Convert to microseconds
-        auto        micros    = std::chrono::duration_cast<std::chrono::microseconds>(value);
         int64_t     count     = micros.count();
         int64_t     net_count = qb::endian::to_big_endian(count);
         const byte *bytes     = reinterpret_cast<const byte *>(&net_count);
@@ -1091,7 +1047,8 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
     static std::string
     to_text(const value_type &value) {
         // Convert to seconds and format
-        auto secs = std::chrono::duration_cast<std::chrono::seconds>(value);
+        const auto secs = checked_duration_cast<std::chrono::seconds>(
+            value, [] { return std::string("a span of more seconds than an int64 counts is no PostgreSQL interval"); });
         return std::to_string(secs.count()) + " seconds";
     }
 
@@ -1128,26 +1085,36 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         const int32_t months = rd32(p + 12);
 
         // std::chrono::duration is a fixed-length span; PostgreSQL days/months are
-        // calendar units. Fold them exactly as PostgreSQL's EXTRACT(EPOCH) does, so
-        // as<duration>() in seconds equals EXTRACT(EPOCH FROM the interval): a day is
-        // 24h, a whole year (12 months) is 365.25 days, and each residual month is
-        // 30 days. (C++ truncating /,% keep the split consistent for negatives.)
-        constexpr int64_t USECS_PER_DAY  = 86400LL * 1000000LL;
-        constexpr int64_t USECS_PER_YEAR = 31557600LL * 1000000LL; // 365.25 * 86400 s
-        const int64_t total_micros = micros + static_cast<int64_t>(days) * USECS_PER_DAY + static_cast<int64_t>(months / 12) * USECS_PER_YEAR
-                                     + static_cast<int64_t>(months % 12) * 30 * USECS_PER_DAY;
-        return std::chrono::duration_cast<value_type>(std::chrono::microseconds(total_micros));
+        // calendar units. qb::calendar_interval folds them exactly as PostgreSQL's
+        // EXTRACT(EPOCH) does, so as<duration>() in seconds equals EXTRACT(EPOCH FROM
+        // the interval): a day is 24h, a whole year (12 months) is 365.25 days, and each
+        // residual month is 30 days. Its fold ends at the limits of the microseconds, as
+        // PostgreSQL's infinite intervals do: neither is a length.
+        const qb::calendar_interval interval{months, days, std::chrono::microseconds{micros}};
+        const auto                  refuse = [&interval] {
+            return "PostgreSQL interval '" + interval.to_string()
+                   + "' is longer than the std::chrono::duration it is read as holds: read a qb::calendar_interval, which holds every interval";
+        };
+        const auto total = interval.to_micros();
+        if (total == std::chrono::microseconds::max() || total == std::chrono::microseconds::min())
+            throw error::client_error(refuse());
+        return checked_duration_cast<value_type>(total, refuse);
     }
 
     static value_type
     from_text(const std::string &text) {
-        // Simple parsing for "X seconds" format (this is a simplified implementation).
-        // PREFIX parse via the std::stoll idiom: take the leading integer, ignore the
-        // trailing " seconds". Best-effort — an unparseable/absent number yields the
-        // zero duration rather than aborting (matches the old catch-all -> zero()).
-        if (const auto value = qb::to_number_prefix<long long>(text))
-            return std::chrono::duration_cast<value_type>(std::chrono::seconds(*value));
-        return value_type::zero();
+        // What to_text writes, "N seconds". The server's own text ("1 day 02:30:00") follows the session's IntervalStyle, and
+        // its first number was read as that many seconds: refused, as qb::calendar_interval refuses it.
+        std::size_t used  = 0;
+        const auto  value = qb::to_number_prefix<long long>(text, &used);
+        const auto  rest  = std::string_view{text}.substr(value ? used : 0);
+        if (!value || (!rest.empty() && rest != " seconds"))
+            throw error::client_error("PostgreSQL interval '" + text
+                                      + "' cannot be read as a duration from its text: read the column in binary, as a query with "
+                                        "parameters or a prepared one does, or as a std::string");
+        return checked_duration_cast<value_type>(std::chrono::seconds(*value), [&text] {
+            return "PostgreSQL interval '" + text + "' is longer than the std::chrono::duration it is read as holds";
+        });
     }
 };
 
@@ -1308,21 +1275,22 @@ template <>
 struct TypeConverter<qb::date> {
     using value_type                                = qb::date;
     static constexpr std::int32_t DAYS_1970_TO_2000 = 10957;
+    /// The two ends of PostgreSQL's int32 are no days: they spell `infinity` and `-infinity`.
+    static constexpr std::int32_t PG_INFINITY       = std::numeric_limits<std::int32_t>::max();
+    static constexpr std::int32_t PG_MINUS_INFINITY = std::numeric_limits<std::int32_t>::min();
 
     static integer
     get_oid() {
         return static_cast<integer>(oid::date);
     }
+    /// @throws error::client_error for a day before PostgreSQL's int32, or the one its `-infinity` is written with
     static void to_binary(const value_type &d, std::vector<byte> &buffer);
-    static std::string
-    to_text(const value_type &d) {
-        return d.to_string();
-    }
+    /// "YYYY-MM-DD", as PostgreSQL writes and reads it: a year before the year 1 counted back from it, " BC" after the date.
+    static std::string to_text(const value_type &d);
+    /// @throws error::client_error for `infinity` and `-infinity`, which are no days, and for a value of another type
     static value_type from_binary(std::span<const byte> buffer);
-    static value_type
-    from_text(const std::string &text) {
-        return qb::date::parse(text).value_or(qb::date{});
-    }
+    /// The same values and the same refusals from "YYYY-MM-DD[ BC]"; @throws error::client_error as well for what is no date.
+    static value_type from_text(const std::string &text);
 };
 
 /// PostgreSQL TIME: int64 microseconds since midnight; maps 1:1 to qb::time_of_day.
@@ -1340,10 +1308,8 @@ struct TypeConverter<qb::time_of_day> {
         return t.to_string();
     }
     static value_type from_binary(std::span<const byte> buffer);
-    static value_type
-    from_text(const std::string &text) {
-        return qb::time_of_day::parse(text).value_or(qb::time_of_day{});
-    }
+    /// @throws error::client_error for what does not read as "HH:MM:SS[.ffffff]"
+    static value_type from_text(const std::string &text);
 };
 
 /// PostgreSQL TIMETZ: int64 micros + int32 zone (seconds WEST of UTC). qb::time_of_day_tz
@@ -1377,12 +1343,10 @@ struct TypeConverter<qb::calendar_interval> {
         return static_cast<integer>(oid::interval);
     }
     static void to_binary(const value_type &iv, std::vector<byte> &buffer);
-    static std::string
-    to_text(const value_type &iv) {
-        return iv.to_string();
-    }
-    static value_type from_binary(std::span<const byte> buffer);
-    static value_type from_text(const std::string &);
+    /// `infinity` and `-infinity` for the values PostgreSQL 17 spells so: the three fields at their ends, on one side.
+    static std::string to_text(const value_type &iv);
+    static value_type  from_binary(std::span<const byte> buffer);
+    static value_type  from_text(const std::string &);
 };
 
 /**
