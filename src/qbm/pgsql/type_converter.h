@@ -1860,4 +1860,7 @@ QB_PG_DEFINE_ARRAY_CONVERTER(qb::jsonb, static_cast<integer>(oid::jsonb_array))
 #undef QB_PG_DEFINE_ARRAY_CONVERTER
 #undef QB_PG_DEFINE_ARRAY_CONVERTER_FOR
 
+/// Append a binary TIME or TIMETZ for results::json(), including array elements.
+void append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone);
+
 } // namespace qb::pg::detail

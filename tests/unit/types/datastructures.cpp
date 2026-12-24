@@ -615,6 +615,51 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
         EXPECT_EQ(result[0][cell.name], cell.text) << cell.name;
 }
 
+TEST(ResultsetPopulated, JsonFractions) {
+    struct Cell {
+        oid         type;
+        const char *hex;
+        const char *expected;
+    };
+    const Cell cells[] = {
+        {oid::time, "0000000c2a0b6f40", "14:30:45"},
+        {oid::time, "0000000c2a131060", "14:30:45.5"},
+        {oid::time, "0000000c2a0d4400", "14:30:45.12"},
+        {oid::time, "0000000c2a0b6f41", "14:30:45.000001"},
+        {oid::time, "0000000000000000", "00:00:00"},
+        {oid::time, "000000141dd76000", "24:00:00"},
+        {oid::time, "000000141dd75fff", "23:59:59.999999"},
+        {oid::timetz, "0000000c2a131060ffffb2a8", "14:30:45.5+05:30"},
+        {oid::timestamp, "0002b6b29f366f40", "2024-03-15 14:30:45"},
+        {oid::timestamp, "0002b6b29f3e1060", "2024-03-15 14:30:45.5"},
+        {oid::timestamp, "0002b6b29f384400", "2024-03-15 14:30:45.12"},
+        {oid::timestamp, "0002b6b29f366f41", "2024-03-15 14:30:45.000001"},
+        {oid::timestamp, "0002b6b29f385180", "2024-03-15 14:30:45.123456"},
+        {oid::timestamp_array, "00000001000000010000045a0000000200000001000000080002b6b29f3e1060ffffffff", "{\"2024-03-15 14:30:45.5\",NULL}"},
+        {oid::timestamptz, "0002b6b29f366f40", "2024-03-15 14:30:45+00"},
+        {oid::timestamptz, "0002b6b29f3e1060", "2024-03-15 14:30:45.5+00"},
+        {oid::timestamptz, "0002b6b29f384400", "2024-03-15 14:30:45.12+00"},
+        {oid::timestamptz, "0002b6b29f366f41", "2024-03-15 14:30:45.000001+00"},
+        {oid::timestamptz, "0002b6b29f385180", "2024-03-15 14:30:45.123456+00"},
+        {oid::timestamptz_array, "0000000100000001000004a00000000200000001000000080002b6b29f3e1060ffffffff",
+         "{\"2024-03-15 14:30:45.5+00\",NULL}"},
+        {oid::timestamptz, "ff1af9e8fb46d000", "0044-03-15 12:00:00+00 BC"},
+        {oid::time_array, "00000001000000010000043b0000000200000001000000080000000c2a131060ffffffff", "{14:30:45.5,NULL}"},
+    };
+    for (const auto &cell : cells) {
+        SCOPED_TRACE(cell.expected);
+        const auto      bytes = qb::pg::test::hex_to_bytes(cell.hex);
+        PopulatedResult pr({"value"}, {{std::string(bytes.begin(), bytes.end())}});
+        auto           &field = pr.impl.row_description()[0];
+        field.type_oid        = cell.type;
+        field.format_code     = protocol_data_format::Binary;
+        EXPECT_NO_THROW(EXPECT_EQ(pr.rs().json()[0]["value"], cell.expected));
+    }
+
+    EXPECT_EQ(TypeConverter<qb::time_of_day>::to_text(qb::time_of_day::from_micros(500000)), "00:00:00.500000");
+    EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(qb::wall_time{std::chrono::milliseconds{500}}), "1970-01-01 00:00:00.500000+00");
+}
+
 // A date in json() is written from its value, not through qb::wall_time, which holds neither every date PostgreSQL does nor its
 // infinities: each row has its text, the same on every platform (Huly QB-1284). '9999-12-31' was the year 1816 on Linux. The text is
 // PostgreSQL's own in a session in UTC, that of the column read in text: a day before the year 1 is "BC", not a year below 0.
@@ -632,8 +677,8 @@ TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
         {oid::timestamptz, "7fffff5bb3b29fff", "294276-12-31 23:59:59.999999+00"},
         {oid::timestamptz, "fd0f7cc1411fa000", "4714-11-24 00:00:00+00 BC"},
         {oid::timestamp, "fd0f7cc1411fa000", "4714-11-24 00:00:00 BC"},
-        {oid::timestamptz, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.500000+00 BC"},
-        {oid::timestamp, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.500000 BC"},
+        {oid::timestamptz, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.5+00 BC"},
+        {oid::timestamp, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.5 BC"},
         {oid::timestamptz, "ff1fe2ffc59c5fff", "0001-12-31 23:59:59.999999+00 BC"},
         {oid::timestamp, "ff1fe2ffc59c6000", "0001-01-01 00:00:00"},
         {oid::timestamp, "7fffffffffffffff", "infinity"},
@@ -790,7 +835,7 @@ TEST(ResultsetPopulated, JsonSerializationJsonArraysKeepExactElementText) {
 // json() writes a binary array's literal in place (Huly QB-1087): no typed vector, no string per
 // element, the bounds first. Every spelling stays what the decode-then-render path wrote -- NULL
 // elements, lower bounds, the quoting and escaping of TEXT, UUID case, the timestamp formatter on
-// both sides of 1970 and the six-digit fraction, every NUMERIC scale and special value as a live
+// both sides of 1970 and the fractional seconds, every NUMERIC scale and special value as a live
 // server wrote it (gt::numeric), and the integer and float extremes.
 TEST(ResultsetPopulated, JsonSerializationBinaryArraysKeepEverySpelling) {
     using qb::pg::test::hex_to_bytes;

@@ -413,7 +413,7 @@ binary_field_text(const resultset::row::value_type &field) {
 /// infinities, and json() has a text for each row.
 template <typename AppendValue>
 std::string
-binary_date_text(const resultset::row::value_type &field, AppendValue append_value) {
+binary_temporal_text(const resultset::row::value_type &field, AppendValue append_value) {
     const auto  wire = field.view();
     std::string text;
     append_value(text, std::span<const byte>(reinterpret_cast<const byte *>(wire.data()), wire.size()));
@@ -494,12 +494,12 @@ binary_array_text(const resultset::row::value_type &field) {
 }
 
 std::string
-binary_timestamp_array_text(const resultset::row::value_type &field) {
+binary_timestamp_array_text(const resultset::row::value_type &field, bool with_zone) {
     // Each element as its column would be, quoted for the space in it as array_out quotes: an infinity has none.
-    return render_binary_array(field, [](std::string &out, std::string_view element) {
+    return render_binary_array(field, [with_zone](std::string &out, std::string_view element) {
         const std::size_t start = out.size();
         out += '"';
-        detail::append_pg_timestamp(out, std::span<const byte>(element.data(), element.size()), true);
+        detail::append_pg_timestamp(out, std::span<const byte>(element.data(), element.size()), with_zone);
         if (out.find(' ', start) == std::string::npos)
             out.erase(start, 1);
         else
@@ -525,17 +525,17 @@ binary_json_array_text(const resultset::row::value_type &field, bool jsonb) {
 }
 
 std::string
-json_field_text(const resultset::row::value_type &field) {
-    if (field.description().format_code == protocol_data_format::Text)
+json_field_text(const resultset::row::value_type &field, const field_description &column) {
+    if (column.format_code == protocol_data_format::Text)
         return std::string(field.text());
 
-    if (field.description().format_code != protocol_data_format::Binary)
-        throw error::client_error("results::json(): unsupported result format for column '" + field.name() + "'");
+    if (column.format_code != protocol_data_format::Binary)
+        throw error::client_error("results::json(): unsupported result format for column '" + column.name + "'");
 
     // Bind requests binary only for the OIDs in common.h's result-format whitelist.
     // Decode by the column OID before rendering a JSON string; as<std::string>()
     // deliberately returns the raw bytes for binary fields.
-    switch (field.description().type_oid) {
+    switch (column.type_oid) {
         case oid::boolean:
             return binary_field_text<bool>(field);
         case oid::int2:
@@ -557,16 +557,18 @@ json_field_text(const resultset::row::value_type &field) {
         case oid::jsonb:
             return field.jsonb_text_copy();
         case oid::date:
-            return binary_date_text(field, detail::append_pg_date);
+            return binary_temporal_text(field, detail::append_pg_date);
         case oid::time:
-            return binary_field_text<qb::time_of_day>(field);
-        case oid::timetz:
-            return binary_field_text<qb::time_of_day_tz>(field);
+        case oid::timetz: {
+            const bool with_zone = column.type_oid == oid::timetz;
+            return binary_temporal_text(
+                field, [with_zone](std::string &out, std::span<const byte> value) { detail::append_pg_time(out, value, with_zone); });
+        }
         case oid::timestamp:
         case oid::timestamptz: {
             // An instant is written in UTC, with its zone; a timestamp has none.
-            const bool with_zone = field.description().type_oid == oid::timestamptz;
-            return binary_date_text(
+            const bool with_zone = column.type_oid == oid::timestamptz;
+            return binary_temporal_text(
                 field, [with_zone](std::string &out, std::span<const byte> value) { detail::append_pg_timestamp(out, value, with_zone); });
         }
         case oid::interval:
@@ -589,8 +591,16 @@ json_field_text(const resultset::row::value_type &field) {
             return binary_array_text<std::string>(field);
         case oid::uuid_array:
             return binary_array_text<qb::uuid>(field);
+        case oid::time_array:
+        case oid::timetz_array: {
+            const bool with_zone = column.type_oid == oid::timetz_array;
+            return render_binary_array(field, [with_zone](std::string &out, std::string_view element) {
+                detail::append_pg_time(out, {element.data(), element.size()}, with_zone);
+            });
+        }
+        case oid::timestamp_array:
         case oid::timestamptz_array:
-            return binary_timestamp_array_text(field);
+            return binary_timestamp_array_text(field, column.type_oid == oid::timestamptz_array);
         case oid::numeric_array:
             return binary_array_text<detail::numeric>(field);
         case oid::json_array:
@@ -598,8 +608,8 @@ json_field_text(const resultset::row::value_type &field) {
         case oid::jsonb_array:
             return binary_json_array_text(field, true);
         default:
-            throw error::client_error("results::json(): unsupported binary type OID "
-                                      + std::to_string(static_cast<int>(field.description().type_oid)) + " for column '" + field.name() + "'");
+            throw error::client_error("results::json(): unsupported binary type OID " + std::to_string(static_cast<int>(column.type_oid))
+                                      + " for column '" + column.name + "'");
     }
 }
 
@@ -607,12 +617,14 @@ json_field_text(const resultset::row::value_type &field) {
 
 qb::json
 resultset::json() const {
-    qb::json result = qb::json::array();
+    qb::json::array_t result;
+    result.reserve(size());
 
     for (const auto row : *this) {
         qb::json row_obj = qb::json::object();
         for (const auto field : row) {
-            row_obj[field.name()] = field.is_null() ? qb::json(nullptr) : qb::json(json_field_text(field));
+            const auto &column   = field.description();
+            row_obj[column.name] = field.is_null() ? qb::json(nullptr) : qb::json(json_field_text(field, column));
         }
         result.push_back(std::move(row_obj));
     }

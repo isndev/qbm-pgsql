@@ -149,10 +149,30 @@ append_civil_day(std::string &out, std::int64_t days_since_epoch) {
         out += " BC";
 }
 
+// A parameter keeps its six places. A result ends at the last significant digit.
+char *
+put_clock(char *p, unsigned secs, unsigned micros, bool trim) {
+    p    = qb::detail::put_two(p, secs / 3600);
+    *p++ = ':';
+    p    = qb::detail::put_two(p, secs / 60 % 60);
+    *p++ = ':';
+    p    = qb::detail::put_two(p, secs % 60);
+    if (micros) {
+        *p++ = '.';
+        p    = qb::detail::put_two(p, micros / 10000);
+        p    = qb::detail::put_two(p, micros / 100 % 100);
+        p    = qb::detail::put_two(p, micros % 100);
+        if (trim)
+            while (p[-1] == '0')
+                --p;
+    }
+    return p;
+}
+
 /// Append "YYYY-MM-DD HH:MM:SS[.ffffff][+00][ BC]" for the instant @p micros, below a second, after the second @p unix_secs; "+00"
 /// when @p with_zone.
 void
-append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, bool with_zone) {
+append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, bool with_zone, bool trim = false) {
     std::int64_t days = unix_secs / 86400;
     std::int64_t secs = unix_secs % 86400;
     if (secs < 0) { // the day that contains it, not the one after
@@ -164,19 +184,7 @@ append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, bo
     bool       before = false;
     char      *p      = put_civil_day(text, days, before);
     *p++              = ' ';
-    p                 = qb::detail::put_two(p, of_day / 3600);
-    *p++              = ':';
-    p                 = qb::detail::put_two(p, of_day / 60 % 60);
-    *p++              = ':';
-    p                 = qb::detail::put_two(p, of_day % 60);
-    if (micros > 0) {
-        *p++ = '.';
-        for (int i = 5; i >= 0; --i) {
-            p[i] = static_cast<char>('0' + micros % 10);
-            micros /= 10;
-        }
-        p += 6;
-    }
+    p                 = put_clock(p, of_day, static_cast<unsigned>(micros), trim);
     if (with_zone) {
         std::memcpy(p, "+00", 3);
         p += 3;
@@ -330,7 +338,7 @@ throw_unreadable(const char *type, const std::string &text) {
 
 /// The same from what PostgreSQL sends, `infinity` and `-infinity` included.
 void
-append_timestamp(std::string &out, std::int64_t pg_usecs, bool with_zone) {
+append_timestamp(std::string &out, std::int64_t pg_usecs, bool with_zone, bool trim = false) {
     if (pg_usecs == pg_timestamp_infinity || pg_usecs == pg_timestamp_minus_infinity) {
         out += pg_usecs < 0 ? "-infinity" : "infinity";
         return;
@@ -341,7 +349,7 @@ append_timestamp(std::string &out, std::int64_t pg_usecs, bool with_zone) {
         micros += 1000000;
         --secs;
     }
-    append_instant(out, secs + pg_epoch_usecs / 1000000, micros, with_zone);
+    append_instant(out, secs + pg_epoch_usecs / 1000000, micros, with_zone, trim);
 }
 
 /// Append a value the wire gives its length: the length, then the octets of @p value, in one insertion.
@@ -395,7 +403,7 @@ throw_malformed_timestamp(std::size_t size) {
 
 void
 append_pg_timestamp(std::string &out, std::span<const byte> buffer, bool with_zone) {
-    append_timestamp(out, pg_timestamp_from_binary(buffer), with_zone);
+    append_timestamp(out, pg_timestamp_from_binary(buffer), with_zone, true);
 }
 
 void
@@ -1296,6 +1304,20 @@ TypeConverter<qb::time_of_day_tz>::from_text(const std::string &text) {
     if (!time || !offset)
         throw_unreadable("timetz", text);
     return qb::time_of_day_tz{*time, std::chrono::seconds{*offset}};
+}
+
+void
+append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone) {
+    const auto value = with_zone ? TypeConverter<qb::time_of_day_tz>::from_binary(buffer)
+                                 : qb::time_of_day_tz{TypeConverter<qb::time_of_day>::from_binary(buffer), {}};
+    const auto us    = value.tod.since_midnight().count();
+    if (us < 0 || us > 86400000000LL)
+        throw error::client_error("results::json(): time outside 00:00:00 to 24:00:00");
+    char       text[16];
+    const auto end = put_clock(text, static_cast<unsigned>(us / 1000000), static_cast<unsigned>(us % 1000000), true);
+    out.append(text, end);
+    if (with_zone)
+        out += qb::format_utc_offset(static_cast<std::int32_t>(value.offset.count()));
 }
 
 // ============================================================================

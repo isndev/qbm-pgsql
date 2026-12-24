@@ -174,6 +174,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`results.json()` drops trailing fractional zeros from binary times and timestamps**, including those with a
+  time zone and array elements. A half second reads as `.5`, where 3.3.0 writes `.500000`. Parameters keep all six places.
+
 - **Text intervals retain their calendar fields.** `qb::calendar_interval` reads the default PostgreSQL text and the
   module's parameter text, including negative parts and infinities. A duration reads the full interval with the same
   calendar fold and range checks as binary. In 3.3.0 it takes only the leading number as seconds or returns zero.
