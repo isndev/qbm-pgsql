@@ -272,7 +272,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
   close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
-  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (25 strings
+  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (33 strings
   in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
   session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
   routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`

@@ -14633,6 +14633,14 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           // A label `case` or `end` in a routine's body hides nothing of what follows the body, and ends nothing.
           Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT", "doubt", "doubt"},
           Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END; SELECT 1", "loss", "lost"},
+          // Every word that ends or opens a block, behind comments too, however they nest.
+          Row{false, "START TRANSACTION; INSERT INTO t VALUES (8)", "loss", "lost"},
+          Row{false, "BEGIN; INSERT INTO t VALUES (8); ROLLBACK", "loss", "ok"},
+          Row{false, "BEGIN; INSERT INTO t VALUES (8); ABORT", "loss", "ok"}, Row{true, "INSERT INTO t VALUES (7); END", "doubt", "doubt"},
+          Row{true, "-- the end\n /* of it */ COMMIT", "doubt", "doubt"},
+          Row{true, "INSERT INTO t VALUES (7); /* the end */ COMMIT; SELECT 1", "doubt", "doubt"},
+          Row{true, "SELECT 1 /* ;/* ;/* ;/* ;/* ;/* ;/* ;/* */*/*/*/*/*/*/*/; COMMIT", "doubt", "doubt"},
+          Row{true, "SELECT 1 /* ;/* ; COMMIT */*/", "loss", "lost"},
           // UTF-8 characters beside a quote or a backslash, a BEGIN or a COMMIT in the literal behind them: a server that cut
           // them two or four bytes at a time would find it outside, but takes no such character -- it refuses the string.
           Row{false, "INSERT INTO t VALUES (8); SELECT '5\xE2\x82\xAC', 'a; begin b'", "loss", "ok"},
