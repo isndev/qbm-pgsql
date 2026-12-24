@@ -1,0 +1,761 @@
+/*
+ * qb - C++ Actor Framework
+ * Copyright (C) 2011-2026 isndev (cpp.actor). All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ */
+
+/** @file callable-ownership.cpp
+ * @brief Unit: what a statement of the callback API keeps of the callable it is given (Huly QB-1284).
+ *
+ * A statement calls back when its answer comes, after the call that queued it has returned -- in an actor, after the
+ * handler that queued it has returned. So it owns what it calls: a temporary is moved in, a callable given by name is
+ * copied, `std::ref` shares the caller's object, and a name whose type cannot be copied is kept by reference, as
+ * through 3.3.0, which kept a reference to every name. Every function of the callback API is a case here, once for
+ * each callable it takes: queued on a root that has no server, its caller's object destroyed -- it lives on the heap,
+ * so that AddressSanitizer reports a call made through a reference to it --, then answered by hand.
+ */
+
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <gtest/gtest.h>
+#include <qbm/pgsql/pgsql.h>
+
+namespace callable_ownership_test {
+
+using qb::pg::discard_error;
+using qb::pg::discard_prepare;
+using qb::pg::discard_query;
+using qb::pg::detail::kept_callable_t;
+using qb::pg::detail::PreparedQuery;
+using qb::pg::detail::PreparedStorage;
+using qb::pg::detail::QueryParams;
+using qb::pg::detail::Transaction;
+
+/// A connection with no server: what is queued on it stays queued until a case answers it.
+class Root final : public Transaction {
+public:
+    explicit Root(PreparedStorage &storage)
+        : Transaction(storage) {}
+};
+
+/// A connection whose handle is down: a statement is refused inside the call that would queue it.
+class DownRoot final : public Transaction {
+public:
+    explicit DownRoot(PreparedStorage &storage)
+        : Transaction(storage) {}
+
+    [[nodiscard]] bool
+    is_connection_usable() const noexcept override {
+        return false;
+    }
+};
+
+/// The storage of a root, with the statement `p` prepared: what the cases of a prepared statement execute.
+struct Prepared {
+    PreparedStorage storage;
+
+    Prepared() {
+        (void) storage.push(PreparedQuery{"p", "SELECT 1", {}, {}});
+    }
+};
+
+/// What happened to the objects of one callable: its copies, its moves, how many are alive, their calls together.
+struct Counts {
+    int copies = 0;
+    int moves  = 0;
+    int alive  = 0;
+    int calls  = 0;
+};
+
+/// A callable called with `Args`, with state of its own: the calls made on this object.
+template <typename... Args>
+class Counted {
+    Counts *_counts;
+    int     _own_calls = 0;
+
+public:
+    explicit Counted(Counts &counts)
+        : _counts(&counts) {
+        ++_counts->alive;
+    }
+    Counted(Counted const &other)
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->copies;
+    }
+    Counted(Counted &&other) noexcept
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->moves;
+    }
+    Counted &operator=(Counted const &) = delete;
+    Counted &operator=(Counted &&)      = delete;
+    ~Counted() {
+        --_counts->alive;
+    }
+
+    void
+    operator()(Args...) {
+        ++_own_calls;
+        ++_counts->calls;
+    }
+    [[nodiscard]] int
+    own_calls() const noexcept {
+        return _own_calls;
+    }
+};
+
+/// A callable that can be moved, never copied: what a lambda that captures a std::unique_ptr is.
+template <typename... Args>
+class Movable {
+    Counts *_counts;
+    int     _own_calls = 0;
+
+public:
+    explicit Movable(Counts &counts)
+        : _counts(&counts) {}
+    Movable(Movable const &) = delete;
+    Movable(Movable &&other) noexcept
+        : _counts(other._counts) {
+        ++_counts->moves;
+    }
+    Movable &operator=(Movable const &) = delete;
+    Movable &operator=(Movable &&)      = delete;
+
+    void
+    operator()(Args...) {
+        ++_own_calls;
+        ++_counts->calls;
+    }
+    [[nodiscard]] int
+    own_calls() const noexcept {
+        return _own_calls;
+    }
+};
+
+/// A callable that can be neither copied nor moved.
+template <typename... Args>
+struct Pinned {
+    int calls = 0;
+
+    Pinned()                          = default;
+    Pinned(Pinned const &)            = delete;
+    Pinned &operator=(Pinned const &) = delete;
+
+    void
+    operator()(Args...) {
+        ++calls;
+    }
+};
+
+// The four shapes a callable of the callback API has.
+template <template <typename...> class Kind>
+using on_done = Kind<Transaction &>;
+template <template <typename...> class Kind>
+using on_rows = Kind<Transaction &, qb::pg::results>;
+template <template <typename...> class Kind>
+using on_prepared = Kind<Transaction &, PreparedQuery const &>;
+template <template <typename...> class Kind>
+using on_error = Kind<qb::pg::error::db_error const &>;
+
+// What a function keeps, as a type: the rule itself.
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted>>, on_done<Counted>>, "a temporary: itself, moved in");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> &>, on_done<Counted>>, "a name: a copy");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted>>, "a constant name: a copy");
+static_assert(std::is_same_v<kept_callable_t<on_done<Movable>>, on_done<Movable>>, "a temporary that cannot be copied: itself");
+static_assert(std::is_same_v<kept_callable_t<on_done<Movable> &>, on_done<Movable> &>, "a name that cannot be copied: the reference");
+static_assert(std::is_same_v<kept_callable_t<on_done<Pinned> &>, on_done<Pinned> &>, "a name that cannot be copied: the reference");
+static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>>>, std::reference_wrapper<on_done<Pinned>>>,
+              "std::ref: the wrapper, which shares the caller's object");
+static_assert(std::is_same_v<kept_callable_t<void (&)(Transaction &)>, void (*)(Transaction &)>, "a function: its address");
+
+/// A file that holds one statement, for the file forms; removed with the case.
+class SqlFile {
+    std::filesystem::path _path;
+
+public:
+    SqlFile()
+        : _path(std::filesystem::temp_directory_path() / ("qbm-pgsql-callable-ownership-" + std::to_string(std::random_device{}()) + ".sql")) {
+        std::ofstream(_path) << "SELECT 1";
+    }
+    SqlFile(SqlFile const &)            = delete;
+    SqlFile &operator=(SqlFile const &) = delete;
+    ~SqlFile() {
+        std::error_code ignored;
+        std::filesystem::remove(_path, ignored);
+    }
+    [[nodiscard]] std::filesystem::path const &
+    path() const noexcept {
+        return _path;
+    }
+};
+
+/// What the connection does with the statement at the head of its queue, by hand: the server's answer -- success, or
+/// an error --, then the statement's node leaves. A fluent node has nothing to send: it reads its parent's result as
+/// it leaves, and calls back from there.
+void
+answer_head(Transaction &root, bool ok) {
+    Transaction *const node = root.next_transaction();
+    ASSERT_NE(node, nullptr) << "nothing is queued";
+    if (node->next_query() != nullptr) {
+        const auto query = node->pop_query();
+        if (ok)
+            query->on_success();
+        else
+            query->on_error(qb::pg::error::query_error{"refused by the server"});
+    } else if (!ok) {
+        root.result(false);
+    }
+    (void) root.pop_transaction();
+}
+
+/// One function of the callback API and one of the callables it takes -- the one a case counts, `given`; the other,
+/// where there is one, is a temporary. `Ok`: the answer that calls it. `Moves`: the moves of a temporary on its way in.
+template <template <template <typename...> class> class Shape, bool Ok, int Moves = 1>
+struct door {
+    template <template <typename...> class Kind>
+    using callable              = Shape<Kind>;
+    static constexpr bool ok    = Ok;
+    static constexpr int  moves = Moves;
+};
+
+/// The file the file forms read: one statement, written at its first use, removed when the binary ends.
+[[nodiscard]] std::filesystem::path const &
+sql_file() {
+    static const SqlFile file;
+    return file.path();
+}
+
+struct execute_ok : door<on_done, true> {
+    static constexpr char const *name = "execute_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("SELECT 1", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct execute_rows : door<on_rows, true> {
+    static constexpr char const *name = "execute_rows";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("SELECT 1", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct execute_error : door<on_error, false> {
+    static constexpr char const *name = "execute_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("SELECT 1", [](Transaction &) {}, std::forward<decltype(given)>(given));
+    }
+};
+struct execute_rows_error : door<on_error, false> {
+    static constexpr char const *name = "execute_rows_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("SELECT 1", discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct execute_alone : door<on_done, true> {
+    static constexpr char const *name = "execute_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("SELECT 1", std::forward<decltype(given)>(given));
+    }
+};
+struct prepare_ok : door<on_prepared, true> {
+    static constexpr char const *name = "prepare_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare("q", "SELECT 1", {}, std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct prepare_error : door<on_error, false> {
+    static constexpr char const *name = "prepare_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare("q", "SELECT 1", {}, discard_prepare, std::forward<decltype(given)>(given));
+    }
+};
+struct prepare_alone : door<on_prepared, true> {
+    static constexpr char const *name = "prepare_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare("q", "SELECT 1", {}, std::forward<decltype(given)>(given));
+    }
+};
+struct prepared_ok : door<on_done, true> {
+    static constexpr char const *name = "prepared_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", QueryParams{}, std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct prepared_rows : door<on_rows, true> {
+    static constexpr char const *name = "prepared_rows";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", QueryParams{}, std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct prepared_error : door<on_error, false> {
+    static constexpr char const *name = "prepared_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", QueryParams{}, [](Transaction &) {}, std::forward<decltype(given)>(given));
+    }
+};
+struct prepared_rows_error : door<on_error, false> {
+    static constexpr char const *name = "prepared_rows_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", QueryParams{}, discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct prepared_alone : door<on_done, true> {
+    static constexpr char const *name = "prepared_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", QueryParams{}, std::forward<decltype(given)>(given));
+    }
+};
+struct prepared_alone_reversed : door<on_done, true> {
+    static constexpr char const *name = "prepared_alone_reversed";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute("p", std::forward<decltype(given)>(given), QueryParams{});
+    }
+};
+struct execute_file_ok : door<on_done, true> {
+    static constexpr char const *name = "execute_file_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute_file(sql_file(), std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct execute_file_error : door<on_error, false> {
+    static constexpr char const *name = "execute_file_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute_file(sql_file(), discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct execute_file_alone : door<on_rows, true> {
+    static constexpr char const *name = "execute_file_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.execute_file(sql_file(), std::forward<decltype(given)>(given));
+    }
+};
+struct prepare_file_ok : door<on_prepared, true> {
+    static constexpr char const *name = "prepare_file_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare_file("q", sql_file(), {}, std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct prepare_file_error : door<on_error, false> {
+    static constexpr char const *name = "prepare_file_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare_file("q", sql_file(), {}, discard_prepare, std::forward<decltype(given)>(given));
+    }
+};
+struct prepare_file_alone : door<on_prepared, true> {
+    static constexpr char const *name = "prepare_file_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.prepare_file("q", sql_file(), {}, std::forward<decltype(given)>(given));
+    }
+};
+struct notify_ok : door<on_done, true> {
+    static constexpr char const *name = "notify_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.notify("channel", "payload", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct notify_error : door<on_error, false> {
+    static constexpr char const *name = "notify_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.notify("channel", "payload", discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct notify_bare_ok : door<on_done, true> {
+    static constexpr char const *name = "notify_bare_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.notify("channel", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct notify_bare_error : door<on_error, false> {
+    static constexpr char const *name = "notify_bare_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.notify("channel", discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct begin_ok : door<on_done, true> {
+    static constexpr char const *name = "begin_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.begin(std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct begin_error : door<on_error, false> {
+    static constexpr char const *name = "begin_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.begin([](Transaction &) {}, std::forward<decltype(given)>(given));
+    }
+};
+struct begin_alone : door<on_done, true> {
+    static constexpr char const *name = "begin_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.begin(std::forward<decltype(given)>(given));
+    }
+};
+struct savepoint_ok : door<on_done, true> {
+    static constexpr char const *name = "savepoint_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.savepoint("s", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct savepoint_error : door<on_error, false> {
+    static constexpr char const *name = "savepoint_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.savepoint("s", [](Transaction &) {}, std::forward<decltype(given)>(given));
+    }
+};
+struct savepoint_alone : door<on_done, true> {
+    static constexpr char const *name = "savepoint_alone";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.savepoint("s", std::forward<decltype(given)>(given));
+    }
+};
+struct then : door<on_done, true> {
+    static constexpr char const *name = "then";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.then(std::forward<decltype(given)>(given));
+    }
+};
+struct success : door<on_done, true> {
+    static constexpr char const *name = "success";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.success(std::forward<decltype(given)>(given));
+    }
+};
+struct error : door<on_error, false> {
+    static constexpr char const *name = "error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.error(std::forward<decltype(given)>(given));
+    }
+};
+struct listen_error : door<on_error, false> {
+    static constexpr char const *name = "listen_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.listen("channel", discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct unlisten_error : door<on_error, false> {
+    static constexpr char const *name = "unlisten_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.unlisten("channel", discard_query, std::forward<decltype(given)>(given));
+    }
+};
+struct unlisten_all_error : door<on_error, false> {
+    static constexpr char const *name = "unlisten_all_error";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.unlisten_all(discard_query, std::forward<decltype(given)>(given));
+    }
+};
+// The success callable of a subscription is wrapped in the statement's own, which records the change on the connection:
+// one move into the wrapper, one with it. It was kept by value through 3.3.0 already, and a name that cannot be copied
+// was refused there at compile time: these three are not in the list of the names kept by reference.
+struct listen_ok : door<on_done, true, 2> {
+    static constexpr char const *name = "listen_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.listen("channel", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct unlisten_ok : door<on_rows, true, 2> {
+    static constexpr char const *name = "unlisten_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.unlisten("channel", std::forward<decltype(given)>(given), discard_error);
+    }
+};
+struct unlisten_all_ok : door<on_done, true, 2> {
+    static constexpr char const *name = "unlisten_all_ok";
+    static void
+    submit(Transaction &root, auto &&given) {
+        root.unlisten_all(std::forward<decltype(given)>(given), discard_error);
+    }
+};
+
+struct DoorNames {
+    template <typename Door>
+    static std::string
+    GetName(int) {
+        return Door::name;
+    }
+};
+
+template <typename Door>
+class CallbackStatement : public ::testing::Test {};
+template <typename Door>
+class CallbackStatementByReference : public ::testing::Test {};
+
+using every_door_that_keeps_a_reference =
+    ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
+                     prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
+                     execute_file_error, execute_file_alone, prepare_file_ok, prepare_file_error, prepare_file_alone, notify_ok, notify_error,
+                     notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
+                     then, success, error, listen_error, unlisten_error, unlisten_all_error>;
+using every_door =
+    ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
+                     prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
+                     execute_file_error, execute_file_alone, prepare_file_ok, prepare_file_error, prepare_file_alone, notify_ok, notify_error,
+                     notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
+                     then, success, error, listen_error, unlisten_error, unlisten_all_error, listen_ok, unlisten_ok, unlisten_all_ok>;
+TYPED_TEST_SUITE(CallbackStatement, every_door, DoorNames);
+TYPED_TEST_SUITE(CallbackStatementByReference, every_door_that_keeps_a_reference, DoorNames);
+
+// The defect of 3.3.0, on every function: the scope that queued the statement has ended when its answer comes.
+TYPED_TEST(CallbackStatement, GivenByNameIsCopiedAndCalledAfterTheCallersObjectIsGone) {
+    using Given = typename TypeParam::template callable<Counted>;
+    Counts counts;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        auto     named = std::make_unique<Given>(counts);
+        TypeParam::submit(root, *named);
+        EXPECT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
+        EXPECT_EQ(counts.moves, TypeParam::moves - 1);
+        named.reset();
+        EXPECT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(counts.calls, 1);
+    }
+    EXPECT_EQ(counts.calls, 1) << "called again when what was left of the statement went";
+    EXPECT_EQ(counts.alive, 0) << "the statement's callable outlived the statement, or was destroyed twice";
+}
+
+TYPED_TEST(CallbackStatement, GivenAsATemporaryOrMovedIsMovedInNeverCopied) {
+    using Given = typename TypeParam::template callable<Counted>;
+    Counts temporary;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        TypeParam::submit(root, Given(temporary));
+        EXPECT_EQ(temporary.copies, 0);
+        EXPECT_EQ(temporary.moves, TypeParam::moves) << "as through 3.3.0: not one move more";
+        EXPECT_EQ(temporary.alive, 1);
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(temporary.calls, 1);
+    }
+    EXPECT_EQ(temporary.alive, 0);
+
+    Counts moved;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        Given    named(moved);
+        TypeParam::submit(root, std::move(named));
+        EXPECT_EQ(moved.copies, 0);
+        EXPECT_EQ(moved.moves, TypeParam::moves);
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(moved.calls, 1);
+        EXPECT_EQ(named.own_calls(), 0) << "the statement called the object it was given to keep";
+    }
+    EXPECT_EQ(moved.alive, 0);
+}
+
+// The way back to one shared object, for a callable with state of its own.
+TYPED_TEST(CallbackStatement, GivenThroughStdRefSharesTheCallersObject) {
+    using Given = typename TypeParam::template callable<Counted>;
+    Counts counts;
+    Given  named(counts);
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        TypeParam::submit(root, std::ref(named));
+        EXPECT_EQ(counts.copies, 0);
+        EXPECT_EQ(counts.moves, 0);
+        EXPECT_EQ(counts.alive, 1);
+        answer_head(root, TypeParam::ok);
+    }
+    EXPECT_EQ(named.own_calls(), 1) << "the caller's own object was not the one called";
+    EXPECT_EQ(counts.alive, 1);
+}
+
+// What compiled against 3.3.0 compiles, and keeps the reference it kept.
+TYPED_TEST(CallbackStatementByReference, ANameThatCannotBeCopiedIsKeptByReference) {
+    typename TypeParam::template callable<Pinned> pinned;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        TypeParam::submit(root, pinned);
+        answer_head(root, TypeParam::ok);
+    }
+    EXPECT_EQ(pinned.calls, 1);
+
+    using Given = typename TypeParam::template callable<Movable>;
+    Counts counts;
+    Given  named(counts);
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        TypeParam::submit(root, named);
+        EXPECT_EQ(counts.moves, 0) << "a name is never moved from";
+        answer_head(root, TypeParam::ok);
+    }
+    EXPECT_EQ(named.own_calls(), 1);
+}
+
+// It is moved in when its caller says so.
+TYPED_TEST(CallbackStatement, ACallableThatCannotBeCopiedIsMovedInWhenMoved) {
+    using Given = typename TypeParam::template callable<Movable>;
+    Counts   counts;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    {
+        Given named(counts);
+        TypeParam::submit(root, std::move(named));
+        EXPECT_EQ(counts.moves, TypeParam::moves);
+    }
+    answer_head(root, TypeParam::ok);
+    EXPECT_EQ(counts.calls, 1);
+}
+
+// A statement refused inside the call that would queue it -- the handle is down -- tells its own callable there, and
+// leaves with it before the call returns.
+TEST(CallbackStatementPaths, ARefusalInsideTheCallTellsTheStatementsOwnCallable) {
+    Counts            counts;
+    on_error<Counted> named(counts);
+    Prepared          prepared;
+    DownRoot          root(prepared.storage);
+    root.execute("SELECT 1", discard_query, named);
+    EXPECT_EQ(counts.copies, 1);
+    EXPECT_EQ(counts.calls, 1);
+    EXPECT_EQ(named.own_calls(), 0) << "state of its own is no longer shared with the caller's object: std::ref shares it";
+    EXPECT_EQ(counts.alive, 1) << "the refused statement did not leave inside the call";
+
+    root.execute("SELECT 1", discard_query, std::ref(named));
+    EXPECT_EQ(named.own_calls(), 1);
+}
+
+// The session's end tells every queued statement: each one's own callable, its caller's long gone.
+TEST(CallbackStatementPaths, TheSessionsEndTellsTheStatementsOwnCallable) {
+    Counts   counts;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    {
+        auto named = std::make_unique<on_error<Counted>>(counts);
+        root.execute("SELECT 1", discard_query, *named);
+        root.begin([](Transaction &) {}, *named);
+    }
+    EXPECT_EQ(counts.alive, 2);
+    root.fail_all_pending(qb::pg::error::connection_error{"the link is lost"});
+    EXPECT_EQ(counts.calls, 2);
+    EXPECT_EQ(counts.alive, 0) << "a drained statement kept its callable";
+}
+
+// A success callable that throws is answered through the statement's error callable: its own.
+TEST(CallbackStatementPaths, ACallableThatThrowsReachesTheStatementsOwnErrorCallable) {
+    Counts   counts;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    {
+        auto       named    = std::make_unique<on_error<Counted>>(counts);
+        const auto throwing = [](Transaction &) {
+            throw std::runtime_error("the callable threw");
+        };
+        root.execute("SELECT 1", throwing, *named);
+    }
+    answer_head(root, true);
+    EXPECT_EQ(counts.calls, 1);
+}
+
+// A block whose statement failed rolls back, and its closing node -- which outlives the node that opened it -- tells
+// the block's error callable once the ROLLBACK is answered.
+TEST(CallbackStatementPaths, ARolledBackBlockTellsItsOwnErrorCallable) {
+    Counts   counts;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    {
+        auto named = std::make_unique<on_error<Counted>>(counts);
+        root.begin([](Transaction &) {}, *named);
+    }
+    Transaction *const opening = root.next_transaction();
+    ASSERT_NE(opening, nullptr);
+    opening->pop_query()->on_success(); // BEGIN
+    opening->result(false);             // a statement of the block failed
+    (void) root.pop_transaction();      // the block's node leaves: its closing node queues ROLLBACK
+    EXPECT_EQ(counts.calls, 0);
+    answer_head(root, true); // ROLLBACK
+    EXPECT_EQ(counts.calls, 1);
+    EXPECT_EQ(counts.alive, 0);
+}
+
+// A statement never answered -- its connection goes -- destroys its callable once, and calls nothing.
+TEST(CallbackStatementPaths, AStatementDroppedUnansweredDestroysItsCallableOnce) {
+    Counts counts;
+    {
+        Prepared          prepared;
+        Root              root(prepared.storage);
+        on_rows<Counted>  rows(counts);
+        on_error<Counted> failed(counts);
+        root.execute("SELECT 1", rows, failed);
+        root.begin([](Transaction &) {}, failed);
+        root.savepoint("s", [](Transaction &) {}, failed);
+        EXPECT_EQ(counts.copies, 4);
+        EXPECT_EQ(counts.alive, 6);
+    }
+    EXPECT_EQ(counts.calls, 0);
+    EXPECT_EQ(counts.alive, 0);
+}
+
+// What a 3.3.0 program can see change: a callable with state of its own, given twice by name, is two objects.
+TEST(CallbackStatementPaths, StateOfItsOwnIsSharedThroughStdRefOnly) {
+    Prepared prepared;
+    Root     root(prepared.storage);
+    int      last    = 0;
+    auto     counter = [n = 0, &last](Transaction &) mutable {
+        last = ++n;
+    };
+    root.execute("SELECT 1", counter);
+    root.execute("SELECT 1", counter);
+    answer_head(root, true);
+    EXPECT_EQ(last, 1);
+    answer_head(root, true);
+    EXPECT_EQ(last, 1) << "the second statement counted on from the first: one object for both";
+
+    root.execute("SELECT 1", std::ref(counter));
+    root.execute("SELECT 1", std::ref(counter));
+    answer_head(root, true);
+    EXPECT_EQ(last, 1);
+    answer_head(root, true);
+    EXPECT_EQ(last, 2);
+}
+
+} // namespace callable_ownership_test

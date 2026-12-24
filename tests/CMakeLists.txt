@@ -88,6 +88,9 @@ qpg_test(unit prepared-storage-stale unit/prepared/prepared-storage-stale.cpp EX
 qpg_test(unit module-surface unit/misc/module-surface.cpp)
 qpg_test(unit metrics unit/metrics/metrics.cpp EXTRA_LABELS metrics)
 qpg_test(unit savepoint-command-order unit/transaction/savepoint-command-order.cpp)
+# What a callback statement keeps of the callable it is given: a temporary moved in, a name copied, std::ref shared, a
+# name that cannot be copied kept by reference -- every function of the callback API, answered by hand (Huly QB-1284).
+qpg_test(unit callable-ownership unit/transaction/callable-ownership.cpp)
 
 # Each deliberately invalid execute form is compiled by CTest in the module's normal
 # build context. A failure only counts when the intended callback diagnostic appears.
