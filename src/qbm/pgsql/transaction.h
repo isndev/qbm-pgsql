@@ -131,7 +131,7 @@ struct block_watch {
     enum class end_type : std::uint8_t { none, committed, rolled_back, prepared, failed, lost, commit_in_doubt, prepare_in_doubt };
     state_type state      = state_type::queued;
     end_type   how        = end_type::none; ///< once ended
-    end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery
+    end_type   noted      = end_type::none; ///< a COMMIT / ROLLBACK / PREPARE TRANSACTION tag since the last ReadyForQuery (block_tag_())
     bool       not_opened = false;          ///< its BEGIN not sent: a block was open (not this unit's), or its stream gone
     /// Block ends counted (block_ends_now()) at its BEGIN's turn, a stream's guest's at its entry: its block lives while equal.
     std::uint64_t                  ends_at_turn = ~std::uint64_t{0};

@@ -2090,13 +2090,14 @@ resumed_error(liveness const &alive, error::db_error err) {
 }
 
 /// What a statement that would end a block lost with its session is told -- a COMMIT, an END, a PREPARE TRANSACTION on
-/// a later session before any BEGIN there --: refused, never sent; nothing of that block was committed, its end never
-/// left the client. The words speak of what was done since that block began: a COMMIT that left before its BEGIN, in the
-/// string that opened it (`COMMIT; BEGIN; ...`), ended another. The family of pg_not_connected_error() (QB-1283).
+/// a later session before any BEGIN there --: refused, never sent; nothing of that block was committed. The words name the
+/// last block of the session and what was done in it: a COMMIT that left before its BEGIN, in the string that opened it
+/// (`COMMIT; BEGIN; ...`), ended another, and a statement behind its ROLLBACK (`ROLLBACK; INSERT ...`) was not in it. The
+/// family of pg_not_connected_error() (QB-1283).
 [[nodiscard]] inline error::connection_error
 pg_block_lost_error() {
     return error::connection_error(
-        "transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)");
+        "transaction block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)");
 }
 
 /// A block's end that left the client and whose answer the session's end took -- a COMMIT, an END, a PREPARE
@@ -2580,16 +2581,18 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
 /// later ROLLBACK takes nothing back from it: `INSERT; COMMIT; ROLLBACK` committed. The answer is in doubt, never "the
 /// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
 /// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN where a block is
-/// open (PostgreSQL refuses it elsewhere), the library's BEGIN --, the block open at the end, whose own end never left. A
-/// prepared statement is one statement: its first.
+/// open (PostgreSQL refuses it elsewhere), the library's BEGIN --, the block open at the end, whose own end never left.
+/// `begun`: a BEGIN of the string began that block where none was open, or one chained since: not the block the string was
+/// sent in. A prepared statement is one statement: its first.
 struct block_at_end {
-    bool      opens = false;
-    plain_end how   = plain_end::none;
+    bool      opens = false, begun = false;
+    plain_end how = plain_end::none;
 };
-/// `in_block`: a block was open before the string. `last`: where in the text the last statement begins that can end or open
-/// a block (block_words); what follows it is not read.
+/// `in_block`: a block was open before the string. `rolled_back`: it had failed, and the server answered the string's first
+/// end ROLLBACK, whatever that end is: it committed nothing. `last`: where in the text the last statement begins that can
+/// end or open a block (block_words); what follows it is not read.
 [[nodiscard]] inline block_at_end
-string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_block, std::size_t last) noexcept {
+string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_block, bool rolled_back, std::size_t last) noexcept {
     sql_scan     scan{sql, read.scs, read.encoding};
     block_at_end left;
     bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
@@ -2598,16 +2601,20 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_
         if (v.empty)
             break;
         if (v.begins) {
+            left.begun = left.begun || !in_block;
             left.opens = in_block = true;
         } else if (v.end == txn_end::none) {
             work = true;
         } else {
-            if (v.end == txn_end::prepare)
+            if (std::exchange(rolled_back, false))
+                ;
+            else if (v.end == txn_end::prepare)
                 left.how = plain_end::prepare_in_doubt;
             else if (work && left.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
                 left.how = plain_end::commit_in_doubt;
             work       = false;
             left.opens = in_block = in_block && (v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain);
+            left.begun            = left.begun && left.opens;
         }
         if (one)
             break;
@@ -2705,7 +2712,9 @@ enum class block_before : std::uint8_t { none, plain, watched };
 
 /// What `query`, sent and not answered, leaves at its session's end (Huly QB-1283): the end it may have run -- a COMMIT, an
 /// END or a PREPARE TRANSACTION, string_block_at_end()'s `how` --, and the plain block open once it ran: the one a BEGIN of
-/// it opened, lost; else the one open before it, lost, or in doubt with that end.
+/// it opened, lost -- in a watched block, the one a BEGIN opened behind that block's end, which no unit and no stream
+/// watches --; else the one open before it, lost, or in doubt with that end. `rolled_back`: the block it was sent in had
+/// failed, and ended at the string's first end, answered ROLLBACK (string_block_at_end()).
 ///
 /// Whether a backslash escapes in '' is the session's own word: `scs`, standard_conforming_strings as the server had reported
 /// it when the string was sent -- a server reads a string whole, with the value before what it sets. Where it never reported
@@ -2722,32 +2731,28 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// 137 million at the worst shape found, a `; commit` in the data of each row (9 ms), twice that where the server never
 /// reported the setting; 4 to 5 million for rows alone.
 [[nodiscard]] inline ends_found
-string_ends_found(ISqlQuery const &query, block_before before, bool any_second, std::optional<bool> scs) {
-    const auto left = [before](block_at_end last) {
-        const plain_end open = before == block_before::watched ? plain_end::none
-                               : last.opens                    ? plain_end::lost
-                               : before == block_before::none  ? plain_end::none
-                               : last.how == plain_end::none   ? plain_end::lost
-                                                               : last.how;
-        return ends_found{last.how, open};
+string_ends_found(ISqlQuery const &query, block_before before, bool any_second, std::optional<bool> scs, bool rolled_back) {
+    const bool plain = before == block_before::plain && !rolled_back; // one was open: one is, or its end is in flight, by every reading
+    const auto left  = [before, plain](block_at_end last) {
+        const bool lost = last.opens ? before != block_before::watched || last.begun : plain && last.how == plain_end::none;
+        return ends_found{last.how, lost ? plain_end::lost : plain ? last.how : plain_end::none};
     };
     const auto info = query.describe();
     if (info.kind == query_kind::begin)
-        return left({true, plain_end::none});
+        return left({true, before == block_before::none, plain_end::none});
     if (info.kind == query_kind::commit)
-        return left({false, plain_end::commit_in_doubt});
+        return left({false, false, rolled_back ? plain_end::none : plain_end::commit_in_doubt});
     ends_found found = left({});
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return found;
     const block_words words{info.sql, any_second};
     // No reading tells less than this: the end the words allow, the block they leave open.
-    const plain_end  end   = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
-    const bool       plain = before == block_before::plain; // one was open: one is, or its end is in flight, by every reading
-    const ends_found least{end, words.opens && !plain ? plain_end::open_in_doubt : left({false, end}).open};
+    const plain_end  end = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
+    const ends_found least{end, (words.opens || rolled_back) && !plain ? plain_end::open_in_doubt : left({false, false, end}).open};
     const bool       one    = info.kind == query_kind::execute;
     bool             walked = false;
     const auto       read   = [&](bool on, scan_encoding encoding) { // true: nothing more to learn
-        const ends_found here = left(string_block_at_end(info.sql, {on, encoding}, one, before != block_before::none, words.last));
+        const ends_found here = left(string_block_at_end(info.sql, {on, encoding}, one, before != block_before::none, rolled_back, words.last));
         const bool       both = !std::exchange(walked, true) || (found.open == plain_end::none) == (here.open == plain_end::none);
         found.in_flight       = std::max(found.in_flight, here.in_flight);
         found.open            = std::max({found.open, here.open, both ? plain_end::none : plain_end::open_in_doubt});
