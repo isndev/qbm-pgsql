@@ -17835,16 +17835,19 @@ a_unit_that_never_ends(qb::pg::tcp::database &db) {
 }
 
 /// Queues empty nodes until `left` more fit in what the queue holds: the next one after them asks for memory. A push that
-/// asks for it is told by the allocations it makes beyond the others'.
+/// asks for it is told by the allocations it makes beyond the others', counted, none refused: refused one by one, they
+/// throw thousands of times, and under detect_stack_use_after_return the dead frames made each later turn of the loop a
+/// hundred times slower, past the 5 s waits of the cases that ran next.
 inline void
 fill_queue(qb::pg::tcp::database &db, int left) {
     const auto asks = [&db] {
-        int nth = 0;
-        while (refused_at(nth, [&db] { db.then([](auto &&...) {}); }))
-            ++nth;
-        return nth;
+        asked    = {};
+        counting = true;
+        db.then([](auto &&...) {});
+        counting = false;
+        return asked.calls;
     };
-    const int  usual     = std::min(asks(), asks());
+    const auto usual     = std::min(asks(), asks());
     const auto next_grow = [&] {
         int pushed = 1;
         for (; asks() == usual && pushed < 2'000; ++pushed) {
