@@ -666,7 +666,7 @@ public:
     using pg_protocol = qb::protocol::pgsql<Database<QB_IO_, NotifyDerived>>;
 
 private:
-    connection_options   conn_opts_;      ///< Database connection options
+    connection_options   conn_opts_;      ///< The options, as the last connect (or the constructor) was given them
     client_options_type  client_opts_;    ///< Client-supplied startup options (sent in the StartupMessage)
     client_options_type  server_params_;  ///< Server-reported ParameterStatus cache (NOT echoed back at connect)
     integer              serverPid_{};    ///< Server process ID
@@ -4215,11 +4215,13 @@ public:
         return awaiter;
     }
 
-    /// The first field in which `opts` differs from the options the session was made under -- every field but the alias,
-    /// a label -- or null.
+    /// The first field in which `opts` differs from the options the last connect was given -- every field but the alias, a
+    /// label --, or null. A keepalive equal to the one enable_keepalive() set since is no difference: the links have it.
     [[nodiscard]] char const *
     options_differ_(connection_options const &opts) const noexcept {
         auto const &now = conn_opts_;
+        // Whose keepalive to compare with: when `opts` carries what enable_keepalive() set, its own.
+        auto const &set = _keepalive == keepalive_settings{opts.keepalive_interval, opts.keepalive_idle, opts.keepalive_probes} ? opts : now;
         return opts.schema != now.schema                                  ? "schema"
                : opts.uri != now.uri                                      ? "uri"
                : opts.database != now.database                            ? "database"
@@ -4230,9 +4232,9 @@ public:
                : opts.ssl_root_cert != now.ssl_root_cert                  ? "ssl_root_cert"
                : opts.ssl_cert != now.ssl_cert                            ? "ssl_cert"
                : opts.ssl_key != now.ssl_key                              ? "ssl_key"
-               : opts.keepalive_interval != now.keepalive_interval        ? "keepalive_interval"
-               : opts.keepalive_probes != now.keepalive_probes            ? "keepalive_probes"
-               : opts.keepalive_idle != now.keepalive_idle                ? "keepalive_idle"
+               : opts.keepalive_interval != set.keepalive_interval        ? "keepalive_interval"
+               : opts.keepalive_probes != set.keepalive_probes            ? "keepalive_probes"
+               : opts.keepalive_idle != set.keepalive_idle                ? "keepalive_idle"
                : opts.channel_binding != now.channel_binding              ? "channel_binding"
                : !same_require_auth_(opts.require_auth, now.require_auth) ? "require_auth"
                                                                           : nullptr;
@@ -4276,7 +4278,8 @@ public:
      * not carry -- `connect_timeout`, the TLS material, the keepalive settings. Typical: `auto o =
      * connection_options::parse(dsn); o.ssl_verify = ssl_verify_mode::full; co_await db.connect(o);`. The
      * struct defines this connection's options, as a string does; they change only while the connection is
-     * idle or down. On a ready connection: `true` only when the session was made under equal options, else
+     * idle or down. On a ready connection: `true` only when the session was made under equal options -- those
+     * its connect was given, whatever `enable_keepalive()` set since, or those with what it set --, else
      * `false` at once, logged naming the field that differs -- never a silent `true` (3.3.0 answered `true`
      * and kept the session's, `ssl_verify` included).
      */
@@ -4286,7 +4289,7 @@ public:
             return connect_ready_(opts);
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
             return refused_awaiter_(); // a connection in progress: its options cannot be applied -- decided now, false
-        conn_opts_ = std::move(opts);
+        take_options_(std::move(opts));
         connect_awaiter awaiter{*this};
         awaiter.begins = true; // the answer is this call's own attempt, never a session another call brought up meanwhile
         return awaiter;
@@ -4349,7 +4352,7 @@ public:
             co_return true;
         }
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = std::move(opts);
+            take_options_(std::move(opts));
         co_return co_await connect_with_retry(std::move(policy));
     }
 
@@ -4549,7 +4552,7 @@ public:
     [[nodiscard]] connect_awaiter
     connect(connection_options opts, typename QB_IO_::transport_io_type &&raw_io) {
         if (_state == qb::io::connection_state::idle || _state == qb::io::connection_state::down)
-            conn_opts_ = std::move(opts);
+            take_options_(std::move(opts));
         return connect_awaiter{*this, std::move(raw_io)};
     }
 
@@ -4693,18 +4696,18 @@ public:
     /**
      * @brief Enable TCP keepalive for the connection (P1-1)
      *
-     * Configures TCP keepalive parameters to detect dead connections.
-     * Must be called after connect() for the settings to take effect.
+     * Configures TCP keepalive parameters to detect dead connections: on the live link at once, and on every
+     * link made after it -- by a connect without options or a reconnection run. A connect given options or a
+     * string, made while the connection is idle or down, defines the keepalive too, in place of this one. The
+     * options themselves are not changed: on a ready connection, the last connect's still answer `true`.
      *
-     * @param interval Seconds between keepalive probes (0 = disable)
+     * @param interval Seconds between keepalive probes (0 = none on the next links; the live one keeps its own)
      * @param idle Seconds of idle time before starting probes
      * @param probes Number of unanswered probes before considering dead
      */
     void
     enable_keepalive(int interval, int idle = 60, int probes = 3) {
-        conn_opts_.keepalive_interval = interval;
-        conn_opts_.keepalive_idle     = idle;
-        conn_opts_.keepalive_probes   = probes;
+        _keepalive = keepalive_settings{interval, idle, probes};
 
         if (_session_live) {
             apply_keepalive_settings();
@@ -5587,12 +5590,30 @@ private:
         }
     }
 
+    struct keepalive_settings {
+        int interval, idle, probes;
+
+        bool operator==(keepalive_settings const &) const = default;
+    };
+    /// What enable_keepalive() asked for since the options were taken; none: the options' own. Kept apart from them, which
+    /// stay as they were given: options_differ_() compares with them (Huly QB-1283).
+    std::optional<keepalive_settings> _keepalive;
+
+    /// The options of a connect that was given some: they define the keepalive too, in place of enable_keepalive()'s.
+    void
+    take_options_(connection_options &&opts) {
+        conn_opts_ = std::move(opts);
+        _keepalive.reset();
+    }
+
     /**
      * @brief Apply keepalive settings to the socket (P1-1)
      */
     void
     apply_keepalive_settings() {
-        if (conn_opts_.keepalive_interval <= 0) {
+        const auto keepalive =
+            _keepalive.value_or(keepalive_settings{conn_opts_.keepalive_interval, conn_opts_.keepalive_idle, conn_opts_.keepalive_probes});
+        if (keepalive.interval <= 0) {
             return; // Keepalive disabled
         }
 
@@ -5616,24 +5637,24 @@ private:
 
 #ifdef TCP_KEEPIDLE
         // Seconds idle before probing (Linux)
-        optval = conn_opts_.keepalive_idle;
+        optval = keepalive.idle;
         setsockopt(sock_fd, IPPROTO_TCP, TCP_KEEPIDLE, reinterpret_cast<const char *>(&optval), static_cast<int>(sizeof(optval)));
 #endif
 
 #ifdef TCP_KEEPINTVL
         // Seconds between probes (Linux)
-        optval = conn_opts_.keepalive_interval;
+        optval = keepalive.interval;
         setsockopt(sock_fd, IPPROTO_TCP, TCP_KEEPINTVL, reinterpret_cast<const char *>(&optval), static_cast<int>(sizeof(optval)));
 #endif
 
 #ifdef TCP_KEEPCNT
         // Number of probes (Linux)
-        optval = conn_opts_.keepalive_probes;
+        optval = keepalive.probes;
         setsockopt(sock_fd, IPPROTO_TCP, TCP_KEEPCNT, reinterpret_cast<const char *>(&optval), static_cast<int>(sizeof(optval)));
 #endif
 
-        QB_LOG_INFO("[pgsql] TCP keepalive enabled: idle=" << conn_opts_.keepalive_idle << "s, interval=" << conn_opts_.keepalive_interval
-                                                           << "s, probes=" << conn_opts_.keepalive_probes);
+        QB_LOG_INFO("[pgsql] TCP keepalive enabled: idle=" << keepalive.idle << "s, interval=" << keepalive.interval
+                                                           << "s, probes=" << keepalive.probes);
     }
 
 public:
