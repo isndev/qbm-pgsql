@@ -909,7 +909,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   same. In 3.3.0 too. Now a call that throws -- any that queues something, awaited or not -- has queued nothing, holds
   nothing of the connection and has evicted no prepared statement, and none of its callbacks is called; a
   `prepared_cache_capacity()` that throws has evicted nothing. What the error callback of a statement refused in the call
-  had queued is tried again, then told it was not sent. Nine cases of `tests/system/connection/startup-error.cpp` hold it,
+  had queued is tried again, then told it was not sent. Ten cases of `tests/system/connection/startup-error.cpp` hold it,
   most of them with each allocation of the call refused in turn.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
