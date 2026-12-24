@@ -1191,13 +1191,9 @@ Transaction::begin(CB_SUCCESS &&on_success, CB_ERROR &&on_error, transaction_mod
     if (_parent) {
         on_error((error::db_error) error::query_error("already in transaction"));
     } else {
-        // The closing node is owned while the opening one is built -- its callable's copy may throw --, then handed to
-        // the queue as before: the opening node points at it from its first push on.
         std::unique_ptr<End<CB_ERROR>> end{new End<CB_ERROR>(this, std::forward<CB_ERROR>(on_error))};
-        std::unique_ptr<Transaction>   begin{new Begin<CB_SUCCESS, CB_ERROR>(this, end.get(), mode, std::forward<CB_SUCCESS>(on_success))};
-        Transaction *const             closing = end.release();
-        push_transaction(std::move(begin));
-        push_transaction(std::unique_ptr<Transaction>(closing));
+        std::unique_ptr<Transaction>   opening{new Begin<CB_SUCCESS, CB_ERROR>(this, end.get(), mode, std::forward<CB_SUCCESS>(on_success))};
+        push_block_(std::move(opening), std::move(end));
     }
     return *this;
 }
@@ -1235,12 +1231,9 @@ Transaction::begin(CB_SUCCESS &&on_success, transaction_mode mode) {
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::savepoint(std::string_view name, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    // As begin(): the closing node is owned while the opening one is built.
     std::unique_ptr<EndSavePoint<CB_ERROR>> end{new EndSavePoint<CB_ERROR>(this, std::string(name), std::forward<CB_ERROR>(on_error))};
-    std::unique_ptr<Transaction> savepoint{new SavePoint<CB_SUCCESS, CB_ERROR>(this, end.get(), std::forward<CB_SUCCESS>(on_success))};
-    Transaction *const           closing = end.release();
-    push_transaction(std::move(savepoint));
-    push_transaction(std::unique_ptr<Transaction>(closing));
+    std::unique_ptr<Transaction>            opening{new SavePoint<CB_SUCCESS, CB_ERROR>(this, end.get(), std::forward<CB_SUCCESS>(on_success))};
+    push_block_(std::move(opening), std::move(end));
     return *this;
 }
 

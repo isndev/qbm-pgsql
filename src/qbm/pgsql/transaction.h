@@ -396,14 +396,14 @@ protected:
      *
      * @param parent Pointer to the parent transaction
      */
-    explicit Transaction(Transaction *parent) noexcept;
+    explicit Transaction(Transaction *parent);
 
     /**
      * @brief Constructs a root transaction
      *
      * @param storage Reference to prepared query storage
      */
-    explicit Transaction(PreparedQueryStorage &storage) noexcept;
+    explicit Transaction(PreparedQueryStorage &storage);
 
 public:
     /**
@@ -1306,6 +1306,26 @@ protected:
     hook_failed_in_call(hook_key) const noexcept {
         return false;
     }
+    /// On the ROOT, the Database overrides it: the dispatch push_block_() made threw, `opening` still queued. Whether the
+    /// block may be taken back: false once its BEGIN has left -- an earlier statement's callback threw after it --; else the
+    /// session is put back as before the call (Huly QB-1283).
+    [[nodiscard]] virtual bool
+    hook_take_back(Transaction const *, hook_key) noexcept {
+        return true;
+    }
+
+private:
+    /**
+     * @brief Queues a block's two nodes as one, `opening` then `closing`, and dispatches once: the opening node names the
+     *        closing one, and neither is ever queued without the other, nor a statement between them.
+     * @details A throw -- the queue that grows, the BEGIN's message -- leaves the queue as it was, the session ready where it
+     *          was, and both nodes destroyed. One exception: an earlier statement's callback, run by the dispatch, that
+     *          throws once the BEGIN has left; the block goes on then, and the caller has that exception, as
+     *          push_transaction()'s does (Huly QB-1283).
+     */
+    void push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing);
+    /// `node` refused, never queued: the connection is not usable, `err` says so here and up to the root, then to its callback.
+    void refuse_push_(Transaction &node, error::connection_error const &err);
 };
 
 /// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent

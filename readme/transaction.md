@@ -47,7 +47,7 @@ stateDiagram-v2
 
 ### One object, two queues
 
-<!-- src: src/qbm/pgsql/transaction.h:169-174, src/qbm/pgsql/transaction.cpp:208-239,291-314 -->
+<!-- src: src/qbm/pgsql/transaction.h:169-174, src/qbm/pgsql/transaction.cpp:252-283,335-358 -->
 
 `Transaction` holds:
 
@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:417-554, src/qbm/pgsql/transaction.h:1230-1286 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:461-598, src/qbm/pgsql/transaction.h:1230-1286 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -309,7 +309,8 @@ stays valid after the transaction's transient buffers are reused.
 `begin` does **not** take a `commit` callback. It pushes a `Begin` command, which itself queues an `End` command:
 
 1. `begin(on_success, on_error, mode)` pushes `Begin` (carrying `on_success` and the `mode`) plus a paired `End` (
-   carrying `on_error`).
+   carrying `on_error`). The two are queued as one: a `begin()` or a `savepoint()` that throws (`std::bad_alloc`) leaves
+   the queue as it was, and nothing of its block.
 2. `Begin`'s constructor queues a `BeginQuery` that emits `BEGIN <mode>` (plus an optional
    `SET LOCAL statement_timeout`, see below).
 3. When `BeginQuery` succeeds, the framework calls `on_success(*this)`, where `*this` is the `Begin` command exposed as
@@ -368,7 +369,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 - An exception from `then(cb)` becomes a client error on that chain. A following `error(cb)` sees it, and `await()`
   reports failure even when the chain is attached directly to `database`. SQL completed before the callback is not
   undone merely because the callback threw.
-<!-- src: src/qbm/pgsql/commands.h:690-699, src/qbm/pgsql/transaction.cpp:154-163 -->
+<!-- src: src/qbm/pgsql/commands.h:690-699, src/qbm/pgsql/transaction.cpp:155-164 -->
 
 These lambdas execute **when the command is popped during queue draining**, in FIFO order relative to the other
 sub-commands — not inline after the C++ statement. Where you chain matters:
@@ -584,7 +585,7 @@ roll back to it, or release it aborts the outer block. The `name` is **quoted as
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
 simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
-<!-- src: src/qbm/pgsql/commands.h:333-369,452-478, src/qbm/pgsql/transaction.cpp:165-180, src/qbm/pgsql/queries.h:736-753,791-794,834-837,877-880 -->
+<!-- src: src/qbm/pgsql/commands.h:333-369,452-478, src/qbm/pgsql/transaction.cpp:166-181, src/qbm/pgsql/queries.h:736-753,791-794,834-837,877-880 -->
 
 **Coroutine — explicit control:**
 
@@ -688,7 +689,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:931-995; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4695-4700,6194-6483 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:931-995; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4706-4711,6205-6494 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -783,7 +784,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5933`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5944`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

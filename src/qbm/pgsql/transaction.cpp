@@ -22,6 +22,7 @@
  * Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
  * @ingroup Pgsql
  */
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -37,12 +38,12 @@
 
 namespace qb::pg::detail {
 
-Transaction::Transaction(Transaction *parent) noexcept
+Transaction::Transaction(Transaction *parent)
     : _parent(parent)
     , _query_storage(parent->_query_storage)
     , _error{no_error_yet} {}
 
-Transaction::Transaction(PreparedQueryStorage &storage) noexcept
+Transaction::Transaction(PreparedQueryStorage &storage)
     : _parent(nullptr)
     , _query_storage(storage)
     , _error{no_error_yet} {}
@@ -190,19 +191,62 @@ Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
         // Every callback API queues through this method. Match the coroutine
         // overloads' closed-handle contract before a command can enter the
         // queue or leave bytes in an output buffer that reconnect will clear.
-        const error::connection_error err = pg_not_connected_error(); // the one writer of that refusal
-        for (auto *node = this; node; node = node->_parent) {
-            node->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
-            node->_result   = false;
-            node->_error    = err;
-            node->_reported = false;
-            node->note_failure_();
-        }
-        cmd->fail_all_pending(err);
+        refuse_push_(*cmd, pg_not_connected_error()); // the one writer of that refusal
         return;
     }
     _sub_commands.push(std::move(cmd));
     on_new_command();
+}
+
+void
+Transaction::refuse_push_(Transaction &node, error::connection_error const &err) {
+    for (auto *up = this; up; up = up->_parent) {
+        up->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
+        up->_result   = false;
+        up->_error    = err;
+        up->_reported = false;
+        up->note_failure_();
+    }
+    node.fail_all_pending(err);
+}
+
+void
+Transaction::push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing) {
+    if (!is_connection_usable()) {
+        const error::connection_error err = pg_not_connected_error();
+        refuse_push_(*opening, err);
+        refuse_push_(*closing, err);
+        return;
+    }
+    // A std::queue takes nothing back from its end: its container does.
+    struct container_of : std::queue<std::unique_ptr<Transaction>> {
+        static container_type &
+        get(std::queue<std::unique_ptr<Transaction>> &queue) noexcept {
+            return queue.*(&container_of::c);
+        }
+    };
+    auto                    &queued = container_of::get(_sub_commands);
+    Transaction const *const first  = opening.get();
+    queued.push_back(std::move(opening));
+    try {
+        queued.push_back(std::move(closing));
+    } catch (...) {
+        opening = std::move(queued.back());
+        queued.pop_back();
+        throw;
+    }
+    try {
+        on_new_command();
+    } catch (...) {
+        // Behind it, what an earlier statement's callback queued in that dispatch; none, if that callback ended the session.
+        auto const at = std::find_if(queued.begin(), queued.end(), [first](auto const &node) { return node.get() == first; });
+        if (at != queued.end() && hook_take_back(first, hook_key{})) {
+            opening = std::move(at[0]);
+            closing = std::move(at[1]);
+            queued.erase(at, at + 2);
+        }
+        throw;
+    }
 }
 
 std::unique_ptr<Transaction>
