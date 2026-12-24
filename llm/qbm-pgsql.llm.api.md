@@ -120,9 +120,9 @@ public:
         query_stream(std::string sql, std::size_t batch_size, RowFn on_row);
 
     // Connection introspection / control:
-    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (SYNCHRONOUS, ≤2s, plaintext); NOT [[nodiscard]] (pgsql.h:5500-5501)
+    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (SYNCHRONOUS, ≤2s, plaintext); NOT [[nodiscard]] (pgsql.h:5514-5515)
     void enable_keepalive(int interval, int idle = 60, int probes = 3); // TCP keepalive: the live link and every later one (a DSN carries none and leaves it; options with keepalive_interval > 0 replace it); 0 = none on the next links
-    [[nodiscard]] qb::io::async::task<bool> cancel_async(); // the same request, non-blocking, TLS on a secure database (pgsql.h:5545-5546)
+    [[nodiscard]] qb::io::async::task<bool> cancel_async(); // the same request, non-blocking, TLS on a secure database (pgsql.h:5559-5560)
     [[nodiscard]] bool in_transaction() const noexcept; // backend session in a transaction block ('T'/'E')
     [[nodiscard]] bool used_channel_binding() const noexcept; // SCRAM-SHA-256-PLUS tls-server-end-point binding negotiated
     [[nodiscard]] std::optional<std::string_view> parameter_status(std::string_view key) const; // PQparameterStatus
@@ -181,7 +181,7 @@ struct tcp {
     - `copy_in(std::string sql, std::function<std::optional<std::string>()> source) -> task<Reply<resultset>>`: Runs a `COPY … FROM STDIN`, calling `source` repeatedly and sending each returned chunk as `CopyData` until it returns `std::nullopt` (then `CopyDone`). A throwing `source` aborts the COPY with `CopyFail`. Resolves to `ok()` (the `COPY n` count) on success; the connection stays usable on error. **NOT constant-memory** — it drains the whole source into the output pipe synchronously (capped by the write-buffer ceiling); only `copy_out` and `query_stream` stream in constant memory.
     - `copy_in(std::string sql, std::string data) -> task<Reply<resultset>>`: Convenience overload that sends the entire `data` payload in one shot.
     - The connection admits one COPY at a time, in either direction. A second COPY returns a failed `Reply` without sending SQL or invoking its source/sink. Destroying the awaiting coroutine detaches its callback; its command keeps the reservation until completion, so a later COPY cannot answer the old server response. A source that destroys its own waiter causes its returned chunk to be discarded and `CopyFail` to be sent without another source call.
-    - A COPY OUT sink and its owned captures stay alive until its invocation returns, including self-cancellation or disconnect; detachment prevents later calls. Ordinary chunk delivery borrows the operation and callable without copying either shared owner. Cancellation or completion during the call retains the needed ownership in the operation's outermost sink invocation, shared by nested calls until return. Borrowed capture data needs its own lifetime. Command admission and query association remain unchanged (`src/qbm/pgsql/pgsql.h:2721-2760,2768-2785,4060-4076,5186-5195`).
+    - A COPY OUT sink and its owned captures stay alive until its invocation returns, including self-cancellation or disconnect; detachment prevents later calls. Ordinary chunk delivery borrows the operation and callable without copying either shared owner. Cancellation or completion during the call retains the needed ownership in the operation's outermost sink invocation, shared by nested calls until return. Borrowed capture data needs its own lifetime. Command admission and query association remain unchanged (`src/qbm/pgsql/pgsql.h:2735-2774,2782-2799,4074-4090,5200-5208`).
     - `query_stream(std::string sql, std::size_t batch_size, RowFn on_row) -> task<Reply<void>>`: Streams a large result via a server-side `CURSOR` (`DECLARE`/`FETCH`, `batch_size` rows per round trip), invoking `on_row` per row in **constant memory**. Auto-manages a transaction when idle (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when `in_transaction()` it declares the cursor in the caller's transaction and touches only the cursor. Cursor names are unique per connection (`qb_stream_cursor_<n>`), so streams **may overlap** on one `database` — and because a session has a single transaction, overlapping streams **share** the self-opened block: the first opens it, later ones only join, the last one out `COMMIT`s (or `ROLLBACK`s if any participant failed) -- every statement of the streams' own block, its end and a destroyed frame's `ROLLBACK` included, goes out at its turn only while the client reads the block as theirs (its count of block ends holds, the connection's record of it lives), never into a block another coroutine's string opened or chained; not seen: `ROLLBACK AND CHAIN` later in a string --, so a server error in one stream aborts the block for the others. Who enters a block (your own `begin()`'s included), what an abandoned block -- a unit's, or the LAST stream's -- leaves, and what a stream begun while its `ROLLBACK` is to come meets: readme/transaction.md, "One connection, one block". `on_row` exceptions are rethrown after the cursor is closed and any self-opened transaction rolled back. `batch_size` is clamped to ≥ 1.
 - **Connection introspection / control:**
     - `bool cancel()`: Sends an out-of-band PostgreSQL `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel` style). It is **synchronous / blocking** (capped at ≤ 2s) and plaintext even when the main link is SSL. Surfaces on the in-flight query as `sqlstate::query_canceled` (57014). Note: it briefly blocks the calling thread — prefer `cancel_async()`.
@@ -189,7 +189,7 @@ struct tcp {
     - `bool in_transaction() const noexcept`: True when the backend session is in a transaction block (`'T'`) or a failed transaction block (`'E'`); false when idle (`'I'`), and when no session runs: a session's end (the link lost, `disconnect()`) ends its block.
     - Packet-write readiness in `cancel_async()`: native TLS `WANT_READ` waits for read only;
       other native TLS/plain writes wait for write. Custom secure transports without native
-      TLS state retain the combined read/write fallback (`pgsql.h:5601-5612`).
+      TLS state retain the combined read/write fallback (`pgsql.h:5615-5626`).
     - `bool used_channel_binding() const noexcept`: True when **SCRAM-SHA-256-PLUS** with `tls-server-end-point` channel binding was negotiated (only over TLS, when the server offers the `-PLUS` mechanism).
     - `std::optional<std::string_view> parameter_status(std::string_view key) const`: Value of a server `ParameterStatus` report (libpq `PQparameterStatus`); e.g. `"server_version"`, `"server_encoding"`, `"TimeZone"`. `std::nullopt` if the key was never reported.
     - `int server_version() const`: Server version as a libpq-style integer (`PQserverVersion`), e.g. `160002` for 16.2. Returns 0 if the `server_version` parameter is unknown.
@@ -209,7 +209,7 @@ struct tcp {
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.
       The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`
       (`src/qbm/pgsql/transaction.h:941-953`, `src/qbm/pgsql/pg_notify_sql.cpp:65-74`,
-      `src/qbm/pgsql/error.cpp:144-155`, `src/qbm/pgsql/commands.h:1620-1638,2097-2099`).
+      `src/qbm/pgsql/error.cpp:144-155`, `src/qbm/pgsql/commands.h:1613-1631,2090-2092`).
     - `savepoint(...)`: Creates a savepoint within a transaction. A handled child failure rolls back to and releases it, then the outer block continues; failed creation or cleanup aborts the outer block. The savepoint error callback runs once after cleanup, including when its success callback throws.
     - `then(...)`: Chains an operation to be executed if the previous one succeeds. A thrown callback becomes a client error visible to `error(...)` and `await()`; completed SQL is not undone.
     - `error(...)`: Registers an error handler for the preceding operation(s).
@@ -506,7 +506,7 @@ namespace qb::pg {
 
 ### `qb::pg::results` (alias for `qb::pg::resultset`)
 
-Represents the set of rows returned by a query. The class is declared publicly as `qb::pg::resultset` in `resultset.h`; `qb::pg::results` is its public alias (`qbm/pgsql/src/qbm/pgsql/pgsql.h:6557`). Both spellings are valid, with `results` preferred for application code. Row and field are reachable as `qb::pg::results::row` / `qb::pg::results::field`.
+Represents the set of rows returned by a query. The class is declared publicly as `qb::pg::resultset` in `resultset.h`; `qb::pg::results` is its public alias (`qbm/pgsql/src/qbm/pgsql/pgsql.h:6572`). Both spellings are valid, with `results` preferred for application code. Row and field are reachable as `qb::pg::results::row` / `qb::pg::results::field`.
 
 **Definition (`qbm/pgsql/src/qbm/pgsql/resultset.h`):**
 ```cpp
@@ -763,12 +763,12 @@ public:
     static std::string to_text(const value_type& value);
     static value_type from_binary(std::span<const byte> buffer);
     static value_type from_text(const std::string& text);
-    static void write_integer(std::vector<byte>& buffer, integer value); // public — TypeConverter<T>'s only access specifier is `public:` (type_converter.h:259, :668-669)
+    static void write_integer(std::vector<byte>& buffer, integer value); // public — TypeConverter<T>'s only access specifier is `public:` (type_converter.h:345, :754-755)
 };
 // Specializations: qb::uuid, qb::wall_time (timestamptz/timestamp), qb::json, qb::jsonb,
-// std::chrono::duration (type_converter.h:1045), std::string (:1164), numeric (:1259),
-// qb::date (type_converter.h:1300), qb::time_of_day (:1323), qb::time_of_day_tz (:1343),
-// qb::calendar_interval (type_converter.h:1363), std::vector<std::byte> (:1386)
+// std::chrono::duration (type_converter.h:1131), std::string (:1256), numeric (:1351),
+// qb::date (type_converter.h:1392), qb::time_of_day (:1415), qb::time_of_day_tz (:1435),
+// qb::calendar_interval (type_converter.h:1455), std::vector<std::byte> (:1478)
 // (the retired qb::Timestamp / qb::UtcTimestamp / qb::LocalTimestamp are NOT specialized).
 } // namespace qb::pg::detail
 ```
@@ -779,7 +779,7 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 `smallint`, `integer`, `bigint`, `float`, `double`, `std::string`, `qb::uuid`, `qb::wall_time`,
 `qb::pg::detail::numeric`, `qb::json` and `qb::jsonb`. The last five map to `uuid[]` (2951),
 `timestamptz[]` (1185), `numeric[]` (1231), `json[]` (199) and `jsonb[]` (3807).
-<!-- src: src/qbm/pgsql/type_converter.h:1865-1869 -->
+<!-- src: src/qbm/pgsql/type_converter.h:1957-1961 -->
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
@@ -796,7 +796,7 @@ The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-576; src/qbm/pgsql/type_converter.h:1785-1829,1859-1882 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-576; src/qbm/pgsql/type_converter.h:1806-1850,1859-1900 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw
@@ -808,7 +808,7 @@ and special values; integer limb formatting and transfer of the decoded string c
 `TypeConverter<qb::wall_time>::append_text` writes `to_text`'s text into a caller's string, and
 `decode_pg_numeric`, `from_binary` and `append_text_from_binary` decode through
 `append_pg_numeric_text`, which writes the digits in place (Huly QB-1087).
-<!-- src: src/qbm/pgsql/type_converter.cpp:425-443,885-958,1091-1114 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:441-459,901-974,1107-1130 -->
 
 ## Error Handling
 

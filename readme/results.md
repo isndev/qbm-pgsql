@@ -15,9 +15,9 @@ mismatches), [transaction.md](./transaction.md) (the `status` / `await()` path).
 
 ## Summary
 
-A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6551-6557`) for the result-set class, which
+A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6566-6572`) for the result-set class, which
 is defined as `qb::pg::resultset` (`resultset.h:104`). The form `detail::resultset` resolves to the same type via a
-`using namespace qb::pg;` directive (`pgsql.h:403`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
+`using namespace qb::pg;` directive (`pgsql.h:417`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
 `results` is the recommended public name. You reach a result set through three paths:
 
 - **Callback** — the success callback's second parameter, `(qb::pg::transaction&, qb::pg::results)`.
@@ -55,7 +55,7 @@ qb::pg::results owned = borrowed.deep_snapshot();   // safe to keep after the ca
 
 The coroutine path does this for you: a successful `co_await` delivers `rs.deep_snapshot()`, so the `Reply<resultset>`
 owns a deep copy and stays valid after the transaction's transient buffers are reused (
-`src/qbm/pgsql/commands.h:1805,1833,1935`).
+`src/qbm/pgsql/commands.h:1798,1826,1928`).
 
 ### `operator bool` reflects rows, not DML success
 
