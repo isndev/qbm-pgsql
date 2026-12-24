@@ -725,7 +725,7 @@ struct type_mapping {
                               "Bind a supported type or add a type_mapping<> specialization. "
                               "The generic fallback no longer silently sends OID 705 'unknown'.");
 };   // src/qbm/pgsql/type_mapping.h:69-74
-// Specializations for bool, int16_t, int32_t, int64_t, long and long long (int4 or int8 by size), float, double,
+// Specializations for bool, short, int, long and long long (int2, int4 or int8 by their width), float, double,
 // std::string, const char*, std::string_view, char[N],
 // std::vector<char>, std::vector<unsigned char>, bytea,
 // qb::uuid, qb::json, qb::jsonb,

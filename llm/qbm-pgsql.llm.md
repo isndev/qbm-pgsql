@@ -407,13 +407,16 @@ C++ ⇄ PostgreSQL via `detail::type_mapping<T>` (OID for params) and
 | `bool` | boolean | 16 |
 | `qb::pg::smallint` / `int16_t` | smallint | 21 |
 | `qb::pg::integer` / `int32_t` | integer | 23 |
-| `qb::pg::bigint` / `int64_t`, and `long` / `long long` (integer, 23, for a `long` of 4 bytes: Windows) | bigint | 20 |
+| `qb::pg::bigint` / `int64_t` | bigint | 20 |
 | `float` / `double` | real / double precision | 700 / 701 |
 | `std::string`, `std::string_view`, `const char*` | text/varchar/char | 25 |
 | `qb::pg::bytea`, `std::vector<byte>` | bytea | 17 |
 | `qb::uuid` | uuid | 2950 |
 | `qb::json` / `qb::jsonb` | json / jsonb | 114 / 3802 |
 | **`qb::wall_time`** | **timestamptz** | **1184** |
+
+A signed integer is mapped by its width, whatever its name: `short`, `int`, `long` and `long long`
+bind, read and fill an array on every platform. An unsigned one has no mapping: a compile error.
 
 One-dimensional arrays decode as `std::vector<T>` or `std::vector<std::optional<T>>` for
 `bool`, the integer and floating families, `std::string`, `qb::uuid`, `qb::wall_time`,
