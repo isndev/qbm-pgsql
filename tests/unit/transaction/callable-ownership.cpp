@@ -17,7 +17,9 @@
  * kept a reference through 3.3.0, and for them alone: the success callable of a subscription was copied there whatever
  * its type, and is still. Every function of the callback API is a case here, once for each callable it takes: queued
  * on a root that has no server, its caller's object destroyed once the statement is seen to hold one of its own -- a
- * count the callable keeps outside itself, asserted before the original ends --, then answered by hand.
+ * count the callable keeps outside itself, asserted before the original ends --, then answered by hand. The caller's
+ * object is declared before the root: a root that goes may call what its statements hold -- a `then` does, a block
+ * that rolls back does --, and should a statement hold a reference, the assertion says so and the root goes first.
  */
 
 #include <algorithm>
@@ -848,9 +850,9 @@ TYPED_TEST(CallbackStatement, GivenByNameIsCopiedAndCalledAfterTheCallersObjectI
     using Given = typename TypeParam::template callable<Counted>;
     Counts counts;
     {
+        auto     named = std::make_unique<Given>(counts);
         Prepared prepared;
         Root     root(prepared.storage);
-        auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
         ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
         EXPECT_EQ(counts.moves, TypeParam::moves - 1);
@@ -961,9 +963,9 @@ TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByNameIsAnsweredByTheDe
 TYPED_TEST(CallbackStatementThatCopied, APolymorphicCallableGivenByNameIsAliveAfterTheCallersObject) {
     using Given = typename TypeParam::template callable<Derived>;
     Answers  answers;
+    auto     named = std::make_unique<Given>(answers);
     Prepared prepared;
     Root     root(prepared.storage);
-    auto     named = std::make_unique<Given>(answers);
     TypeParam::submit(root, *named);
     ASSERT_EQ(answers.copies, 1) << "the statement keeps the caller's object, not one of its own";
     named.reset();
@@ -977,10 +979,10 @@ TYPED_TEST(CallbackStatementThatCopied, ABaseReferenceGivenByNameIsCopiedAsTheTy
     using Given  = typename TypeParam::template callable<Derived>;
     using AsBase = typename TypeParam::template callable<Base>;
     Answers  answers;
-    Prepared prepared;
-    Root     root(prepared.storage);
     auto     derived = std::make_unique<Given>(answers);
     AsBase  &base    = *derived;
+    Prepared prepared;
+    Root     root(prepared.storage);
     TypeParam::submit(root, base);
     ASSERT_EQ(answers.copies, 1);
     derived.reset();
@@ -993,9 +995,9 @@ TYPED_TEST(CallbackStatementThatCopied, ABaseReferenceGivenByNameIsCopiedAsTheTy
 TYPED_TEST(CallbackStatement, AFinalPolymorphicClassGivenByNameIsCopied) {
     using Given = typename TypeParam::template callable<Sealed>;
     Answers  answers;
+    auto     named = std::make_unique<Given>(answers);
     Prepared prepared;
     Root     root(prepared.storage);
-    auto     named = std::make_unique<Given>(answers);
     TypeParam::submit(root, *named);
     ASSERT_EQ(answers.copies, 1);
     named.reset();
@@ -1076,9 +1078,9 @@ TYPED_TEST(CallbackStatement, AConstantNameCostsOneCopy) {
     using Given = typename TypeParam::template callable<Steady>;
     Counts counts;
     {
+        const Given named(counts);
         Prepared    prepared;
         Root        root(prepared.storage);
-        const Given named(counts);
         TypeParam::submit(root, named);
         EXPECT_EQ(counts.copies, 1);
         EXPECT_EQ(counts.moves, TypeParam::moves - 1);
@@ -1094,9 +1096,9 @@ TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCopiesAndCannotMoveIsCopied) 
     using Given = typename TypeParam::template callable<CopiedOnly>;
     Counts counts;
     {
+        auto     named = std::make_unique<Given>(counts);
         Prepared prepared;
         Root     root(prepared.storage);
-        auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
         ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
         named.reset();
@@ -1114,9 +1116,9 @@ TYPED_TEST(CallbackStatement, ACallableWhoseDestructorMayThrowIsKeptByName) {
     using Given = typename TypeParam::template callable<Risky>;
     Counts counts;
     {
+        auto     named = std::make_unique<Given>(counts);
         Prepared prepared;
         Root     root(prepared.storage);
-        auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
         ASSERT_EQ(counts.copies, TypeParam::moves) << "the statement keeps the caller's object, not one of its own";
         named.reset();
@@ -1162,14 +1164,13 @@ TEST(CallbackStatementPaths, ARefusalInsideTheCallTellsTheStatementsOwnCallable)
 // The session's end tells every queued statement: each one's own callable, its caller's long gone.
 TEST(CallbackStatementPaths, TheSessionsEndTellsTheStatementsOwnCallable) {
     Counts   counts;
+    auto     named = std::make_unique<on_error<Counted>>(counts);
     Prepared prepared;
     Root     root(prepared.storage);
-    {
-        auto named = std::make_unique<on_error<Counted>>(counts);
-        root.execute("SELECT 1", discard_query, *named);
-        root.begin([](Transaction &) {}, *named);
-        ASSERT_EQ(counts.copies, 2) << "a statement keeps the caller's object, about to end";
-    }
+    root.execute("SELECT 1", discard_query, *named);
+    root.begin([](Transaction &) {}, *named);
+    ASSERT_EQ(counts.copies, 2) << "a statement keeps the caller's object, about to end";
+    named.reset();
     EXPECT_EQ(counts.alive, 2);
     root.fail_all_pending(qb::pg::error::connection_error{"the link is lost"});
     EXPECT_EQ(counts.calls, 2);
@@ -1180,15 +1181,15 @@ TEST(CallbackStatementPaths, TheSessionsEndTellsTheStatementsOwnCallable) {
 TEST(CallbackStatementPaths, ACallableThatThrowsReachesTheStatementsOwnErrorCallable) {
     Counts   thrown;
     Counts   counts;
+    auto     throwing = std::make_unique<Throwing>(thrown);
+    auto     named    = std::make_unique<on_error<Counted>>(counts);
     Prepared prepared;
     Root     root(prepared.storage);
-    {
-        auto throwing = std::make_unique<Throwing>(thrown);
-        auto named    = std::make_unique<on_error<Counted>>(counts);
-        root.execute("SELECT 1", *throwing, *named);
-        ASSERT_EQ(thrown.copies, 1) << "the statement keeps the caller's success callable, about to end";
-        ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's error callable, about to end";
-    }
+    root.execute("SELECT 1", *throwing, *named);
+    ASSERT_EQ(thrown.copies, 1) << "the statement keeps the caller's success callable, about to end";
+    ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's error callable, about to end";
+    throwing.reset();
+    named.reset();
     answer_head(root, true);
     EXPECT_EQ(thrown.calls, 1);
     EXPECT_EQ(counts.calls, 1);
@@ -1198,13 +1199,12 @@ TEST(CallbackStatementPaths, ACallableThatThrowsReachesTheStatementsOwnErrorCall
 // the block's error callable once the ROLLBACK is answered.
 TEST(CallbackStatementPaths, ARolledBackBlockTellsItsOwnErrorCallable) {
     Counts   counts;
+    auto     named = std::make_unique<on_error<Counted>>(counts);
     Prepared prepared;
     Root     root(prepared.storage);
-    {
-        auto named = std::make_unique<on_error<Counted>>(counts);
-        root.begin([](Transaction &) {}, *named);
-        ASSERT_EQ(counts.copies, 1) << "the block keeps the caller's error callable, about to end";
-    }
+    root.begin([](Transaction &) {}, *named);
+    ASSERT_EQ(counts.copies, 1) << "the block keeps the caller's error callable, about to end";
+    named.reset();
     Transaction *const opening = root.next_transaction();
     ASSERT_NE(opening, nullptr);
     opening->pop_query()->on_success(); // BEGIN
@@ -1220,10 +1220,10 @@ TEST(CallbackStatementPaths, ARolledBackBlockTellsItsOwnErrorCallable) {
 TEST(CallbackStatementPaths, AStatementDroppedUnansweredDestroysItsCallableOnce) {
     Counts counts;
     {
-        Prepared          prepared;
-        Root              root(prepared.storage);
         on_rows<Counted>  rows(counts);
         on_error<Counted> failed(counts);
+        Prepared          prepared;
+        Root              root(prepared.storage);
         root.execute("SELECT 1", rows, failed);
         root.begin([](Transaction &) {}, failed);
         root.savepoint("s", [](Transaction &) {}, failed);
