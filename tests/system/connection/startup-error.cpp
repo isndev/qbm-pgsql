@@ -137,8 +137,10 @@
 #ifdef QB_HAS_SSL
 #include <cstring>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #endif
 
@@ -1000,7 +1002,8 @@ tls_read_until_closed(qb::io::tcp::ssl::socket &session) {
 
 /// A backend on one TLS link, its certificate `tls`'s: it negotiates PostgreSQL's TLS, reads the StartupMessage, offers
 /// `mechanisms` (AuthenticationSASL), then reads the client's SASLInitialResponse -- its mechanism and its first
-/// message kept -- and closes the link; or, when the client sends none, sees it close the link.
+/// message kept -- and closes the link; or, when the client sends none, sees it close the link. What TLS said of a
+/// handshake that did not complete is kept: its side's reason, the client's alert among them.
 class TlsSaslBackend {
 public:
     TlsSaslBackend(std::vector<std::string> mechanisms, qb::io::ssl::Context tls)
@@ -1060,12 +1063,29 @@ public:
     first_message() const noexcept {
         return _first_message;
     }
+    [[nodiscard]] bool
+    handshake_completed() const noexcept {
+        return _handshake_completed;
+    }
+    /// OpenSSL's reason (SSL_R_...) for the handshake that did not complete, and its words.
+    [[nodiscard]] int
+    tls_reason() const noexcept {
+        return _tls_reason;
+    }
+    [[nodiscard]] std::string const &
+    tls_words() const noexcept {
+        return _tls_words;
+    }
 
 private:
     void
     serve(qb::io::tcp::ssl::socket &session) {
-        if (!accept_postgres_tls(_listener, _tls, session))
+        _handshake_completed = accept_postgres_tls(_listener, _tls, session);
+        if (!_handshake_completed) {
+            _tls_reason = ERR_GET_REASON(static_cast<unsigned long>(static_cast<unsigned int>(session.tls_failure().value())));
+            _tls_words  = session.tls_failure_message();
             return;
+        }
         std::uint8_t length[4];
         if (!tls_recv_exact(session, length, sizeof length) || get_i32(length) < 8u || get_i32(length) > 65536u)
             return;
@@ -1095,6 +1115,9 @@ private:
     std::vector<std::string> _mechanisms;
     qb::io::ssl::Context     _tls;
     qb::io::tcp::listener    _listener;
+    bool                     _handshake_completed = false;
+    int                      _tls_reason          = 0;
+    std::string              _tls_words;
     bool                     _listening        = false;
     std::uint16_t            _port             = 0;
     bool                     _answered         = false;
@@ -10717,6 +10740,47 @@ TEST(PgsqlStartupError, ScramOnATlsLinkWhoseServerOffersNoPlusSaysItCouldBind) {
     ASSERT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse: " << db.error().what();
     EXPECT_EQ(backend.mechanism(), "SCRAM-SHA-256");
     EXPECT_EQ(backend.first_message().substr(0, 3), "y,,") << "the client's first message: " << backend.first_message();
+}
+
+// ssl_verify=full, a server whose certificate no store vouches for: refused for that certificate -- the backend reads the
+// client's alert, "unknown ca" --, and the program is told so: 3.3.0's words for an attempt whose transport failed, then the
+// reason TLS gave, on error() and in the hook. Without it a refused certificate reads as a port nobody listens on; there no
+// TLS spoke, and the words stay 3.3.0's. The control: the same server, ssl_verify=none, handshakes and is answered (Huly
+// QB-1283).
+TEST(PgsqlStartupError, VerifyFullTellsWhyItRefusedASelfSignedServersCertificate) {
+    const std::string base = "connection / TLS handshake failed";
+    for (const bool verifies : {true, false}) {
+        SCOPED_TRACE(verifies ? "ssl_verify=full" : "ssl_verify=none");
+        TlsSaslBackend backend({"SCRAM-SHA-256"}, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(backend.listening()) << "this OpenSSL did not take the certificate the test made";
+        auto options            = qb::pg::connection_options::parse("tcp://test:test@127.0.0.1:" + std::to_string(backend.port()) + "[test]");
+        options.ssl_verify      = verifies ? qb::pg::ssl_verify_mode::full : qb::pg::ssl_verify_mode::none;
+        options.connect_timeout = 30s;
+        qb::pg::tcp::ssl::database db;
+        std::string                at_hook = "<not run>";
+        db.on_down([&](qb::io::down_reason) { at_hook = db.error().what(); });
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(options))) << "a session began: this backend answers no SASLInitialResponse";
+        const std::string told = db.error().what();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 30s)) << "the backend never saw the end of the link";
+        backend.join();
+        if (verifies) {
+            EXPECT_FALSE(backend.handshake_completed()) << "the handshake of a self-signed server was completed";
+            EXPECT_EQ(backend.tls_reason(), SSL_R_TLSV1_ALERT_UNKNOWN_CA)
+                << "ended for something else than the certificate: " << backend.tls_words();
+            EXPECT_EQ(told.rfind(base + ": certificate verify failed: ", 0), 0u) << told;
+            EXPECT_EQ(at_hook, told) << "on_down reads the same";
+        } else {
+            EXPECT_TRUE(backend.handshake_completed()) << "ssl_verify=none did not give the verification up: " << backend.tls_words();
+            EXPECT_TRUE(backend.answered()) << "the client sent no SASLInitialResponse: " << told;
+            EXPECT_EQ(told.find(base), std::string::npos) << told;
+        }
+    }
+    // A port nobody listens on: no TLS spoke, and the words stay as they were.
+    qb::pg::tcp::ssl::database refused;
+    const auto                 port = a_port_nobody_listens_on();
+    ASSERT_NE(port, 0);
+    EXPECT_FALSE(qb::io::async::run_sync(refused.connect("tcp://test:test@127.0.0.1:" + std::to_string(port) + "[test]")));
+    EXPECT_EQ(std::string{refused.error().what()}, base);
 }
 
 // A cleartext link, SCRAM-SHA-256 offered: "n" -- no binding applies there; the one link that says it. (-PLUS offered
