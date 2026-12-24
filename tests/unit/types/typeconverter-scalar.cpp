@@ -246,12 +246,9 @@ TEST(TypeConverterScalarToText, FloatArrayParameters) {
     EXPECT_EQ(TypeConverter<std::vector<double>>::to_text({-0.0, 0.0001, 1e15, 0.30000000000000004}), "{-0,0.0001,1e+15,0.30000000000000004}");
 }
 
-// Read the exponent of the shortest scientific decimal. Inside the plain range,
-// place the point among its significant digits, padding either end as needed.
-// Whether a scientific decimal of a positive value reads back as that value with room on both sides:
-// strtod is given it moved up by one unit forty digits further, and down by as much. A decimal
-// exactly halfway between two neighbours fails on one side. This asks the C library what the
-// converter works out with integers.
+// Give strtof or strtod the positive decimal moved up and down by one unit in the 41st
+// extra place of its significand. For 1e+23 the change in value is 1e-18 either way.
+// A decimal exactly halfway between two neighbours fails to read back on one side.
 template <typename T>
 static bool
 reads_as_with_room(const std::string &scientific, T value) {
@@ -344,6 +341,9 @@ expected_float_text(T value) {
     const std::string scientific(buf, result.ptr);
     if (!reads_as_with_room(scientific, value))
         return interior_float_text(value);
+
+    // Read the exponent of the shortest scientific decimal. Inside the plain range,
+    // place the point among its significant digits, padding either end as needed.
     const auto e        = scientific.find('e');
     int        exponent = 0;
     std::from_chars(buf + e + 2, result.ptr, exponent);
@@ -391,7 +391,8 @@ check_float_text() {
             ASSERT_NO_FATAL_FAILURE(check(-value));
         }
     }
-    // Each power of two and its two neighbours: the lower one is half as far as the upper one.
+    // The gaps on either side of a power of two are equal through the minimum normal.
+    // Above it the lower neighbour is half as far away. Zero was checked separately.
     for (int e = Limits::min_exponent - Limits::digits; e < Limits::max_exponent; ++e) {
         const T power = std::ldexp(T(1), e);
         for (T value : {std::nextafter(power, T(0)), power, std::nextafter(power, Limits::infinity())}) {
