@@ -11596,6 +11596,17 @@ raced_then_an_insert(qb::pg::tcp::database &db, std::shared_ptr<bool> go, std::s
     auto i = co_await db.execute(insert(7));
     *told  = i.ok() ? std::string{"ok"} : std::string{i.error().what()};
 }
+/// Sends a last statement and waits for its answer -- 10 s, which only a hang reaches --: the connection sends one query at
+/// a time, in order, so everything queued before it has been read by the server and answered. That statement is then the
+/// last the server read.
+inline bool
+a_last_statement_is_answered(TxSession &s) {
+    auto answered = std::make_shared<bool>(false);
+    s.db.execute(
+        "SELECT 'last'", [answered](qb::pg::detail::Transaction &, qb::pg::results) { *answered = true; },
+        [answered](qb::pg::error::db_error const &) { *answered = true; });
+    return qb::pg::test::pump_until([answered] { return *answered; }, 10s);
+}
 } // namespace startup_error_test
 
 // Nothing a program queues after a stream's frame was destroyed runs inside that stream's block. The same coroutine
@@ -11641,16 +11652,16 @@ TEST(PgsqlStartupError, AStatementQueuedAfterAStreamWasDestroyedRunsOutsideItsBl
         *go = true;
         ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
         EXPECT_EQ(*first, "destroyed where it waited");
-        qb::pg::test::pump_for(20ms);
+        // The coroutine that wrote `first` queued its INSERT in the same step: nothing is left to wait for before the release.
         s.backend.release();
-        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << s.backend.read();
-        qb::pg::test::pump_for(20ms);
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s)) << s.backend.read();
+        ASSERT_TRUE(a_last_statement_is_answered(s)) << s.backend.read();
         EXPECT_EQ(*told, "ok");
         EXPECT_FALSE(s.db.in_transaction());
-        EXPECT_EQ(first_words(s.backend.read()), at == At::begin_not_at_its_turn ? "SELECT INSERT"
-                                                 : at == At::begin_in_flight     ? "BEGIN ROLLBACK INSERT"
-                                                 : at == At::begin_failed        ? "BEGIN INSERT"
-                                                                                 : "BEGIN INSERT ROLLBACK")
+        EXPECT_EQ(first_words(s.backend.read()), at == At::begin_not_at_its_turn ? "SELECT INSERT SELECT"
+                                                 : at == At::begin_in_flight     ? "BEGIN ROLLBACK INSERT SELECT"
+                                                 : at == At::begin_failed        ? "BEGIN INSERT SELECT"
+                                                                                 : "BEGIN INSERT ROLLBACK SELECT")
             << s.backend.read();
     }
 }
