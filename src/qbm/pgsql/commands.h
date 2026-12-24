@@ -36,7 +36,7 @@ using namespace qb::pg;
  *
  * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
  * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call --, and a
- * reference to it would be called dead. `std::ref(cb)` shares the caller's object. A name whose type cannot be copied
+ * reference to it would be called dead. `std::ref` shares the caller's object. A name whose type cannot be copied
  * is kept by reference, as through 3.3.0, so that what compiled compiles: its caller keeps it alive until its last
  * call, or moves it in.
  */
@@ -1136,7 +1136,7 @@ namespace qb::pg::detail {
 // --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
 // unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
 // QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
-// object may be gone before the answer. `std::ref(cb)` shares the caller's object instead: it must then live until the
+// object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the
 // last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or
 // move it in. A callable is destroyed with its statement: answered, refused, or dropped with the connection.
 

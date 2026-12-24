@@ -314,7 +314,7 @@ namespace qb::pg {
  * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`). The unit owns it, so that a
  *          unit kept and awaited later is as safe as one awaited in its own expression: a callable given as a
  *          temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone
- *          before the unit runs. `std::ref(f)` shares the caller's object instead: it must then live until the last
+ *          before the unit runs. `std::ref` shares the caller's object instead: it must then live until the last
  *          call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last
  *          call, or move it in. A body that is a coroutine lambda reads its captures out of that owned object.
  */
