@@ -174,6 +174,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`results.json()` quotes binary `text[]` and `varchar[]` elements only where PostgreSQL does.** For example,
+  `{apple,banana}` replaces 3.3.0's `{"apple","banana"}`. The literal keeps array dimensions, bounds and SQL NULLs.
+
 - **`results.json()` writes binary intervals in PostgreSQL's default `postgres` style.** It splits months into
   years and months, marks sign changes and omits a zero clock after calendar fields. A day reads as `1 day`
   where 3.3.0 writes `1 day 00:00:00`. The same rules apply to `interval[]`.

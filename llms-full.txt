@@ -443,17 +443,17 @@ with nlohmann 3.12, MSVC rejects the copy-initialisation, and `{doc, std::nullop
 to `vector(count, value)`. A present JSON `null` remains a JSON value, distinct from an empty optional;
 the text renderer quotes timestamp and JSON/JSONB elements and escapes quotes/backslashes.
 The array parameter path already uses the scalar codec and its array OID; these result
-converters do not change that binding contract. Multi-dimensional arrays remain unsupported.
+converters do not change that binding contract. Typed vectors remain one-dimensional.
 `results::json()` projects these binary arrays as PostgreSQL text literals, retaining lower
 bounds and NULL elements. JSON/JSONB element text is copied without DOM conversion, so long
 decimals and whitespace survive; JSONB version bytes are checked and removed per element.
 The projection's temporary element views borrow the field only during rendering; the exported
 JSON owns its strings. This does not add a public `std::vector<std::string_view>` array result
 type. NUMERIC remains an owning decimal-string carrier. The projection writes a binary array's
-literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
-appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
-without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
+literal in place, appending bounds and elements to one output string without a typed vector or
+a string per element (Huly QB-1087). For `text[]` and `varchar[]` it preserves each dimension
+and quotes only empty strings, case-insensitive `NULL` and elements with whitespace or array syntax.
+<!-- src: src/qbm/pgsql/resultset.cpp:451-618; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -1075,10 +1075,10 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   strings, not native JSON types. Binary scalars are decoded by OID; JSONB keeps
   PostgreSQL's canonical text exactly, including long decimals and array shape.
   BYTEA uses `\x` hex, one-dimensional arrays preserve NULL elements and non-1
-  lower bounds (`[lower:upper]=...`), and SQL NULL becomes JSON null. A
-  multi-dimensional array or unsupported binary OID throws instead of exporting
-  a changed value. Each exported row owns its values and moves into the output array;
-  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:623-638 -->
+  lower bounds (`[lower:upper]=...`), and SQL NULL becomes JSON null. Multi-dimensional
+  binary arrays work for `text[]` and `varchar[]`. Other multi-dimensional binary arrays
+  and unsupported binary OIDs throw. Each exported row owns its values and moves into the output array;
+  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:717-732 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →
@@ -1914,17 +1914,14 @@ SQL NULL elements require `std::optional<T>`; JSON `null` is a present element. 
 and JSON/JSONB text elements are quoted and escaped. Empty arrays remain empty arrays,
 and multi-dimensional arrays throw `error::field_type_mismatch`.
 `results::json()` supports these binary arrays too: JSON/JSONB elements retain their wire text
-without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes the
-literal into one string (Huly QB-1087): `decode_pg_array` validates the framing once and yields
-element views, the `[lower:upper]=` prefix comes first, and `append_pg_binary_element<T>` appends
-each present element in place -- through `TypeConverter<qb::uuid>::append_text`,
-`TypeConverter<qb::wall_time>::append_text`, `TypeConverter<numeric>::append_text_from_binary`
-(`append_pg_numeric_text`) and `append_pg_array_quoted` -- with no typed vector and no string per
-element. `render_pg_array_text` writes its elements through `append_pg_array_element`, the one
-place that decides which elements are quoted.
+without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes bounds and
+elements into one string (Huly QB-1087). For binary `text[]` and `varchar[]`, `binary_string_array_text`
+walks the dimensions and quotes elements as PostgreSQL does. Other binary arrays use the element
+views from `decode_pg_array`. The parameter writer `render_pg_array_text` still quotes every string
+through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-618; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw

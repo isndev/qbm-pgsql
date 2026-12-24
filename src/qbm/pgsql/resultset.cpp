@@ -21,6 +21,7 @@
  */
 #include "./resultset.h"
 #include <algorithm>
+#include <array>
 #include <assert.h>
 #include <charconv>
 #include <cstring>
@@ -422,11 +423,26 @@ binary_temporal_text(const resultset::row::value_type &field, AppendValue append
 
 std::int32_t
 array_header_int(std::span<const std::byte> wire, std::size_t offset) {
-    if (wire.size() < offset + sizeof(std::int32_t))
+    if (offset > wire.size() || wire.size() - offset < sizeof(std::int32_t))
         throw error::client_error("results::json(): truncated binary array header");
     std::int32_t network;
     std::memcpy(&network, wire.data() + offset, sizeof(network));
     return qb::endian::from_big_endian(network);
+}
+
+void
+append_array_bound(std::string &out, std::int32_t length, std::int32_t lower) {
+    if (length <= 0)
+        throw error::client_error("results::json(): invalid dimension size for a bounded binary array");
+    const std::int64_t upper = static_cast<std::int64_t>(lower) + length - 1;
+    if (upper < std::numeric_limits<std::int32_t>::min() || upper > std::numeric_limits<std::int32_t>::max())
+        throw error::client_error("results::json(): binary array upper bound overflows int32");
+    char digits[11]; // an int32 in decimal
+    out += '[';
+    out.append(digits, std::to_chars(std::begin(digits), std::end(digits), lower).ptr);
+    out += ':';
+    out.append(digits, std::to_chars(std::begin(digits), std::end(digits), static_cast<std::int32_t>(upper)).ptr);
+    out += ']';
 }
 
 /// Append the `[lower:upper]=` that PostgreSQL's array_out writes before a one-dimensional array whose
@@ -443,17 +459,8 @@ append_binary_array_bounds(std::string &out, std::span<const std::byte> wire) {
     const auto lower  = array_header_int(wire, 16);
     if (lower == 1)
         return;
-    if (length <= 0)
-        throw error::client_error("results::json(): invalid dimension size for a bounded binary array");
-    const std::int64_t upper = static_cast<std::int64_t>(lower) + length - 1;
-    if (upper < std::numeric_limits<std::int32_t>::min() || upper > std::numeric_limits<std::int32_t>::max())
-        throw error::client_error("results::json(): binary array upper bound overflows int32");
-    char digits[11]; // an int32 in decimal
-    out += '[';
-    out.append(digits, std::to_chars(std::begin(digits), std::end(digits), lower).ptr);
-    out += ':';
-    out.append(digits, std::to_chars(std::begin(digits), std::end(digits), static_cast<std::int32_t>(upper)).ptr);
-    out.append("]=", 2);
+    append_array_bound(out, length, lower);
+    out += '=';
 }
 
 /// The literal PostgreSQL's array_out writes for a one-dimensional binary array, rendered into one string
@@ -491,6 +498,92 @@ binary_array_text(const resultset::row::value_type &field) {
     return render_binary_array(field, [](std::string &out, std::string_view element) {
         detail::append_pg_binary_element<T>(out, std::span<const byte>(element.data(), element.size()));
     });
+}
+
+// PostgreSQL array_out treats only ASCII whitespace and array syntax specially.
+// A quoted "NULL" (in any case) must remain distinct from a missing element.
+bool
+needs_array_quotes(std::string_view text) {
+    if (text.empty())
+        return true;
+    if (text.size() == 4 && (text[0] | 32) == 'n' && (text[1] | 32) == 'u' && (text[2] | 32) == 'l' && (text[3] | 32) == 'l')
+        return true;
+    static constexpr auto special = [] {
+        std::array<bool, 256> table{};
+        for (const unsigned char c : std::string_view{"{},\"\\ \t\n\r\f\v"})
+            table[c] = true;
+        return table;
+    }();
+    for (const unsigned char c : text)
+        if (special[c])
+            return true;
+    return false;
+}
+
+// Keep the dimensions on the wire. A flat vector cannot represent the nested
+// braces or the lower bound of each dimension. Walk the elements once in row order.
+std::string
+binary_string_array_text(const resultset::row::value_type &field) {
+    const auto    wire           = field.view();
+    const auto    ndim           = array_header_int(wire, 0);
+    constexpr int max_dimensions = 6; // PostgreSQL MAXDIM
+    if (ndim < 0 || ndim > max_dimensions || wire.size() < 12)
+        throw error::client_error("results::json(): invalid text array header");
+    std::size_t pos = 12 + 8 * static_cast<std::size_t>(ndim);
+    if (pos > wire.size())
+        throw error::client_error("results::json(): truncated text array dimensions");
+    std::array<std::int32_t, max_dimensions> lengths{};
+    bool                                     bounded   = false;
+    auto                                     remaining = (wire.size() - pos) / 4; // at least one int32 length per element
+    for (int i = 0; i < ndim; ++i) {
+        const auto n     = array_header_int(wire, 12 + 8 * i);
+        const auto lower = array_header_int(wire, 16 + 8 * i);
+        if (!n && ndim == 1 && lower == 1 && pos == wire.size())
+            return "{}"; // the parameter encoder also writes an empty 1-D array
+        if (n <= 0 || static_cast<std::size_t>(n) > remaining)
+            throw error::client_error("results::json(): invalid text array dimension");
+        remaining /= static_cast<std::size_t>(n);
+        lengths[i] = n;
+        bounded |= lower != 1;
+    }
+
+    std::string out;
+    out.reserve(2 * wire.size());
+    if (bounded) {
+        for (int i = 0; i < ndim; ++i)
+            append_array_bound(out, lengths[i], array_header_int(wire, 16 + 8 * i));
+        out += '=';
+    }
+    const auto dimension = [&](auto &self, int depth) -> void {
+        out += '{';
+        for (int i = 0; i < lengths[depth]; ++i) {
+            if (i)
+                out += ',';
+            if (depth + 1 < ndim) {
+                self(self, depth + 1);
+                continue;
+            }
+            const auto length = array_header_int(wire, pos);
+            pos += 4;
+            if (length == -1) {
+                out += "NULL";
+                continue;
+            }
+            if (length < 0 || static_cast<std::size_t>(length) > wire.size() - pos)
+                throw error::client_error("results::json(): invalid text array element length");
+            const std::string_view text{reinterpret_cast<const char *>(wire.data() + pos), static_cast<std::size_t>(length)};
+            if (needs_array_quotes(text))
+                detail::append_pg_array_quoted(out, text);
+            else
+                out += text;
+            pos += text.size();
+        }
+        out += '}';
+    };
+    dimension(dimension, 0);
+    if (pos != wire.size())
+        throw error::client_error("results::json(): trailing bytes after text array");
+    return out;
 }
 
 std::string
@@ -593,7 +686,8 @@ json_field_text(const resultset::row::value_type &field, const field_description
         case oid::float8_array:
             return binary_array_text<double>(field);
         case oid::text_array:
-            return binary_array_text<std::string>(field);
+        case oid::varchar_array:
+            return binary_string_array_text(field);
         case oid::uuid_array:
             return binary_array_text<qb::uuid>(field);
         case oid::time_array:

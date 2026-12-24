@@ -41,7 +41,7 @@ are safe. There are two flavors:
 
 - An **owning** result set holds a real allocation and keeps its rows alive. The default constructor, `deep_snapshot()`,
   and the coroutine path all produce owning result sets.
-- A **borrowing** result set wraps a caller-owned `result_impl` with a no-op deleter (`resultset.cpp:266-270`). It
+- A **borrowing** result set wraps a caller-owned `result_impl` with a no-op deleter (`resultset.cpp:267-271`). It
   observes the live row buffer but neither frees nor extends it. The result set handed to a synchronous success callback
   is borrowing.
 
@@ -180,9 +180,9 @@ for (qb::pg::results::row const &row : rows) {
 qb::pg::results::row first = rows.at(0);          // checked
 ```
 
-`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:353-362`) —
+`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:354-363`) —
 useful for a presence check that does not throw. `field(name)` (metadata-by-name) instead throws `std::runtime_error`
-when the name is missing (`resultset.cpp:370-379`).
+when the name is missing (`resultset.cpp:371-380`).
 
 ---
 
@@ -190,7 +190,7 @@ when the name is missing (`resultset.cpp:370-379`).
 
 A `results::row` is a non-owning, index-based container of fields.
 
-- `row[i]` — field by 0-based index; throws `std::out_of_range` if out of range (`resultset.cpp:83`).
+- `row[i]` — field by 0-based index; throws `std::out_of_range` if out of range (`resultset.cpp:84`).
 - `row["name"]` — field by case-sensitive column name. If the name is unknown, `index_of_name` returns `npos` and the
   subsequent indexed access throws `std::out_of_range`.
 - `row.size()`, `row.empty()`, `row.begin()`/`row.end()` — field container interface.
@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:623-638`).
+(`resultset.cpp:717-732`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,15 +330,16 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:623-638 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:717-732 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
 Text-format columns keep PostgreSQL's text bytes. Binary scalars use their OID's type converter: BYTEA becomes `\x`
 hex. Binary JSONB checks the version byte and copies PostgreSQL's canonical JSON text exactly, including pair arrays,
 whitespace, and long decimals. One-dimensional binary arrays become PostgreSQL array literals with NULL elements and
-non-1 lower bounds preserved (`[0:2]={1,2,3}`); multi-dimensional arrays throw `error::field_type_mismatch` because the
-flat vector decoder cannot represent their shape. Unsupported binary OIDs, malformed JSONB versions and overflowing
+non-1 lower bounds preserved (`[0:2]={1,2,3}`). Binary `text[]` and `varchar[]` also retain multiple dimensions. Their elements are
+quoted only for empty strings, case-insensitive `NULL`, whitespace or array syntax. Other multi-dimensional binary
+arrays throw `error::field_type_mismatch`. Unsupported binary OIDs, malformed JSONB versions and overflowing
 array bounds throw instead of exporting a changed value. `field.as<std::string>()` still exposes raw binary bytes when
 requested directly.
 This projection also covers binary UUID, timestamptz, NUMERIC, JSON and JSONB arrays. For JSON/JSONB arrays it
@@ -350,7 +351,7 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525,623-638 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-618,717-732 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
@@ -368,14 +369,14 @@ This export is convenient for diagnostics and admin endpoints; use typed `as<T>(
   (`resultset.h:319-321`). Storing a `row` or `field` past the lifetime of the `results` that vended it is a
   use-after-free. Copy the data out, or snapshot the whole set with `deep_snapshot()` (`resultset.h:161`).
 - **The callback result set is borrowing.** It does not extend the lifetime of the live row buffer. To retain rows after
-  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:272-280`).
+  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:273-281`).
 - **`operator[]`, `front()`, `back()` assert; they do not throw.** `results::operator[]` only asserts on an out-of-range
   index (UB in a release build past the end); `front()`/`back()` assert on an empty set. Use `at()` for a checked row,
-  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:313-332`).
+  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:314-333`).
 - **`operator bool` is a row-presence test, not DML success.** A successful DML statement with no returned rows is
   falsy. Use `rows_affected()` to detect an effect (`resultset.h:268,298`).
 - **Iterators are bidirectional, not random-access.** Comparing iterators from different result sets — or, for field
-  iterators, different rows — trips an assert (`resultset.cpp:109,224-225`).
+  iterators, different rows — trips an assert (`resultset.cpp:110,225-226`).
 - **Do not share a result set across cores/threads.** Text-format `as<T>()` uses a function-local
   `static ParamUnserializer`; this is safe only because an actor/connection runs on a single `VirtualCore` (one thread).
   Sharing a `results` across cores is a data race (`resultset.h:651`).

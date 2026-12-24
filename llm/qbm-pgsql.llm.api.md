@@ -783,17 +783,14 @@ SQL NULL elements require `std::optional<T>`; JSON `null` is a present element. 
 and JSON/JSONB text elements are quoted and escaped. Empty arrays remain empty arrays,
 and multi-dimensional arrays throw `error::field_type_mismatch`.
 `results::json()` supports these binary arrays too: JSON/JSONB elements retain their wire text
-without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes the
-literal into one string (Huly QB-1087): `decode_pg_array` validates the framing once and yields
-element views, the `[lower:upper]=` prefix comes first, and `append_pg_binary_element<T>` appends
-each present element in place -- through `TypeConverter<qb::uuid>::append_text`,
-`TypeConverter<qb::wall_time>::append_text`, `TypeConverter<numeric>::append_text_from_binary`
-(`append_pg_numeric_text`) and `append_pg_array_quoted` -- with no typed vector and no string per
-element. `render_pg_array_text` writes its elements through `append_pg_array_element`, the one
-place that decides which elements are quoted.
+without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes bounds and
+elements into one string (Huly QB-1087). For binary `text[]` and `varchar[]`, `binary_string_array_text`
+walks the dimensions and quotes elements as PostgreSQL does. Other binary arrays use the element
+views from `decode_pg_array`. The parameter writer `render_pg_array_text` still quotes every string
+through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-618; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw
