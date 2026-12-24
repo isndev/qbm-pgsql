@@ -259,13 +259,17 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
  *          const object that only moves, a type that copies and does not move fail one of the two: no frame owns such
  *          a body. The parameter is declared without `const` -- no part of a function's type, and a const parameter enters its
  *          frame by a second copy under clang and g++ --: the body is called with the qualification it was given in
- *          all the same (with_transaction_owned).
+ *          all the same (with_transaction_owned). And one thing no initialisation tells: an rvalue of a polymorphic
+ *          class that is not final may be `std::move` of a reference to a base -- built by the type it is named with,
+ *          it would be the base alone, and the base's body would run. A callback statement takes such an rvalue by
+ *          that type, as through 3.3.0; a unit kept the reference through 3.3.0, and keeps it.
  */
 template <typename F, bool = std::is_reference_v<kept_callable_t<F>>>
 inline constexpr bool frame_can_own_v = false; // what a callback statement keeps by reference, a frame keeps by reference
 template <typename F>
 inline constexpr bool frame_can_own_v<F, false> =
-    std::is_convertible_v<F, std::remove_cv_t<kept_callable_t<F>>>
+    !(std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>)
+    && std::is_convertible_v<F, std::remove_cv_t<kept_callable_t<F>>>
     && std::is_constructible_v<std::remove_cv_t<kept_callable_t<F>>, std::remove_cv_t<kept_callable_t<F>>>;
 
 /**

@@ -367,6 +367,15 @@ struct DerivedBody : BaseBody {
     }
 };
 
+/// A polymorphic class that is final: no reference to it names anything else, a copy of it is whole.
+struct SealedBody final : BaseBody {
+    async::task<int>
+    operator()(Transaction &tr) override {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 3 : -1;
+    }
+};
+
 // The temporaries no frame can own, each made by a name: what `Maker::make()` returns is the temporary given.
 struct a_pinned_body {
     [[nodiscard]] static PinnedBody
@@ -407,6 +416,10 @@ static_assert(std::is_same_v<kept_body_t<PinnedBody &>, PinnedBody &>, "a name t
 static_assert(std::is_same_v<kept_body_t<BaseBody &>, BaseBody &>, "a polymorphic class that is not final, by name: the reference");
 static_assert(std::is_same_v<kept_body_t<CopiedOnlyBody &>, CopiedOnlyBody &>, "a name no frame can move into itself: the reference");
 static_assert(std::is_same_v<kept_body_t<PinnedBody>, PinnedBody &&>, "a temporary no frame can move into itself: the reference");
+static_assert(std::is_same_v<kept_body_t<BaseBody>, BaseBody &&>,
+              "a polymorphic class that is not final, moved: the reference -- it may be std::move of a reference to a base");
+static_assert(std::is_same_v<kept_body_t<SealedBody>, SealedBody>, "a final polymorphic class, moved: itself, whole");
+static_assert(std::is_same_v<kept_body_t<SealedBody &>, SealedBody>, "a final polymorphic class by name: a copy, whole");
 // The test is the two initialisations a frame performs: its parameter copy-initialised from what is given, its own
 // copy built from that parameter.
 static_assert(std::is_same_v<kept_body_t<ExplicitCopyBody &>, ExplicitCopyBody &>, "a name whose copy is explicit: the reference");
@@ -537,6 +550,23 @@ TEST_P(UnitBody, ABaseClassBodyGivenByNameIsAnsweredByTheDerivedClass) {
     BaseBody   &base = derived;
     await_and_run(unit_of(root, GetParam(), base));
     EXPECT_EQ(seen.value, 2) << "the base class answered for the derived one";
+}
+
+// `std::move` of a reference to a base names an object of another class all the same: built by the type it is named
+// with, the unit's body would be the base alone, and the base's statements would run. Kept by reference, as through 3.3.0.
+TEST_P(UnitBody, ABaseClassBodyGivenByStdMoveIsAnsweredByTheDerivedClass) {
+    DerivedBody derived;
+    BaseBody   &base = derived;
+    await_and_run(unit_of(root, GetParam(), std::move(base)));
+    EXPECT_EQ(seen.value, 2) << "the base class answered for the derived one";
+    EXPECT_EQ(derived.copies, 0);
+}
+
+// A final class is the whole object whatever names it: owned, as any body.
+TEST_P(UnitBody, AFinalPolymorphicBodyIsOwned) {
+    auto unit = unit_of(root, GetParam(), SealedBody{});
+    await_and_run(std::move(unit));
+    EXPECT_EQ(seen.value, 3);
 }
 
 // What compiled against 3.3.0 compiles: a body no frame can move into itself stays the reference it was.
