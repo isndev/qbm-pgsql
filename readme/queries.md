@@ -47,7 +47,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1222-1231,1318-1327 -->
+<!-- src: src/qbm/pgsql/commands.h:1223-1232,1319-1328 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -121,6 +121,13 @@ callback
 
 **Blocking:** **`qb::io::async::run_sync(db.execute("SELECT 1"))`** — no **`.await()`** on **`pg_reply_awaiter`**.
 
+**A call that throws.** Every call that queues something — `execute`, `prepare`, `begin`, `savepoint`, `then`, `listen`,
+`copy_in`, awaited or not — may be refused the memory of its command or of its message. It throws `std::bad_alloc` and
+leaves the session as it was before the call: nothing of it is queued, none of its callbacks is called, no COPY is
+active, no prepared statement is evicted, and the next statement goes out. What the error callback of a statement
+refused in the call queues was taken by a call that returned: where its message is refused too, that statement is tried
+again, then told `query not sent: the memory its message needs was refused` (Huly QB-1283).
+
 ---
 
 ## Prepared statements
@@ -130,7 +137,7 @@ Copying a storage value keeps an independent LRU order, and self-move assignment
 
 **Bound and eviction.** The cache holds 100 statements unless `db.prepared_cache_capacity(n)` says otherwise
 (`0` restores the default). A Parse that needs a slot in a full cache evicts the least recently used statement
-before it is written, and a protocol `Close` message for that statement goes out in front of the Parse in the same
+as it is written, and a protocol `Close` message for that statement goes out in front of the Parse in the same
 message: the backend never holds more named statements than the cache, and no round trip is added. A smaller
 capacity evicts at once; the Closes it owes ride the next Parse or Bind. Executing an evicted name fails
 client-side (`not registered`) without touching the wire; prepare it again — the name is free on the server.
@@ -253,7 +260,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2708-2747,2755-2772,4032-4048,5158-5167 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2721-2760,2768-2785,4060-4076,5186-5195 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -323,7 +330,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5252-5452,5277-5318,5320-5323,5413-5444,4895-4903, qbm/pgsql/src/qbm/pgsql/commands.h:2048-2061,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4949-4955 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5278-5478,5303-5344,5346-5349,5439-5470,4923-4931, qbm/pgsql/src/qbm/pgsql/commands.h:2049-2062,756-762,795-808, qbm/pgsql/src/qbm/pgsql/pgsql.h:4977-4983 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -365,7 +372,7 @@ db.prepare_file("mig", std::filesystem::path{"mig.sql"},
 The payload must contain fewer than 8,000 bytes. Both public forms accept 7,999 bytes and reject 8,000 bytes or more
 locally before SQL is queued, with `client_error` (`code == "00000"`). Empty payloads still omit the payload clause.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1547-1554,2029-2031 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1548-1555,2030-2032 -->
 
 **Coroutine**
 

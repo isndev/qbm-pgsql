@@ -806,10 +806,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   refused as a command was built, any call's, ended the process, its constructor `noexcept`. 3.3.0 reads the same (not run
   there). The two are queued as one before anything is sent: the call that throws leaves the queue as it was and none of
   its callbacks alive, and the session takes the next call; and what the callback of an earlier statement, refused in that
-  call, queues goes behind the block, no longer into it. An exception that callback lets out once the BEGIN has left
-  reaches the caller, as from `execute()`, and the block goes on. The connection's output buffer is qb-io's: where it has
+  call, queues goes behind the block, no longer into it. The connection's output buffer is qb-io's: where it has
   to grow and cannot, the process ends, as before. Three cases of `tests/system/connection/startup-error.cpp` hold it,
   two of which refuse each allocation in turn.
+- **A call that throws leaves the session as it was before the call (Huly QB-1283).** An `execute()` or a `prepare()` whose
+  message was refused its memory threw `std::bad_alloc` with its statement queued and taken for sent: the session waited
+  for an answer nobody owed it, and sent nothing more. A `copy_in()` or a `copy_out()` refused before its statement left
+  kept the connection's one COPY, every later one answered `another COPY is active on this connection`. A `prepare()` on a
+  full cache had already evicted another statement, and a `.then()` the queue could not grow for ran its callback all the
+  same. In 3.3.0 too. Now a call that throws -- any that queues something, awaited or not -- has queued nothing, holds
+  nothing of the connection and has evicted no prepared statement, and none of its callbacks is called; a
+  `prepared_cache_capacity()` that throws has evicted nothing. What the error callback of a statement refused in the call
+  had queued is tried again, then told it was not sent. Nine cases of `tests/system/connection/startup-error.cpp` hold it,
+  most of them with each allocation of the call refused in turn.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
   connection, an actor's answer -- outlived the attempt's deadline (which drops the link), a `disconnect()` and the
