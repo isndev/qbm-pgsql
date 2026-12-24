@@ -22,6 +22,7 @@
  */
 
 #include <cmath>
+#include <concepts>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <limits>
@@ -512,6 +513,22 @@ TEST(TypeConverterScalarOid, TypeMappingAgreesWithConverterGetOid) {
 // `int64_t` is `long` on Linux and `long long` on macOS and Windows, where a `long` has 8 bytes and 4. Both are the integer of
 // their size on every platform, one bound or read by a program that names the other type.
 namespace {
+/// Bound and read, on its own, in an optional and in an array, as the PostgreSQL integer of its width.
+template <typename T>
+concept integer_by_width = requires(const resultset::row::reference &field, T value, std::optional<T> maybe, std::vector<T> many) {
+    requires type_mapping<T>::type_oid == static_cast<integer>(sizeof(T) == 2 ? oid::int2 : sizeof(T) == 4 ? oid::int4 : oid::int8);
+    requires type_mapping<std::optional<T>>::type_oid == type_mapping<T>::type_oid;
+    requires qb::pg::io::traits::has_parser<T, protocol_data_format::Text>::value;
+    requires qb::pg::io::traits::has_parser<T, protocol_data_format::Binary>::value;
+    params(value, maybe, many);
+    { field.template as<T>() } -> std::same_as<T>;
+    { field.template as<std::optional<T>>() } -> std::same_as<std::optional<T>>;
+    { field.template as<std::vector<T>>() } -> std::same_as<std::vector<T>>;
+    field.to(value);
+};
+// A program that writes any of the four compiles on every platform: on the one where a name is not the type `int64_t` is, too.
+static_assert(integer_by_width<short> && integer_by_width<int> && integer_by_width<long> && integer_by_width<long long>);
+
 template <typename Long>
 void
 is_the_integer_of_its_size() {

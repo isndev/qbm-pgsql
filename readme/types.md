@@ -120,9 +120,9 @@ the listed OID. A C++ type with **no** specialization is a **compile error** whe
 `static_assert`s), not a silent OID `705`; to bind such a value you must declare its OID explicitly — see [Types with no
 auto-deduction](#types-without-auto-deduction).
 
-`long` and `long long` are mapped by their size, on every platform: eight octets are a `bigint`, and the four of a `long` on
-Windows an `integer`. One of the two is the platform's `int64_t`; the other binds, reads and fills an array as it does.
-Unsigned integers have no PostgreSQL type, and none here.
+A signed integer is mapped by its width, whatever its name and the platform: two octets are a `smallint`, four an `integer`,
+eight a `bigint`. So `short`, `int`, `long` and `long long` all bind, read and fill an array wherever the program is built.
+PostgreSQL has no unsigned integer: an unsigned type has no mapping here, and is the compile error above.
 
 | C++ type                                                           | PostgreSQL         |    OID     |   Bind via `params`   |         `as<T>()` decode          |
 |:-------------------------------------------------------------------|:-------------------|:----------:|:---------------------:|:---------------------------------:|
@@ -263,7 +263,7 @@ Supported element types and their array OIDs:
 | `bool`                 | `boolean[]`      |   1000    |
 | `int16_t` / `smallint` | `int2[]`         |   1005    |
 | `int32_t` / `integer`  | `int4[]`         |   1007    |
-| `int64_t` / `bigint`, `long`, `long long` | `int8[]` (`int4[]` for a `long` of four octets) | 1016 (1007) |
+| `int64_t` / `bigint`   | `int8[]`         |   1016    |
 | `float`                | `float4[]`       |   1021    |
 | `double`               | `float8[]`       |   1022    |
 | `std::string`          | `text[]`         |   1009    |
@@ -273,6 +273,7 @@ Supported element types and their array OIDs:
 | `qb::json`             | `json[]`         |    199    |
 | `qb::jsonb`            | `jsonb[]`        |   3807    |
 
+An integer element is mapped by its width, as an integer on its own.
 All the array types above use binary results for prepared queries; simple queries return
 text. Timestamp and JSON/JSONB elements are quoted when rendered as array text, with embedded
 quotes and backslashes escaped. In `std::vector<std::optional<qb::json>>` (or `qb::jsonb`),

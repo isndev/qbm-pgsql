@@ -195,9 +195,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   before for a date the clock holds from the year 1 on, the real year past it, `infinity` and `-infinity`, and before the
   year 1 the text of a text column (`0044-03-15 BC`, which was `-043-03-15` from a prepared statement alone).
 - **`long` and `long long` both bind and read, on every platform (Huly QB-1284).** Only the one that is `int64_t` was mapped:
-  a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the reverse. Each
-  is now the integer of its size, `bigint`, or `integer` for the four octets of a `long` on Windows; so are their optionals
-  and arrays. What was mapped is unchanged.
+  a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the reverse. A
+  signed integer is now mapped by its width, whatever its name -- `integer` for the four octets of a `long` on Windows,
+  `bigint` for eight --, on its own, in an optional and in an array. What was mapped is unchanged.
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
