@@ -805,7 +805,8 @@ private:
     std::uint64_t              _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
     plain_end                  _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
     /// What the session's end finds of a string answered before it, its ReadyForQuery not read: by the server's FATAL, or by
-    /// the ROLLBACK that answers the COMMIT of a failed block, the server going on with the string (Huly QB-1283).
+    /// the ROLLBACK that answers the COMMIT of a failed block, the server going on with the string; and, from the tag of a BEGIN
+    /// that follows the end of a watched block in its string, that end, should a later statement fail (Huly QB-1283).
     std::optional<ends_found> _ends_answered{};
     plain_end                 _in_flight_end = plain_end::none; ///< the end the query in flight carried at the session's end
     /// Kept when standard_conforming_strings or the client encoding is reported while a string is in flight: what the session
@@ -3363,6 +3364,9 @@ public:
             if (commit || is_tag_(cmpl.command_tag, "PREPARE TRANSACTION")) [[unlikely]] {
                 ++_block_ends;
                 _owed = commit ? owed_word::committed : owed_word::prepared;
+                if (_ends_answered) // what the string ended after it
+                    _ends_answered->in_flight =
+                        std::max(_ends_answered->in_flight, commit ? plain_end::commit_in_doubt : plain_end::prepare_in_doubt);
             }
         } else if (_current_query
                    && (is_tag_(cmpl.command_tag, "ROLLBACK") || is_tag_(cmpl.command_tag, "COMMIT")
@@ -4943,7 +4947,8 @@ public:
 
     /// A CommandComplete of a statement of the watched block: how the block may end; a BEGIN after such an end begins
     /// another block -- the watched one ended there (a string `COMMIT; BEGIN; ...`). A COMMIT or a PREPARE TRANSACTION that
-    /// ran stands, whatever tag follows it: a ROLLBACK behind it takes nothing back, nor does a COMMIT behind a PREPARE.
+    /// ran stands, whatever tag follows it: a ROLLBACK behind it takes nothing back, nor does a COMMIT behind a PREPARE, nor the
+    /// block such a BEGIN opens, whose own end the unit answers for: the first one's is kept to the ReadyForQuery.
     QB_NOINLINE QB_COLD void
     block_tag_(std::string_view tag) noexcept {
         using end_type = detail::block_watch::end_type;
@@ -4953,8 +4958,12 @@ public:
             _block->noted = _block->noted == end_type::none ? end_type::rolled_back : _block->noted;
         else if (is_tag_(tag, "PREPARE TRANSACTION"))
             _block->noted = end_type::prepared;
-        else if ((is_tag_(tag, "BEGIN") || is_tag_(tag, "START TRANSACTION")) && _block->noted != end_type::none)
-            end_block_(_last_txn_failed ? end_type::failed : _block->noted);
+        else if ((is_tag_(tag, "BEGIN") || is_tag_(tag, "START TRANSACTION")) && _block->noted != end_type::none) {
+            const auto how = _last_txn_failed ? end_type::failed : _block->noted;
+            if (const auto doubt = detail::noted_doubt_of(how); doubt != plain_end::none)
+                _ends_answered = ends_found{doubt, plain_end::lost};
+            end_block_(how);
+        }
     }
 
     /// A ReadyForQuery while a block is watched: its status is the server's word on that block.
