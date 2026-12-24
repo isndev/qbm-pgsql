@@ -16935,3 +16935,55 @@ TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns
         EXPECT_TRUE(qb::pg::test::pump_until([&second] { return second.ended(); }, 5s));
     }
 }
+
+namespace startup_error_test {
+
+/// An error callback that reads an error it is lent and has another way for one it may move from: it notes which it had.
+struct ByCategory {
+    std::string *had;
+
+    template <typename E>
+    void
+    operator()(E &) const {
+        *had = std::is_const_v<E> ? "a const lvalue" : "an lvalue";
+    }
+    void
+    operator()(qb::pg::error::db_error &&) const {
+        *had = "an rvalue";
+    }
+};
+
+} // namespace startup_error_test
+
+// A fluent `.error()` hands its callback a const lvalue, as 3.3.0 did: a callable that overloads on the category -- one
+// that moves from an error it is given -- takes the same way. It was handed a temporary: the copy that keeps the error
+// readable when the callback ends the connection, whose error() it is (Huly QB-1283).
+TEST(PgsqlStartupError, AFluentErrorCallbackIsLentTheErrorAsAConstLvalue) {
+    TxSession   s;
+    std::string had;
+    s.db.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).error(ByCategory{&had});
+    ASSERT_TRUE(qb::pg::test::pump_until([&had] { return !had.empty(); }, 5s));
+    EXPECT_EQ(had, "a const lvalue");
+}
+
+// That copy is no reason for silence: an allocation it is refused leaves the callback the message, where nothing was
+// allocated in 3.3.0 and nobody was told since (Huly QB-1283).
+TEST(PgsqlStartupError, AFluentErrorCallbackIsToldWhateverItsCopyIsRefused) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    TxSession               s;
+    qb::pg::error::db_error why{std::string{"the statement failed"}};
+    why.detail = std::string(600, 'd');
+    s.db.fail(why);
+    std::string told;
+    asked       = {};
+    asked.from  = why.detail.size();
+    asked.below = asked.from + 100;
+    refuse      = 1;
+    counting    = true;
+    s.db.error([&told](qb::pg::error::db_error const &e) { told = e.what(); });
+    counting = false;
+    EXPECT_EQ(refuse, 0) << "the premise: the copy asked for the detail";
+    refuse = 0;
+    EXPECT_EQ(told, "the statement failed");
+}
