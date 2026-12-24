@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:671-686`).
+(`resultset.cpp:673-688`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,7 +330,7 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:671-686 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:673-688 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
@@ -342,16 +342,17 @@ Binary `text[]` and `varchar[]` elements are quoted only for empty strings, case
 Unsupported binary OIDs, malformed JSONB versions and overflowing
 array bounds throw instead of exporting a changed value. `field.as<std::string>()` still exposes raw binary bytes when
 requested directly.
-This projection also covers binary UUID, timestamptz, NUMERIC, JSON and JSONB arrays. For JSON/JSONB arrays it
-reads element text directly from the wire, checking each JSONB version byte, and quotes that text in the array
-literal. Decimal precision, whitespace and nested JSON shape remain intact; JSON `null` is a present element,
-distinct from SQL NULL. This text export does not use the typed JSONB DOM conversion or its numeric-loss rejection.
+This projection also covers binary UUID, timestamptz, NUMERIC, JSON and JSONB arrays. It reads JSON and JSONB
+element text directly from the wire, checking and removing each JSONB version byte. It applies the same quoting
+and escaping rules as for `text[]`. In `{1,true,[1],"null",NULL}`, the first three elements are bare.
+The quotes around JSON `null` distinguish it from SQL NULL. Decimal precision, whitespace and nested JSON shape
+remain intact. This text export does not use the typed JSONB DOM conversion or its numeric-loss rejection.
 Internally, element views borrow the field storage only during rendering, and the literal is written in one pass
 into one string: the bounds first, then each element's text appended in place, with no typed vector and no string
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-569,671-686 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-576,673-688 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.

@@ -275,8 +275,9 @@ Supported element types and their array OIDs:
 
 An integer element is mapped by its width, as an integer on its own.
 All the array types above use binary results for prepared queries; simple queries return
-text. Timestamp and JSON/JSONB elements are quoted when rendered as array text, with embedded
-quotes and backslashes escaped. In `std::vector<std::optional<qb::json>>` (or `qb::jsonb`),
+text. For array parameters, `to_text` quotes timestamp and JSON/JSONB elements and escapes embedded
+quotes and backslashes. For binary `json[]` and `jsonb[]` results, `results.json()` quotes elements
+only where PostgreSQL does. In `std::vector<std::optional<qb::json>>` (or `qb::jsonb`),
 a JSON `null` is a present JSON value; only an empty optional is a SQL NULL element.
 An empty vector binds an empty array, not a SQL NULL array.
 From a `const qb::json`, build the element explicitly — `std::optional<qb::json>(doc)`: with

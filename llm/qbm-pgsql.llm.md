@@ -425,8 +425,8 @@ One-dimensional arrays decode as `std::vector<T>` or `std::vector<std::optional<
 simple-query results use the text array grammar. A SQL NULL element needs the optional
 form; from a `const qb::json`, construct it explicitly (`std::optional<qb::json>(doc)`) —
 with nlohmann 3.12, MSVC rejects the copy-initialisation, and `{doc, std::nullopt}` falls back
-to `vector(count, value)`. A present JSON `null` remains a JSON value, distinct from an empty optional;
-the text renderer quotes timestamp and JSON/JSONB elements and escapes quotes/backslashes.
+to `vector(count, value)`. A present JSON `null` remains a JSON value, distinct from an empty optional.
+For array parameters, `to_text` quotes timestamp and JSON/JSONB elements and escapes quotes and backslashes.
 The array parameter path already uses the scalar codec and its array OID; these result
 converters do not change that binding contract. Typed vectors remain one-dimensional.
 `results::json()` projects these binary arrays as PostgreSQL text literals, retaining lower
@@ -436,9 +436,10 @@ The projection's temporary element views borrow the field only during rendering;
 JSON owns its strings. This does not add a public `std::vector<std::string_view>` array result
 type. NUMERIC remains an owning decimal-string carrier. The projection writes a binary array's
 literal in place, appending bounds and elements to one output string without a typed vector or
-a string per element (Huly QB-1087). For `text[]` and `varchar[]` it preserves each dimension
-and quotes only empty strings, case-insensitive `NULL` and elements with whitespace or array syntax.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1740-1759 -->
+a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
+case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
+the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
+<!-- src: src/qbm/pgsql/resultset.cpp:451-576; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1785-1829 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -1062,7 +1063,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   BYTEA uses `\x` hex, SQL NULL becomes JSON null and supported binary arrays retain
   up to six dimensions and NULL elements. If any lower bound differs from 1,
   all bounds precede the literal (`[1:2][0:1]={{1,NULL},{3,4}}`). Unsupported binary OIDs throw.
-  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:671-686 -->
+  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:673-688 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →
