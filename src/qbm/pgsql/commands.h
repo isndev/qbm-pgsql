@@ -2783,6 +2783,11 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// any client: a value a configuration reload changed under the session, unreported until the end of the next string, which
 /// the server reads with the new value. One walk gives both answers; none is made where no statement of the text can end or
 /// open a block (block_words), nor once the answers tell as little as any could.
+///
+/// The text is read whole, whatever its size: it happens once, at the session's end, and a false "in doubt" costs a program
+/// more -- it must read its data to know. A MiB costs 33 million instructions with a COMMIT at its end (2 ms on an Apple M4),
+/// 137 million at the worst shape found, a `; commit` in the data of each row (9 ms), twice that where the server never
+/// reported the setting; 4 to 5 million for rows alone.
 [[nodiscard]] inline ends_found
 string_ends_found(ISqlQuery const &query, block_before before, bool any_second, std::optional<bool> scs) {
     const auto left = [before](block_at_end last) {
