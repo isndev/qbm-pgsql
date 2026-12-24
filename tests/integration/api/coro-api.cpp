@@ -565,6 +565,46 @@ TEST_F(PgsqlCoroApiTest, CoroPrepareFile) {
     ASSERT_TRUE(ok);
 }
 
+// A SQL file is read octet for octet (Huly QB-1284): opened in text mode, Windows ended it at the 0x1A and dropped the CR of the
+// CRLF inside the string. The four commands that take a path open it each on their own.
+TEST_F(PgsqlCoroApiTest, SqlFilesAreReadOctetForOctet) {
+    std::filesystem::path const sql_path = std::filesystem::temp_directory_path() / "qb_pgsql_octets.sql";
+    {
+        std::ofstream f(sql_path, std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f << "SELECT octet_length('a\r\nb\x1a"
+             "c\n')\r\n";
+        ASSERT_TRUE(f.good());
+    }
+    int        answered = 0;
+    const auto octets   = [&answered](results const &r) {
+        EXPECT_EQ(r[0][0].as<int>(), 7);
+        ++answered;
+    };
+    qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+        auto r = co_await db_->execute_file(sql_path);
+        EXPECT_TRUE(r.ok());
+        if (r.ok())
+            octets(r.result());
+        auto pr = co_await db_->prepare_file("qb_octets_coro", sql_path, type_oid_sequence{});
+        EXPECT_TRUE(pr.ok());
+        auto ex = co_await db_->execute("qb_octets_coro", params{});
+        EXPECT_TRUE(ex.ok());
+        if (ex.ok())
+            octets(ex.result());
+    }());
+    const auto refused = [](error::db_error const &e) {
+        ADD_FAILURE() << e.what();
+    };
+    EXPECT_TRUE(db_->execute_file(sql_path, [&](Transaction &, results r) { octets(r); }, refused).await());
+    EXPECT_TRUE(
+        db_->prepare_file("qb_octets_callback", sql_path, type_oid_sequence{}, [](Transaction &, PreparedQuery const &) {}, refused).await());
+    EXPECT_TRUE(db_->execute("qb_octets_callback", params{}, [&](Transaction &, results r) { octets(r); }, refused).await());
+    std::error_code ec;
+    std::filesystem::remove(sql_path, ec);
+    EXPECT_EQ(answered, 4);
+}
+
 TEST_F(PgsqlCoroApiTest, WithTransaction_SequentialBothCommit) {
     bool ok = false;
     qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
