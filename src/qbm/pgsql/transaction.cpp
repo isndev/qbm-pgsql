@@ -70,13 +70,25 @@ Transaction::result(bool value) {
         forget_found_cause_(); // the root's result made true: its found cause goes with the failure (QB-1283)
 }
 
+error::db_error
+copy_error(error::db_error const &why) noexcept {
+    try {
+        return why;
+    } catch (std::bad_alloc const &) {
+        error::db_error bare{end_words::get().lost};
+        static_cast<std::runtime_error &>(bare) = why; // shares the text: nothing asked for
+        bare.sqlstate                           = why.sqlstate;
+        return bare;
+    }
+}
+
 void
-Transaction::note_failure_() {
+Transaction::note_failure_() noexcept {
     note_failure_(_error);
 }
 
 void
-Transaction::note_failure_up_(error::db_error const &why) {
+Transaction::note_failure_up_(error::db_error const &why) noexcept {
     for (auto *node = this; node != nullptr; node = node->_parent) {
         node->note_failure_(why);
         if (node->recovers_())
@@ -90,12 +102,12 @@ Transaction::holds_no_cause_() const noexcept {
 }
 
 void
-Transaction::note_failure_(error::db_error const &why) {
+Transaction::note_failure_(error::db_error const &why) noexcept {
     failed_();
     // A node below the root keeps why it failed -- the first cause, as its frames do: its await(), a fluent .error()
     // chained on it, and its parent at its pop read it (QB-1283). The root's error() is the connection's word.
     if (_parent != nullptr && &why != &_error && holds_no_cause_())
-        _error = why;
+        _error = copy_error(why);
     if (_parent == nullptr)
         keep_found_cause_(why); // the root: the first cause since its result was made true, beside error() (QB-1283)
     Transaction *root = this;
@@ -107,7 +119,7 @@ Transaction::note_failure_(error::db_error const &why) {
     for (auto *frame = *head; frame != nullptr; frame = frame->prev)
         if (frame->node == this && !frame->failed) { // the first failure of the window, its cause, is kept
             frame->failed = true;
-            frame->error  = why;
+            frame->error  = copy_error(why);
         }
 }
 
@@ -230,40 +242,11 @@ void
 Transaction::fail_all_pending(error::db_error const &err, drained_query_observer *observer) {
     _result = false;
     if (_parent != nullptr) {
-        _error    = err; // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
+        _error    = copy_error(err); // a node the drain fails carries its error: a fluent `.error()` chained on it reads it (QB-1283)
         _reported = false;
     }
     note_failure_(); // on the root, the connection's word -- the loss, the FATAL, the client's end -- written before
-    // Swap the queues out before draining so an on_error callback that enqueues
-    // new work (or otherwise mutates this node) cannot make the loops re-enter
-    // or invalidate their own iteration.
-    std::queue<std::unique_ptr<ISqlQuery>>   queries;
-    std::queue<std::unique_ptr<Transaction>> subs;
-    queries.swap(_queries);
-    subs.swap(_sub_commands);
-
-    while (!queries.empty()) {
-        auto q = std::move(queries.front());
-        queries.pop();
-        if (q) {
-            if (observer)
-                observer->on_drained_query(*q, err);
-            try {
-                q->on_error(err);
-            } catch (...) {
-                // A failing user error-callback must not abort the drain.
-            }
-        }
-    }
-    while (!subs.empty()) {
-        auto sub = std::move(subs.front());
-        subs.pop();
-        if (sub) {
-            sub->fail_all_pending(err, observer);
-            if (observer)
-                observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
-        }
-    }
+    tell_queued_(err, observer);
     // A closing node's kept block or savepoint: what was queued on it meanwhile is told this drain's error, as every
     // other statement of the drain is (QB-1283).
     if (auto *const kept_node = kept())
@@ -306,9 +289,56 @@ Transaction::tell_kept_(Transaction *kept, bool savepoint) {
 }
 
 void
+Transaction::tell_queued_(error::db_error const &why, drained_query_observer *observer) {
+    // Swap the queues out before draining so an on_error callback that enqueues
+    // new work (or otherwise mutates this node) cannot make the loops re-enter
+    // or invalidate their own iteration.
+    // Where the two queues to swap with cannot be made -- libstdc++ allocates for an empty one -- the work is told where it
+    // stands, as many as there are now; a callback that runs the loop may have told the rest. Left through here, nobody was
+    // told, and the next session sent it all (QB-1283).
+    struct swapped_out {
+        std::queue<std::unique_ptr<ISqlQuery>>   queries;
+        std::queue<std::unique_ptr<Transaction>> subs;
+    };
+    std::optional<swapped_out> out;
+    auto                       queries_left = _queries.size();
+    auto                       subs_left    = _sub_commands.size();
+    try {
+        out.emplace();
+        out->queries.swap(_queries);
+        out->subs.swap(_sub_commands);
+    } catch (std::bad_alloc const &) {
+    }
+    auto &queries = out ? out->queries : _queries;
+    auto &subs    = out ? out->subs : _sub_commands;
+    for (; queries_left != 0 && !queries.empty(); --queries_left) {
+        auto q = std::move(queries.front());
+        queries.pop();
+        if (q) {
+            if (observer)
+                observer->on_drained_query(*q, why);
+            try {
+                q->on_error(why);
+            } catch (...) {
+                // A failing user error-callback must not abort the drain.
+            }
+        }
+    }
+    for (; subs_left != 0 && !subs.empty(); --subs_left) {
+        auto sub = std::move(subs.front());
+        subs.pop();
+        if (sub) {
+            sub->fail_all_pending(why, observer);
+            if (observer)
+                observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
+        }
+    }
+}
+
+void
 Transaction::fail_queued(error::db_error const &why, drained_query_observer *observer) {
-    // As the drain does: the queues swapped out first, a throwing callback contained; what a callback queues here
-    // meanwhile is failed in turn -- never sent, never left without an outcome.
+    // As the drain does; what a callback queues here meanwhile is failed in turn -- never sent, never left without an
+    // outcome.
     // A callback told "not sent" that queues on this node again is told again at once, for as long as it does: never
     // sent, never left without an outcome -- and logged once past a bound of generations.
     constexpr unsigned warn_after = 1000;
@@ -317,31 +347,7 @@ Transaction::fail_queued(error::db_error const &why, drained_query_observer *obs
         if (++generation == warn_after) [[unlikely]]
             QB_LOG_WARN("[pgsql] a callback told \"not sent\" queued on the same failed node " << warn_after
                                                                                                << " times: queue on the connection instead");
-        std::queue<std::unique_ptr<ISqlQuery>>   queries;
-        std::queue<std::unique_ptr<Transaction>> subs;
-        queries.swap(_queries);
-        subs.swap(_sub_commands);
-        while (!queries.empty()) {
-            auto q = std::move(queries.front());
-            queries.pop();
-            if (q) {
-                if (observer)
-                    observer->on_drained_query(*q, why);
-                try {
-                    q->on_error(why);
-                } catch (...) {
-                }
-            }
-        }
-        while (!subs.empty()) {
-            auto sub = std::move(subs.front());
-            subs.pop();
-            if (sub) {
-                sub->fail_all_pending(why, observer);
-                if (observer)
-                    observer->on_drained_node();
-            }
-        }
+        tell_queued_(why, observer);
     }
 }
 

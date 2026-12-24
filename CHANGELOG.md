@@ -876,6 +876,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `reconnecting` for ever with a policy armed. Both go on as if the callback had returned: `disconnect()` completes and
   throws the exception again last, the loss contains it and logs it. These two are read the same in 3.3.0's lines (not
   run there). Six cases hold the entry.
+- **A session's end tells every statement whatever allocation is refused meanwhile (Huly QB-1283).** Between a session's
+  end and the last of its statements told, the client allocated: the text it tells, the name of a setting, on libstdc++
+  the two blocks of each empty queue the drain moves the work into. Refused there, `std::bad_alloc` left `disconnect()`,
+  or the loop's handler, with nobody told, and the connection's next session sent the statements queued on the one before;
+  under a completion callback the process ended. 3.3.0 allocates at the same places. Now the two texts are made with the
+  process's first connection, the two settings are kept as the server reports them, an error whose copy is refused keeps
+  its message and its SQLSTATE, and where the drain cannot make its queues it tells the statements where they stand -- an
+  `await()` made under one of those callbacks is then refused while any is left. A coroutine is told through a `Reply` made
+  for it: that allocation refused, that coroutine alone is not told, as in 3.3.0. Case
+  (`tests/system/connection/startup-error.cpp`):
+  `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
   connection, an actor's answer -- outlived the attempt's deadline (which drops the link), a `disconnect()` and the
