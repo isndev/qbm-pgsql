@@ -11694,6 +11694,43 @@ TEST(PgsqlStartupError, AStreamBegunWhenAStreamsBeginStringFailedWaitsForThatBlo
     EXPECT_EQ(first_words(s.backend.read()), "BEGIN ROLLBACK BEGIN DECLARE FETCH FETCH FETCH CLOSE COMMIT") << s.backend.read();
 }
 
+namespace startup_error_test {
+/// A unit whose BEGIN string fails after its BEGIN ran; at its answer, at once, a second unit: what both were told.
+qb::io::async::task<void>
+failed_unit_then_another(qb::pg::tcp::database &db, std::shared_ptr<std::string> first, std::shared_ptr<std::string> second) {
+    auto insert_of = [](int n) {
+        return [n](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+            (void) co_await tr.execute(insert(n));
+        };
+    };
+    auto a  = co_await qb::pg::with_transaction(db, insert_of(3));
+    *first  = a.ok() ? std::string{"ok"} : a.error().code;
+    auto b  = co_await qb::pg::with_transaction(db, insert_of(4));
+    *second = b.ok() ? std::string{"ok"} : std::string{b.error().what()};
+}
+} // namespace startup_error_test
+
+// The same of a unit of work: its BEGIN string's SET LOCAL answered with an ERROR leaves the block its BEGIN opened,
+// failed. The unit ends that block itself before it answers -- its body never runs --, and a unit begun at that answer, at
+// once, finds no block open: it runs in its own and commits (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitWhoseBeginStringFailedEndsTheBlockItOpenedBeforeItAnswers) {
+    auto      begins = std::make_shared<int>(0);
+    TxSession s([begins](std::string const &text, int) {
+        Wish w;
+        if (text.rfind("BEGIN", 0) == 0 && ++*begins == 1)
+            w.later_error_code = "57014"; // its SET LOCAL answered: canceling statement due to user request
+        return w;
+    });
+    s.db.set_timeout(std::chrono::milliseconds(1000)); // the BEGIN string carries its SET LOCAL
+    auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(failed_unit_then_another(s.db, first, second));
+    ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
+    EXPECT_EQ(*first, "57014") << "the premise: the first unit's BEGIN string failed after its BEGIN";
+    EXPECT_EQ(*second, "ok") << s.backend.read();
+    EXPECT_FALSE(s.db.in_transaction());
+    EXPECT_EQ(first_words(s.backend.read()), "BEGIN ROLLBACK BEGIN INSERT COMMIT") << s.backend.read();
+}
+
 // The count a stream's block lives by is taken at its BEGIN's turn, not when that BEGIN is queued: a fluent block queued
 // just before the stream ends (its COMMIT) before the stream's BEGIN is sent, and the stream's own block is read as live
 // -- told ok, its COMMIT sent (Huly QB-1283).
@@ -14657,7 +14694,8 @@ a_session_holding_a_string(Settings const &settings, int ahead, std::pair<std::s
 // characters hold bytes under 0x80 after their first (SJIS, SHIFT_JIS_2004, BIG5, GBK, GB18030), the byte 0x5C that ends
 // such a character is no backslash -- it escapes no quote in an E'' literal, nor in a '' one with
 // standard_conforming_strings off --, and one inside a dollar quote's tag ends no tag; a single-byte katakana of SJIS takes
-// no byte after it. After a plain block lost with its session, on a session that reports the encoding: a string whose
+// no byte after it. A N'' literal escapes as a '' one does: with standard_conforming_strings off, and only then. After a
+// plain block lost with its session, on a session that reports the encoding, or that setting: a string whose
 // COMMIT stands behind such a literal is refused, never sent; one whose COMMIT is inside the literal, or inside the dollar
 // quote, ends nothing and is sent. The same bytes on a session that reports UTF8 hold a backslash (Huly QB-1283).
 TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClientEncoding) {
@@ -14687,6 +14725,18 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClien
               "SELECT '\x81\x5C'; COMMIT; --'",
               true},
           Row{"GB18030", {{"client_encoding", "GB18030"}}, "SELECT E'\x81\x5C'; COMMIT; --'", true},
+          Row{"N'', standard_conforming_strings off: a backslash escapes the quote, the COMMIT inside the literal",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT N'a\\'; COMMIT; --'",
+              false},
+          Row{"N'', standard_conforming_strings off: the COMMIT behind that literal",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT N'a\\' ; ' ; COMMIT",
+              true},
+          Row{"N'', standard_conforming_strings on: it escapes nothing",
+              {{"standard_conforming_strings", "on"}},
+              "SELECT N'a\\'; COMMIT; --'",
+              true},
           Row{"the same bytes in UTF8: a backslash", {{"client_encoding", "UTF8"}}, "SELECT E'\x83\x5C'; COMMIT; --'", false}}) {
         SCOPED_TRACE(row.name);
         Backend first({a_session_holding_a_string({}, 2)}); // BEGIN, SELECT 1: a plain block, lost with the session
@@ -14758,6 +14808,12 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
           Row{"nothing reported, a COMMIT inside the literal unless a reload turned it off",
               {},
               "SELECT 'a\\' || '; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"nothing reported, a COMMIT inside the literal behind N'a\\'... unless a reload turned it off",
+              {},
+              "SELECT N'a\\' || '; COMMIT; --'",
               {},
               "doubt",
               "doubt"},
