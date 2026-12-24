@@ -36,8 +36,10 @@ see [actors.md](./actors.md#callbacks-inside-an-actor). See [transaction.md](./t
 owns them (Huly QB-1284). A callable given as a temporary or by `std::move` is moved in; one given by name is copied --
 the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live
 until the last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class
-that is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable is destroyed
-with its statement: answered, refused, or dropped with the connection.
+that is not final (a copy could slice it): keep it alive until its last call, or move it in. The success callback of
+`listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given by name
+it is always copied, as the type named, and one that cannot be copied does not compile -- move it in. A callable is
+destroyed with its statement: answered, refused, or dropped with the connection.
 <!-- src: src/qbm/pgsql/commands.h:33-48 -->
 
 ---
