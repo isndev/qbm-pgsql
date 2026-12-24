@@ -188,9 +188,9 @@ committed". A block that plain SQL opened on the unit's own session after the bo
 then the unit's --, ROLLBACK when it answers a failure, an exception included; a COMMIT the body sent itself stands; on
 a session it did not begin in the unit's end sends nothing -- such a block, lost with the unit's session, was never
 committed: the unit answers `connection is not established; query rejected (the handle is disconnected)`, as 3.3.0
-did, or, that block's COMMIT in flight when the session ended, that its outcome is unknown (08007); the unit reads it
-from what its own session left, whatever later sessions, its body or other coroutines do before it resumes, the
-connection's *destruction* included --, while a statement its body sends after the loss goes on the
+did, or that an outcome is unknown (08007): that block's COMMIT in flight when the session ended, or the unit's own block
+committed by a string that failed at a later statement; the unit reads it from what its own session left, whatever later
+sessions, its body or other coroutines do before it resumes, the connection's *destruction* included --, while a statement its body sends after the loss goes on the
 connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
 block is open there, a block it opens left open --, the unit's own failure the loss whatever its body did; a block a
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
@@ -408,46 +408,50 @@ qb::io::async::task<void> transfer(qb::pg::tcp::database& db) {
 
 A block whose session ended -- the link lost, or `disconnect()` then `connect()` -- holds nothing on the next session.
 The connection keeps a record of it and refuses, never sends, the first string that would end a block before it opens
-one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among its statements, read as PostgreSQL's
-scanner reads them (literals, a literal continued past a newline in its own mode -- an `E''` one's backslash escapes on
---, the `standard_conforming_strings` rule, quoted identifiers, dollar quotes, comments; a `PREPARE <name> AS ...` is no
-block's end) and split as its grammar splits the one Query message (a `;` inside parentheses, or inside the
-`BEGIN ATOMIC ... END` body of a `CREATE FUNCTION` / `PROCEDURE`, ends nothing; the body opens at the two tokens outside
-parentheses, never at a routine named `begin`, and closes at the `END` that stands where one of its statements would
-begin -- a column labelled `case` or `end` in it is a name) --, on whatever session or server comes
-next, once. The string about to leave is read with the settings the session reported -- `standard_conforming_strings`,
-and the client encoding where its characters hold bytes under 0x80 (`SJIS`, `SHIFT_JIS_2004`, `BIG5`, `GBK`, `UHC`,
-`GB18030`, `JOHAB`): the second byte 0x5C of such a character is no backslash --, a prepared statement by its first
-statement. No client knows a setting a configuration reload changed and the server has not reported yet (PostgreSQL
-reads the next string with the new value and reports it at that string's end): a string whose reading depends on it is
-then read with the reported value.
+one -- any `COMMIT`, `COMMIT AND CHAIN`, `END` or `PREPARE TRANSACTION` among its statements --, on whatever session or
+server comes next, once. The refusal says what is known of that block:
 
-The block is the one open at the session's end, a string in flight read to its last statement that ends or
-opens one: `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened -- the string is told its `COMMIT`'s outcome is
-unknown, that block's end never left --, and a block a string in flight opened on an idle session (a `BEGIN` in it,
-`begin()` itself) is recorded too. A `COMMIT` or a `PREPARE TRANSACTION` of the string that had something to end stays
-in doubt whatever follows it (`INSERT ...; COMMIT; ROLLBACK` committed); a `COMMIT` right behind a `ROLLBACK` commits
-nothing. A string in flight is read under every setting the server may have read it with: a backslash before a quote as
-the session had reported `standard_conforming_strings` when the string was sent, with both values if it never reported
-it, and each of those client encodings' rules where it cuts the text otherwise and PostgreSQL takes the bytes. Where a
-reading finds a `COMMIT`, the outcome is unknown; where one finds a block open at the end and another none, whether there
-was one is unknown; where every reading agrees, the answer is exact.
+- its end never left the client -- the session ended before its `commit()` --: `transaction block lost with its session;
+  query rejected (nothing done in that block, the last one of the session, was committed)`, a `connection_error`; a
+  `rollback()` goes out and is told ok;
+- its `COMMIT` or `PREPARE TRANSACTION` left the client and its answer was lost with the session: its outcome is unknown --
+  the transaction may have been committed, a prepared transaction may exist on the server --, SQLSTATE 08007
+  (`sqlstate::transaction_resolution_unknown`). The string that held it was told the same, or the server's FATAL where that
+  answered it. A `rollback()` is refused as well: it would be told ok for a block it ends nothing of. The client does not
+  guess: a program that must know reads its data, or ends the transaction it prepared with `COMMIT PREPARED` / `ROLLBACK
+  PREPARED`;
+- whether a block was open is not known -- two readings of the string in flight differ on it, below --: the same SQLSTATE,
+  `query rejected: the statements in flight when the session ended may have opened a transaction block, lost with it, or may
+  have been committed (their outcome is unknown)`, a `rollback()` refused too.
 
+That block is the last one of the session, the string in flight included:
 
-- its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
-  block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)`, a `connection_error`
-  -- a COMMIT before the BEGIN of its string is another block's --; a `rollback()` goes
-  out and is told ok;
-- its `COMMIT` or `PREPARE TRANSACTION` -- a statement of the string in flight that had something to end, under a
-  reading the server may have made of it -- left the client and its answer was lost with the session: its outcome is unknown
-  -- the transaction may have been committed, a prepared transaction may exist on the server --; that statement was
-  told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`) -- or told the server's FATAL, where that ended the
-  session and answered it --, and the refusal says the same, a `rollback()` refused as well: it would be told ok for a
-  block it ends nothing of. The client does not guess: a program that must know reads its data, or ends the transaction
-  it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`;
-- whether a block was open is unknown -- the readings of the string in flight differ on it --: the same SQLSTATE, `query
-  rejected: the statements in flight when the session ended may have opened a transaction block, lost with it, or may have
-  been committed (their outcome is unknown)`, a `rollback()` refused too.
+- `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened, whose end never left; the string is told that its `COMMIT`'s
+  outcome is unknown;
+- a block a string in flight opened on an idle session counts, `begin()` itself too. `BEGIN; ...; COMMIT` leaves it in doubt:
+  the string is told 08007, and so is the `COMMIT` a program sends again;
+- a `COMMIT` or a `PREPARE TRANSACTION` that had something to end stays in doubt whatever follows it (`INSERT ...; COMMIT;
+  ROLLBACK` committed). One that had nothing to end is in no doubt: a `COMMIT` right behind a `ROLLBACK`, one that begins a
+  string on an idle session, one the server answered `ROLLBACK` because the block had failed.
+
+**How a string is read.** As PostgreSQL reads it: its scanner's rules (literals, a literal continued past a newline in its
+own mode, quoted identifiers, dollar quotes, comments), its grammar's split of the one Query message (a `;` inside
+parentheses, or inside the `BEGIN ATOMIC ... END` body of a `CREATE FUNCTION` / `PROCEDURE`, ends nothing), and
+`PREPARE <name> AS ...` is no block's end. A backslash in a literal and the end of a character depend on two settings,
+`standard_conforming_strings` and the client encoding (a character of `SJIS`, `SHIFT_JIS_2004`, `BIG5`, `GBK`, `UHC`, `GB18030`
+or `JOHAB` may hold the byte 0x5C, which is no backslash there): a string is read with both as the session had reported them
+when it was sent, which is how the server read it, and the answer is exact. Where the session never reported one -- some
+poolers -- a string in flight is read with both values of the first, and by each of those encodings that cuts it otherwise:
+the answer is then the one that promises less. A prepared statement is its first statement, the one the server parsed.
+
+Two things the client does not see. A configuration reload that changes one of the two settings while the session is idle:
+PostgreSQL reads the next string with the new value and reports it at that string's end, so that one string is read here
+with the former value. And a `COMMIT` prepared through the protocol (`prepare()`) then run by the SQL statement `EXECUTE` is
+read as no end, and the refusal would say that nothing was committed: send it as `COMMIT`, or execute it by its name.
+
+A string in flight is read once, when its session ends, in one pass and whatever its size, without an allocation: about 33
+million instructions a MiB with a `COMMIT` at its end (2 ms on an Apple M4), 137 million at the worst text found, a
+`; commit` in the data of every row (9 ms), twice that where the session never reported the settings.
 
 A `BEGIN` answered first ends the record. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and
 answered `COMMIT`, and the program was told ok. The refused statement's failure is recorded before its callback runs:

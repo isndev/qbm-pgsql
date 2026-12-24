@@ -263,118 +263,27 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   were delivered -- its cursor closed, or gone with its session when its CLOSE was not answered --, never that the block
   was committed: the block's fate is told to the last one out (`readme/queries.md`;
   `AnEarlierStreamWhoseCloseIsLostWithTheSessionIsToldItsRowsTheLastOneOutTheBlock`).
-- **A block's end in flight when its session ends is told its outcome is unknown, never that nothing was committed
-  (Huly QB-1283).** A COMMIT, END or PREPARE TRANSACTION -- alone, or anywhere in its string -- that left the client and
-  whose answer the session's end took (the link lost, `disconnect()`, the connection destroyed) may have been committed
-  on the server, or prepared: a prepared transaction survives its session. The statement, the unit whose end it was,
-  the last stream out, and the refusal of that block's end on a later session (below) are told so: SQLSTATE 08007 --
-  `sqlstate::transaction_resolution_unknown`, the SQL standard's code for it --, severity ERROR, the text naming the
-  cause and what may exist, `database disconnected by client: the block's COMMIT left the client and its answer was
-  lost with the session -- the transaction may have been committed (its outcome is unknown)` (for a PREPARE
-  TRANSACTION: `the prepared transaction may exist on the server`). 3.3.0 told such a statement `database
-  disconnected` (code 00000) or `database disconnected by client`, and a unit resumed after its connection's
-  destruction was told the refusal of a statement that never left. A string the server's FATAL answered -- an
-  administrator, a shutdown, while a statement behind its COMMIT ran -- is told that FATAL, as in 3.3.0; its COMMIT may
-  have run all the same, and the refusal on a later session, or the unit whose body sent it, says so; the same holds
-  for a string whose callback ends the session on the error of a statement behind its COMMIT. "Nothing of it was
-  committed" is said only of a block whose end never left the client. The block a later refusal speaks of is the one
-  open at the session's end, the string in flight read to its last statement that ends or opens a block: `COMMIT;
-  BEGIN; INSERT ...` leaves the block its BEGIN opened, whose end never left -- the string is told its COMMIT's outcome
-  is unknown, the next session's `commit()` the refusal, nothing of it was committed --, as does an AND CHAIN; a block a
-  string in flight opened on an idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the
-  record before sent that `commit()` and told ok. A COMMIT or a PREPARE TRANSACTION of the string that had something to
-  end stays in doubt whatever follows it -- `INSERT ...; COMMIT; ROLLBACK` committed --; a COMMIT right behind a
-  ROLLBACK commits nothing. Where memory for one of these texts is refused, the statement in flight is told the loss with
-  those queued behind it, once, and nothing of it stays on the connection
-  (`AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainAndNothingStaysInFlight`); a later session's refusal throws from
-  the call, and the next call goes on (`ARefusalWhoseTextCannotBeBuiltLeavesTheSessionGoing`).
-  A string in flight is read under every setting the server may have read it with. A backslash before a quote is read
-  as the session had reported `standard_conforming_strings` when the string was sent -- a server reads a string whole,
-  with the value before what it sets --, and with both values where the session never reported it (a pooler). Beside
-  that, the string is read by the rule of each client encoding whose characters
-  hold bytes under 0x80 (SJIS, SHIFT_JIS_2004, BIG5, GBK, UHC, GB18030) where that rule cuts it otherwise -- unless the
-  server refuses the string for its bytes in that encoding, and runs nothing of it: no character of one holds a quote,
-  a blank or a `;`, but in BIG5 on a server in EUC_TW or MULE_INTERNAL. Where a reading finds a COMMIT the outcome is
-  unknown; where one finds a block open at the end and another none -- `INSERT ...; SELECT 'C:\', 'a; begin b'` on an
-  idle session that never reported the setting -- the next session's `commit()` is told so in words of its own (`query
-  rejected: the statements in flight when the session ended may have opened a transaction block, lost with it, or may
-  have been committed (their outcome is unknown)`, SQLSTATE 08007); where every reading agrees the answer is exact. No
-  client knows a value a configuration reload changed and the server has not reported yet (PostgreSQL 18.7 reports it at
-  the end of the next string): that one string is read with the reported value. A prepared statement is the one
-  statement the server parsed. The client does not guess: a program that must know reads its data, or ends the transaction it prepared
-  with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
-  `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
-  close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
-  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (37 strings
-  in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
-  session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
-  routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`
-  (seventeen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
-  setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
-  `ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReportedWhenTheStringWasSent` (31 strings, in a block and on an idle
-  session: the setting reported on, off, never, changed by an earlier statement, changed by the string itself),
-  `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
-  `AUnitsOrAStreamsBeginInFlightWhenTheSessionEndsLeavesNoBlockOfTheProgram`,
-  `AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown` (fifteen answers: a FATAL with the
-  COMMIT's tag before it or not, a FATAL the peer went on after, an ERROR, a success, `disconnect()` under their
-  callback), `AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringLeaves`,
-  `AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsOutcomeIsUnknown` (the body's COMMIT, the unit's, the last
-  stream out's), `AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing` and
-  `AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal` (their COMMIT read by the server:
-  the outcome unknown, no longer the refusal); on PostgreSQL 18.7,
-  `ACommitTheServerRanWhileTheSessionEndedIsToldItsOutcomeIsUnknown`
-  (`tests/integration/transaction/transaction-advanced.cpp`: the client ends the session 300 ms into a COMMIT whose
-  deferred trigger sleeps a second; the server commits the row; the COMMIT and the next session's `commit()` are told
-  the outcome is unknown -- before, that `commit()` was told "nothing of it was committed") and
-  `AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock` (a COMMIT after a continued `E''`
-  literal: the server committed the row, told the outcome unknown, where the string's reading missed it; `COMMIT; BEGIN;
-  INSERT 7`: the next `commit()` refused, row 7 absent; both red before; `INSERT 7; COMMIT; ROLLBACK`: both rows
-  committed, the outcome unknown; a COMMIT behind a body that labels a column `case`: the outcome unknown) and
-  `ABackslashInFlightOnAnIdleSessionIsReadAsTheSessionReportedIt` (a BEGIN inside or behind a literal that ends in a
-  backslash, the setting on and off: what the next `commit()` is told is what the server did, by its rows).
-- **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
-  or by plain SQL -- no unit's, no stream's -- whose session ended (the link lost, or `disconnect()` then `connect()`)
-  holds nothing on the next session. 3.3.0 sent the program's `commit()` there: PostgreSQL ended nothing, warned 25P01
-  (there is no transaction in progress) and answered COMMIT, and the program was told ok -- its rows, never committed,
-  taken for committed. The connection keeps a record of that block at the session's end, when the status said a block
-  was open and no unit and no stream owned it, and refuses, never sends, the first string that ends a block before it
-  opens one -- any of its statements, read as PostgreSQL's scanner reads them (literals and E'' strings, a literal
-  continued past a newline in its own mode -- an E'' one's backslash escapes on --, the standard_conforming_strings
-  rule, quoted identifiers, dollar quotes, `--` comments to a newline or a carriage return, nested comments, ASCII
-  keywords whatever the program's locale) and split as its grammar splits the one Query message (a `;` inside
-  parentheses, or inside the `BEGIN ATOMIC ... END` body of a CREATE FUNCTION / PROCEDURE, ends nothing; the body
-  opens at the two tokens BEGIN ATOMIC outside parentheses, never at a routine named `begin`, and closes at the END
-  that stands where one of its statements would begin: a column labelled `case` or `end` in it is a name, and a
-  routine's definition written inside a body has a body of its own): a COMMIT, COMMIT
-  AND CHAIN, END or PREPARE TRANSACTION, never `PREPARE <name> AS ...` --, on whatever session or server comes next,
-  once. The string about to leave is read with the settings the session reported: standard_conforming_strings, and
-  the client encoding where its characters hold bytes under 0x80 -- the second byte 0x5C of an SJIS, BIG5, GBK or
-  GB18030 character is no backslash and ends no dollar quote's tag --; a prepared statement is read by its first
-  statement, the one the server parsed. No client knows a setting a configuration reload changed and the server has
-  not reported yet: a string whose reading depends on it is then read with the reported value. Its end never left
-  the client: `transaction block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)`, a
-  `connection_error` (`detail::pg_block_lost_error()`), and a ROLLBACK goes out and is told ok. Its COMMIT or PREPARE
-  TRANSACTION had left and its answer was lost: the outcome unknown (SQLSTATE 08007, above), and a ROLLBACK is refused
-  the same way -- it would be told ok for a block it ends nothing of. A BEGIN answered first ends the record. The
-  refused statement's failure is recorded on its node before its callback runs: the connection's `await()` reports it,
-  whatever the callback does, a throw included. A statement sent pays one test more, where it leaves the client. Cases
-  (`tests/system/connection/startup-error.cpp`): `TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused` (COMMIT;
-  COMMIT twice; ROLLBACK, COMMIT; BEGIN, COMMIT; BEGIN, COMMIT twice), `AUnitsOwnBlockLostWithItsSessionLeavesTheNextCommitAlone`
-  (a unit's own block lost is told to the unit, and the next session's COMMIT goes out),
-  `TheRefusalOfALostBlocksEndReadsEveryStatementAsTheServerDoes` (49 strings, among them a COMMIT later in its string,
-  behind a comment a carriage return ends, `PREPARE transaction AS ...`, `COMMIT\xE9` in two locales, words in
-  literals, identifiers, dollar quotes and comments, literals continued past a newline, `BEGIN ATOMIC` bodies, a column
-  named begin aliased atomic in one, columns labelled `case` and `end` in others, a definition inside a body, routines
-  named `begin`, a parameter named begin of a type named atomic and a `;` in parentheses -- the continued `E''`
-  literals, the bodies, that column, the routines named `begin` and the parentheses red before),
-  `TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClientEncoding` (nine strings in SJIS, SHIFT_JIS_2004, BIG5, GBK,
-  GB18030 and UTF8), `APreparedStatementIsReadAsTheOneStatementItIs`,
-  `TheRecordOfALostBlockHoldsUntilItsEndIsTold` (a third session, another server),
-  `TheCallbackApisRefusedCommitIsWhatAwaitReportsWhateverItsCallbackDoes` (its error callback throwing); on PostgreSQL
-  18.7, `AFunctionWhoseBodyIsBeginAtomicIsOneStatementNeverALostBlocksEnd`
-  (`tests/integration/transaction/transaction-advanced.cpp`: after a block lost with its session, a function or a
-  procedure whose body is `BEGIN ATOMIC ... END` runs and the record holds, the next `commit()` refused; red before, the
-  DDL refused).
+- **A COMMIT in flight when its session ends is told that its outcome is unknown (Huly QB-1283).** A COMMIT, END or
+  PREPARE TRANSACTION that left the client, and whose answer the session's end took (the link lost, `disconnect()`), may
+  have run on the server. The statement, the unit or the last stream whose end it was, and the end of that block on a
+  later session, are told SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`): `... the transaction may have been
+  committed (its outcome is unknown)`, or, for a PREPARE TRANSACTION, `... the prepared transaction may exist on the
+  server`. 3.3.0 said `database disconnected`. A string that the server's FATAL answered is told that FATAL, as in 3.3.0;
+  the refusal of the next COMMIT says the doubt. A string of several statements is read to its last statement that ends
+  or opens a block, and where the server may have read it in two ways the answer is the one that promises less
+  (`readme/transaction.md`). A program that must know reads its data, or ends the transaction it prepared with COMMIT
+  PREPARED or ROLLBACK PREPARED.
+- **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()` or
+  by plain SQL -- no unit's, no stream's -- whose session ended holds nothing on the next session. 3.3.0 sent the
+  program's `commit()` there: PostgreSQL ended nothing, warned 25P01 and answered COMMIT, and the program was told ok, its
+  rows never committed. Now the first string that would end a block before it opens one is refused, never sent, once, on
+  whatever session or server comes next: `transaction block lost with its session; query rejected (nothing done in that
+  block, the last one of the session, was committed)`, a `connection_error`; a ROLLBACK goes out and is told ok. Where the
+  end of that block was in flight when the session ended, the refusal is the doubt above, SQLSTATE 08007, and a ROLLBACK
+  is refused with it; so after `BEGIN; ...; COMMIT` in one string: a program that sends the COMMIT again is not told ok. A
+  BEGIN answered first ends the record. `await()` reports the refusal, whatever the statement's callback does. A program
+  that reconnects begins its transaction again; which strings are refused, and how they are read, is in
+  `readme/transaction.md`.
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already
