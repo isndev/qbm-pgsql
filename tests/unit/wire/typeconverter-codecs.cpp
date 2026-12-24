@@ -71,10 +71,10 @@ TEST(TypeConverterNumeric, RoundTripThroughRealBinary) {
     }
 }
 
-TEST(TypeConverterNumeric, TruncatedHeaderDecodesToZero) {
-    // decode_pg_numeric returns "0" when the header (8 bytes) is incomplete, rather
-    // than reading out of bounds. 6 bytes < 8.
-    EXPECT_EQ(TypeConverter<numeric>::from_binary(hex_to_bytes("000200000000")).str(), "0");
+TEST(TypeConverterNumeric, TruncatedHeaderIsRefused) {
+    // decode_pg_numeric refuses an incomplete header (8 bytes), rather than read out of bounds
+    // or answer a zero. 6 bytes < 8.
+    EXPECT_THROW((void) TypeConverter<numeric>::from_binary(hex_to_bytes("000200000000")), error::client_error);
 }
 
 // ===========================================================================

@@ -131,14 +131,15 @@ TEST(TypeConverterScalarFromText, IntegerBigintFloatDoubleParsing) {
     EXPECT_LT(TypeConverter<double>::from_text("-Infinity"), 0.0);
 }
 
-// from_text<bool>: exact accepted truthy set (t/true/1/yes/y/on); everything else false.
+// from_text<bool>: the exact spellings of both answers; anything else is no boolean.
 TEST(TypeConverterScalarFromText, BoolTruthySet) {
     for (const char *t : {"t", "true", "1", "yes", "y", "on"})
         EXPECT_TRUE(TypeConverter<bool>::from_text(t)) << "expected true for '" << t << "'";
-    // Only the exact 6 tokens above are truthy. "f", "0", "no", "", "off", "TRUE",
-    // "True", "Y", "ON" all map to false (case-sensitive).
-    for (const char *f : {"f", "0", "no", "", "off", "TRUE", "True", "Y", "ON"})
+    for (const char *f : {"f", "false", "0", "no", "n", "off"})
         EXPECT_FALSE(TypeConverter<bool>::from_text(f)) << "expected false for '" << f << "'";
+    // The server writes "t" and "f": another text, a true one in capitals for one, was read as false.
+    for (const char *other : {"", "TRUE", "True", "Y", "ON", "2", "maybe"})
+        EXPECT_THROW((void) TypeConverter<bool>::from_text(other), error::client_error) << "'" << other << "'";
 }
 
 // from_text<bytea>: "\\x..." hex decode and raw verbatim copy.
@@ -164,8 +165,8 @@ TEST(TypeConverterScalarFromText, ByteaHexAndRaw) {
 TEST(TypeConverterScalarFromText, UuidInvalidThrows) {
     const std::string canon = "550e8400-e29b-41d4-a716-446655440000";
     EXPECT_EQ(TypeConverter<qb::uuid>::from_text(canon), qb::uuid::from_string(canon).value());
-    EXPECT_THROW(TypeConverter<qb::uuid>::from_text("not-a-uuid"), std::runtime_error);
-    EXPECT_THROW(TypeConverter<qb::uuid>::from_text(""), std::runtime_error);
+    EXPECT_THROW(TypeConverter<qb::uuid>::from_text("not-a-uuid"), error::client_error);
+    EXPECT_THROW(TypeConverter<qb::uuid>::from_text(""), error::client_error);
 }
 
 // ----------------------------------------------------------------------------

@@ -184,7 +184,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   converters answered a default for what they could not read: `'infinity'::date` was 1970-01-01, `'0044-03-15 BC'` the
   year 44, `time '14:30:45.5'` five microseconds past the second, an `interval` its first number as seconds. Each now
   gives the binary form's value or throws `error::client_error`; an `interval`'s text always does. So do a `date`,
-  `time`, `timetz` or `interval` binary value of another width.
+  `time`, `timetz`, `interval` or `numeric` binary value of another width, and a `bool`, `uuid` or `bytea` text that is
+  none.
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
