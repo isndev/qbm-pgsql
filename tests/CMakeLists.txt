@@ -125,6 +125,9 @@ if (QB_HAS_SSL AND TARGET qbm-pgsql-test-system-cancel-request-wire)
     target_include_directories(qbm-pgsql-test-system-cancel-request-wire PRIVATE "${QB_ROOT_DIR}/tests/io/shared")
 endif ()
 qpg_test(system inline-query-order system/query/inline-query-order.cpp EXTRA_LABELS protocol coroutine)
+# A unit of work kept and awaited later owns its body, by both overloads of with_transaction (Huly QB-1284): on a root
+# with no server, its BEGIN, its body's statement and its COMMIT answered by hand. No daemon, no socket.
+qpg_test(system unit-body-ownership system/transaction/unit-body-ownership.cpp EXTRA_LABELS coroutine)
 # A statement whose cached plan went stale (0A000 from RevalidateCachedQuery) is re-prepared, and its execution retried
 # once outside a block, against a fake backend that scripts every edge (Huly QB-114). No daemon.
 qpg_test(system prepared-replan-wire system/query/prepared-replan-wire.cpp EXTRA_LABELS protocol)

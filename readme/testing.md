@@ -37,14 +37,14 @@ daemon (a connect-to-dead-host timeout), and `integration/` needs a live server.
 | Tier        | Suites                                                                                                                                                                                                                                                                              | Server required |
 |-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------|
 | Unit        | `unserializer-primitives`, `typeconverter-codecs`, `result-format-routing`, `param-serializer-encode`, `typeconverter-{scalar,numeric,temporal,array,json,adversarial}`, `datastructures`, `oid-stream`, `protocol-message-codec`, `identifier-quoting`, `dsn-parse`, `scram-and-cancel`, `prepared-storage-lru`, `prepared-storage-stale`, `module-surface`, `metrics`, `savepoint-command-order`, `callable-ownership`, and two `invalid-{simple,prepared}-execute-callback` compile-negative checks | No |
-| System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts; none needs a daemon | No |
+| System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts, `unit-body-ownership` (a unit of work kept and awaited later owns its body, on a root answered by hand); none needs a daemon | No |
 | Integration | `connection-lifecycle`, `queries`, `inline-query`, `prepared-statements`, `transaction-basic`, `transaction-advanced`, `datatypes-roundtrip`, `wire-formats`, `listen-notify`, `coro-api`, `copy-owner`, `errors-sqlstate`, `database-api-extra`, `param-roundtrip`, `resilience`, `reconnect-contract`, and `connection-ssl` (TLS only) | Yes |
 
 The unit suites exercise wire-format encoding and decoding, parameter serialization, type conversion, and
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-112,114-209 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-112,114-212 -->
 
 ### How a missing server is handled
 
@@ -73,8 +73,8 @@ set `QB_PG_SSL_DSN` -- this repository's `tests.yml`, the superproject's `qbm-te
 must a gate that runs them with a server: unset, it would not run the TLS cases. The message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
 and `error()`, with the SQLSTATE of an error the server sent. A green CTest
 run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
-the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 54
-registered, 35 executed, 19 skipped (macOS arm64, a build with OpenSSL). The sentinel marks the whole binary Skipped, a
+the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 55
+registered, 36 executed, 19 skipped (macOS arm64, a build with OpenSSL). The sentinel marks the whole binary Skipped, a
 failing case beside it included, so only the fixtures print it, and only for a daemon the PROCESS never reached:
 `pg_try_connect()` notes every DSN a connection reached, and `QB_PG_DAEMON_UNREACHABLE` makes a fixture that cannot
 reach one of them a failure with the client's error (the daemon went away mid-binary, or refuses this connection). A second connection that does not connect after the fixture's did is a failure with its own message. A
@@ -118,7 +118,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
 `if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:118,207-209 -->).
+OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:118,210-212 -->).
 
 ## Configuring the server
 
