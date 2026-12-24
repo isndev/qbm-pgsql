@@ -2457,12 +2457,14 @@ private:
                 auto        callback_guard = qb::scope_guard([this] { finish_query_callback(); });
                 auto *const closer         = failed->closer();
                 failed->fail_queued(
-                    error::client_error{
-                        std::string{
-                            closer != nullptr ? "not sent: the block it was queued in had failed -- "
-                                              : "not sent: the statement it was queued under had failed -- "
-                        }
-                        + failed->error().what()
+                    [failed, closer] {
+                        return error::client_error{
+                            std::string{
+                                closer != nullptr ? "not sent: the block it was queued in had failed -- "
+                                                  : "not sent: the statement it was queued under had failed -- "
+                            }
+                            + failed->error().what()
+                        };
                     },
                     &_refusals); // a completed query: counted, and told to on_query_complete
                 auto popped = parent->pop_transaction();
@@ -2551,8 +2553,10 @@ private:
                 if (auto *leaving = next_cmd->_sub_commands.empty() ? nullptr : next_cmd->_sub_commands.front().get();
                     leaving != nullptr && !leaving->_result) [[unlikely]]
                     leaving->fail_queued(
-                        error::client_error{
-                            std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
+                        [leaving] {
+                            return error::client_error{
+                                std::string{"not sent: the statement it was queued under had failed -- "} + leaving->error().what()
+                            };
                         },
                         &_refusals);
                 next_cmd->pop_transaction();

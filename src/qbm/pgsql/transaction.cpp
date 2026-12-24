@@ -293,12 +293,14 @@ Transaction::tell_kept_(Transaction *kept, bool savepoint) {
         root = root->_parent;
     // A savepoint's ROLLBACK TO rolls the savepoint back and the block goes on: never "the block has ended".
     kept->fail_queued(
-        error::client_error{
-            std::string{
-                savepoint ? "not sent: the savepoint it was queued in was rolled back -- "
-                          : "not sent: the block it was queued in has ended, rolled back -- "
-            }
-            + kept->error().what()
+        [kept, savepoint] {
+            return error::client_error{
+                std::string{
+                    savepoint ? "not sent: the savepoint it was queued in was rolled back -- "
+                              : "not sent: the block it was queued in has ended, rolled back -- "
+                }
+                + kept->error().what()
+            };
         },
         root->refusal_observer_());
 }
@@ -341,6 +343,23 @@ Transaction::fail_queued(error::db_error const &why, drained_query_observer *obs
             }
         }
     }
+}
+
+bool
+Transaction::told_() const noexcept {
+    // A statement's node calls itself failed on its own result and has no closing node; its query leaves it answered. A
+    // fluent node -- its callback runs as it goes, and reads an error --, a block, its end: none of them.
+    return _queries.empty() && failed_block() && closer() == nullptr
+           && (_sub_commands.empty() || (_sub_commands.size() == 1 && _sub_commands.front() && _sub_commands.front()->told_()));
+}
+
+void
+Transaction::drop_told_(drained_query_observer *observer) {
+    auto told = std::move(_sub_commands.front());
+    _sub_commands.pop();
+    told->fail_all_pending(_error, observer); // nobody hears it: no callback, no query, no node kept under it
+    if (observer)
+        observer->on_drained_node();
 }
 
 void
