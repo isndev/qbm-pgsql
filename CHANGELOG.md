@@ -182,9 +182,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   parsed with the default, measured); `connect()` with options -- a struct or a string -- on a ready
   connection answers `true` only when the session was made under equal options, else `false` at once, the session left
   as it is and the field that differs logged (3.3.0 answered `true` and kept the session's options, `ssl_verify`
-  included); SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused whatever else is offered, libpq's rule -- a
+  included) -- equal to those its connect was given, whatever `enable_keepalive()` set or a reconnection did since --;
+  SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused whatever else is offered, libpq's rule -- a
   proxy may have stripped the encryption -- (3.3.0 answered SCRAM-SHA-256 with `n,,` beside it). Cases: the connection
   string's refusals (`tests/unit/dsn/dsn-parse.cpp`), `ConnectOnAReadySessionAnswersTrueOnlyUnderEqualOptions`,
+  `TheLastConnectsOptionsStayEqualWhateverKeepaliveIsSetSince`, `EveryFieldOfTheOptionsButTheAliasCounts`,
   `ChannelBindingEveryCell` (its cleartext rows) and `ScramPlusAloneWithNoChannelBindingIsARefusal`.
 
 - **A `Database` that ends its connection keeps no half-closed descriptor (qb-io, Huly QB-1270).** Since 3.3 a

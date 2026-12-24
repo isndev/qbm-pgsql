@@ -155,7 +155,8 @@ the fields the DSN string cannot carry: `connect_timeout`, the TLS material, kee
 `connect(connection_options opts, transport_io_type&& raw_io)` and
 `connect_with_retry(connection_options opts, RetryPolicy)` (an adoption and a run under
 `opts`); each form's argument defines that connection's options, and on a ready
-connection a form with options answers `true` only under equal options (else `false`),
+connection a form with options answers `true` only under equal options -- those its
+connect was given, whatever `enable_keepalive()` set since -- (else `false`),
 `connect(dsn, transport_io_type&& raw_io)` (adopt an already-connected transport for the
 first connection: the handshake runs on it, a reconnection dials the DSN; on
 `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake on it;
@@ -677,7 +678,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2654-2693,2701-2718,3916-3932,5017-5026)_
+_(src/qbm/pgsql/pgsql.h:2654-2693,2701-2718,3916-3932,5020-5029)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -750,7 +751,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5434-5445`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5437-5448`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
