@@ -62,7 +62,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1280-1289,1376-1385 -->
+<!-- src: src/qbm/pgsql/commands.h:1281-1290,1377-1386 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -338,7 +338,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5252-5452,5277-5318,5320-5323,5413-5444,4895-4903, qbm/pgsql/src/qbm/pgsql/commands.h:2114-2127,786-792,825-837, qbm/pgsql/src/qbm/pgsql/pgsql.h:4949-4955 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5252-5452,5277-5318,5320-5323,5413-5444,4895-4903, qbm/pgsql/src/qbm/pgsql/commands.h:2115-2128,786-792,825-837, qbm/pgsql/src/qbm/pgsql/pgsql.h:4949-4955 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -380,7 +380,7 @@ db.prepare_file("mig", std::filesystem::path{"mig.sql"},
 The payload must contain fewer than 8,000 bytes. Both public forms accept 7,999 bytes and reject 8,000 bytes or more
 locally before SQL is queued, with `client_error` (`code == "00000"`). Empty payloads still omit the payload clause.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1618-1636,2095-2097 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1619-1637,2096-2098 -->
 
 **Coroutine**
 

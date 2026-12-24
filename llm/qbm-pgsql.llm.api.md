@@ -209,7 +209,7 @@ struct tcp {
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.
       The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`
       (`src/qbm/pgsql/transaction.h:937-949`, `src/qbm/pgsql/pg_notify_sql.cpp:65-74`,
-      `src/qbm/pgsql/error.cpp:144-155`, `src/qbm/pgsql/commands.h:1618-1636,2095-2097`).
+      `src/qbm/pgsql/error.cpp:144-155`, `src/qbm/pgsql/commands.h:1619-1637,2096-2098`).
     - `savepoint(...)`: Creates a savepoint within a transaction. A handled child failure rolls back to and releases it, then the outer block continues; failed creation or cleanup aborts the outer block. The savepoint error callback runs once after cleanup, including when its success callback throws.
     - `then(...)`: Chains an operation to be executed if the previous one succeeds. A thrown callback becomes a client error visible to `error(...)` and `await()`; completed SQL is not undone.
     - `error(...)`: Registers an error handler for the preceding operation(s).

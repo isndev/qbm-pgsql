@@ -888,7 +888,8 @@ public:
             return;
 
         try {
-            _on_error(error::db_error{parent()->error()}); // a copy: the callback may end the connection, whose error() it is
+            const error::db_error why = copy_error(parent()->error()); // the callback may end the connection, whose error() it is
+            _on_error(why);
         } catch (...) {
             if (parent() && parent()->parent()) {
                 parent()->result(false);

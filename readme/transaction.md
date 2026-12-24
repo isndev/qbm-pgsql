@@ -304,7 +304,7 @@ stays valid after the transaction's transient buffers are reused.
 
 ## The callback transaction block: `begin` / `End`
 
-<!-- src: src/qbm/pgsql/commands.h:1190-1218, src/qbm/pgsql/commands.h:59-215 -->
+<!-- src: src/qbm/pgsql/commands.h:1191-1219, src/qbm/pgsql/commands.h:59-215 -->
 
 `begin` does **not** take a `commit` callback. It pushes a `Begin` command, which itself queues an `End` command:
 
@@ -365,7 +365,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
 - `error(cb)` pushes an `Error` command. When popped, if the parent's result is failure, `cb` runs with a copy of
-  `parent()->error()`.
+  `parent()->error()`, lent as a `const` lvalue.
 - An exception from `then(cb)` becomes a client error on that chain. A following `error(cb)` sees it, and `await()`
   reports failure even when the chain is attached directly to `database`. SQL completed before the callback is not
   undone merely because the callback threw.
@@ -389,7 +389,7 @@ failed statement is the handshake's (Huly QB-1283).
 
 ## The coroutine transaction block
 
-<!-- src: src/qbm/pgsql/commands.h:1939-2017, tests/integration/api/coro-api.cpp:250-274 -->
+<!-- src: src/qbm/pgsql/commands.h:1940-2018, tests/integration/api/coro-api.cpp:250-274 -->
 
 The coroutine path is imperative: `begin` / `execute` / `commit` (or `rollback`) are explicit, and you branch on `ok()`.
 
@@ -562,7 +562,7 @@ it has no effect on autocommit statements run outside a block.
 
 ## Savepoints
 
-<!-- src: src/qbm/pgsql/commands.h:1237-1261, src/qbm/pgsql/commands.h:2011-2047, src/qbm/pgsql/commands.h:226-488 -->
+<!-- src: src/qbm/pgsql/commands.h:1238-1262, src/qbm/pgsql/commands.h:2012-2048, src/qbm/pgsql/commands.h:226-488 -->
 
 **Callback — open a savepoint sub-block:**
 
@@ -600,8 +600,8 @@ else
 
 **Name validation.** The coroutine `savepoint`, `release_savepoint`, and `rollback_savepoint` reject names that are
 empty, longer than 63 characters, or contain anything other than alphanumerics and underscore
-(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1711-1720`). An invalid name returns a
-pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2011-2047`).
+(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1712-1721`). An invalid name returns a
+pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2012-2048`).
 This pre-check is defense-in-depth on top of the identifier quoting above: even the callback path, which does *not*
 pre-validate, cannot be made to inject SQL because the name is always quoted into a single literal identifier.
 
@@ -654,7 +654,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1152-1177, src/qbm/pgsql/commands.h:1702-1710, src/qbm/pgsql/queries.h:612-645 -->
+<!-- src: src/qbm/pgsql/transaction.h:1152-1177, src/qbm/pgsql/commands.h:1703-1711, src/qbm/pgsql/queries.h:612-645 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -701,7 +701,7 @@ with `notify_payload_max_bytes` (8000) bytes or more are rejected locally with a
 The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local error uses the existing
 `code == "00000"` and does not publish a notification or make the connection unusable.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1618-1636,2095-2097 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1619-1637,2096-2098 -->
 
 ```cpp
 // Callback
