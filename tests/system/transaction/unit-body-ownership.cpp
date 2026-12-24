@@ -12,10 +12,11 @@
  * `with_transaction(db, body)` is lazy: nothing of it runs before it is awaited. A unit kept -- `auto unit =
  * with_transaction(db, [..] {..});` -- and awaited a statement later is as safe as one awaited in its own expression:
  * the unit's frame owns the body by the rule of the callback statements -- a temporary moved in, a name copied,
- * `std::ref` shared; kept by reference a name whose type cannot be copied or whose class is polymorphic and not final,
- * and a body a frame cannot move into itself. Through 3.3.0 the frame kept a reference to every one of them, and a
- * temporary ends with its expression. A body is a coroutine: it reads its captures out of the object it was called on,
- * at each of its resumptions.
+ * `std::ref` shared. Kept by reference, by name or as a temporary: a body the frame cannot take by the two
+ * initialisations a frame performs, one whose class is polymorphic and not final, one aligned past what the frame's
+ * allocator guarantees, and a function. Through 3.3.0 the frame kept a reference to every body, and a temporary ends
+ * with its expression. A body is a coroutine: it reads its captures out of the object it was called on, at each of
+ * its resumptions.
  *
  * The unit runs on a root that has no server, on the thread's event loop: its BEGIN, its body's statement and its
  * COMMIT are answered by hand, in the order the unit queues them. No daemon, no socket, no wait on a time.

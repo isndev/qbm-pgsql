@@ -34,12 +34,16 @@ see [actors.md](./actors.md#callbacks-inside-an-actor). See [transaction.md](./t
 
 **What a statement keeps of its callbacks.** Every callback overload calls its callables after it has returned, so it
 owns them (Huly QB-1284). A callable given as a temporary or by `std::move` is moved in; one given by name is copied --
-the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live
-until the last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class
-that is not final (a copy could slice it): keep it alive until its last call, or move it in. The success callback of
+the caller's object may be gone before the answer --, with the type the name has, const included: a const name is
+called as a const object. The copy is made by the call, which throws what the copy throws and queues nothing.
+`std::ref` shares the caller's object instead: it must then live until the last call. A named callable is kept by
+reference when its type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that
+is not final (a copy could slice it): keep it alive until its last call, or move it in. The success callback of
 `listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given by name
 it is always copied, as the type named, and one that cannot be copied does not compile -- move it in. A callable is
-destroyed with its statement: answered, refused, or dropped with the connection.
+destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`, `prepare_file`,
+`notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a callable throws as
+it is copied propagates as it is.
 <!-- src: src/qbm/pgsql/commands.h:33-48 -->
 
 ---
@@ -57,7 +61,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1278-1287,1374-1383 -->
+<!-- src: src/qbm/pgsql/commands.h:1280-1289,1376-1385 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -333,7 +337,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5111-5311,5136-5177,5179-5182,5272-5303,4764-4772, qbm/pgsql/src/qbm/pgsql/commands.h:2118-2131,786-792,825-837, qbm/pgsql/src/qbm/pgsql/pgsql.h:4804-4810 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5111-5311,5136-5177,5179-5182,5272-5303,4764-4772, qbm/pgsql/src/qbm/pgsql/commands.h:2120-2133,786-792,825-837, qbm/pgsql/src/qbm/pgsql/pgsql.h:4804-4810 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -375,7 +379,7 @@ db.prepare_file("mig", std::filesystem::path{"mig.sql"},
 The payload must contain fewer than 8,000 bytes. Both public forms accept 7,999 bytes and reject 8,000 bytes or more
 locally before SQL is queued, with `client_error` (`code == "00000"`). Empty payloads still omit the payload clause.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1609-1618,2099-2101 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:144-155; src/qbm/pgsql/commands.h:1611-1622,2101-2103 -->
 
 **Coroutine**
 

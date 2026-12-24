@@ -234,11 +234,14 @@ success/error sinks for fire-and-forget callback steps.
 Every callback overload (`begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
 `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all`)
 owns its callbacks: a callable given as a temporary or by `std::move` is moved in; one
-given by name is copied -- the caller's object may be gone before the answer.
-`std::ref` shares the caller's object instead: it must then live until the last
-call. A named callable is kept by reference when its type cannot be copied, or is a
-polymorphic class that is not final (a copy could slice it): keep it alive until its
-last call, or move it in. The success callback of `listen`, `unlisten` and
+given by name is copied -- the caller's object may be gone before the answer --, with
+the type the name has, const included: a const name is called as a const object. The
+copy is made by the call, which throws what the copy throws and queues nothing.
+`std::ref` shares the caller's object instead: it must then live until the last call. A
+named callable is kept by reference when its type cannot be built from the name -- no
+usable copy; a function --, or is a polymorphic class that is not final (a copy could
+slice it): keep it alive until its last call, or move it in. The success callback of
+`listen`, `unlisten` and
 `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given
 by name it is always copied, as the type named, and one that cannot be copied does not
 compile -- move it in.
@@ -322,14 +325,19 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   with the unit's session, it was never committed: `connection is not established`
   (its COMMIT in flight then: the outcome unknown, SQLSTATE 08007). The unit reads
   what its own session left, whatever follows, after the connection's destruction too.
-- The unit owns its body, so a unit kept and awaited later is as safe as one awaited
-  in its own expression: a callable given as a temporary or by `std::move` is moved in;
-  one given by name is copied -- the caller's object may be gone before the unit runs.
-  `std::ref` shares the caller's object instead: it must then live until the last
-  call. A named callable is kept by reference when its type cannot be copied, or is a
-  polymorphic class that is not final (a copy could slice it): keep it alive until its
-  last call, or move it in. So is a body of a type that cannot be moved, a temporary
-  included, as in 3.3.0: await such a unit in its own expression.
+- The unit owns its body, so a unit kept and awaited later is as safe as one awaited in
+  its own expression. A callable given as a temporary or by `std::move` is moved in; one
+  given by name is copied -- the caller's object may be gone before the unit runs. The
+  copy and the move are made by the call that makes the unit, which throws what they
+  throw. `std::ref` shares the caller's object instead. Kept by reference, as in 3.3.0,
+  by name or as a temporary: a body the coroutine frame cannot take by value (a copy or
+  a move that is `explicit` or deleted, a const object that only moves, a type that
+  copies and does not move), one whose class is polymorphic and not final (a copy could
+  slice it), one aligned past a cache line, and a function. A body kept by reference,
+  and whatever it reads, lives until the unit has ended -- completed or destroyed --,
+  not until its last call: await such a unit in its own expression, or keep its body
+  alive. An owned body runs as the unit's own copy: a view it returns into itself ends
+  with the unit.
 - Isolation/mode: `with_transaction(db, transaction_mode mode, body)`.
   `transaction_mode{ isolation_level::read_committed|repeatable_read|serializable,
   read_only, deferrable }` (defaults: read_committed, false, false).
@@ -586,7 +594,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1609-1620,2099-2101`).
+`src/qbm/pgsql/commands.h:1611-1622,2101-2103`).
 
 For a queue-based consumer use the dedicated client:
 

@@ -11,13 +11,13 @@
  *
  * A statement calls back when its answer comes, after the call that queued it has returned -- in an actor, after the
  * handler that queued it has returned. So it owns what it calls: a temporary is moved in, a callable given by name is
- * copied, `std::ref` shares the caller's object, and two names are kept by reference, as through 3.3.0, which kept a
- * reference to every name: one whose type cannot be copied, and one whose class is polymorphic and not final, for a
- * copy of it could be a slice. Those two are for the functions that kept a reference through 3.3.0, and for them
- * alone: the success callable of a subscription was copied there whatever its type, and is still. Every function of
- * the callback API is a case here, once for each callable it takes: queued on a root that has no server, its caller's
- * object destroyed -- it lives on the heap, so that AddressSanitizer reports a call made through a reference to it --,
- * then answered by hand.
+ * copied with the type the name has, const included, `std::ref` shares the caller's object, and two names are kept by
+ * reference, as through 3.3.0, which kept a reference to every name: one whose type cannot be built from it, and one
+ * whose class is polymorphic and not final, for a copy of it could be a slice. Those two are for the functions that
+ * kept a reference through 3.3.0, and for them alone: the success callable of a subscription was copied there whatever
+ * its type, and is still. Every function of the callback API is a case here, once for each callable it takes: queued
+ * on a root that has no server, its caller's object destroyed once the statement is seen to hold one of its own -- a
+ * count the callable keeps outside itself, asserted before the original ends --, then answered by hand.
  */
 
 #include <algorithm>
