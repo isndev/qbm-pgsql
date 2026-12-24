@@ -438,7 +438,7 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
 appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
 without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:875-948,1081-1104; src/qbm/pgsql/type_converter.h:1721-1737 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:875-948,1081-1104; src/qbm/pgsql/type_converter.h:1732-1748 -->
 
 `qb::wall_time` text remains UTC with `+00` and six fractional digits when a fraction is present.
 <!-- src: src/qbm/pgsql/type_converter.cpp:415-433 -->
@@ -481,7 +481,7 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
   `infinity` with `$1::text::timestamptz`.
 - No conversion answers a default value: a text or a binary width that is not the type's throws
   `error::client_error`. A time of day is one PostgreSQL has, up to `24:00:00`. `interval` reads
-  from binary (prepared) results only.
+  from binary and the default `postgres` text. For other styles use a prepared statement.
 - The PostgreSQL wire epoch (int64 microseconds since 2000-01-01 UTC) is an
   **internal native encoding** inside the type layer; it is never surfaced as a
   `qb::duration`.

@@ -174,6 +174,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **Text intervals retain their calendar fields.** `qb::calendar_interval` reads the default PostgreSQL text and the
+  module's parameter text, including negative parts and infinities. A duration reads the full interval with the same
+  calendar fold and range checks as binary. In 3.3.0 it takes only the leading number as seconds or returns zero.
+  For other styles with calendar fields, use `SET IntervalStyle = postgres` or a prepared statement.
+
 - **A timestamp or a date is itself or an error, never another one (Huly QB-1284).** A `qb::wall_time` does not hold every
   timestamp PostgreSQL does: on Linux `'9999-12-31'::timestamptz` was read as the year 1816, and written back as it;
   `infinity` was a date in the past everywhere. Both now throw `error::client_error`, which names the value and the way

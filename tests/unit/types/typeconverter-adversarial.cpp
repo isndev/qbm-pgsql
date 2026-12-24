@@ -769,8 +769,7 @@ TEST(TCAdversarialTemporal, CalendarIntervalAllFieldsAndNegatives) {
     EXPECT_EQ(neg.days, -2);
     EXPECT_EQ(neg.micros.count(), 0);
 
-    // INTERVAL text decode is intentionally unsupported -> loud throw (never silent zero).
-    EXPECT_THROW(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05"), std::runtime_error);
+    EXPECT_THROW(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05z"), error::client_error);
 }
 
 // ============================================================================

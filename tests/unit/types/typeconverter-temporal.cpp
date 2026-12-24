@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../../shared/interval_texts.hpp"
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 
@@ -296,8 +297,7 @@ TEST(TypeConverterTemporalBinary, QualifiedWallTimeUsesTheSameBinaryContract) {
 // ----------------------------------------------------------------------------
 
 // A simple (text-protocol) query returns these columns as text, so from_text must
-// decode — not return a silent default. TIMETZ parses; INTERVAL text is unsupported
-// and must fail loudly.
+// decode the whole value.
 TEST(TypeConverterTemporalText, FromTextBehaviors) {
     auto z = TypeConverter<qb::time_of_day_tz>::from_text("14:30:45.123456+02:00");
     EXPECT_EQ(z.tod.to_string(), "14:30:45.123456");
@@ -309,8 +309,8 @@ TEST(TypeConverterTemporalText, FromTextBehaviors) {
     EXPECT_EQ(z2.offset.count(), -5 * 3600);
     EXPECT_EQ(z2.tod.to_string(), "08:00:00");
 
-    // INTERVAL text decode is unsupported -> loud throw, never a silent zero interval.
-    EXPECT_THROW(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05"), error::client_error);
+    EXPECT_EQ(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05"),
+              qb::calendar_interval(1, 2, std::chrono::seconds{11045}));
 }
 
 // TIME and TIMETZ read the same from both forms: the server writes no trailing zero after the point, and '14:30:45.5' was read as
@@ -366,14 +366,16 @@ TEST(TypeConverterTemporalText, DateAndIntervalToFromText) {
     EXPECT_FALSE(txt.empty());
 }
 
-// std::chrono::seconds from_text: what to_text writes. The server's own text is refused: its first number was read as that many
-// seconds, so that '02:30:00' was two of them.
 TEST(TypeConverterTemporalText, SecondsFromText) {
     using secs = std::chrono::seconds;
     EXPECT_EQ(TypeConverter<secs>::from_text("90 seconds"), secs{90});
     EXPECT_EQ(TypeConverter<secs>::from_text("-5 seconds"), secs{-5});
     EXPECT_EQ(TypeConverter<secs>::from_text("90"), secs{90});
-    for (const char *text : {"garbage", "", "02:30:00", "1 day", "1 year 2 mons 3 days 04:05:06.789", "-00:00:01", "90 secondsX"})
+    EXPECT_EQ(TypeConverter<secs>::from_text("02:30:00"), secs{9000});
+    EXPECT_EQ(TypeConverter<secs>::from_text("1 day"), secs{86400});
+    EXPECT_EQ(TypeConverter<secs>::from_text("-00:00:01"), secs{-1});
+    EXPECT_EQ(TypeConverter<secs>::from_text("1 year 2 mons 3 days 04:05:06.789"), secs{31557600 + 63 * 86400 + 14706});
+    for (const char *text : {"garbage", "", "90 secondsX"})
         EXPECT_THROW((void) TypeConverter<secs>::from_text(text), error::client_error) << text;
     EXPECT_EQ(TypeConverter<secs>::to_text(secs{90}), "90 seconds");
 }
@@ -840,4 +842,115 @@ TEST(TypeConverterTemporalRange, AZoneOffsetPastTheInt32IsAnError) {
     EXPECT_TRUE(written.empty());
     // The wire's own int32 has one more on the west side.
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_binary(hex_to_bytes("000000000000000080000000")).offset.count(), 1LL << 31);
+}
+
+namespace {
+
+template <typename Duration>
+void
+check_interval_duration(const std::vector<byte> &wire, const std::string &text) {
+    using converter = TypeConverter<Duration>;
+    std::optional<Duration> expected;
+    try {
+        expected = converter::from_binary(wire);
+    } catch (std::exception const &e) {
+        EXPECT_EQ(refusal([&] { (void) converter::from_text(text); }), e.what());
+        return;
+    }
+    EXPECT_NO_THROW(EXPECT_EQ(converter::from_text(text), *expected));
+}
+
+void
+check_interval_text(std::int32_t months, std::int32_t days, std::int64_t micros, const std::string &text) {
+    SCOPED_TRACE(text);
+    using calendar   = TypeConverter<qb::calendar_interval>;
+    const auto wire  = interval_wire(months, days, micros);
+    const auto value = calendar::from_binary(wire);
+    EXPECT_NO_THROW(EXPECT_EQ(calendar::from_text(text), value));
+    EXPECT_NO_THROW(EXPECT_EQ(calendar::from_text(calendar::to_text(value)), value));
+    check_interval_duration<std::chrono::microseconds>(wire, text);
+    check_interval_duration<std::chrono::seconds>(wire, text);
+    check_interval_duration<std::chrono::nanoseconds>(wire, text);
+    check_interval_duration<std::chrono::duration<std::int16_t>>(wire, text);
+}
+
+} // namespace
+
+TEST(TypeConverterTemporalText, PostgresIntervalsMatchBinary) {
+    for (const auto &row : qb::pg::test::interval_texts)
+        check_interval_text(row.months, row.days, row.micros, row.postgres);
+    check_interval_text(0, 0, INT64_MIN, "-2562047788:00:54.775808");
+    check_interval_text(INT32_MIN, INT32_MIN, 1, "-178956970 years -8 mons -2147483648 days +00:00:00.000001");
+    check_interval_text(INT32_MAX, -1, 0, "178956970 years 7 mons -1 days");
+    check_interval_text(INT32_MIN, INT32_MIN, INT64_MIN, "-infinity");
+    check_interval_text(INT32_MAX, INT32_MAX, INT64_MAX, "infinity");
+    check_interval_text(0, -1, 1000000, "-1 days +00:00:01");
+    check_interval_text(0, 0, -90000000, "-90 seconds");
+    check_interval_text(0, 0, 90000000, "90");
+}
+
+TEST(TypeConverterTemporalText, OtherIntervalStyles) {
+    const auto refused = [](const char *style, const char *text) {
+        SCOPED_TRACE(text);
+        const auto check = [=](const std::string &message) {
+            EXPECT_NE(message.find(style), std::string::npos) << message;
+            EXPECT_NE(message.find("SET IntervalStyle = postgres"), std::string::npos) << message;
+        };
+        check(refusal([=] { (void) TypeConverter<qb::calendar_interval>::from_text(text); }));
+        check(refusal([=] { (void) TypeConverter<std::chrono::seconds>::from_text(text); }));
+    };
+    for (const auto &row : qb::pg::test::interval_texts) {
+        // The 3.3.0 fallback of zero gave the right duration for these spellings.
+        if (!row.months && !row.days && !row.micros) {
+            check_interval_text(0, 0, 0, row.iso_8601);
+            check_interval_text(0, 0, 0, row.postgres_verbose);
+        } else {
+            refused("iso_8601", row.iso_8601);
+            refused("postgres_verbose", row.postgres_verbose);
+        }
+        if (row.months || row.days)
+            refused("sql_standard", row.sql_standard);
+        else
+            check_interval_text(0, 0, row.micros, row.sql_standard);
+    }
+}
+
+TEST(TypeConverterTemporalText, IntervalSyntaxAndFieldLimits) {
+    for (const char *text :
+         {"garbage",
+          "",
+          "90 secondsX",
+          "+-3",
+          "--1 day",
+          "1 day ",
+          "1 day 2 days",
+          "2 mons 1 year",
+          "1 day 1",
+          "1 year 2",
+          "1 monx",
+          "02:30",
+          "1:60:00",
+          "1:00:60",
+          "1:00:00.",
+          "1:00:00.0000001",
+          "1:00:00.5x",
+          "1:00:00x",
+          "1::00",
+          "1:0x:00",
+          "2147483648 days",
+          "-2147483649 mons",
+          "178956970 years 8 mons",
+          "-178956970 years -9 mons",
+          "9223372036854775807 years",
+          "2562047788:00:54.775808",
+          "-2562047788:00:54.775809",
+          "99999999999999999999:00:00",
+          "9223372036854775808 seconds"}) {
+        EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_text(text), error::client_error) << text;
+        EXPECT_THROW((void) TypeConverter<std::chrono::seconds>::from_text(text), error::client_error) << text;
+    }
+    using seconds = TypeConverter<std::chrono::seconds>;
+    EXPECT_EQ(seconds::from_text(" +42 seconds").count(), 42);
+    EXPECT_EQ(seconds::from_text(seconds::to_text(std::chrono::seconds::min())), std::chrono::seconds::min());
+    EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_text("9223372036855 seconds"), error::client_error);
 }
