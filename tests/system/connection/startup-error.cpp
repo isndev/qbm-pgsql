@@ -13870,12 +13870,17 @@ TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) 
                 << "the premise: the block open, the FATAL read with no query in flight: " << *open << ", " << db.error().what();
             ASSERT_EQ(*open, "ok");
             ASSERT_TRUE(db.in_transaction()) << "the premise: the client has not read the link's end";
-            db.on_query_complete([&completed](qb::pg::query_info const &) { ++completed; });
+            bool timed = false;
+            db.on_query_complete([&completed, &timed](qb::pg::query_info const &info) {
+                ++completed;
+                timed = info.duration > qb::duration::zero();
+            });
             *go = true;
             ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>" && lost != 0; }, 10s)) << *told;
             EXPECT_NE(told->find(row.told), std::string::npos) << *told;
             EXPECT_EQ(told->rfind("IN DOUBT: ", 0) == 0, row.by != EndBy::statement || row.sql != "SELECT 1") << *told;
             EXPECT_EQ(completed, 1) << "one query completed after the FATAL, once";
+            EXPECT_TRUE(timed) << "it completes as the query in flight it was, its duration measured, not as one never sent";
             EXPECT_EQ(at_loss, server.code) << "error() at the loss is the server's FATAL";
             EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 10s));
             first.join();
