@@ -189,6 +189,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`results.json()` writes every date PostgreSQL holds (Huly QB-1284).** It went through `qb::wall_time`: on Linux
   `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as before for a date the
   clock holds, the real year past it, and `infinity` and `-infinity` as the server's `to_json` writes them.
+- **`long` and `long long` both bind and read, on every platform (Huly QB-1284).** Only the one that is `int64_t` was mapped:
+  a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the reverse. Each
+  is now the integer of its size, `bigint`, or `integer` for the four octets of a `long` on Windows; so are their optionals
+  and arrays. What was mapped is unchanged.
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues

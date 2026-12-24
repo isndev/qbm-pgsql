@@ -291,13 +291,13 @@ public:
             smallint    netval = qb::endian::to_big_endian(value);
             const byte *bytes  = reinterpret_cast<const byte *>(&netval);
             buffer.insert(buffer.end(), bytes, bytes + sizeof(smallint));
-        } else if constexpr (std::is_same_v<value_type, integer>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
             // PostgreSQL integer: length (4) + network value
             write_integer(buffer, 4);
             integer     netval = qb::endian::to_big_endian(value);
             const byte *bytes  = reinterpret_cast<const byte *>(&netval);
             buffer.insert(buffer.end(), bytes, bytes + sizeof(integer));
-        } else if constexpr (std::is_same_v<value_type, bigint>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
             // PostgreSQL bigint: length (8) + network value (manual swap)
             write_integer(buffer, 8);
 
@@ -453,7 +453,7 @@ public:
             return unserializer.read_text_string(buffer);
         } else if constexpr (std::is_same_v<value_type, smallint>) {
             return unserializer.read_smallint(buffer);
-        } else if constexpr (std::is_same_v<value_type, integer>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
             // int2: 2-byte BE; int4: 4-byte BE; COUNT(*) and other aggregates: int8 (8-byte).
             if (buffer.size() == sizeof(smallint)) {
                 return static_cast<integer>(unserializer.read_smallint(buffer));
@@ -467,7 +467,7 @@ public:
                 return static_cast<integer>(wide);
             }
             return unserializer.read_integer(buffer);
-        } else if constexpr (std::is_same_v<value_type, bigint>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
             return unserializer.read_bigint(buffer);
         } else if constexpr (std::is_same_v<value_type, float>) {
             return unserializer.read_float(buffer);
@@ -545,7 +545,7 @@ public:
             if (*v < std::numeric_limits<smallint>::min() || *v > std::numeric_limits<smallint>::max())
                 throw error::client_error("smallint value out of range: " + text);
             return static_cast<smallint>(*v);
-        } else if constexpr (std::is_same_v<value_type, integer>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
             // PREFIX parse: longest numeric prefix, trailing data ignored ("100 200"
             // -> 100). nullopt on no-number or > int32 magnitude -> client_error
             // (matches std::stoi's out_of_range -> caught -> client_error).
@@ -553,7 +553,7 @@ public:
             if (!v)
                 throw error::client_error("Cannot parse integer from text: " + text);
             return static_cast<integer>(*v);
-        } else if constexpr (std::is_same_v<value_type, bigint>) {
+        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
             // PREFIX parse via long long (the std::stoll idiom): "9000000000xyz" ->
             // 9000000000; nullopt on no-number or > int64 magnitude -> client_error.
             const auto v = qb::to_number_prefix<long long>(text);
@@ -1832,10 +1832,11 @@ render_pg_array_text(const std::vector<Elem> &vec) {
     QB_PG_DEFINE_ARRAY_CONVERTER_FOR(std::vector<ELEM>, ELEM, ARRAY_OID) \
     QB_PG_DEFINE_ARRAY_CONVERTER_FOR(std::vector<std::optional<ELEM>>, std::optional<ELEM>, ARRAY_OID)
 
-QB_PG_DEFINE_ARRAY_CONVERTER(bool, 1000)        // boolean[]
-QB_PG_DEFINE_ARRAY_CONVERTER(smallint, 1005)    // int2[]
-QB_PG_DEFINE_ARRAY_CONVERTER(integer, 1007)     // int4[]
-QB_PG_DEFINE_ARRAY_CONVERTER(bigint, 1016)      // int8[]
+QB_PG_DEFINE_ARRAY_CONVERTER(bool, 1000)     // boolean[]
+QB_PG_DEFINE_ARRAY_CONVERTER(smallint, 1005) // int2[]
+QB_PG_DEFINE_ARRAY_CONVERTER(integer, 1007)  // int4[]
+QB_PG_DEFINE_ARRAY_CONVERTER(bigint, 1016)   // int8[]
+QB_PG_DEFINE_ARRAY_CONVERTER(other_long, sizeof(other_long) == sizeof(integer) ? 1007 : 1016)
 QB_PG_DEFINE_ARRAY_CONVERTER(float, 1021)       // float4[]
 QB_PG_DEFINE_ARRAY_CONVERTER(double, 1022)      // float8[]
 QB_PG_DEFINE_ARRAY_CONVERTER(std::string, 1009) // text[]

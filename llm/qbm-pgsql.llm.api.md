@@ -724,8 +724,8 @@ struct type_mapping {
     static_assert(!sizeof(T), "qbm-pgsql: no PostgreSQL OID mapping for this C++ type. "
                               "Bind a supported type or add a type_mapping<> specialization. "
                               "The generic fallback no longer silently sends OID 705 'unknown'.");
-};   // src/qbm/pgsql/type_mapping.h:58-63
-// Specializations for bool, int16_t, int32_t, int64_t, float, double,
+};   // src/qbm/pgsql/type_mapping.h:69-74
+// Specializations for bool, int16_t, int32_t, int64_t, long and long long (int4 or int8 by size), float, double,
 // std::string, const char*, std::string_view, char[N],
 // std::vector<char>, std::vector<unsigned char>, bytea,
 // qb::uuid, qb::json, qb::jsonb,
@@ -775,7 +775,7 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 `smallint`, `integer`, `bigint`, `float`, `double`, `std::string`, `qb::uuid`, `qb::wall_time`,
 `qb::pg::detail::numeric`, `qb::json` and `qb::jsonb`. The last five map to `uuid[]` (2951),
 `timestamptz[]` (1185), `numeric[]` (1231), `json[]` (199) and `jsonb[]` (3807).
-<!-- src: src/qbm/pgsql/type_converter.h:1842-1846 -->
+<!-- src: src/qbm/pgsql/type_converter.h:1843-1847 -->
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
@@ -793,7 +793,7 @@ element. `render_pg_array_text` writes its elements through `append_pg_array_ele
 place that decides which elements are quoted.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.h:1695-1786,1842-1846 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.h:1695-1786,1843-1847 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw

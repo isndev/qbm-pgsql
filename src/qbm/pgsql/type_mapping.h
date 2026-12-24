@@ -24,6 +24,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +38,16 @@
 #include "./pg_types.h"
 
 namespace qb::pg::detail {
+
+/// The one of `long` and `long long` that is neither `int32_t` nor `int64_t`: `long long` on Linux, `long` on macOS and Windows,
+/// where it has 8 bytes and 4.
+using other_long = std::conditional_t<std::is_same_v<std::int64_t, long>, long long, long>;
+
+/// The integer PostgreSQL's types are mapped from that has the size of @p T, for the type above; @p T itself for every other. So a
+/// program that writes `long` or `long long` compiles, and binds the same type, wherever it is built.
+template <typename T>
+using mapped_integer_t =
+    std::conditional_t<std::is_same_v<T, other_long>, std::conditional_t<sizeof(other_long) == sizeof(integer), integer, bigint>, T>;
 
 /**
  * @brief Type mapping from C++ to PostgreSQL OID types
@@ -79,6 +90,8 @@ template <>
 struct type_mapping<int64_t> {
     static constexpr integer type_oid = 20;
 }; // int8
+template <typename T>
+struct type_mapping<T, std::enable_if_t<std::is_same_v<T, other_long>>> : type_mapping<mapped_integer_t<T>> {}; // int4 or int8
 template <>
 struct type_mapping<float> {
     static constexpr integer type_oid = 700;

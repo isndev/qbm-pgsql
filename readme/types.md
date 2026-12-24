@@ -30,7 +30,7 @@ here so you can navigate the implementation — application code never includes 
 - **`type_mapping<T>`.** Compile-time C++-type → OID lookup ([`src/qbm/pgsql/type_mapping.h`](../src/qbm/pgsql/type_mapping.h)). Drives
   `get_type_oid<T>()` and `fill_types<T...>()`. The primary template is **intentionally ill-formed** (a `static_assert`):
   a C++ type with no mapping is a **hard compile error**, not a silent fallback to OID `705` (unknown). Add a
-  `type_mapping<T>` specialization for any new supported type. <!-- src: src/qbm/pgsql/type_mapping.h:58-63 -->
+  `type_mapping<T>` specialization for any new supported type. <!-- src: src/qbm/pgsql/type_mapping.h:69-74 -->
 - **`numeric` is mapped too.** Its `type_mapping<numeric>` specialization lives in
   [`src/qbm/pgsql/type_converter.h`](../src/qbm/pgsql/type_converter.h) (where `numeric` is declared), so `get_type_oid<numeric>()` returns
   `1700`, not `705`. <!-- src: src/qbm/pgsql/type_converter.h:1205-1208 -->
@@ -57,7 +57,7 @@ flowchart LR
 ## Time and timestamps
 
 PostgreSQL `timestamptz` (OID `1184`) maps to **`qb::wall_time`** — the framework's canonical UTC instant (
-`std::chrono::system_clock::time_point`). <!-- src: src/qbm/pgsql/type_mapping.h:142-145 -->
+`std::chrono::system_clock::time_point`). <!-- src: src/qbm/pgsql/type_mapping.h:155-158 -->
 
 ```cpp
 // type_mapping.h
@@ -120,6 +120,10 @@ the listed OID. A C++ type with **no** specialization is a **compile error** whe
 `static_assert`s), not a silent OID `705`; to bind such a value you must declare its OID explicitly — see [Types with no
 auto-deduction](#types-without-auto-deduction).
 
+`long` and `long long` are mapped by their size, on every platform: eight octets are a `bigint`, and the four of a `long` on
+Windows an `integer`. One of the two is the platform's `int64_t`; the other binds, reads and fills an array as it does.
+Unsigned integers have no PostgreSQL type, and none here.
+
 | C++ type                                                           | PostgreSQL         |    OID     |   Bind via `params`   |         `as<T>()` decode          |
 |:-------------------------------------------------------------------|:-------------------|:----------:|:---------------------:|:---------------------------------:|
 | `bool`                                                             | `boolean`          |     16     |          yes          |                yes                |
@@ -136,7 +140,7 @@ auto-deduction](#types-without-auto-deduction).
 | `qb::jsonb`                                                        | `jsonb`            |    3802    |          yes          |                yes                |
 | `std::optional<T>`                                                 | same OID as `T`    | OID of `T` | yes (NULL when empty) |        yes (NULL → empty)         |
 
-<!-- src: src/qbm/pgsql/type_mapping.h:66-174 -->
+<!-- src: src/qbm/pgsql/type_mapping.h:77-187 -->
 
 `varchar` (1043) and `bpchar` (1042) columns also decode into `std::string` — the bind side always declares string
 parameters as `text` (25), which the server coerces. Reading a `text`/`varchar`/`bpchar` column with `as<std::string>()`
@@ -241,7 +245,7 @@ specializations), and a column whose array can hold NULL elements is read as `st
 same specialisations, for every element type below, on both the result and the parameter side (a `nullopt` element
 binds as the NULL element, has-null flag raised). The TEXT format (a column served by the simple query protocol) is
 parsed and rendered too: `from_text` reads the `{a,"b c",NULL}` literal with its quoting and escapes, `to_text` writes
-it. <!-- src: src/qbm/pgsql/param_serializer.h:579-605; src/qbm/pgsql/type_converter.h:1424-1846 -->
+it. <!-- src: src/qbm/pgsql/param_serializer.h:579-605; src/qbm/pgsql/type_converter.h:1424-1847 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -259,7 +263,7 @@ Supported element types and their array OIDs:
 | `bool`                 | `boolean[]`      |   1000    |
 | `int16_t` / `smallint` | `int2[]`         |   1005    |
 | `int32_t` / `integer`  | `int4[]`         |   1007    |
-| `int64_t` / `bigint`   | `int8[]`         |   1016    |
+| `int64_t` / `bigint`, `long`, `long long` | `int8[]` (`int4[]` for a `long` of four octets) | 1016 (1007) |
 | `float`                | `float4[]`       |   1021    |
 | `double`               | `float8[]`       |   1022    |
 | `std::string`          | `text[]`         |   1009    |
@@ -326,7 +330,7 @@ std::optional<std::string> label = row[1].as<std::optional<std::string>>();
 
 `std::optional<T>` inherits `T`'s OID, so an `std::optional<int32_t>` parameter is still declared as `int4` (23). SQL
 NULL is detected by the caller via `field.is_null()` before any converter runs (decode receives the value bytes
-only). <!-- src: src/qbm/pgsql/type_mapping.h:171-174; src/qbm/pgsql/type_converter.h:501-509 -->
+only). <!-- src: src/qbm/pgsql/type_mapping.h:184-187; src/qbm/pgsql/type_converter.h:501-509 -->
 
 ---
 
@@ -419,7 +423,7 @@ not convert its bytes into PostgreSQL's binary NUMERIC layout. Use the exact-dec
 | `qb::pg::detail::numeric`            | `numeric` / `decimal` | 1700 | Wraps an exact decimal **string**; the binary digit-array codec preserves arbitrary precision. Not an arithmetic type (value-equality only).                                                                        |
 | `std::chrono::duration<Rep, Period>` | `interval`            | 1186 | Convenience "total span" mapping. **Lossy**: on receive, months/days are folded into the span (per `EXTRACT(EPOCH)`); on send only the microseconds component is written. Use `qb::calendar_interval` for fidelity. |
 
-<!-- src: src/qbm/pgsql/type_mapping.h:148-168; src/qbm/pgsql/type_converter.h:1205-1208 -->
+<!-- src: src/qbm/pgsql/type_mapping.h:161-181; src/qbm/pgsql/type_converter.h:1205-1208 -->
 
 The `qb::*` civil types are public (`qb` namespace, `qb/system/time.h`). For an exact-decimal prepared parameter, bind
 `qb::pg::detail::numeric`: its `TypeConverter` writes the binary NUMERIC header and digits, and its `type_mapping`
