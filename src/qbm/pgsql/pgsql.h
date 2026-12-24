@@ -806,8 +806,12 @@ private:
     plain_end                  _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
     std::optional<ends_found>  _ends_answered{};                           ///< what a FATAL's answer left of a block, for the session's end
     plain_end                  _in_flight_end = plain_end::none;           ///< the end the query in flight carried at the session's end
-    unsigned                   _hooks_told    = 0;                         ///< hooks of this connection on the stack (tell_())
-    bool                       _ever_ready    = false;                     ///< a connection was ready once: the next one follows a gap
+    /// Kept when standard_conforming_strings is reported while a string is in flight: what the session had reported when that
+    /// string was sent, which it is read with (reported_scs_(), scs_in_flight_()) (Huly QB-1283).
+    std::optional<bool> _scs_sent{};
+    bool                _scs_kept   = false; ///< `_scs_sent` is the query in flight's
+    unsigned            _hooks_told = 0;     ///< hooks of this connection on the stack (tell_())
+    bool                _ever_ready = false; ///< a connection was ready once: the next one follows a gap
     /// Bumped by disconnect(), by every connect() that starts a lifecycle and by every terminal transition:
     /// the run, the attempt and the handshake that captured an older value were superseded and step aside.
     std::uint64_t                   _epoch           = 0;
@@ -2503,7 +2507,8 @@ private:
                 if (_lost_block != 0 && refuse_lost_block_end_()) [[unlikely]] // the trace of a plain block lost: below
                     return _session_live && process_query(_current_command);
                 _query_bound = false;
-                _first_tag   = true; // the next CommandComplete is this query's first
+                _first_tag   = true;  // the next CommandComplete is this query's first
+                _scs_kept    = false; // sent with what the session has reported by now
                 if (storage_.has_stale()) [[unlikely]] {
                     if (reprepare_before_execute_())
                         return true;
@@ -3186,9 +3191,21 @@ public:
     /// What a string about to leave is read with, as the session reports it: standard_conforming_strings, the client encoding.
     [[nodiscard]] detail::scan_settings
     scan_settings_() const {
-        const auto scs = parameter_status("standard_conforming_strings"), encoding = parameter_status("client_encoding");
-        return {!scs || *scs != "off", encoding ? detail::scan_encoding_of(*encoding) : detail::scan_encoding::ascii_safe};
+        const auto encoding = parameter_status("client_encoding");
+        return {reported_scs_().value_or(true), encoding ? detail::scan_encoding_of(*encoding) : detail::scan_encoding::ascii_safe};
     }
+    /// standard_conforming_strings as the session last reported it; nothing when it never did.
+    [[nodiscard]] std::optional<bool>
+    reported_scs_() const {
+        const auto scs = parameter_status(scs_name_);
+        return scs ? std::optional<bool>{*scs != "off"} : std::nullopt;
+    }
+    /// And as it had when the query in flight was sent.
+    [[nodiscard]] std::optional<bool>
+    scs_in_flight_() const {
+        return _scs_kept ? _scs_sent : reported_scs_();
+    }
+    static constexpr std::string_view scs_name_ = "standard_conforming_strings";
 
 private:
     /// A session that ends with a plain block open (`ended` sessions counted): the trace, and its units' record (liveness).
@@ -3207,7 +3224,7 @@ private:
     /// The query in flight read (string_ends_found()).
     [[nodiscard]] ends_found
     ends_of_query_in_flight_(block_before before) const {
-        return string_ends_found(*_current_query, before, any_second_byte_());
+        return string_ends_found(*_current_query, before, any_second_byte_(), scs_in_flight_());
     }
     /// A server in EUC_TW or MULE_INTERNAL takes any second byte in a character of BIG5 (cuts_otherwise()).
     [[nodiscard]] bool
@@ -3549,6 +3566,10 @@ public:
         // 55P02 ("parameter ... cannot be changed") if sent back in a StartupMessage.
         // Echoing them on reconnect (see create_startup_message) used to abort the
         // re-handshake right after authentication.
+        if (_query_sent && !_scs_kept && key == scs_name_) { // the string in flight was sent, and is read, with the value before
+            _scs_sent = reported_scs_();
+            _scs_kept = true;
+        }
         server_params_[key] = value;
     }
 
