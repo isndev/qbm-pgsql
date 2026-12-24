@@ -248,14 +248,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   lost with the session -- the transaction may have been committed (its outcome is unknown)` (for a PREPARE
   TRANSACTION: `the prepared transaction may exist on the server`). 3.3.0 told such a statement `database
   disconnected` (code 00000) or `database disconnected by client`, and a unit resumed after its connection's
-  destruction was told the refusal of a statement that never left. "Nothing of it was committed" is said only of a
-  block whose end never left the client. The block a later refusal speaks of is the one open at the session's end, the
-  string in flight read to its last statement that ends or opens a block: `COMMIT; BEGIN; INSERT ...` leaves the block
-  its BEGIN opened, whose end never left -- the string is told its COMMIT's outcome is unknown, the next session's
-  `commit()` the refusal, nothing of it was committed --, as does an AND CHAIN; a block a string in flight opened on an
-  idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the record before sent that
-  `commit()` and told ok. A COMMIT or a PREPARE TRANSACTION of the string that had something to end stays in doubt
-  whatever follows it -- `INSERT ...; COMMIT; ROLLBACK` committed --; a COMMIT right behind a ROLLBACK commits nothing.
+  destruction was told the refusal of a statement that never left. A string the server's FATAL answered -- an
+  administrator, a shutdown, while a statement behind its COMMIT ran -- is told that FATAL, as in 3.3.0; its COMMIT may
+  have run all the same, and the refusal on a later session, or the unit whose body sent it, says so; the same holds
+  for a string whose callback ends the session on the error of a statement behind its COMMIT. "Nothing of it was
+  committed" is said only of a block whose end never left the client. The block a later refusal speaks of is the one
+  open at the session's end, the string in flight read to its last statement that ends or opens a block: `COMMIT;
+  BEGIN; INSERT ...` leaves the block its BEGIN opened, whose end never left -- the string is told its COMMIT's outcome
+  is unknown, the next session's `commit()` the refusal, nothing of it was committed --, as does an AND CHAIN; a block a
+  string in flight opened on an idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the
+  record before sent that `commit()` and told ok. A COMMIT or a PREPARE TRANSACTION of the string that had something to
+  end stays in doubt whatever follows it -- `INSERT ...; COMMIT; ROLLBACK` committed --; a COMMIT right behind a
+  ROLLBACK commits nothing.
   A string in flight is read under every setting the server may have read it with: the session's reported settings are
   not the ones in force when the server parsed it -- a string that sets one is read whole with the value before, and a
   configuration reload changes one unreported until the end of the next string (PostgreSQL 18.7) --, so it is read with
@@ -273,6 +277,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   (fifteen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
   setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
   `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
+  `AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown` (fifteen answers: a FATAL with the
+  COMMIT's tag before it or not, a FATAL the peer went on after, an ERROR, a success, `disconnect()` under their
+  callback), `AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringLeaves`,
   `AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsOutcomeIsUnknown` (the body's COMMIT, the unit's, the last
   stream out's), `AUnitResumedAtItsCommitAfterItsConnectionsDestructionTouchesNothing` and
   `AUnitResumedAtThePlainBlocksCommitAfterItsConnectionsDestructionIsToldTheRefusal` (their COMMIT read by the server:

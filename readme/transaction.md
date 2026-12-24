@@ -437,9 +437,10 @@ reading finds a `COMMIT`, the outcome is unknown; where every reading agrees, th
 - its `COMMIT` or `PREPARE TRANSACTION` -- a statement of the string in flight that had something to end, under a
   reading the server may have made of it -- left the client and its answer was lost with the session: its outcome is unknown
   -- the transaction may have been committed, a prepared transaction may exist on the server --; that statement was
-  told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`), and the refusal says the same, a `rollback()`
-  refused as well: it would be told ok for a block it ends nothing of. The client does not guess: a program that must
-  know reads its data, or ends the transaction it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`.
+  told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`) -- or told the server's FATAL, where that ended the
+  session and answered it --, and the refusal says the same, a `rollback()` refused as well: it would be told ok for a
+  block it ends nothing of. The client does not guess: a program that must know reads its data, or ends the transaction
+  it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`.
 
 A `BEGIN` answered first ends the record. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and
 answered `COMMIT`, and the program was told ok. The refused statement's failure is recorded before its callback runs:

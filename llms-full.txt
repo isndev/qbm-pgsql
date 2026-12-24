@@ -354,7 +354,8 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   client: `transaction block lost with its session; query rejected (nothing of it
   was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
 - A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
-  answered) may have been committed (or prepared): the statement, the unit, the last
+  answered -- or its string answered by the FATAL that ended the session: that string
+  is told the FATAL) may have been committed (or prepared): the statement, the unit, the last
   stream out and -- that end one that had something to end under a reading the server
   may have made of the string (backslash escapes on or off, each client encoding whose
   characters hold bytes under 0x80) -- that later refusal are told so -- `error().sqlstate ==
