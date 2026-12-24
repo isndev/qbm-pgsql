@@ -1279,12 +1279,12 @@ enum class plain_end : std::uint8_t { none, lost, open_in_doubt, commit_in_doubt
  *          read-modify-write in every program that has started a thread. There is no move: no holder is ever left empty
  *          by one.
  *
- *          The copies share a record. A session that ends with a plain block open writes in the record the copies of
- *          that session hold -- the count of sessions ended, and how the block ended (plain_end) -- and the connection
- *          takes a new record for the sessions after it (end_session_()): a record names one session, so a unit reads
- *          what ITS session left, whatever later sessions, its body or other coroutines did since, and reads it after
+ *          The copies share a record. A session that ends with a plain block open, or the end of one in flight, writes in
+ *          the record its copies hold -- the count of sessions ended, and how the block ended (plain_end) -- and the
+ *          connection takes a new record for the sessions after it (end_session_()): a record names one session, so a unit
+ *          reads what ITS session left, whatever later sessions, its body or other coroutines did since, and reads it after
  *          the connection's destruction as well (lost_in_session()). A record taken by nothing else costs nothing more:
- *          the new record is made only where a session ends with a plain block open.
+ *          the new record is made only where a session ends so.
  *
  * THE THREAD RULE: a connection, its queue and every frame of its coroutines live on the thread of its loop. Every
  * holder is made, copied, read and destroyed on that thread, as the connection itself is, and none is handed to another

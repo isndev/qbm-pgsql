@@ -376,10 +376,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   whatever session or server comes next: `transaction block lost with its session; query rejected (nothing done in that
   block, the last one of the session, was committed)`, a `connection_error`; a ROLLBACK goes out and is told ok. Where the
   end of that block was in flight when the session ended, the refusal is the doubt above, SQLSTATE 08007, and a ROLLBACK
-  is refused with it; so after `BEGIN; ...; COMMIT` in one string: a program that sends the COMMIT again is not told ok. A
-  BEGIN answered first ends the record. `await()` reports the refusal, whatever the statement's callback does. A program
-  that reconnects begins its transaction again; which strings are refused, and how they are read, is in
-  `readme/transaction.md`.
+  is refused with it. A string that began a block and ended it, sent outside any other (`BEGIN; ...; COMMIT`), leaves none:
+  the doubt is told to it alone, and the next COMMIT is sent, as 3.3.0 sent it. A BEGIN answered first ends the record.
+  `await()` reports the refusal, whatever the statement's callback does. A program that reconnects begins its transaction
+  again; which strings are refused, and how they are read, is in `readme/transaction.md`.
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** `with_transaction` sent ROLLBACK after any failed COMMIT, deciding when its coroutine
   resumed. A COMMIT that RAN and failed -- a deferred constraint, a serialization failure, `E | Z:I` -- had already

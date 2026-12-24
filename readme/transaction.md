@@ -439,8 +439,11 @@ That block is the last one of the session, the string in flight included:
 
 - `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened, whose end never left; the string is told that its `COMMIT`'s
   outcome is unknown;
-- a block a string in flight opened on an idle session counts, `begin()` itself too. `BEGIN; ...; COMMIT` leaves it in doubt:
-  the string is told 08007, and so is the `COMMIT` a program sends again;
+- a block a string in flight opened on an idle session and left open counts, `begin()` itself too;
+- a string sent on an idle session that ended what it began (`BEGIN; ...; COMMIT`) leaves none, whether the server ran it or
+  not. The doubt is its own, and the string is told it (08007); the next `COMMIT` or `ROLLBACK` has nothing to end and is
+  sent, as in 3.3.0. A unit whose body sent that string answers with its doubt. Where an error of the server answered the
+  string first -- a FATAL --, that error says nothing of its `COMMIT`: the next one says it, refused with 08007;
 - a `COMMIT` or a `PREPARE TRANSACTION` that had something to end stays in doubt whatever follows it (`INSERT ...; COMMIT;
   ROLLBACK` committed). One that had nothing to end is in no doubt: a `COMMIT` right behind a `ROLLBACK`, one that begins a
   string on an idle session, one the server answered `ROLLBACK` because the block had failed.
@@ -685,7 +688,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4685-4690,6179-6468 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4695-4700,6189-6478 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -780,7 +783,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5919`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5929`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

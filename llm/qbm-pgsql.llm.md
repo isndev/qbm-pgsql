@@ -362,8 +362,9 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   end it was are told so: `error().sqlstate == sqlstate::transaction_resolution_unknown`
   (08007), "the transaction may have been committed (its outcome is unknown)". A string
   the server's FATAL answered is told that FATAL. In both cases the next COMMIT -- and a
-  `rollback()` too -- is refused with 08007, `BEGIN; ...; COMMIT` sent as one string on an
-  idle session included. Never retry such a block blindly: read the data, or
+  `rollback()` too -- is refused with 08007. But `BEGIN; ...; COMMIT` sent as one string on
+  an idle session leaves no block: lost in flight, its doubt is told to it alone (08007),
+  and the next COMMIT is sent. Never retry such a block blindly: read the data, or
   COMMIT/ROLLBACK PREPARED it.
 - That refusal speaks of the last block of the session, the string in flight included:
   `COMMIT; BEGIN; ...` in flight leaves the BEGIN's, lost, the string itself told 08007. A
@@ -670,7 +671,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2694-2733,2741-2758,4015-4031,5133-5142)_
+_(src/qbm/pgsql/pgsql.h:2694-2733,2741-2758,4025-4041,5143-5152)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -743,7 +744,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5550-5561`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5560-5571`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
