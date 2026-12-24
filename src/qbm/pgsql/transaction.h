@@ -80,7 +80,7 @@ public:
     /// One drained sub-command is about to go, its own queue failed: a fluent node's callback runs in its destructor,
     /// and a fluent `.error()` READS error() there (Huly QB-1283). Does nothing by default.
     virtual void
-    on_drained_node() noexcept {}
+    hook_drained_node(hook_key) noexcept {}
 
 protected:
     ~drained_query_observer() = default;
@@ -175,7 +175,7 @@ protected:
     /// On the ROOT of a connection: what error() held when something a callback did -- a push refused on a handle that
     /// is down, a failure written up the chain -- first wrote over it; null when nothing did. See keep_error_().
     std::unique_ptr<error::db_error> _error_kept;
-    /// Decides at its turn whether what it queued is sent (at_its_turn_()) (Huly QB-1283).
+    /// Decides at its turn whether what it queued is sent (hook_at_its_turn()) (Huly QB-1283).
     bool _turn_check{false};
 
     /**
@@ -223,15 +223,15 @@ protected:
         _reported = false;
     }
     /// Records this node's failure -- its error() now, or `why` -- in every await() open on it that holds none
-    /// (await_frame); a block remembers it (failed_()).
+    /// (await_frame); a block remembers it (hook_failed()).
     void note_failure_() noexcept;
     void note_failure_(error::db_error const &why) noexcept;
     /// A failure was written on this node: a block (Begin) keeps an abort mark that nothing clears (Huly QB-1283).
     virtual void
-    failed_() noexcept {}
+    hook_failed(hook_key) noexcept {}
     /// Whether a failure of this node's subtree may stop here: a savepoint's cleanup recovers it (Huly QB-1283).
     [[nodiscard]] virtual bool
-    recovers_() const noexcept {
+    hook_recovers(hook_key) const noexcept {
         return false;
     }
     /// Records `why` on this node and on every ancestor it fails -- up to the root, or to the first node that recovers
@@ -241,27 +241,27 @@ protected:
     [[nodiscard]] bool holds_no_cause_() const noexcept;
     /// On the ROOT, the Database overrides it: the head of the await() frames open on the connection's nodes.
     [[nodiscard]] virtual await_frame **
-    await_frames_() noexcept {
+    hook_await_frames(hook_key) noexcept {
         return nullptr;
     }
     /// On the ROOT, the Database overrides it: whether the connection is ready.
     [[nodiscard]] virtual bool
-    connection_ready_() const noexcept {
+    hook_connection_ready(hook_key) const noexcept {
         return true;
     }
     /// On the ROOT, the Database overrides it: how many sessions of the connection have ended.
     [[nodiscard]] virtual std::uint64_t
-    sessions_ended_() const noexcept {
+    hook_sessions_ended(hook_key) const noexcept {
         return 0;
     }
     /// On the ROOT, the Database overrides it: how many transaction blocks the connection has seen end.
     [[nodiscard]] virtual std::uint64_t
-    block_ends_() const noexcept {
+    hook_block_ends(hook_key) const noexcept {
         return 0;
     }
     /// On the ROOT, the Database overrides it: how many sessions of the connection have begun (reached ready).
     [[nodiscard]] virtual std::uint64_t
-    sessions_begun_() const noexcept {
+    hook_sessions_begun(hook_key) const noexcept {
         return 0;
     }
     // A failed node's refusal and keeping, called by the connection and the closing nodes only (detail):
@@ -300,14 +300,14 @@ protected:
     /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
     /// result means "roll back", never this.
     [[nodiscard]] virtual bool
-    failed_block() const noexcept {
+    hook_failed_block(hook_key) const noexcept {
         return false;
     }
 
     /// A block's or a savepoint's closing node -- its End / EndSavePoint, queued after it in the same parent --, null
     /// for every other node (Huly QB-1283).
     [[nodiscard]] virtual Transaction *
-    closer() const noexcept {
+    hook_closer(hook_key) const noexcept {
         return nullptr;
     }
 
@@ -319,14 +319,14 @@ protected:
      * out stays valid as long as it did while its first queued statement was in flight. Every other node lets it go.
      */
     virtual void
-    keep(std::unique_ptr<Transaction> node) noexcept {
+    hook_keep(std::unique_ptr<Transaction> node, hook_key) noexcept {
         (void) node;
     }
 
-    /// The node this closing node keeps (keep()), null for every other node: a drain that fails this node tells what
+    /// The node this closing node keeps (hook_keep()), null for every other node: a drain that fails this node tells what
     /// was queued on the kept one meanwhile with the same error, one rule for one event (Huly QB-1283).
     [[nodiscard]] virtual Transaction *
-    kept() const noexcept {
+    hook_kept(hook_key) const noexcept {
         return nullptr;
     }
 
@@ -336,7 +336,7 @@ protected:
     void tell_kept_(Transaction *kept, bool savepoint);
     /// On the ROOT, the Database overrides it: what counts the statements a failed node refuses (a completed query each).
     [[nodiscard]] virtual drained_query_observer *
-    refusal_observer_() noexcept {
+    hook_refusal_observer(hook_key) noexcept {
         return nullptr;
     }
     /// On the ROOT, the Database overrides the three: the first cause of a failure that reached the root since its
@@ -344,15 +344,15 @@ protected:
     /// no cause), forgotten where the root's result is made true and nowhere else: it lives exactly as long as the false
     /// result it explains (Huly QB-1283).
     virtual void
-    keep_found_cause_(error::db_error const &why) noexcept {
+    hook_keep_found_cause(error::db_error const &why, hook_key) noexcept {
         (void) why;
     }
     [[nodiscard]] virtual error::db_error const *
-    found_cause_() const noexcept {
+    hook_found_cause(hook_key) const noexcept {
         return nullptr;
     }
     virtual void
-    forget_found_cause_() noexcept {}
+    hook_forget_found_cause(hook_key) noexcept {}
     /// This node goes while an await() on it may pump: each of its frames is told (`node_completed`), with the node's
     /// failure if it failed and nothing was recorded, and taken out of the list.
     void end_frames_() noexcept;
@@ -488,29 +488,39 @@ public:
      *        answers a COMMIT there with ROLLBACK, and every other statement with 25P02, until the block ends.
      *        `with_transaction` reads it to send ROLLBACK, not COMMIT, and fail (Huly QB-1283).
      */
-    [[nodiscard]] virtual bool
+    [[nodiscard]] bool
     in_failed_transaction() const noexcept {
+        return hook_in_failed_transaction(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual bool
+    hook_in_failed_transaction(hook_key) const noexcept {
         const Transaction *p = parent();
-        return p != nullptr && p->in_failed_transaction();
+        return p != nullptr && p->hook_in_failed_transaction(hook_key{});
     }
 
     /**
      * @brief Whether the last transaction block a statement ended had FAILED -- a COMMIT answered ROLLBACK, a COMMIT that
      *        failed --: each statement that ends a block sets it; a BEGIN and a session's end clear it (Huly QB-1283).
      */
-    [[nodiscard]] virtual bool
+    [[nodiscard]] bool
     last_transaction_failed() const noexcept {
+        return hook_last_transaction_failed(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual bool
+    hook_last_transaction_failed(hook_key) const noexcept {
         const Transaction *p = parent();
-        return p != nullptr && p->last_transaction_failed();
+        return p != nullptr && p->hook_last_transaction_failed(hook_key{});
     }
 
     /// At its turn -- `block_open`: the status of the last ReadyForQuery says a block is open --, a node that carries a
     /// turn check (`turn_check_()`: a unit's or a stream's BEGIN, a stream's DECLARE, FETCH or CLOSE) decides whether
     /// what it queued goes on the wire: dropped, never sent, its owner told (Huly QB-1283).
     virtual void
-    at_its_turn_(bool /*block_open*/) {}
+    hook_at_its_turn(bool /*block_open*/, hook_key) {}
 
-    /// Whether this node decides at its turn (at_its_turn_()): a flag, read without a call on every statement's path.
+    /// Whether this node decides at its turn (hook_at_its_turn()): a flag, read without a call on every statement's path.
     [[nodiscard]] bool
     turn_check_() const noexcept {
         return _turn_check;
@@ -519,7 +529,7 @@ public:
     /// The BEGIN this node sent was answered BEGIN. The root calls it on the node whose statement is in flight; the node
     /// of a unit that watches the block it opens overrides it: sent only on an idle status, it opened it (Huly QB-1283).
     virtual void
-    on_block_begin_() noexcept {}
+    hook_on_block_begin(hook_key) noexcept {}
 
     /// The root keeps `watch` as the record of the block its statements now run in; a node forwards it up.
     virtual void
@@ -531,15 +541,20 @@ public:
     /// dropped (-1): the root counts them, so that a unit that begins meanwhile is refused before it sends anything
     /// (Huly QB-1283). A node forwards it up.
     virtual void
-    note_block_begin_(int delta) noexcept {
+    hook_note_block_begin(int delta, hook_key) noexcept {
         if (_parent != nullptr)
-            _parent->note_block_begin_(delta);
+            _parent->hook_note_block_begin(delta, hook_key{});
     }
-    /// Whether a unit's BEGIN is queued on the connection and not answered yet (note_block_begin_()).
-    [[nodiscard]] virtual bool
+    /// Whether a unit's BEGIN is queued on the connection and not answered yet (hook_note_block_begin()).
+    [[nodiscard]] bool
     block_begin_queued() const noexcept {
+        return hook_block_begin_queued(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual bool
+    hook_block_begin_queued(hook_key) const noexcept {
         const Transaction *p = parent();
-        return p != nullptr && p->block_begin_queued();
+        return p != nullptr && p->hook_block_begin_queued(hook_key{});
     }
 
 protected:
@@ -559,7 +574,7 @@ public:
         const Transaction *t = this;
         while (t->parent() != nullptr)
             t = t->parent();
-        return t->sessions_ended_();
+        return t->hook_sessions_ended(hook_key{});
     }
 
     /// How many transaction blocks the connection has seen end, read on the root: a stream sends nothing for a cursor
@@ -569,15 +584,20 @@ public:
         const Transaction *t = this;
         while (t->parent() != nullptr)
             t = t->parent();
-        return t->block_ends_();
+        return t->hook_block_ends(hook_key{});
     }
 
     /// Whether the block in progress on the connection has an owner -- a unit or a stream that opened it and ends it --,
     /// rather than plain SQL (Huly QB-1283).
-    [[nodiscard]] virtual bool
+    [[nodiscard]] bool
     block_owned() const noexcept {
+        return hook_block_owned(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual bool
+    hook_block_owned(hook_key) const noexcept {
         const Transaction *p = parent();
-        return p != nullptr && p->block_owned();
+        return p != nullptr && p->hook_block_owned(hook_key{});
     }
 
     /// The owner of `watch` is gone -- a unit's frame, or the last stream of the streams' block, destroyed: the root ends
@@ -591,26 +611,36 @@ public:
     /**
      * @brief Whether the connection is calling back while it is not ready: a drain on the stack, or a hook or callback
      *        of it made while its state is not ready (a session that ended, or one not begun yet).
-     * @details The root `Database` overrides it; `await()` reads it on the connection, whatever node awaits: made
+     * @details The root `Database` answers it; `await()` reads it on the connection, whatever node awaits: made
      *          there, `await()` leaves that node's error() and result as it found them -- the connection's word and the
      *          drain's failure; its status is still its own record (await_frame). A hook of a live session is not this
      *          (Huly QB-1283).
      */
-    [[nodiscard]] virtual bool
+    [[nodiscard]] bool
     calling_back() const noexcept {
+        return hook_calling_back(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual bool
+    hook_calling_back(hook_key) const noexcept {
         return false;
     }
 
     /**
      * @brief Why an `await()` made now, that finds work queued, could never return, or null; the root `Database`
-     *        overrides it.
+     *        answers it.
      * @details Under a completion callback of its own connection the queue does not advance -- nothing is sent, and the
      *          drain of an ended session waits for the callback's return --, and under a handler of its read dispatch
      *          nothing of the connection is read until the handler returns: an `await()` that finds work queued on its
      *          node is refused at once with this reason; one that finds none returns as before (Huly QB-1283).
      */
-    [[nodiscard]] virtual char const *
+    [[nodiscard]] char const *
     refuses_await() const noexcept {
+        return hook_refuses_await(hook_key{});
+    }
+    /// What the root answers it with: the Database overrides it.
+    [[nodiscard]] virtual char const *
+    hook_refuses_await(hook_key) const noexcept {
         return nullptr;
     }
 
@@ -1273,7 +1303,7 @@ protected:
     /// loop run since, in the same event handler or tick callback: the await() chained on that call reports it, whatever
     /// that statement's callback queued (`execute(...).await()`); any other is told to its own caller only (Huly QB-1283).
     [[nodiscard]] virtual bool
-    failed_in_call_() const noexcept {
+    hook_failed_in_call(hook_key) const noexcept {
         return false;
     }
 };

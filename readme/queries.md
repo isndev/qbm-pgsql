@@ -323,7 +323,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5241-5441,5266-5307,5309-5312,5402-5433,4884-4892, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2060,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4924-4930 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5241-5441,5266-5307,5309-5312,5402-5433,4884-4892, qbm/pgsql/src/qbm/pgsql/commands.h:2047-2060,756-762,795-807, qbm/pgsql/src/qbm/pgsql/pgsql.h:4938-4944 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 

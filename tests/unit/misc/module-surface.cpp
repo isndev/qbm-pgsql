@@ -13,6 +13,7 @@
  * Licensed under the Apache License, Version 2.0 (the "License").
  */
 
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <gtest/gtest.h>
@@ -27,6 +28,60 @@ using namespace qb::pg;
 namespace qb::pg {
 void init();
 }
+
+// ---------------------------------------------------------------------------
+// What a program written for 3.3.0 may declare in a class of its own on the module's classes: none of these names was the
+// module's. A virtual function of the module with the same name and parameters refuses the class (another return type), or
+// is overridden by its member with no diagnostic (the same one). They compile here, and none is called in the module's
+// place: AMemberOfTheProgramsClassIsNeverTheLibrarysHook (startup-error.cpp) runs them (Huly QB-1283).
+// ---------------------------------------------------------------------------
+namespace module_surface_test {
+struct answer {};
+
+template <typename Base>
+struct program_class : Base {
+    using Base::Base;
+    using node = qb::pg::detail::Transaction;
+
+    answer failed_() noexcept;
+    answer recovers_() const noexcept;
+    answer await_frames_() noexcept;
+    answer connection_ready_() const noexcept;
+    answer sessions_ended_() const noexcept;
+    answer sessions_begun_() const noexcept;
+    answer block_ends_() const noexcept;
+    answer failed_block() const noexcept;
+    answer closer() const noexcept;
+    answer keep(std::unique_ptr<node>) noexcept;
+    answer kept() const noexcept;
+    answer refusal_observer_() noexcept;
+    answer keep_found_cause_(error::db_error const &) noexcept;
+    answer found_cause_() const noexcept;
+    answer forget_found_cause_() noexcept;
+    answer failed_in_call_() const noexcept;
+    answer in_failed_transaction() const noexcept;
+    answer last_transaction_failed() const noexcept;
+    answer at_its_turn_(bool);
+    answer on_block_begin_() noexcept;
+    answer note_block_begin_(int) noexcept;
+    answer block_begin_queued() const noexcept;
+    answer block_owned() const noexcept;
+    answer calling_back() const noexcept;
+    answer refuses_await() const noexcept;
+};
+static_assert(sizeof(program_class<qb::pg::tcp::database>) == sizeof(qb::pg::tcp::database));
+static_assert(sizeof(program_class<qb::pg::transaction>) == sizeof(qb::pg::transaction));
+
+struct program_query : qb::pg::detail::ISqlQuery {
+    answer prepared_statement() const noexcept;
+};
+static_assert(sizeof(program_query) == sizeof(qb::pg::detail::ISqlQuery));
+
+struct program_observer : qb::pg::detail::drained_query_observer {
+    answer on_drained_node() noexcept;
+};
+static_assert(sizeof(program_observer) == sizeof(qb::pg::detail::drained_query_observer));
+} // namespace module_surface_test
 
 // ---------------------------------------------------------------------------
 // qb::pg::init() initializes the module field reader.

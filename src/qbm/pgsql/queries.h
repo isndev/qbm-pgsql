@@ -45,6 +45,13 @@
 namespace qb::pg::detail {
 using namespace qb::pg;
 
+/// The last parameter of every virtual function (`hook_...`) that ISqlQuery, Transaction and drained_query_observer gained
+/// after 3.3.0. A class a program wrote on one of them for 3.3.0 cannot name it: no member of such a class overrides a hook,
+/// whatever its name, and none is called in the library's place (Huly QB-1283).
+struct hook_key {
+    explicit hook_key() = default;
+};
+
 /**
  * @brief Structure for storing a prepared query definition
  *
@@ -531,7 +538,7 @@ public:
      * @return std::string_view The statement's name, valid as long as the query
      */
     [[nodiscard]] virtual std::string_view
-    prepared_statement() const noexcept {
+    hook_prepared_statement(hook_key) const noexcept {
         return {};
     }
 };
@@ -1036,7 +1043,7 @@ public:
     }
 
     [[nodiscard]] std::string_view
-    prepared_statement() const noexcept final {
+    hook_prepared_statement(hook_key) const noexcept final {
         return _query_name;
     }
 
