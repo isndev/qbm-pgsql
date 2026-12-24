@@ -438,7 +438,7 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place, appending bounds and elements to one output string without a typed vector or
 a string per element (Huly QB-1087). For `text[]` and `varchar[]` it preserves each dimension
 and quotes only empty strings, case-insensitive `NULL` and elements with whitespace or array syntax.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-618; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -1059,11 +1059,10 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
 - **`results.json()` stringifies every present cell** — numbers/bools become JSON
   strings, not native JSON types. Binary scalars are decoded by OID; JSONB keeps
   PostgreSQL's canonical text exactly, including long decimals and array shape.
-  BYTEA uses `\x` hex, one-dimensional arrays preserve NULL elements and non-1
-  lower bounds (`[lower:upper]=...`), and SQL NULL becomes JSON null. Multi-dimensional
-  binary arrays work for `text[]` and `varchar[]`. Other multi-dimensional binary arrays
-  and unsupported binary OIDs throw. Each exported row owns its values and moves into the output array;
-  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:717-732 -->
+  BYTEA uses `\x` hex, SQL NULL becomes JSON null and supported binary arrays retain
+  up to six dimensions and NULL elements. If any lower bound differs from 1,
+  all bounds precede the literal (`[1:2][0:1]={{1,NULL},{3,4}}`). Unsupported binary OIDs throw.
+  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:671-686 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

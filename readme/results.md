@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:717-732`).
+(`resultset.cpp:671-686`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,16 +330,16 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:717-732 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:671-686 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
 Text-format columns keep PostgreSQL's text bytes. Binary scalars use their OID's type converter: BYTEA becomes `\x`
 hex. Binary JSONB checks the version byte and copies PostgreSQL's canonical JSON text exactly, including pair arrays,
-whitespace, and long decimals. One-dimensional binary arrays become PostgreSQL array literals with NULL elements and
-non-1 lower bounds preserved (`[0:2]={1,2,3}`). Binary `text[]` and `varchar[]` also retain multiple dimensions. Their elements are
-quoted only for empty strings, case-insensitive `NULL`, whitespace or array syntax. Other multi-dimensional binary
-arrays throw `error::field_type_mismatch`. Unsupported binary OIDs, malformed JSONB versions and overflowing
+whitespace, and long decimals. Supported binary arrays retain their shape up to six dimensions, including NULL elements.
+If any lower bound differs from 1, the literal includes every dimension's bounds (`[1:2][0:1]={{1,NULL},{3,4}}`).
+Binary `text[]` and `varchar[]` elements are quoted only for empty strings, case-insensitive `NULL`, whitespace or array syntax.
+Unsupported binary OIDs, malformed JSONB versions and overflowing
 array bounds throw instead of exporting a changed value. `field.as<std::string>()` still exposes raw binary bytes when
 requested directly.
 This projection also covers binary UUID, timestamptz, NUMERIC, JSON and JSONB arrays. For JSON/JSONB arrays it
@@ -351,7 +351,7 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-618,717-732 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-569,671-686 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
+#include <initializer_list>
 #include <istream>
 #include <iterator>
 #include <limits>
@@ -888,19 +889,22 @@ TEST(ResultsetPopulated, JsonSerializationJsonArraysKeepExactElementText) {
     }
 }
 
-// One-dimensional array_send bytes: header, then each element (std::nullopt is SQL NULL).
+// array_send bytes. Each dimension has a length and a lower bound.
 static std::string
-array_wire(std::uint32_t element_oid, std::int32_t lower, const std::vector<std::optional<std::string>> &elements) {
+array_wire(std::uint32_t element_oid, std::initializer_list<std::pair<std::int32_t, std::int32_t>> dimensions,
+           const std::vector<std::optional<std::string>> &elements) {
     std::string wire;
     const auto  put = [&wire](std::uint32_t value) {
         for (unsigned shift : {24u, 16u, 8u, 0u})
             wire.push_back(static_cast<char>((value >> shift) & 0xffu));
     };
-    put(1);
+    put(static_cast<std::uint32_t>(dimensions.size()));
     put(1);
     put(element_oid);
-    put(static_cast<std::uint32_t>(elements.size()));
-    put(static_cast<std::uint32_t>(lower));
+    for (auto [length, lower] : dimensions) {
+        put(static_cast<std::uint32_t>(length));
+        put(static_cast<std::uint32_t>(lower));
+    }
     for (const auto &element : elements) {
         if (!element) {
             put(0xffffffffu);
@@ -912,13 +916,83 @@ array_wire(std::uint32_t element_oid, std::int32_t lower, const std::vector<std:
     return wire;
 }
 
-TEST(ResultsetPopulated, JsonTextArrays) {
-    const auto project = [](oid type, const std::string &wire) {
-        PopulatedResult pr({"a"}, {{wire}});
-        pr.impl.row_description()[0].type_oid    = type;
-        pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
-        return pr.rs().json()[0]["a"].get<std::string>();
+static std::string
+array_wire(std::uint32_t element_oid, std::int32_t lower, const std::vector<std::optional<std::string>> &elements) {
+    return array_wire(element_oid, {{static_cast<std::int32_t>(elements.size()), lower}}, elements);
+}
+
+static std::string
+project(oid type, const std::string &wire) {
+    PopulatedResult pr({"a"}, {{wire}});
+    pr.impl.row_description()[0].type_oid    = type;
+    pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
+    return pr.rs().json()[0]["a"].get<std::string>();
+}
+
+static std::string
+wire_bytes(std::string_view hex) {
+    const auto data = qb::pg::test::hex_to_bytes(hex);
+    return std::string(data.begin(), data.end());
+}
+
+TEST(ResultsetPopulated, JsonArrayDimensions) {
+    // One present value per element codec. Include array quoting in the expected spelling.
+    const struct {
+        oid         type;
+        const char *hex;
+        const char *text;
+    } cases[] = {
+        {oid::boolean, "01", "t"},
+        {oid::int2, "fffe", "-2"},
+        {oid::int4, "00000003", "3"},
+        {oid::int8, "7fffffffffffffff", "9223372036854775807"},
+        {oid::float4, "3fc00000", "1.5"},
+        {oid::float8, "3ff8000000000000", "1.5"},
+        {oid::numeric, "000200000000000200011388", "1.50"},
+        {oid::uuid, "00000000000000000000000000000001", "00000000-0000-0000-0000-000000000001"},
+        {oid::text, "622063", R"("b c")"},
+        {oid::varchar, "782279", R"("x\"y")"},
+        {oid::timestamptz, "0002cd034c341920", R"("2024-12-24 14:00:00.5+00")"},
+        {oid::timestamp, "0002cd034c304890", R"("2024-12-24 14:00:00.25")"},
+        {oid::time, "0000000c2a131060", "14:30:45.5"},
+        {oid::timetz, "0000000c2a131060ffffb2a8", "14:30:45.5+05:30"},
+        {oid::interval, "00000000000000000000000100000000", R"("1 day")"},
+        {oid::json, "7b2261223a20317d", R"("{\"a\": 1}")"},
+        {oid::jsonb, "015b312c20325d", R"("[1, 2]")"}
     };
+    for (const auto &[type, hex, text] : cases) {
+        const auto id = static_cast<std::uint32_t>(type);
+        SCOPED_TRACE(id);
+        const auto        array = array_oid_for_element(type);
+        const auto        value = wire_bytes(hex);
+        const std::string pair  = std::string("{") + text + ",NULL}";
+        EXPECT_EQ(project(array, array_wire(id, {}, {})), "{}");
+        EXPECT_EQ(project(array, array_wire(id, 0, {value, std::nullopt})), "[0:1]=" + pair);
+        EXPECT_NO_THROW(EXPECT_EQ(project(array, array_wire(id, {{2, 1}, {2, -1}}, {value, std::nullopt, std::nullopt, value})),
+                                  "[1:2][-1:0]={" + pair + ",{NULL," + text + "}}"));
+        EXPECT_NO_THROW(EXPECT_EQ(project(array, array_wire(id, {{2, 1}, {1, 1}, {2, 1}}, {value, std::nullopt, std::nullopt, value})),
+                                  "{{" + pair + "},{{NULL," + text + "}}}"));
+    }
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{1, 1}, {1, 1}, {1, 1}, {1, 1}}, {std::nullopt})), "{{{{NULL}}}}");
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}}, {std::nullopt})), "{{{{{NULL}}}}}");
+    const auto six = array_wire(23, {{1, -2}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {2, 3}}, {wire_bytes("00000001"), std::nullopt});
+    EXPECT_EQ(project(oid::int4_array, six), "[-2:-2][1:1][1:1][1:1][1:1][3:4]={{{{{{1,NULL}}}}}}");
+}
+
+TEST(ResultsetPopulated, JsonArrayFraming) {
+    const auto valid = array_wire(23, {{1, 1}, {2, 1}}, {wire_bytes("00000001"), std::nullopt});
+    for (std::size_t n = 0; n < valid.size(); ++n)
+        EXPECT_THROW((void) project(oid::int4_array, valid.substr(0, n)), error::client_error) << n;
+    for (const auto &bad :
+         {wire_bytes("ffffffff0000000000000017"), array_wire(23, {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}}, {std::nullopt}),
+          array_wire(23, {{0, 1}, {2, 1}}, {}), array_wire(23, {{-1, 1}}, {}), array_wire(23, {{2, 1}, {2, 1}}, {std::nullopt, std::nullopt}),
+          array_wire(23, {{INT32_MAX, 1}, {INT32_MAX, 1}}, {std::nullopt}),
+          array_wire(23, {{1, 1}, {2, INT32_MAX}}, {std::nullopt, std::nullopt}), array_wire(23, {}, {}) + "x", valid + "x",
+          array_wire(23, {{1, 1}}, {}) + wire_bytes("fffffffe"), array_wire(23, {{1, 1}}, {}) + wire_bytes("7fffffff01")})
+        EXPECT_THROW((void) project(oid::int4_array, bad), error::client_error);
+}
+
+TEST(ResultsetPopulated, JsonTextArrays) {
     const std::pair<const char *, const char *> elements[] = {
         {"a", "{a}"},           {"b c", "{\"b c\"}"},   {"", "{\"\"}"},           {"NULL", "{\"NULL\"}"},
         {"null", "{\"null\"}"}, {"Null", "{\"Null\"}"}, {"nul", "{nul}"},         {"a,b", "{\"a,b\"}"},
@@ -1063,7 +1137,8 @@ TEST(ResultsetPopulated, JsonSerializationRejectsInvalidJsonbVersionAndArrayBoun
     PopulatedResult two_dims({"arr"}, {{std::string(multidim.begin(), multidim.end())}});
     two_dims.impl.row_description()[0].type_oid    = oid::int4_array;
     two_dims.impl.row_description()[0].format_code = protocol_data_format::Binary;
-    EXPECT_THROW(two_dims.rs().json(), error::field_type_mismatch);
+    EXPECT_EQ(two_dims.rs().json()[0]["arr"], "{{1,2,3},{4,5,6}}");
+    EXPECT_THROW((void) two_dims.rs()[0][0].as<std::vector<integer>>(), error::field_type_mismatch);
 
     const std::pair<oid, const char *> malformed_arrays[] = {
         // JSONB version 2, version 1 without JSON text, and a zero-length element.
@@ -1089,10 +1164,8 @@ TEST(ResultsetPopulated, JsonSerializationRejectsInvalidJsonbVersionAndArrayBoun
         EXPECT_THROW(pr.rs().json(), error::client_error);
     }
     for (oid type : {oid::json_array, oid::jsonb_array}) {
-        PopulatedResult pr({"array"}, {{std::string(multidim.begin(), multidim.end())}});
-        pr.impl.row_description()[0].type_oid    = type;
-        pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
-        EXPECT_THROW(pr.rs().json(), error::field_type_mismatch);
+        const auto id = type == oid::json_array ? 114u : 3802u;
+        EXPECT_THROW((void) project(type, array_wire(id, {{1, 1}, {1, 1}}, {""})), error::client_error);
     }
 }
 

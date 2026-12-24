@@ -174,6 +174,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`results.json()` preserves the shape of every supported binary array.** It writes up to six dimensions,
+  including all lower bounds when any differs from 1. For example, a binary `int4[]` can read as
+  `[1:2][0:1]={{1,NULL},{3,4}}` where 3.3.0 throws `field_type_mismatch`. Typed vectors remain one-dimensional.
+
 - **`results.json()` quotes binary `text[]` and `varchar[]` elements only where PostgreSQL does.** For example,
   `{apple,banana}` replaces 3.3.0's `{"apple","banana"}`. The literal keeps array dimensions, bounds and SQL NULLs.
 
