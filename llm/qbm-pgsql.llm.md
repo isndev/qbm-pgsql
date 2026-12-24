@@ -435,7 +435,7 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
 appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
 without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:424-500; src/qbm/pgsql/type_converter.cpp:846-919,1052-1075; src/qbm/pgsql/type_converter.h:1721-1737 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:846-919,1052-1075; src/qbm/pgsql/type_converter.h:1721-1737 -->
 
 `qb::wall_time` text remains UTC with `+00` and six fractional digits when a fraction is present.
 <!-- src: src/qbm/pgsql/type_converter.cpp:392-410 -->
@@ -474,7 +474,7 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
   libstdc++ (nanoseconds) ends at 2262-04-11 -- `'9999-12-31'::timestamptz` throws on Linux.
   For a column that may hold one, SELECT `col::text` and read a `std::string`, or `col::date`
   and read a `qb::date` (every PostgreSQL date, 4714 BC to 5874897, on every platform; its own
-  infinities throw too). Bind "no end" as the text
+  infinities throw too). `results.json()` writes all of them. Bind "no end" as the text
   `infinity` with `$1::text::timestamptz`.
 - No conversion answers a default value: a text or a binary width that is not the type's throws
   `error::client_error`. `interval` reads from binary (prepared) results only.
@@ -1058,7 +1058,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   lower bounds (`[lower:upper]=...`), and SQL NULL becomes JSON null. A
   multi-dimensional array or unsupported binary OID throws instead of exporting
   a changed value. Each exported row owns its values and moves into the output array;
-  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:586-599 -->
+  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:610-623 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

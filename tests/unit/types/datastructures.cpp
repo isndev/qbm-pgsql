@@ -593,6 +593,56 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
         EXPECT_EQ(result[0][cell.name], cell.text) << cell.name;
 }
 
+// A date in json() is written from its value, not through qb::wall_time, which holds neither every date PostgreSQL does nor its
+// infinities: each row has its text, the same on every platform (Huly QB-1284). '9999-12-31' was the year 1816 on Linux.
+TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
+    using qb::pg::test::hex_to_bytes;
+    struct Cell {
+        oid         type;
+        const char *hex;
+        const char *text;
+    };
+    const Cell cells[] = {
+        {oid::timestamp, "0380e6f773642000", "9999-12-31 00:00:00"},
+        {oid::timestamptz, "0380e6f773642000", "9999-12-31 00:00:00+00"},
+        {oid::timestamptz, "0380e70b913b7fff", "9999-12-31 23:59:59.999999+00"},
+        {oid::timestamptz, "7fffff5bb3b29fff", "294276-12-31 23:59:59.999999+00"},
+        {oid::timestamptz, "fd0f7cc1411fa000", "-4713-11-24 00:00:00+00"}, // 4714 BC
+        {oid::timestamp, "ff1fe2ffc59c6000", "0001-01-01 00:00:00"},
+        {oid::timestamp, "7fffffffffffffff", "infinity"},
+        {oid::timestamp, "8000000000000000", "-infinity"},
+        {oid::timestamptz, "7fffffffffffffff", "infinity"},
+        {oid::timestamptz, "8000000000000000", "-infinity"},
+        {oid::date, "002c95d3", "9999-12-31"},
+        {oid::date, "7fda970c", "5874897-12-31"},
+        {oid::date, "fff49d7b", "-043-03-15"}, // 44 BC
+        {oid::date, "7fffffff", "infinity"},
+        {oid::date, "80000000", "-infinity"},
+        {oid::interval, "7fffffffffffffff7fffffff7fffffff", "infinity"},
+        {oid::interval, "80000000000000008000000080000000", "-infinity"},
+        {oid::timestamptz_array,
+         "0000000100000001000004a00000000500000001000000080380e6f773642000000000087fffffffffffffff000000088000000000000000ffffffff"
+         "000000080000000000000000",
+         "{\"9999-12-31 00:00:00+00\",infinity,-infinity,NULL,\"2000-01-01 00:00:00+00\"}"},
+    };
+
+    std::vector<std::string> names;
+    std::vector<std::string> values;
+    for (std::size_t i = 0; i < std::size(cells); ++i) {
+        names.emplace_back("c" + std::to_string(i));
+        const auto bytes = hex_to_bytes(cells[i].hex);
+        values.emplace_back(bytes.begin(), bytes.end());
+    }
+    PopulatedResult pr(std::move(names), {std::move(values)});
+    for (std::size_t i = 0; i < std::size(cells); ++i) {
+        pr.impl.row_description()[i].type_oid    = cells[i].type;
+        pr.impl.row_description()[i].format_code = protocol_data_format::Binary;
+    }
+    const auto result = pr.rs().json();
+    for (std::size_t i = 0; i < std::size(cells); ++i)
+        EXPECT_EQ(result[0]["c" + std::to_string(i)], cells[i].text) << cells[i].hex;
+}
+
 TEST(ResultsetPopulated, JsonSerializationPreservesEmptyTextAndRejectsUnknownBinaryOid) {
     PopulatedResult pr({"empty", "null", "unknown"}, {{"", "", "raw"}}, {false, true, false});
     auto           &desc = pr.impl.row_description();
