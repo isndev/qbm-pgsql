@@ -352,7 +352,8 @@ object may be gone before the answer --, with the type the name has, const inclu
 object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares the
 caller's object instead: it must then live until the last call. A named callable is kept by reference when its type
 cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that is not final (a copy
-could slice it): keep it alive until its last call, or move it in.
+could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by the type it is named
+with, as in 3.3.0: `std::move` of a reference to a base class moves the base alone.
 <!-- src: src/qbm/pgsql/commands.h:33-48 -->
 
 ### `then` / `success` / `error` chaining
