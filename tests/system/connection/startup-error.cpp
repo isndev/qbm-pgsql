@@ -1232,15 +1232,15 @@ failing_query_hook(qb::pg::handshake_session &hs) {
 
 #ifndef _WIN32
 /// A Unix-domain listener that plays the server, as `Backend` does on loopback TCP: one connection per script.
-/// The socket lives in the temporary directory and is removed with the backend.
+/// The socket lives in the temporary directory, its name ending in `suffix`, and is removed with the backend.
 class UdsBackend {
 public:
-    explicit UdsBackend(std::vector<Script> scripts)
+    explicit UdsBackend(std::vector<Script> scripts, std::string const &suffix = ".sock")
         : _scripts(std::move(scripts)) {
         static std::atomic<int> sequence{0};
         _path = std::filesystem::temp_directory_path()
                 / ("qbpg-uds-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 100000000) + "-"
-                   + std::to_string(sequence++) + ".sock");
+                   + std::to_string(sequence++) + suffix);
         std::error_code ignored;
         std::filesystem::remove(_path, ignored);
         _listening = _listener.listen_un(_path) == 0;
@@ -1267,8 +1267,8 @@ public:
         return _listening;
     }
     [[nodiscard]] std::string
-    dsn() const {
-        return "unix://test:test@" + _path.string() + "[test]";
+    dsn(std::string const &scheme = "unix") const {
+        return scheme + "://test:test@" + _path.string() + "[test]";
     }
     [[nodiscard]] int
     startups() const noexcept {
@@ -9931,6 +9931,41 @@ TEST(PgsqlStartupError, TheKeepaliveAskedForLastIsEveryLaterLinks) {
     backend.join();
     EXPECT_TRUE(backend.scripted());
 }
+
+#ifndef _WIN32
+// A Unix socket is dialled by either spelling of its scheme -- `socket`, the documents' own, which qb-io does not know and
+// which connected nowhere through 3.3.0, and `unix` -- at every place the client dials: the first connection, cancel(),
+// cancel_async() and the reconnection run. On the ready connection the two spellings of one path are equal options; another
+// path is not. The path holds a `=` and two `:`, which are its own (Huly QB-1283).
+TEST(PgsqlStartupError, AUnixSocketIsDialledByEitherSpellingOfItsScheme) {
+    std::vector<std::uint8_t> key;
+    qb::pg::test::fake::put_i32(key, 4242); // the pid and the secret a CancelRequest carries
+    qb::pg::test::fake::put_i32(key, 77);
+    for (std::string const scheme : {"unix", "socket"}) {
+        SCOPED_TRACE(scheme);
+        const auto opened = together({authentication_ok(), qb::pg::test::fake::backend_msg('K', key), ready_for_query()});
+        UdsBackend backend({{say(opened), read_query()}, {}, {}, {say(opened), read_until_closed()}}, // a session, two cancels, a session
+                           "-a=b:c:d.sock");
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false));
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn(scheme)))) << db.error().what();
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn("unix")))) << "the same path, spelled unix";
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn("socket")))) << "the same path, spelled socket";
+        auto elsewhere = qb::pg::connection_options::parse(backend.dsn(scheme));
+        elsewhere.uri += "x";
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(elsewhere))) << "another path";
+        EXPECT_TRUE(db.cancel()) << "cancel() did not reach the socket";
+        EXPECT_TRUE(qb::io::async::run_sync(db.cancel_async())) << "cancel_async() did not reach the socket";
+        db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error); // read, then the link ends: the run dials again
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.startups() == 4 && db.is_connected(); }, kAnswerWait))
+            << "the reconnection run did not reach the socket: " << backend.startups() << " connections, " << db.error().what();
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait));
+        backend.join();
+    }
+}
+#endif // !_WIN32
 
 // The two options are read per attempt, from the options that attempt was given: a request seen on one link does not make
 // the next link's AuthenticationOk-alone a request (require_auth=password refuses the trust server after a link that asked

@@ -116,6 +116,26 @@ TEST(DsnParse, SocketSchemaPreservesPathInUri) {
     EXPECT_EQ(opts.database, "appdb");
 }
 
+/// A Unix socket's scheme has two spellings, `socket` and `unix` (qb-io's), read by one rule: the path is kept as it is
+/// written, its `=` and its `:` -- two in the directory a Cloud SQL proxy makes, which no address holds -- with
+/// credentials before it or not, and the scheme is the one the string wrote (Huly QB-1283).
+TEST(DsnParse, AUnixSocketsPathIsKeptByEitherSpellingOfItsScheme) {
+    for (std::string const scheme : {"socket", "unix"})
+        for (std::string const path : {"/tmp/.s.PGSQL.5432", "/tmp/a=b/.s.PGSQL.5432", "/cloudsql/project:region:instance/.s.PGSQL.5432"})
+            for (std::string const credentials : {"", "u:p@"}) {
+                const std::string dsn = scheme + "://" + credentials + path + "[db]";
+                SCOPED_TRACE(dsn);
+                connection_options opts;
+                ASSERT_NO_THROW(opts = parse(dsn));
+                EXPECT_EQ(opts.schema, scheme);
+                EXPECT_EQ(opts.uri, path);
+                EXPECT_EQ(opts.database, "db");
+                EXPECT_EQ(opts.user, credentials.empty() ? "" : "u");
+            }
+    EXPECT_NE(refusal_of("unix:///tmp/.s.PGSQL.5432?require_auth=none[db]").find("a '?' list in the host and port"), std::string::npos);
+    EXPECT_NE(refusal_of("unix://u:p@tmp/a=b[db]").find("a socket's path that begins with '/'"), std::string::npos);
+}
+
 /// `ssl://` is a valid schema string (verification mode itself defaults to `none`).
 TEST(DsnParse, SslSchemaParsedAsSchemaString) {
     const auto opts = parse("ssl://localhost:5432[secure]");
