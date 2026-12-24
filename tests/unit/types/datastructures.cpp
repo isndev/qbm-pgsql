@@ -14,6 +14,10 @@
  * Licensed under the Apache License, Version 2.0 (the "License").
  */
 
+// The first include: the header stands alone, as every header of the module does. It did not compile, in 3.3.0 too, and no
+// header of the module includes it (Huly QB-1283).
+#include <qbm/pgsql/field_handler.h>
+
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -143,6 +147,32 @@ TEST(ResultsetPopulated, RowAndFieldAccessByIndexAndName) {
     // index_of_name found + npos for missing.
     EXPECT_EQ(rs.index_of_name("name"), 1u);
     EXPECT_EQ(rs.index_of_name("missing"), resultset::npos);
+}
+
+// field_handler.h: a field, or a whole row, converted as `field::as()` does; NULL told apart from a value.
+TEST(ResultsetPopulated, FieldHandlerConvertsAFieldAndARow) {
+    PopulatedResult pr({"id", "name", "score"}, {{"1", "alice", "2.5"}, {"2", "", ""}}, {false, false, false, false, true, true});
+    resultset       rs = pr.rs();
+
+    EXPECT_EQ(qb::pg::get<int>(rs[0][0]), 1);
+    EXPECT_EQ(qb::pg::get<std::string>(rs[0][1]), "alice");
+    EXPECT_EQ(qb::pg::get<std::optional<double>>(rs[0][2]), 2.5);
+    EXPECT_EQ(qb::pg::get<std::optional<double>>(rs[1][2]), std::nullopt);
+    EXPECT_THROW((void) qb::pg::get<std::string>(rs[1][1]), error::field_is_null);
+
+    int id = 0;
+    EXPECT_TRUE(qb::pg::get(rs[1][0], id));
+    EXPECT_EQ(id, 2);
+    std::string name = "as it was";
+    EXPECT_FALSE(qb::pg::get(rs[1][1], name)) << "NULL";
+    EXPECT_EQ(name, "as it was");
+    std::optional<double> score = 1.0;
+    EXPECT_TRUE(qb::pg::get(rs[1][2], score)) << "an optional always succeeds";
+    EXPECT_EQ(score, std::nullopt);
+
+    std::tuple<int, std::string, std::optional<double>> values;
+    qb::pg::convert_to(rs[0], values);
+    EXPECT_EQ(values, (std::tuple<int, std::string, std::optional<double>>{1, "alice", 2.5}));
 }
 
 // at() range-checking: valid index returns the row, out-of-range throws.

@@ -22,6 +22,9 @@
  */
 #pragma once
 
+#include <exception>
+#include <initializer_list>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -29,9 +32,6 @@
 #include "./resultset.h"
 
 namespace qb::pg {
-
-// Forward declarations
-class resultset;
 
 namespace detail {
 
@@ -61,9 +61,7 @@ public:
      *
      * The conversion process:
      * 1. Checks if the field is NULL and handles accordingly
-     * 2. Determines if the field data is in binary or text format
-     * 3. Extracts the raw field data into a buffer
-     * 4. Passes the buffer to the appropriate deserializer
+     * 2. Converts the field's bytes as `resultset::field::as()` does, in the format the field came in
      *
      * @tparam T Target C++ type to deserialize to
      * @param field Field reference from resultset
@@ -74,19 +72,12 @@ public:
      */
     template <typename T>
     static T
-    as(const typename resultset::field &field) {
-        if (field.is_null()) {
-            if constexpr (ParamUnserializer::template is_optional<T>::value) {
-                return T{};
-            } else {
-                throw field_is_null();
-            }
+    as(class resultset::field const &field) {
+        if constexpr (!ParamUnserializer::is_optional<T>::value) {
+            if (field.is_null())
+                throw error::field_is_null();
         }
-
-        field_buffer buffer    = field.input_buffer();
-        bool         is_binary = is_binary_format(field);
-
-        return ParamUnserializer::template deserialize<T>(buffer, is_binary);
+        return field.template as<T>();
     }
 
     /**
@@ -109,7 +100,7 @@ public:
      */
     template <typename T>
     static bool
-    to(const typename resultset::field &field, T &value) {
+    to(class resultset::field const &field, T &value) {
         // OPTIMIZED: Check for null without throwing exception (P0-5 fix)
         // Previously used try/catch which is expensive for normal control flow
         if (field.is_null()) {
@@ -138,7 +129,7 @@ public:
      */
     template <typename T>
     static bool
-    to(const typename resultset::field &field, std::optional<T> &value) {
+    to(class resultset::field const &field, std::optional<T> &value) {
         if (field.is_null()) {
             value = std::nullopt;
         } else {
@@ -199,27 +190,6 @@ private:
     convert_row_to_tuple_impl(const resultset::row &row, Tuple &tuple, std::index_sequence<Is...>) {
         (void) std::initializer_list<int>{(to(row[Is], std::get<Is>(tuple)), 0)...};
     }
-
-    /**
-     * @brief Check if field data is in binary format
-     *
-     * Determines whether the field's data is in PostgreSQL binary format or text format
-     * by examining the format code in the field description. This affects how the
-     * data should be interpreted during conversion.
-     *
-     * Format codes:
-     * - 0: Text format (ASCII representation)
-     * - 1: Binary format (native PostgreSQL binary representation)
-     *
-     * @param field Field reference to check
-     * @return true if binary format (1), false if text format (0)
-     */
-    static bool
-    is_binary_format(const typename resultset::field &field) {
-        // Get format code from field description
-        // Format code 0 = text, 1 = binary
-        return field.description().format_code == pg::protocol_data_format::Binary;
-    }
 };
 
 } // namespace detail
@@ -274,7 +244,7 @@ convert_to(const resultset::row &row, std::tuple<T...> &tuple) {
  */
 template <typename T>
 inline T
-get(const typename resultset::field &field) {
+get(class resultset::field const &field) {
     return detail::FieldHandler::template as<T>(field);
 }
 
@@ -306,66 +276,8 @@ get(const typename resultset::field &field) {
  */
 template <typename T>
 inline bool
-get(const typename resultset::field &field, T &value) {
-    return detail::FieldHandler::template to<T>(field, value);
-}
-
-} // namespace qb::pg
-
-// Add extension method to resultset::row
-namespace qb::pg {
-
-/**
- * @brief Extension method for resultset::row to convert to a tuple
- *
- * Adds a to<>() method to the resultset::row class that converts the
- * entire row to a tuple of the specified types. This enables structured
- * binding and direct conversion of query results.
- *
- * Example usage:
- * ```cpp
- * // Convert directly to a tuple
- * std::tuple<int, std::string, std::optional<double>> values;
- * row.to(values);
- *
- * // Use with structured binding (C++17)
- * auto [id, name, score] = std::tuple<int, std::string, std::optional<double>>{};
- * row.to(std::tie(id, name, score));
- * ```
- *
- * @tparam T Pack of types for each tuple element
- * @param tuple Output tuple to receive the converted values
- */
-template <typename... T>
-inline void
-resultset::row::to(std::tuple<T...> &tuple) const {
-    detail::FieldHandler::convert_row_to_tuple(*this, tuple);
-}
-
-/**
- * @brief Extension method for resultset::row to convert to a tuple of references
- *
- * Variant that supports tuples of references, allowing direct placement of
- * field values into existing variables. This is particularly useful with
- * std::tie() to unpack row values into separate variables.
- *
- * Example usage:
- * ```cpp
- * int id;
- * std::string name;
- * std::optional<double> score;
- *
- * // Unpack row into variables
- * row.to(std::tie(id, name, score));
- * ```
- *
- * @tparam T Pack of reference types
- * @param tuple Tuple of references to receive the converted values
- */
-template <typename... T>
-inline void
-resultset::row::to(std::tuple<T &...> tuple) const {
-    detail::FieldHandler::convert_row_to_tuple(*this, tuple);
+get(class resultset::field const &field, T &value) {
+    return detail::FieldHandler::to(field, value);
 }
 
 } // namespace qb::pg

@@ -636,9 +636,9 @@ readable. A rejected input may already have allocated an owning DOM prefix; unwi
 destroys it and never returns it. Canonical-text accessors retain their ownership rules.
 
 There are **no** global `qb::pg::get<T>(field)` / `qb::pg::get(field, T&)` helpers. Two such
-templates are written in `qbm/pgsql/src/qbm/pgsql/field_handler.h`, but that file is dead — no
-translation unit includes it, it does not compile on its own, and as of 3.0 it is excluded from
-the install, so it is not in a consumer's prefix at all. Use `field.as<T>()` / `field.to(val)`
+templates are written in `qbm/pgsql/src/qbm/pgsql/field_handler.h`, but that file is no part of the
+public surface — no header of the module includes it, and as of 3.0 it is excluded from the
+install, so it is not in a consumer's prefix at all. Use `field.as<T>()` / `field.to(val)`
 above.
 
 ### `qb::pg::field_description`
