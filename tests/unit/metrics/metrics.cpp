@@ -5,6 +5,17 @@
 #include <qbm/pgsql/metrics.h>
 
 namespace pgsql_metrics_test {
+/// A positional initializer of the twelve members 3.3.0 had, as a test double writes it: each gets its own value, and a
+/// counter added since -- appended after them -- its default. One added between them does not compile here (Huly QB-1283).
+constexpr qb::pg::stats in330{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, std::chrono::milliseconds(12)};
+static_assert(in330.queries == 1 && in330.errors == 2 && in330.bytes_sent == 3 && in330.bytes_received == 4 && in330.notifications_received == 5
+              && in330.notifications_dropped == 6 && in330.prepared_hits == 7 && in330.prepared_misses == 8 && in330.prepared_evicted == 9
+              && in330.reconnects == 10 && in330.gaps == 11 && in330.last_query_duration == std::chrono::milliseconds(12));
+static_assert(in330.prepared_replans == 0);
+/// And of its eleven counts alone, which compiles wherever a count is added: the last two are the ones it would shift.
+static_assert(qb::pg::stats{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}.reconnects == 10);
+static_assert(qb::pg::stats{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}.gaps == 11);
+
 TEST(PgsqlMetrics, CountersRemainExactAndDurationsUseSeconds) {
     qb::pg::stats           stats;
     constexpr std::uint64_t first = 9007199254740993ULL;

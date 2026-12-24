@@ -956,9 +956,10 @@ struct query_info {                      // stats.h:50
 struct stats {                           // stats.h:75
     std::uint64_t queries, errors, bytes_sent, bytes_received,
                   notifications_received, notifications_dropped,
-                  prepared_hits, prepared_misses, prepared_evicted, prepared_replans,
+                  prepared_hits, prepared_misses, prepared_evicted,
                   reconnects, gaps;                                   // all = 0
     qb::duration  last_query_duration{};
+    std::uint64_t prepared_replans;                                   // = 0; last: after 3.3.0's members
 };
 }
 ```
@@ -979,7 +980,7 @@ struct stats {                           // stats.h:75
 `void qb::metrics::describe(qb::metrics::snapshot&, qb::pg::stats const&, qb::metrics::label_set labels)`.
 Explicit include, not part of the `pgsql.h` umbrella. Out-of-line in `qbm::pgsql`; no
 HTTP dependency, hook installation or clock reads. Emits exact integer counters named
-`qb_pgsql_<field>_total` for all eleven integer fields above, and gauge
+`qb_pgsql_<field>_total` for all twelve integer fields above, and gauge
 `qb_pgsql_last_query_duration_seconds` (chrono seconds, initial zero means unobserved).
 Caller supplies stable labels distinguishing sources; canonicalize sums equal label sets,
 which is unsuitable for unrelated last-duration gauges. _(metrics.h:21)_
