@@ -16705,10 +16705,11 @@ struct Waiting : qb::pg::detail::Transaction {
     }
 };
 
-/// `call` with its allocation number `nth` (from 0) refused: whether it was asked for, and std::bad_alloc left the call.
+/// `call` with its allocation number `nth` (from 0) refused: whether it was asked for. std::bad_alloc then leaves the call,
+/// noted in `*left` if given.
 template <typename F>
 bool
-refused_at(int nth, F &&call) {
+refused_at(int nth, F &&call, bool *left = nullptr) {
     asked       = {};
     asked.below = ~std::size_t{0};
     spare       = nth;
@@ -16724,7 +16725,10 @@ refused_at(int nth, F &&call) {
     const bool never = refuse != 0;
     spare            = 0;
     refuse           = 0;
-    EXPECT_EQ(threw, !never) << "allocation " << nth << " was refused in the call and nobody was told";
+    if (left != nullptr)
+        *left = threw;
+    else
+        EXPECT_EQ(threw, !never) << "allocation " << nth << " was refused in the call and nobody was told";
     return !never;
 }
 
@@ -16797,18 +16801,20 @@ TEST(PgsqlStartupError, ABlockThatCannotBeQueuedLeavesTheQueueAsItWas) {
         EXPECT_EQ(opened, 0);
         EXPECT_EQ(alive, 0);
 
-        // No connection: refused, nothing queued, at whatever allocation.
+        // No connection: refused, nothing queued, at whatever allocation; the callback is told, or the call throws.
         Tx &closed = db;
         for (int nth = 0;; ++nth) {
             const int  before    = told;
-            const bool asked_for = refused_at(nth, [&] { one(closed); });
+            bool       threw     = false;
+            const bool asked_for = refused_at(nth, [&] { one(closed); }, &threw);
             EXPECT_EQ(alive, 0);
             EXPECT_EQ(Waiting::on(closed), 0u);
-            EXPECT_LE(told - before, 1);
-            if (!asked_for) {
-                EXPECT_EQ(told - before, 1);
+            if (threw)
+                EXPECT_LE(told - before, 1) << "allocation " << nth;
+            else
+                EXPECT_EQ(told - before, 1) << "allocation " << nth;
+            if (!asked_for)
                 break;
-            }
         }
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
     }
@@ -16851,28 +16857,41 @@ TEST(PgsqlStartupError, ABlockWhoseBeginCannotBeSentLeavesTheSessionGoing) {
     EXPECT_EQ(opened, 1);
     EXPECT_EQ(told, 0);
     EXPECT_EQ(s.backend.read(), expected + "BEGIN | INSERT INTO T VALUES (1) | COMMIT");
+
+    // The program ends the connection after the throw, nothing sent in between: nothing of the block is in flight, nor told.
+    for (int at = 0; at < nth; ++at) {
+        TxSession ended;
+        ASSERT_TRUE(refused_at(at, [&] {
+            ended.db.begin(Counted{[&opened](Tx &) { ++opened; }, alive}, Counted{[&told](qb::pg::error::db_error const &) { ++told; }, alive});
+        }));
+        ended.db.disconnect();
+        EXPECT_EQ(alive, 0) << "allocation " << at;
+        EXPECT_EQ(told, 0) << "allocation " << at;
+        EXPECT_EQ(ended.backend.read(), "");
+    }
+    EXPECT_EQ(opened, 1);
 }
 
 // The call that queues a block may first give an earlier statement its refusal, whose callback runs before the BEGIN
 // leaves: the block is queued whole by then. What that callback queues goes behind the block -- it went in front of its
 // closing node, into the block, and was committed with it --; what it throws reaches the caller once the BEGIN has left,
 // and the block goes on to its COMMIT, which was never queued. With another statement sent meanwhile, the BEGIN still
-// queued behind it, nothing of the block stays: the call threw. The earlier statements are the COMMIT of a block lost with
-// the session before and one that names an unknown prepared statement, left queued by a refusal whose text could not be
-// allocated (Huly QB-1283).
+// queued behind it, nothing of the block stays -- the call threw --, and what is queued on either side of it does. The
+// earlier statements are the COMMIT of a block lost with the session before and one that names an unknown prepared
+// statement, left queued by a refusal whose text could not be allocated (Huly QB-1283).
 TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
     using Tx = qb::pg::detail::Transaction;
     struct Row {
         char const *name;
-        bool        throws, between;
+        bool        queues, throws, between;
         char const *wire;
     };
     for (Row const &row :
-         {Row{"a callback that queues", false, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT | INSERT INTO T VALUES (2)"},
-          Row{"a callback that throws", true, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT"},
-          Row{"one that throws, a statement behind it", true, true, "INSERT INTO T VALUES (3)"}}) {
+         {Row{"a callback that queues", true, false, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT | INSERT INTO T VALUES (2)"},
+          Row{"a callback that throws", false, true, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT"},
+          Row{"both, a statement between them and the block", true, true, true, "INSERT INTO T VALUES (3) | INSERT INTO T VALUES (2)"}}) {
         SCOPED_TRACE(row.name);
         TxSession   first;
         TxResponder second;
@@ -16897,7 +16916,7 @@ TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns
         queue([&] {
             db.execute("COMMIT", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
                 ++refused;
-                if (!row.throws)
+                if (row.queues)
                     db.execute(insert(2), qb::pg::discard_query, qb::pg::discard_error);
             });
         });
