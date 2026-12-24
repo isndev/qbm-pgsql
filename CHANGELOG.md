@@ -174,6 +174,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
+  in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
   after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
   anything of it left: an unregistered prepared statement, the COMMIT of a block lost with its session -- whose error

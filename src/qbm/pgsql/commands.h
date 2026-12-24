@@ -1442,7 +1442,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
             throw error::query_error("SQL file not found: " + file_path.string());
 
         // Open and read the file
-        std::ifstream file(file_path);
+        std::ifstream file(file_path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
         if (!file.is_open())
             throw error::query_error("Cannot open SQL file: " + file_path.string());
 
@@ -1505,7 +1505,7 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
             throw error::query_error("SQL file not found: " + file_path.string());
 
         // Open and read the file
-        std::ifstream file(file_path);
+        std::ifstream file(file_path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
         if (!file.is_open())
             throw error::query_error("Cannot open SQL file: " + file_path.string());
 
@@ -1977,7 +1977,7 @@ Transaction::execute_file(const std::filesystem::path &file_path) {
                 complete(::qb::pg::Reply<resultset>::failure(error::query_error("SQL file not found: " + path.string())));
                 return;
             }
-            std::ifstream file(path);
+            std::ifstream file(path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
             if (!file.is_open()) {
                 complete(::qb::pg::Reply<resultset>::failure(error::query_error("Cannot open SQL file: " + path.string())));
                 return;
@@ -2004,7 +2004,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
                 complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("SQL file not found: " + path.string())));
                 return;
             }
-            std::ifstream file(path);
+            std::ifstream file(path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
             if (!file.is_open()) {
                 complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("Cannot open SQL file: " + path.string())));
                 return;
