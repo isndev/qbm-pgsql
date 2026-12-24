@@ -13616,7 +13616,7 @@ TEST(PgsqlStartupError, AUnitResumedAfterItsConnectionsDestructionIsToldItsLostP
 // told ok (nothing was committed), and ends the refusal; so does a BEGIN on the new session (Huly QB-1283).
 TEST(PgsqlStartupError, TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused) {
     const std::string refused =
-        "transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)";
+        "transaction block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)";
     struct Row {
         char const *then;
         char const *said;        ///< what each statement was told after the reconnection; R: the refusal
@@ -14057,7 +14057,7 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
         for (const std::size_t at : {std::size_t{2}, std::size_t{4}}) {
             EXPECT_EQ(parts[at].rfind("IN DOUBT: ", 0), 0u) << parts[at];
             EXPECT_NE(parts[at].find(row.exists), std::string::npos) << parts[at];
-            EXPECT_EQ(parts[at].find("nothing done since it began was committed"), std::string::npos) << parts[at];
+            EXPECT_EQ(parts[at].find("nothing done in that block, the last one of the session, was committed"), std::string::npos) << parts[at];
         }
         EXPECT_EQ(parts[4].find("IN DOUBT: query rejected"), 0u) << "the next session's COMMIT is refused, never sent: " << parts[4];
         EXPECT_EQ(parts[5], "ok") << "once: the COMMIT after it goes out";
@@ -14168,7 +14168,8 @@ TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) 
               Row{"INSERT; COMMIT", EndBy::statement, "INSERT INTO t VALUES (5); COMMIT", in_doubt, in_doubt},
               Row{"PREPARE TRANSACTION", EndBy::statement, "PREPARE TRANSACTION 'g'", prepared, prepared},
               Row{"a unit", EndBy::unit, "", in_doubt, ""},
-              Row{"SELECT", EndBy::statement, "SELECT 1", "database disconnected", "nothing done since it began was committed"}}) {
+              Row{"SELECT", EndBy::statement, "SELECT 1", "database disconnected",
+                  "nothing done in that block, the last one of the session, was committed"}}) {
             SCOPED_TRACE(std::string{server.name} + ", " + row.name);
             Backend first(
                 {{say(authentication_ok()), say(ready_for_query()), read_query(),
@@ -14264,9 +14265,13 @@ TEST(PgsqlStartupError, AStatementOfTheHookInFlightWhenTheReplayFailsIsToldOnce)
 // disconnects, by its success, under whose callback it does. What that string may have done to the block is not lost with
 // its answer: the next session's COMMIT is told the outcome is unknown, never that nothing was committed; and where the
 // server's word settles it -- the string rolled back or left the block, or a ReadyForQuery said the session is idle --, the
-// COMMIT is told that, or sent. The string itself is told the server's answer (Huly QB-1283).
+// COMMIT is told that, or sent. The string itself is told the server's answer, which says nothing of an end it carried: the
+// refusal says it, whatever block that string left open behind it, and where it left none. A block that had failed has its
+// COMMIT answered ROLLBACK, and the server goes on with the string: what the rest of it leaves is read the same way. A string
+// still in flight is read whole from the state it was sent in: the same words wherever its answer was cut (Huly QB-1283).
 TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown) {
     enum class Then { server_closes, disconnect_in_callback, disconnect_after };
+    enum class Sent { in_a_block, in_a_failed_block, idle }; ///< what the string was sent in
     struct Row {
         char const               *name;
         std::string               sql;
@@ -14274,10 +14279,13 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
         Then                      then;
         std::string               told; ///< the string's own answer: "ok", or an SQLSTATE
         std::string               next; ///< what the next session's COMMIT is told; empty: sent, ok
+        Sent                      sent = Sent::in_a_block;
     };
     const std::string cut = "INSERT INTO t VALUES (5); COMMIT; SELECT 1", in_doubt = "may have been committed";
-    const std::string lost     = "nothing done since it began was committed";
+    const std::string lost     = "nothing done in that block, the last one of the session, was committed";
     const auto        inserted = command_complete("INSERT 0 1"), committed = command_complete("COMMIT"), end = fatal("57P01", kAdminText);
+    const std::string prepared = "prepared transaction may exist on the server";
+    const auto        rolled = command_complete("ROLLBACK"), begun = command_complete("BEGIN"), gid = command_complete("PREPARE TRANSACTION");
     const auto        zero  = error_response("ERROR", "22012", "division by zero");
     auto              ready = [](char status) {
         return backend_msg('Z', {static_cast<std::uint8_t>(status)});
@@ -14294,7 +14302,68 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
           Row{"a FATAL answers a string that ends nothing", "INSERT INTO t VALUES (5); SELECT 1", end, Then::server_closes, "57P01", lost},
           Row{"a FATAL answers a ROLLBACK", "ROLLBACK", end, Then::server_closes, "57P01", lost},
           Row{"a FATAL after a COMMIT and a BEGIN", "INSERT INTO t VALUES (5); COMMIT; BEGIN; SELECT 1",
-              together({inserted, committed, command_complete("BEGIN"), end}), Then::server_closes, "57P01", lost},
+              together({inserted, committed, begun, end}), Then::server_closes, "57P01", in_doubt},
+          Row{"a FATAL, no tag before it, a BEGIN behind the COMMIT", "COMMIT; BEGIN; SELECT 1", end, Then::server_closes, "57P01", in_doubt},
+          Row{"a FATAL after a COMMIT AND CHAIN", "COMMIT AND CHAIN; SELECT 1", together({committed, end}), Then::server_closes, "57P01",
+              in_doubt},
+          Row{"a FATAL after a PREPARE TRANSACTION and a BEGIN", "PREPARE TRANSACTION 'g'; BEGIN; SELECT 1", together({gid, begun, end}),
+              Then::server_closes, "57P01", prepared},
+          Row{"a FATAL, no tag before it, a PREPARE TRANSACTION behind a COMMIT",
+              "COMMIT; BEGIN; INSERT INTO t VALUES (5); PREPARE TRANSACTION 'g'; SELECT 1", end, Then::server_closes, "57P01", prepared},
+          Row{"a FATAL after a ROLLBACK and a BEGIN", "ROLLBACK; BEGIN; SELECT 1", together({rolled, begun, end}), Then::server_closes, "57P01",
+              lost},
+          // Sent on an idle session, which leaves no block open: the COMMIT in it may have run, or its block may be lost.
+          Row{"idle, a FATAL, a block opened and committed in the string", "BEGIN; INSERT INTO t VALUES (5); SELECT 1; COMMIT", end,
+              Then::server_closes, "57P01", in_doubt, Sent::idle},
+          Row{"idle, a FATAL after the BEGIN's tag, the same string", "BEGIN; INSERT INTO t VALUES (5); SELECT 1; COMMIT",
+              together({begun, inserted, end}), Then::server_closes, "57P01", in_doubt, Sent::idle},
+          Row{"idle, a FATAL after the BEGIN's tag, a ROLLBACK behind it", "BEGIN; INSERT INTO t VALUES (5); SELECT 1; ROLLBACK",
+              together({begun, inserted, end}), Then::server_closes, "57P01", "", Sent::idle},
+          // The block had failed: its COMMIT is answered ROLLBACK, the string told so, and the server goes on with it.
+          Row{"failed, the link lost after the COMMIT's ROLLBACK, a BEGIN and an INSERT, a COMMIT behind them",
+              "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT", together({rolled, begun, inserted}), Then::server_closes, "25P02", in_doubt,
+              Sent::in_a_failed_block},
+          Row{"failed, the link lost after that ROLLBACK alone", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT", rolled, Then::server_closes,
+              "25P02", in_doubt, Sent::in_a_failed_block},
+          Row{"failed, disconnect() in its callback", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              together({rolled, begun, inserted, committed, ready('I')}), Then::disconnect_in_callback, "25P02", in_doubt,
+              Sent::in_a_failed_block},
+          Row{"failed, a FATAL after the BEGIN's tag", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT", together({rolled, begun, end}),
+              Then::server_closes, "25P02", in_doubt, Sent::in_a_failed_block},
+          Row{"failed, the link lost after that ROLLBACK, no COMMIT behind the BEGIN", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", rolled,
+              Then::server_closes, "25P02", lost, Sent::in_a_failed_block},
+          Row{"failed, a COMMIT AND CHAIN answered ROLLBACK", "COMMIT AND CHAIN; INSERT INTO t VALUES (5)", rolled, Then::server_closes,
+              "25P02", lost, Sent::in_a_failed_block},
+          Row{"failed, a COMMIT behind that chain", "COMMIT AND CHAIN; INSERT INTO t VALUES (5); COMMIT", rolled, Then::server_closes, "25P02",
+              in_doubt, Sent::in_a_failed_block},
+          Row{"failed, a PREPARE TRANSACTION answered ROLLBACK, another behind it",
+              "PREPARE TRANSACTION 'f'; BEGIN; INSERT INTO t VALUES (5); PREPARE TRANSACTION 'g'", together({rolled, begun}),
+              Then::server_closes, "25P02", prepared, Sent::in_a_failed_block},
+          Row{"failed, nothing that ends or opens a block behind it", "COMMIT; SELECT 1", rolled, Then::server_closes, "25P02", "",
+              Sent::in_a_failed_block},
+          Row{"failed, its ReadyForQuery read", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              together({rolled, begun, inserted, committed, ready('I')}), Then::disconnect_after, "25P02", "", Sent::in_a_failed_block},
+          // The string still in flight, its answer cut: what is told depends on the string and on what it was sent in, not on the cut.
+          Row{"idle, the link lost, a block opened and rolled back in the string",
+              "BEGIN; INSERT INTO t VALUES (5); ROLLBACK; INSERT INTO t VALUES (6)",
+              {},
+              Then::server_closes,
+              "00000",
+              "",
+              Sent::idle},
+          Row{"idle, the link lost after the BEGIN's tag, the same string",
+              "BEGIN; INSERT INTO t VALUES (5); ROLLBACK; INSERT INTO t VALUES (6)", together({begun, inserted}), Then::server_closes, "00000",
+              "", Sent::idle},
+          Row{"the link lost after the COMMIT's tag", "COMMIT; SELECT 1", committed, Then::server_closes, "08007", in_doubt},
+          Row{"the link lost after the tags of a COMMIT and a BEGIN, a COMMIT behind them", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              together({committed, begun}), Then::server_closes, "08007", in_doubt},
+          Row{"the link lost after the tags of a COMMIT and a BEGIN", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", together({committed, begun}),
+              Then::server_closes, "08007", lost},
+          Row{"the link lost after the tags of a ROLLBACK and an INSERT", "ROLLBACK; INSERT INTO t VALUES (5)", together({rolled, inserted}),
+              Then::server_closes, "00000", lost},
+          Row{"an ERROR after a PREPARE TRANSACTION's tag, disconnect() in its callback",
+              "INSERT INTO t VALUES (5); PREPARE TRANSACTION 'g'; SELECT 1", together({inserted, gid, zero, ready('I')}),
+              Then::disconnect_in_callback, "22012", prepared},
           Row{"a FATAL the peer went on after", cut, together({inserted, committed, end, ready('I')}), Then::disconnect_after, "57P01", ""},
           Row{"an ERROR after the COMMIT's tag, its ReadyForQuery read", cut, together({inserted, committed, zero, ready('I')}),
               Then::disconnect_after, "22012", ""},
@@ -14309,16 +14378,20 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
           Row{"its success, a block chained, disconnect() in its callback", "INSERT INTO t VALUES (5); COMMIT AND CHAIN",
               together({inserted, committed, ready('T')}), Then::disconnect_in_callback, "ok", lost}}) {
         SCOPED_TRACE(row.name);
-        Backend first(
-            {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("BEGIN"), ready('T')})),
-              read_query(), say(together({inserted, ready('T')})), read_query(), say(row.answer),
-              row.then == Then::server_closes ? say({}) : read_until_closed()}});
+        Script script{say(authentication_ok()), say(ready_for_query())};
+        if (row.sent != Sent::idle)
+            script.insert(script.end(), {read_query(), say(together({begun, ready('T')})), read_query(),
+                                         say(row.sent == Sent::in_a_block ? together({inserted, ready('T')}) : together({zero, ready('E')}))});
+        script.insert(script.end(), {read_query(), say(row.answer), row.then == Then::server_closes ? say({}) : read_until_closed()});
+        Backend     first({script});
         TxResponder second;
         ASSERT_TRUE(first.listening() && second.listening());
         qb::pg::tcp::database db;
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
-        ASSERT_TRUE(qb::io::async::run_sync(db.begin()).ok());
-        ASSERT_TRUE(qb::io::async::run_sync(db.execute(insert(4))).ok());
+        if (row.sent != Sent::idle) {
+            ASSERT_TRUE(qb::io::async::run_sync(db.begin()).ok());
+            ASSERT_EQ(qb::io::async::run_sync(db.execute(insert(4))).ok(), row.sent == Sent::in_a_block);
+        }
         std::string told;
         auto        answered = [&](std::string what) {
             told = std::move(what);
@@ -14346,17 +14419,24 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
         }
         EXPECT_EQ(second.read(), "COMMIT");
         db.disconnect();
+        TxResponder third;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(third.dsn())));
+        EXPECT_EQ(said(qb::io::async::run_sync(db.execute("COMMIT"))), "ok") << "the session between ended idle: it left nothing";
+        db.disconnect();
         qb::pg::test::pump_for(1ms);
     }
 }
 
 namespace startup_error_test {
-/// A unit whose body sends `sql` and reads no reply of it.
+/// A unit whose body sends `sql` and reads no reply of it; `fails`: a statement before it, which the server refuses.
 qb::io::async::task<void>
-a_unit_reading_no_reply(qb::pg::tcp::database &db, std::string sql, std::shared_ptr<std::string> told) {
-    auto r = co_await qb::pg::with_transaction(
-        db, [sql](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(sql); });
-    *told = said(r);
+a_unit_reading_no_reply(qb::pg::tcp::database &db, std::string sql, std::shared_ptr<std::string> told, bool fails = false) {
+    auto r = co_await qb::pg::with_transaction(db, [sql, fails](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        if (fails)
+            (void) co_await tr.execute("SELECT 1/0");
+        (void) co_await tr.execute(sql);
+    });
+    *told  = said(r);
 }
 /// A unit whose body sends `sql` and disconnects under its callback, whatever the answer.
 qb::io::async::task<void>
@@ -14377,7 +14457,9 @@ a_unit_disconnecting_under_its_answer(qb::pg::tcp::database &db, std::string sql
 
 // The same string sent by a unit's body that reads no reply: the unit answers for its block, and a COMMIT of it the server
 // may have run -- its FATAL answered the string, or the body disconnected under the string's answer, before its
-// ReadyForQuery was read -- is in doubt, never "nothing of it was committed" (Huly QB-1283).
+// ReadyForQuery was read -- is in doubt, never "nothing of it was committed", whatever ended or opened a block behind it in
+// the string. A block that string opened behind the unit's end is nobody's: where its end never left the next session's
+// COMMIT is refused, wherever the answer was cut (Huly QB-1283).
 TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringLeaves) {
     const auto inserted = command_complete("INSERT 0 1"), committed = command_complete("COMMIT"), end = fatal("57P01", kAdminText);
     struct Row {
@@ -14387,7 +14469,13 @@ TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringL
         std::string               told;
         bool                      in_doubt;
         bool                      disconnects = false; ///< the body disconnects under the answer
+        std::string               next        = "";    ///< what the next session's COMMIT is told; empty: sent, ok
+        bool                      failed      = false; ///< the unit's block had failed before the string
     };
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what(), in_doubt = "may have been committed";
+    const auto        rolled = command_complete("ROLLBACK"), begun = command_complete("BEGIN"), gid = command_complete("PREPARE TRANSACTION");
+    const auto        zero     = error_response("ERROR", "22012", "division by zero");
+    const std::string prepared = "prepared transaction may exist on the server";
     for (auto const &row :
          {Row{"after the COMMIT's tag", "INSERT INTO t VALUES (5); COMMIT; SELECT 1", together({inserted, committed, end}),
               "may have been committed", true},
@@ -14400,22 +14488,65 @@ TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringL
           Row{"its success, disconnect()", "INSERT INTO t VALUES (5); COMMIT", together({inserted, committed, backend_msg('Z', {'I'})}),
               "may have been committed", true, true},
           Row{"success, no end in the string, disconnect()", "INSERT INTO t VALUES (5); SELECT 1",
-              together({inserted, command_complete("SELECT 1"), backend_msg('Z', {'T'})}), "query rejected", false, true}}) {
+              together({inserted, command_complete("SELECT 1"), backend_msg('Z', {'T'})}), "query rejected", false, true},
+          // A ROLLBACK behind the unit's end takes nothing back from it, nor a COMMIT from a PREPARE TRANSACTION.
+          Row{"an ERROR after the tags of a COMMIT and a ROLLBACK, disconnect()", "INSERT INTO t VALUES (5); COMMIT; ROLLBACK; SELECT 1",
+              together({inserted, committed, rolled, zero, backend_msg('Z', {'I'})}), in_doubt, true, true},
+          Row{"an ERROR after the tags of a PREPARE TRANSACTION and a ROLLBACK, disconnect()", "PREPARE TRANSACTION 'g'; ROLLBACK; SELECT 1",
+              together({gid, rolled, zero, backend_msg('Z', {'I'})}), prepared, true, true},
+          Row{"an ERROR after the tags of a PREPARE TRANSACTION and a COMMIT, disconnect()", "PREPARE TRANSACTION 'g'; COMMIT; SELECT 1",
+              together({gid, committed, zero, backend_msg('Z', {'I'})}), prepared, true, true},
+          Row{"an ERROR after the tag of a ROLLBACK, disconnect()", "ROLLBACK; SELECT 1", together({rolled, zero, backend_msg('Z', {'I'})}),
+              "query rejected", false, true},
+          Row{"its success, a ROLLBACK behind its COMMIT, disconnect()", "INSERT INTO t VALUES (5); COMMIT; ROLLBACK",
+              together({inserted, committed, rolled, backend_msg('Z', {'I'})}), in_doubt, true, true},
+          // A BEGIN behind the unit's end opens a block of nobody's.
+          Row{"a FATAL after a COMMIT and a BEGIN", "COMMIT; BEGIN; SELECT 1", together({committed, begun, end}), in_doubt, true, false,
+              in_doubt},
+          Row{"a FATAL after the COMMIT's tag, a BEGIN behind it", "COMMIT; BEGIN; SELECT 1", together({committed, end}), in_doubt, true, false,
+              lost},
+          Row{"the link lost, a BEGIN behind the COMMIT", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", {}, in_doubt, true, false, lost},
+          Row{"the link lost after the COMMIT's tag, a BEGIN behind it", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", committed, in_doubt, true,
+              false, lost},
+          Row{"the link lost after the BEGIN's tag", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", together({committed, begun}), in_doubt, true,
+              false, lost},
+          Row{"the link lost after the BEGIN's tag, a ROLLBACK behind it", "COMMIT; BEGIN; INSERT INTO t VALUES (5); ROLLBACK",
+              together({committed, begun}), "ok", false},
+          Row{"the link lost, a chain of the unit's own block", "COMMIT AND CHAIN; INSERT INTO t VALUES (5)", committed, in_doubt, true},
+          // The unit's block had failed: its COMMIT is answered ROLLBACK, and the server goes on with the string.
+          Row{"failed, the link lost after the COMMIT's ROLLBACK, a block committed behind it",
+              "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT", rolled, in_doubt, true, false, "", true},
+          Row{"failed, the link lost after the BEGIN's tag, a block committed behind it", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              together({rolled, begun}), "nothing of it", false, false, in_doubt, true},
+          Row{"failed, the link lost after the COMMIT's ROLLBACK, a block opened behind it", "COMMIT; BEGIN; INSERT INTO t VALUES (5)", rolled,
+              "query rejected", false, false, lost, true}}) {
         SCOPED_TRACE(row.name);
-        Backend backend(
-            {{say(authentication_ok()), say(ready_for_query()), read_query(),
-              say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})), read_query(), say(row.answer),
-              row.disconnects ? read_until_closed() : say({})}});
-        ASSERT_TRUE(backend.listening());
+        Script script{
+            say(authentication_ok()), say(ready_for_query()), read_query(), say(together({begun, backend_msg('Z', {'T'})})), read_query()
+        };
+        if (row.failed)
+            script.insert(script.end(), {say(together({zero, backend_msg('Z', {'E'})})), read_query()});
+        script.insert(script.end(), {say(row.answer), row.disconnects ? read_until_closed() : say({})});
+        Backend     backend({script});
+        TxResponder second;
+        ASSERT_TRUE(backend.listening() && second.listening());
         qb::pg::tcp::database db;
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
         auto told = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(row.disconnects ? a_unit_disconnecting_under_its_answer(db, row.sql, told)
-                                                              : a_unit_reading_no_reply(db, row.sql, told));
+                                                              : a_unit_reading_no_reply(db, row.sql, told, row.failed));
         ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
         EXPECT_NE(told->find(row.told), std::string::npos) << *told;
         EXPECT_EQ(told->rfind("IN DOUBT: ", 0) == 0, row.in_doubt) << *told;
-        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return backend.ended() && !db.is_connected(); }, 10s));
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
+        const std::string next = said(qb::io::async::run_sync(db.execute("COMMIT")));
+        if (row.next.empty())
+            EXPECT_EQ(next, "ok") << "the unit was told: nothing is left for the next session";
+        else
+            EXPECT_NE(next.find(row.next), std::string::npos) << next;
+        db.disconnect();
+        qb::pg::test::pump_for(1ms);
     }
 }
 
@@ -14935,8 +15066,9 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
     const std::string loss = "database disconnected by client";
     // Told after `COMMIT; BEGIN; INSERT ...`, whose COMMIT may have committed the block before: the words name the block that
     // began, and it alone.
-    EXPECT_EQ(lost,
-              "transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)");
+    EXPECT_EQ(
+        lost,
+        "transaction block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)");
     struct Row {
         bool        in_block;
         std::string held;
@@ -14968,6 +15100,10 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "INSERT INTO t VALUES (7); /* the end */ COMMIT; SELECT 1", "doubt", "doubt"},
           Row{true, "SELECT 1 /* ;/* ;/* ;/* ;/* ;/* ;/* ;/* */*/*/*/*/*/*/*/; COMMIT", "doubt", "doubt"},
           Row{true, "SELECT 1 /* ;/* ; COMMIT */*/", "loss", "lost"},
+          // The setting never reported, a COMMIT by either value and a BEGIN by one alone: the word that tells less.
+          Row{true, "COMMIT; SELECT 'a\\'; BEGIN; --'", "doubt", "doubt"},
+          // Rolled back, then a statement of its own transaction: the words speak of the block.
+          Row{true, "ROLLBACK; INSERT INTO t VALUES (7)", "loss", "lost"},
           // AND CHAIN opens a block where one is open; elsewhere PostgreSQL refuses it, and the string opened nothing.
           Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "lost"},
           Row{false, "INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "ok"},
@@ -15078,6 +15214,42 @@ TEST(PgsqlStartupError, AUnitsOrAStreamsBeginInFlightWhenTheSessionEndsLeavesNoB
         db.disconnect();
         qb::pg::test::pump_for(5ms);
     }
+}
+
+namespace startup_error_test {
+/// begin() and an INSERT, a stream inside that block, then, once the session ended under it, connect() to `second` and COMMIT.
+qb::io::async::task<void>
+a_stream_in_a_plain_block_then_commit(qb::pg::tcp::database &db, std::string second, std::shared_ptr<std::string> told) {
+    (void) co_await db.begin();
+    (void) co_await db.execute(insert(4));
+    (void) co_await db.query_stream("SELECT g", 10, [](auto const &) {});
+    (void) co_await db.connect(second);
+    *told = said(co_await db.execute("COMMIT"));
+}
+} // namespace startup_error_test
+
+// A stream's statement in flight inside the program's own block when the session ends: that block is lost, its end never
+// left, and the next session's COMMIT is refused (Huly QB-1283).
+TEST(PgsqlStartupError, AStreamsStatementInFlightInTheProgramsBlockLeavesThatBlockLost) {
+    startup_error_test::TxResponder first([](std::string const &text, int) {
+        startup_error_test::Wish w;
+        w.hold = text.rfind("DECLARE", 0) == 0;
+        return w;
+    }),
+        second;
+    ASSERT_TRUE(first.listening() && second.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+    auto told = std::make_shared<std::string>("<not told>");
+    qb::io::async::coro_scheduler().spawn(startup_error_test::a_stream_in_a_plain_block_then_commit(db, second.dsn(), told));
+    ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() > 2; }, 5s)) << first.read();
+    ASSERT_EQ(*told, "<not told>") << "the premise: the stream's statement in flight";
+    db.disconnect();
+    ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+    EXPECT_EQ(*told, std::string{qb::pg::detail::pg_block_lost_error().what()});
+    first.release();
+    db.disconnect();
+    qb::pg::test::pump_for(5ms);
 }
 
 namespace startup_error_test {

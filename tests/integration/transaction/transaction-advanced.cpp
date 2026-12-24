@@ -2164,7 +2164,7 @@ TEST_F(AdvancedTransactionTest, ACommitTheServerRanWhileTheSessionEndedIsToldIts
     (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
     (void) qb::io::async::run_sync(db_->execute("DROP FUNCTION " + table + "_slow()"));
     EXPECT_NE(told->find("| rows 1"), std::string::npos) << "the premise: the server committed the row -- " << *told;
-    EXPECT_EQ(told->find("nothing done since it began was committed"), std::string::npos) << *told;
+    EXPECT_EQ(told->find("nothing done in that block, the last one of the session, was committed"), std::string::npos) << *told;
     EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
     EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
 }
