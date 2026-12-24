@@ -15592,6 +15592,7 @@ struct Asked {
 };
 inline thread_local bool  counting = false;
 inline thread_local Asked asked;
+inline thread_local int   refuse = 0; ///< while counting: how many of the next blocks of that size are refused
 
 /// A 32-byte value for a unit of work to answer.
 struct FourWords {
@@ -15625,8 +15626,13 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
         startup_error_test::asked.bytes += bytes;
         if (bytes > startup_error_test::asked.largest)
             startup_error_test::asked.largest = bytes;
-        if (bytes >= startup_error_test::asked.from && bytes < startup_error_test::asked.below)
+        if (bytes >= startup_error_test::asked.from && bytes < startup_error_test::asked.below) {
             startup_error_test::asked.sizes[startup_error_test::asked.between++ % std::size(startup_error_test::asked.sizes)] = bytes;
+            if (startup_error_test::refuse > 0) {
+                --startup_error_test::refuse;
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -15757,4 +15763,140 @@ TEST(PgsqlStartupError, ATextNoStatementHearsIsNotMade) {
     counting     = false;
     EXPECT_EQ(ok, 0);
     EXPECT_EQ(asked.between, 0u) << "a unit of work whose statement failed made a text nobody heard: blocks of" << sizes();
+}
+
+// Nothing is in flight once a session's end has told its queries, whatever threw meanwhile. A COMMIT in flight at the end is
+// told its outcome unknown, in a text made there: where the allocation of that text is refused, the statement was left the
+// query in flight while the drain told it and destroyed it, and the next look at the connection -- the link's own end,
+// after a disconnect() -- failed it a second time through a node that had nothing left: the process died (3.3.0 cleared it
+// after the drain). Now the drain tells it as it tells the others, once, and counts it as the sent statement it is
+// (3.3.0 too); the connection then takes another session. Three ends: the client's; the peer's; the loss after a FATAL read
+// with nothing in flight, the COMMIT sent between the two. Each with the first, the first two and the first eight of those
+// texts refused (Huly QB-1283).
+TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainAndNothingStaysInFlight) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    enum class End { client, peer, after_fatal };
+    struct Row {
+        char const *name;
+        End         end;
+        int         refused;
+        bool        in_doubt; ///< the text is made at a later try, before the drain
+    };
+    const auto begun = together({command_complete("BEGIN"), backend_msg('Z', {'T'})});
+    for (Row const &row :
+         {Row{"a disconnect(), one refused", End::client, 1, true}, Row{"a disconnect(), two refused", End::client, 2, false},
+          Row{"a disconnect(), eight refused", End::client, 8, false}, Row{"the peer's end, one refused", End::peer, 1, true},
+          Row{"the peer's end, two refused", End::peer, 2, false}, Row{"the peer's end, eight refused", End::peer, 8, false},
+          Row{"a loss after a FATAL, one refused", End::after_fatal, 1, false},
+          Row{"a loss after a FATAL, eight refused", End::after_fatal, 8, false}}) {
+        SCOPED_TRACE(row.name);
+        Script script{say(authentication_ok()), say(ready_for_query()), read_query(), say(begun)};
+        if (row.end == End::client)
+            script.insert(script.end(), {read_query(), read_until_closed()});
+        else if (row.end == End::peer)
+            script.insert(script.end(), {read_query(), until_released()});
+        else
+            script.insert(script.end(), {until_released(), say(fatal("57P01", "terminating")), read_query()});
+        Backend first({script});
+        Backend second(
+            {{say(authentication_ok()), say(ready_for_query()), read_query(), say(together({command_complete("SELECT 1"), ready_for_query()})),
+              read_until_closed()}});
+        ASSERT_TRUE(first.listening() && second.listening());
+
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        ASSERT_TRUE(db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+        const std::string        loss = row.end == End::client ? "database disconnected by client" : "database disconnected";
+        std::vector<std::string> commit, behind; // what each statement's callbacks and the hook heard
+        db.on_query_complete([&](qb::pg::query_info const &q) {
+            (q.sql == "COMMIT" ? commit : behind).push_back(q.duration.count() > 0 ? "counted as sent" : "counted as never sent");
+        });
+        if (row.end == End::after_fatal) {
+            first.release();
+            ASSERT_TRUE(qb::pg::test::pump_until([&db] { return std::string_view{db.error().what()} == "terminating"; }, 5s));
+        }
+        const auto before = db.stats();
+        db.execute(
+            "COMMIT", [&](auto &&...) { commit.emplace_back("ok"); }, [&](qb::pg::error::db_error const &e) { commit.emplace_back(e.what()); });
+        db.execute(
+            "SELECT 2", [&](auto &&...) { behind.emplace_back("ok"); },
+            [&](qb::pg::error::db_error const &e) { behind.emplace_back(e.what()); });
+        const std::string doubt = qb::pg::detail::pg_end_in_doubt_error(loss, qb::pg::detail::plain_end::commit_in_doubt).what();
+        if (row.end != End::after_fatal)
+            ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 2; }, 5s)) << "the premise: the COMMIT is in flight";
+        asked       = {};
+        asked.from  = doubt.size(); // the text's blocks, and no other of a session's end
+        asked.below = 3 * doubt.size();
+        refuse      = row.refused;
+        counting    = true;
+        if (row.end == End::client)
+            try {
+                db.disconnect();
+            } catch (std::bad_alloc const &) { // what the telling threw, thrown again last
+            }
+        else
+            first.release();
+        const bool down = qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s);
+        counting        = false;
+        refuse          = 0;
+        ASSERT_TRUE(down);
+        EXPECT_GE(asked.between, 1u) << "the premise: a text was asked for, and refused";
+        const std::vector<std::string> told{"counted as sent", row.in_doubt ? doubt : loss}, never{"counted as never sent", loss};
+        EXPECT_EQ(commit, told);
+        EXPECT_EQ(behind, never);
+        EXPECT_EQ(db.stats().queries - before.queries, 2u);
+        EXPECT_EQ(db.stats().errors - before.errors, 2u);
+
+        db.on_query_complete(nullptr);
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn()))) << db.error().what();
+        EXPECT_TRUE(db.execute("SELECT 3", qb::pg::discard_query, qb::pg::discard_error).await());
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return first.ended() && second.ended(); }, 5s));
+        EXPECT_EQ(commit.size() + behind.size(), 4u) << "told again";
+    }
+}
+
+// The same question where a live session refuses the end of a block lost with an earlier one: the refusal's text is made
+// before anything of the session changes. Where its allocation is refused, execute() throws, the statement stays queued,
+// and the session goes on: the next call has it refused with its own word, then sends what is behind it. It was left
+// waiting for the answer of a statement never sent, every later one with it (Huly QB-1283).
+TEST(PgsqlStartupError, ARefusalWhoseTextCannotBeBuiltLeavesTheSessionGoing) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    TxSession   first;
+    TxResponder second;
+    ASSERT_TRUE(second.listening());
+    auto &db = first.db;
+    ASSERT_TRUE(db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+    db.disconnect();
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn()))) << db.error().what();
+
+    std::vector<std::string> told;
+    const auto               run = [&](char const *sql) {
+        db.execute(
+            sql, [&told](auto &&...) { told.emplace_back("ok"); }, [&told](qb::pg::error::db_error const &e) { told.emplace_back(e.what()); });
+    };
+    const std::string lost = qb::pg::detail::pg_block_lost_error().what();
+    asked                  = {};
+    asked.from             = lost.size();
+    asked.below            = 3 * lost.size();
+    refuse                 = 1;
+    counting               = true;
+    bool threw             = false;
+    try {
+        run("COMMIT");
+    } catch (std::bad_alloc const &) {
+        threw = true;
+    }
+    counting = false;
+    refuse   = 0;
+    EXPECT_TRUE(threw) << "the premise: the text was asked for in the call, and refused";
+    EXPECT_TRUE(told.empty());
+    run("SELECT 1");
+    EXPECT_TRUE(qb::pg::test::pump_until([&told] { return told.size() == 2; }, 5s)) << "the session waits for an answer nobody owes it";
+    EXPECT_EQ(told, (std::vector<std::string>{lost, "ok"}));
+    EXPECT_EQ(second.read(), "SELECT 1") << "the COMMIT is refused, never sent";
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&second] { return second.ended(); }, 5s));
 }
