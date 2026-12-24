@@ -2192,8 +2192,9 @@ struct scan_settings {
 struct sql_scan {
     enum class tok : std::uint8_t { end, semicolon, word, string, other };
     std::string_view sql;
-    bool             scs = true; ///< standard_conforming_strings: a backslash escapes nothing in ''
-    std::string_view text{};     ///< the last word's text
+    bool             scs      = true; ///< standard_conforming_strings: a backslash escapes nothing in ''
+    scan_encoding    encoding = scan_encoding::ascii_safe;
+    std::string_view text{}; ///< the last word's text
     /// The statement being read -- of the string, or of a body --: its first identifiers (c, o, r, f, p for CREATE, OR,
     /// REPLACE, FUNCTION, PROCEDURE; 0 for any other), how many, the parentheses, the bodies open around it, and whether
     /// the next token is its first inside a body.
@@ -2226,23 +2227,45 @@ struct sql_scan {
         }
         return true;
     }
+    /// How many bytes the character at sql[at] takes in the client encoding, the string's end left to the caller: those
+    /// after its first belong to it, whatever they read as -- no quote, no backslash, no letter of a keyword or of a prefix
+    /// --, as the server reads it after converting the string to its own encoding.
+    [[nodiscard]] std::size_t
+    char_at(std::size_t at) const noexcept {
+        const auto c = static_cast<unsigned char>(sql[at]);
+        if (c < 0x80 || encoding == scan_encoding::ascii_safe)
+            return 1;
+        if (encoding == scan_encoding::sjis)
+            return c >= 0xA1 && c <= 0xDF ? 1 : 2;
+        if (encoding == scan_encoding::gb18030)
+            return at + 1 < sql.size() && sql[at + 1] >= '0' && sql[at + 1] <= '9' ? 4 : 2;
+        return encoding == scan_encoding::johab && c == 0x8F ? 3 : 2;
+    }
+    /// Where the identifier that goes on at sql[at] ends.
+    [[nodiscard]] std::size_t
+    ident_end(std::size_t at) const noexcept {
+        while (at < sql.size() && ident_cont(static_cast<unsigned char>(sql[at])))
+            at += char_at(at);
+        return std::min(at, sql.size());
+    }
     void
     skip_blanks_and_comments() noexcept {
         for (;;) {
             while (!sql.empty() && blank(sql.front()))
                 sql.remove_prefix(1);
             if (sql.size() >= 2 && sql[0] == '-' && sql[1] == '-') {
-                const auto eol = sql.find_first_of("\n\r");
-                sql.remove_prefix(eol == std::string_view::npos ? sql.size() : eol + 1);
+                sql.remove_prefix(std::min(comment_end(0) + 1, sql.size()));
             } else if (sql.size() >= 2 && sql[0] == '/' && sql[1] == '*') {
                 std::size_t depth = 1, at = 2;
-                for (; at < sql.size() && depth != 0; ++at) {
+                while (at < sql.size() && depth != 0) {
                     if (at + 1 < sql.size() && sql[at] == '/' && sql[at + 1] == '*') {
                         ++depth;
-                        ++at;
+                        at += 2;
                     } else if (at + 1 < sql.size() && sql[at] == '*' && sql[at + 1] == '/') {
                         --depth;
-                        ++at;
+                        at += 2;
+                    } else {
+                        at += char_at(at);
                     }
                 }
                 sql.remove_prefix(std::min(at, sql.size()));
@@ -2255,8 +2278,8 @@ struct sql_scan {
     [[nodiscard]] std::size_t
     comment_end(std::size_t at) const noexcept {
         while (at < sql.size() && sql[at] != '\n' && sql[at] != '\r')
-            ++at;
-        return at;
+            at += char_at(at);
+        return std::min(at, sql.size());
     }
     /// scan.l's quotecontinue past a closing quote at sql[at - 1]: blanks and `--` comments without a newline, a newline,
     /// then blanks and `--` comments each ending in a newline, then a quote -- the same literal goes on from it, in its
@@ -2280,19 +2303,24 @@ struct sql_scan {
     /// a '' literal continued past a newline goes on in the same mode.
     void
     skip_quoted(std::size_t at, char quote, bool backslash) noexcept {
-        for (++at; at < sql.size(); ++at) {
-            if (backslash && sql[at] == '\\') {
-                ++at;
-            } else if (sql[at] == quote) {
-                if (at + 1 < sql.size() && sql[at + 1] == quote) {
-                    ++at;
-                } else if (const auto next = quote == '\'' ? continuation(at + 1) : std::string_view::npos; next != std::string_view::npos) {
-                    at = next; // the continuation's opening quote: the loop goes on past it
-                } else {
+        const bool plain = !backslash && encoding == scan_encoding::ascii_safe; // nothing in it but its quote is read
+        for (++at; at < sql.size();) {
+            if (plain && (at = sql.find(quote, at)) == std::string_view::npos)
+                break;
+            if (sql[at] == quote) {
+                if (at + 1 < sql.size() && sql[at + 1] == quote)
+                    at += 2;
+                else if (const auto next = quote == '\'' ? continuation(at + 1) : std::string_view::npos; next != std::string_view::npos)
+                    at = next + 1; // past the continuation's opening quote
+                else
                     break;
-                }
+            } else if (backslash && sql[at] == '\\') {
+                at += at + 1 < sql.size() ? 1 + char_at(at + 1) : 1;
+            } else {
+                at += char_at(at);
             }
         }
+        at = std::min(at, sql.size());
         sql.remove_prefix(std::min(at + 1, sql.size()));
     }
     /// A word; `first`, it is the first token of a body's statement: an END there is the body's own, and nowhere else (the
@@ -2331,12 +2359,9 @@ struct sql_scan {
     /// Whether the next token is the word ATOMIC, past blanks and comments; nothing is consumed.
     [[nodiscard]] bool
     atomic_follows() const noexcept {
-        sql_scan look{sql, scs};
+        sql_scan look{sql, scs, encoding};
         look.skip_blanks_and_comments();
-        std::size_t n = 0;
-        while (n < look.sql.size() && ident_cont(static_cast<unsigned char>(look.sql[n])))
-            ++n;
-        return is(look.sql.substr(0, n), "ATOMIC");
+        return is(look.sql.substr(0, look.ident_end(0)), "ATOMIC");
     }
     tok
     next() noexcept {
@@ -2372,21 +2397,20 @@ struct sql_scan {
             std::size_t at = 1;
             if (at < sql.size() && ident_start(static_cast<unsigned char>(sql[at])))
                 while (at < sql.size() && sql[at] != '$' && ident_cont(static_cast<unsigned char>(sql[at])))
-                    ++at;
+                    at += char_at(at);
             if (at < sql.size() && sql[at] == '$') { // $tag$ ... $tag$
                 const auto delimiter = sql.substr(0, at + 1);
-                const auto close     = sql.find(delimiter, at + 1);
-                sql.remove_prefix(close == std::string_view::npos ? sql.size() : close + delimiter.size());
+                for (++at; at < sql.size() && (sql[at] != '$' || !sql.substr(at).starts_with(delimiter));)
+                    at = encoding == scan_encoding::ascii_safe ? std::min(sql.find('$', at + 1), sql.size()) : at + char_at(at);
+                sql.remove_prefix(at < sql.size() ? at + delimiter.size() : sql.size());
                 return tok::string;
             }
-            sql.remove_prefix(at); // a parameter `$1`, or a lone `$`
+            sql.remove_prefix(std::min(at, sql.size())); // a parameter `$1`, or a lone `$`
             return tok::other;
         }
         if (ident_start(c)) {
-            std::size_t n = 1;
-            while (n < sql.size() && ident_cont(static_cast<unsigned char>(sql[n])))
-                ++n;
-            const auto word = sql.substr(0, n);
+            const std::size_t n    = ident_end(0);
+            const auto        word = sql.substr(0, n);
             if (n == 1 && n < sql.size() && sql[n] == '\'' && (is(word, "E") || is(word, "B") || is(word, "X") || is(word, "N"))) {
                 skip_quoted(n, '\'', is(word, "E") || (!scs && is(word, "N")));
                 return tok::string;
@@ -2404,8 +2428,8 @@ struct sql_scan {
         if (c >= '0' && c <= '9') {
             std::size_t n = 1;
             while (n < sql.size() && (ident_cont(static_cast<unsigned char>(sql[n])) || sql[n] == '.'))
-                ++n;
-            sql.remove_prefix(n);
+                n += char_at(n);
+            sql.remove_prefix(std::min(n, sql.size()));
             return tok::other;
         }
         sql.remove_prefix(1);
@@ -2503,36 +2527,6 @@ scan_encoding_of(std::string_view name) noexcept {
                                                   : scan_encoding::ascii_safe;
 }
 
-/// The text sql_scan reads: `sql` itself, or, in an encoding whose characters hold bytes under 0x80, a copy where every
-/// byte of a character after its first is 0xFF -- as psql's scanner prepares its buffer for such an encoding (psqlscan.l,
-/// its "safe encoding" flag), and as the server reads it after converting the string to its own encoding: no byte of a
-/// multibyte character is a backslash, a quote's neighbour, a letter of a keyword or of a prefix. A string the server
-/// refuses for its bytes runs nothing.
-struct scan_text {
-    std::string      copy{};
-    std::string_view sql;
-    scan_text(scan_text const &) = delete;
-    scan_text(std::string_view text, scan_encoding encoding)
-        : sql(text) {
-        if (encoding == scan_encoding::ascii_safe) [[likely]]
-            return;
-        copy = text;
-        for (std::size_t at = 0; at < copy.size();) {
-            const auto  c = static_cast<unsigned char>(copy[at]);
-            std::size_t n = 1;
-            if (c >= 0x80 && encoding == scan_encoding::sjis)
-                n = c >= 0xA1 && c <= 0xDF ? 1 : 2;
-            else if (c >= 0x80 && encoding == scan_encoding::gb18030)
-                n = at + 1 < copy.size() && copy[at + 1] >= '0' && copy[at + 1] <= '9' ? 4 : 2;
-            else if (c >= 0x80)
-                n = encoding == scan_encoding::johab && c == 0x8F ? 3 : 2;
-            for (++at; --n != 0 && at < copy.size(); ++at)
-                copy[at] = '\xFF';
-        }
-        sql = copy;
-    }
-};
-
 /// How the first statement of `sql` ends the block: its keywords come before any literal, none is skipped.
 [[nodiscard]] inline txn_end
 first_statement_end(std::string_view sql) noexcept {
@@ -2560,8 +2554,7 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
         return first_statement_end(info.sql);
     if (info.kind != query_kind::simple)
         return txn_end::none;
-    const scan_text text{info.sql, read.encoding};
-    sql_scan        scan{text.sql, read.scs};
+    sql_scan scan{info.sql, read.scs, read.encoding};
     for (auto v = scan.statement(); !v.empty; v = scan.statement()) {
         if (v.begins)
             return txn_end::none;
@@ -2593,11 +2586,10 @@ string_block_at_end(ISqlQuery const &query, scan_settings read) {
         return {false, plain_end::commit_in_doubt};
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return {};
-    const bool      one = info.kind == query_kind::execute;
-    const scan_text text{info.sql, one ? scan_encoding::ascii_safe : read.encoding};
-    sql_scan        scan{text.sql, read.scs};
-    block_at_end    last;
-    bool            work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
+    const bool   one = info.kind == query_kind::execute;
+    sql_scan     scan{info.sql, read.scs, one ? scan_encoding::ascii_safe : read.encoding};
+    block_at_end last;
+    bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
     for (auto v = scan.statement(); !v.empty; v = one ? sql_scan::verdict{} : scan.statement()) {
         if (v.begins) {
             last.opens = true;
