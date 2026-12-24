@@ -14354,6 +14354,17 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
           Row{"idle, the link lost after the BEGIN's tag, the same string",
               "BEGIN; INSERT INTO t VALUES (5); ROLLBACK; INSERT INTO t VALUES (6)", together({begun, inserted}), Then::server_closes, "00000",
               "", Sent::idle},
+          Row{"idle, the link lost, a block opened and committed in the string",
+              "BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              {},
+              Then::server_closes,
+              "08007",
+              in_doubt,
+              Sent::idle},
+          Row{"idle, the link lost after the BEGIN's tag, the same", "BEGIN; INSERT INTO t VALUES (5); COMMIT", together({begun, inserted}),
+              Then::server_closes, "08007", in_doubt, Sent::idle},
+          Row{"idle, the link lost after the COMMIT's tag, the same", "BEGIN; INSERT INTO t VALUES (5); COMMIT",
+              together({begun, inserted, committed}), Then::server_closes, "08007", in_doubt, Sent::idle},
           Row{"the link lost after the COMMIT's tag", "COMMIT; SELECT 1", committed, Then::server_closes, "08007", in_doubt},
           Row{"the link lost after the tags of a COMMIT and a BEGIN, a COMMIT behind them", "COMMIT; BEGIN; INSERT INTO t VALUES (5); COMMIT",
               together({committed, begun}), Then::server_closes, "08007", in_doubt},
@@ -15080,7 +15091,13 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); COMMIT", "doubt", "doubt"},
           Row{true, "ROLLBACK; BEGIN; INSERT INTO t VALUES (7)", "loss", "lost"}, Row{true, "INSERT INTO t VALUES (7)", "loss", "lost"},
           Row{false, "BEGIN; INSERT INTO t VALUES (8)", "loss", "lost"}, Row{false, "begin()", "loss", "lost"},
-          Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "ok"},
+          Row{false, "SELECT 1", "loss", "ok"}, Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT", "doubt", "doubt"},
+          // Its own work, committed by itself: told once, and the COMMIT sent again on the next session is not answered ok.
+          Row{false, "INSERT INTO t VALUES (8); COMMIT", "doubt", "doubt"},
+          Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT; SELECT 1", "doubt", "doubt"},
+          Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT; BEGIN; ROLLBACK", "doubt", "doubt"},
+          // Nothing for a COMMIT to end: PostgreSQL answers it with a warning, and refuses its AND CHAIN.
+          Row{false, "COMMIT", "loss", "ok"}, Row{false, "BEGIN; COMMIT", "loss", "ok"}, Row{false, "COMMIT; COMMIT", "loss", "ok"},
           // An end after the block's COMMIT, or after its PREPARE TRANSACTION, takes nothing back from it.
           Row{true, "INSERT INTO t VALUES (7); COMMIT; ROLLBACK", "doubt", "doubt"}, Row{true, "COMMIT; ROLLBACK", "doubt", "doubt"},
           Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); ROLLBACK", "doubt", "doubt"},
@@ -15106,7 +15123,7 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "ROLLBACK; INSERT INTO t VALUES (7)", "loss", "lost"},
           // AND CHAIN opens a block where one is open; elsewhere PostgreSQL refuses it, and the string opened nothing.
           Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "lost"},
-          Row{false, "INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "ok"},
+          Row{false, "INSERT INTO t VALUES (8); COMMIT AND CHAIN", "loss", "ok"},
           Row{false, "BEGIN; ROLLBACK; ROLLBACK AND CHAIN", "loss", "ok"},
           // UTF-8 characters beside a quote or a backslash, a BEGIN or a COMMIT in the literal behind them: a server that cut
           // them two or four bytes at a time would find it outside, but takes no such character -- it refuses the string.
