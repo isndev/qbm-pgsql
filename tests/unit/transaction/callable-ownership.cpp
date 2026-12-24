@@ -20,6 +20,7 @@
  * then answered by hand.
  */
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -29,6 +30,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <gtest/gtest.h>
 #include <qbm/pgsql/pgsql.h>
 
@@ -71,32 +73,39 @@ struct Prepared {
     }
 };
 
-/// What happened to the objects of one callable: its copies, its moves, how many are alive, their calls together.
+/// What happened to the objects of one callable, written by them as it happens and read by the case alone: its
+/// copies, its moves, how many are alive, their calls together. No case reads a callable to learn whether it is alive.
 struct Counts {
-    int copies = 0;
-    int moves  = 0;
-    int alive  = 0;
-    int calls  = 0;
+    int              copies = 0;
+    int              moves  = 0;
+    int              alive  = 0;
+    int              calls  = 0;
+    int              made   = 0; ///< the serial of the last Counted made
+    std::vector<int> ended;      ///< the serials of the Counted destroyed, in the order of their ends
 };
 
 /// A callable called with `Args`, with state of its own: the calls made on this object.
 template <typename... Args>
 class Counted {
     Counts *_counts;
+    int     _serial;
     int     _own_calls = 0;
 
 public:
     explicit Counted(Counts &counts)
-        : _counts(&counts) {
+        : _counts(&counts)
+        , _serial(++counts.made) {
         ++_counts->alive;
     }
     Counted(Counted const &other)
-        : _counts(other._counts) {
+        : _counts(other._counts)
+        , _serial(++other._counts->made) {
         ++_counts->alive;
         ++_counts->copies;
     }
     Counted(Counted &&other) noexcept
-        : _counts(other._counts) {
+        : _counts(other._counts)
+        , _serial(++other._counts->made) {
         ++_counts->alive;
         ++_counts->moves;
     }
@@ -104,6 +113,7 @@ public:
     Counted &operator=(Counted &&)      = delete;
     ~Counted() {
         --_counts->alive;
+        _counts->ended.push_back(_serial);
     }
 
     void
@@ -114,6 +124,17 @@ public:
     [[nodiscard]] int
     own_calls() const noexcept {
         return _own_calls;
+    }
+};
+
+/// A success callable that throws, counted as any other.
+struct Throwing : Counted<Transaction &> {
+    using Counted<Transaction &>::Counted;
+
+    void
+    operator()(Transaction &tr) {
+        Counted<Transaction &>::operator()(tr);
+        throw std::runtime_error("the callable threw");
     }
 };
 
@@ -715,10 +736,10 @@ TYPED_TEST(CallbackStatement, GivenByNameIsCopiedAndCalledAfterTheCallersObjectI
         Root     root(prepared.storage);
         auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
-        EXPECT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
+        ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
         EXPECT_EQ(counts.moves, TypeParam::moves - 1);
         named.reset();
-        EXPECT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
+        ASSERT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
         answer_head(root, TypeParam::ok);
         EXPECT_EQ(counts.calls, 1);
     }
@@ -828,7 +849,7 @@ TYPED_TEST(CallbackStatementThatCopied, APolymorphicCallableGivenByNameIsAliveAf
     Root     root(prepared.storage);
     auto     named = std::make_unique<Given>(answers);
     TypeParam::submit(root, *named);
-    EXPECT_EQ(answers.copies, 1) << "the statement keeps the caller's object, not one of its own";
+    ASSERT_EQ(answers.copies, 1) << "the statement keeps the caller's object, not one of its own";
     named.reset();
     answer_head(root, TypeParam::ok);
     EXPECT_EQ(answers.derived, 1);
@@ -845,7 +866,7 @@ TYPED_TEST(CallbackStatementThatCopied, ABaseReferenceGivenByNameIsCopiedAsTheTy
     auto     derived = std::make_unique<Given>(answers);
     AsBase  &base    = *derived;
     TypeParam::submit(root, base);
-    EXPECT_EQ(answers.copies, 1);
+    ASSERT_EQ(answers.copies, 1);
     derived.reset();
     answer_head(root, TypeParam::ok);
     EXPECT_EQ(answers.base, 1);
@@ -860,7 +881,7 @@ TYPED_TEST(CallbackStatement, AFinalPolymorphicClassGivenByNameIsCopied) {
     Root     root(prepared.storage);
     auto     named = std::make_unique<Given>(answers);
     TypeParam::submit(root, *named);
-    EXPECT_EQ(answers.copies, 1);
+    ASSERT_EQ(answers.copies, 1);
     named.reset();
     answer_head(root, TypeParam::ok);
     EXPECT_EQ(answers.derived, 1);
@@ -893,9 +914,9 @@ TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCopiesAndCannotMoveIsCopied) 
         Root     root(prepared.storage);
         auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
-        EXPECT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
+        ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
         named.reset();
-        EXPECT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
+        ASSERT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
         answer_head(root, TypeParam::ok);
         EXPECT_EQ(counts.calls, 1);
     }
@@ -911,7 +932,7 @@ TYPED_TEST(CallbackStatement, ACallableThatCannotBeCopiedIsMovedInWhenMoved) {
     {
         Given named(counts);
         TypeParam::submit(root, std::move(named));
-        EXPECT_EQ(counts.moves, TypeParam::moves);
+        ASSERT_EQ(counts.moves, TypeParam::moves) << "the statement holds the caller's object, about to end";
     }
     answer_head(root, TypeParam::ok);
     EXPECT_EQ(counts.calls, 1);
@@ -943,6 +964,7 @@ TEST(CallbackStatementPaths, TheSessionsEndTellsTheStatementsOwnCallable) {
         auto named = std::make_unique<on_error<Counted>>(counts);
         root.execute("SELECT 1", discard_query, *named);
         root.begin([](Transaction &) {}, *named);
+        ASSERT_EQ(counts.copies, 2) << "a statement keeps the caller's object, about to end";
     }
     EXPECT_EQ(counts.alive, 2);
     root.fail_all_pending(qb::pg::error::connection_error{"the link is lost"});
@@ -952,17 +974,19 @@ TEST(CallbackStatementPaths, TheSessionsEndTellsTheStatementsOwnCallable) {
 
 // A success callable that throws is answered through the statement's error callable: its own.
 TEST(CallbackStatementPaths, ACallableThatThrowsReachesTheStatementsOwnErrorCallable) {
+    Counts   thrown;
     Counts   counts;
     Prepared prepared;
     Root     root(prepared.storage);
     {
-        auto       named    = std::make_unique<on_error<Counted>>(counts);
-        const auto throwing = [](Transaction &) {
-            throw std::runtime_error("the callable threw");
-        };
-        root.execute("SELECT 1", throwing, *named);
+        auto throwing = std::make_unique<Throwing>(thrown);
+        auto named    = std::make_unique<on_error<Counted>>(counts);
+        root.execute("SELECT 1", *throwing, *named);
+        ASSERT_EQ(thrown.copies, 1) << "the statement keeps the caller's success callable, about to end";
+        ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's error callable, about to end";
     }
     answer_head(root, true);
+    EXPECT_EQ(thrown.calls, 1);
     EXPECT_EQ(counts.calls, 1);
 }
 
@@ -975,6 +999,7 @@ TEST(CallbackStatementPaths, ARolledBackBlockTellsItsOwnErrorCallable) {
     {
         auto named = std::make_unique<on_error<Counted>>(counts);
         root.begin([](Transaction &) {}, *named);
+        ASSERT_EQ(counts.copies, 1) << "the block keeps the caller's error callable, about to end";
     }
     Transaction *const opening = root.next_transaction();
     ASSERT_NE(opening, nullptr);
@@ -998,11 +1023,13 @@ TEST(CallbackStatementPaths, AStatementDroppedUnansweredDestroysItsCallableOnce)
         root.execute("SELECT 1", rows, failed);
         root.begin([](Transaction &) {}, failed);
         root.savepoint("s", [](Transaction &) {}, failed);
-        EXPECT_EQ(counts.copies, 4);
-        EXPECT_EQ(counts.alive, 6);
+        ASSERT_EQ(counts.copies, 4);
+        ASSERT_EQ(counts.alive, 6);
     }
     EXPECT_EQ(counts.calls, 0);
     EXPECT_EQ(counts.alive, 0);
+    for (int serial = 1; serial <= counts.made; ++serial)
+        EXPECT_EQ(std::count(counts.ended.begin(), counts.ended.end(), serial), 1) << "callable " << serial << " did not end once";
 }
 
 // A copy may throw, where a reference never did: the call that would queue the statement throws it, and leaves nothing

@@ -21,6 +21,7 @@
  * COMMIT are answered by hand, in the order the unit queues them. No daemon, no socket, no wait on a time.
  */
 
+#include <algorithm>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -28,6 +29,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <gtest/gtest.h>
 #include <qb/io/async.h>
 #include <qb/io/async/coroutine.h>
@@ -114,70 +116,108 @@ unit_of(Transaction &root, bool with_mode, Body &&body) {
     return with_transaction(root, std::forward<Body>(body));
 }
 
-/// What happened to the objects of one body: its copies, its moves, how many are alive, their calls together, and
-/// what the body's own frame read of its object when that frame was destroyed.
+/// What happened to the objects of one body, written by them as it happens and read by the case alone: no case reads
+/// a body to learn whether that body is alive. `ended` is the order of the ends: "body <serial>" for an object of the
+/// body, "frame" for the frame of the body's own coroutine.
 struct Counts {
-    int copies       = 0;
-    int moves        = 0;
-    int alive        = 0;
-    int calls        = 0;
-    int read_at_exit = 0;
+    int                      copies = 0;
+    int                      moves  = 0;
+    int                      alive  = 0;
+    int                      calls  = 0;
+    int                      made   = 0; ///< the serial of the last object made: the one a unit that owns its body holds
+    std::vector<std::string> ended;
 };
 
-/// A body with state of its own. Its coroutine reads the object it was called on after its resumption, and once more
-/// when its frame is destroyed: an object destroyed before that frame reads as `gone`.
+/// How a body ends, once its statement is answered.
+enum class Ends { returning, throwing, aborting };
+
+/// A body with state of its own. Its coroutine reads the object it was called on after its resumption: the value it
+/// returns and the text it throws are members.
 class CountedBody {
-    static constexpr int gone = -1;
+    Counts     *_counts;
+    int         _value;
+    Ends        _ends;
+    int         _serial;
+    int         _own_calls = 0;
+    std::string _text      = "the body's own text, long enough to live on the heap";
 
-    Counts *_counts;
-    int     _value;
-    int     _own_calls = 0;
-
-    struct reads_at_exit {
-        CountedBody const *body;
-        ~reads_at_exit() {
-            body->_counts->read_at_exit = body->_value;
+    /// Destroyed with the frame of the body's coroutine, it writes that end down. It holds the log, never the body.
+    struct frame_end {
+        Counts *counts;
+        ~frame_end() {
+            counts->ended.emplace_back("frame");
         }
     };
 
 public:
-    CountedBody(Counts &counts, int value)
+    CountedBody(Counts &counts, int value, Ends ends = Ends::returning)
         : _counts(&counts)
-        , _value(value) {
+        , _value(value)
+        , _ends(ends)
+        , _serial(++counts.made) {
         ++_counts->alive;
     }
     CountedBody(CountedBody const &other)
         : _counts(other._counts)
-        , _value(other._value) {
+        , _value(other._value)
+        , _ends(other._ends)
+        , _serial(++other._counts->made) {
         ++_counts->alive;
         ++_counts->copies;
     }
     CountedBody(CountedBody &&other) noexcept
         : _counts(other._counts)
-        , _value(other._value) {
+        , _value(other._value)
+        , _ends(other._ends)
+        , _serial(++other._counts->made) {
         ++_counts->alive;
         ++_counts->moves;
     }
     CountedBody &operator=(CountedBody const &) = delete;
     CountedBody &operator=(CountedBody &&)      = delete;
     ~CountedBody() {
-        _value = gone;
         --_counts->alive;
+        _counts->ended.push_back("body " + std::to_string(_serial));
     }
 
     async::task<int>
     operator()(Transaction &tr) {
         ++_own_calls;
         ++_counts->calls;
-        const reads_at_exit at_exit{this};
-        const auto          reply = co_await tr.execute("SELECT 1");
-        co_return reply.ok() ? _value : gone;
+        const frame_end at_exit{_counts};
+        const auto      reply = co_await tr.execute("SELECT 1");
+        if (!reply.ok())
+            co_return -1;
+        if (_ends == Ends::throwing)
+            throw std::runtime_error(_text);
+        if (_ends == Ends::aborting)
+            throw qb::pg::transaction_abort{qb::pg::error::db_error{_text}};
+        co_return _value;
     }
     [[nodiscard]] int
     own_calls() const noexcept {
         return _own_calls;
     }
 };
+
+/// The body a unit owns -- the last object made -- ended once, and after the frame of its own coroutine, which read it.
+void
+expect_the_owned_body_ended_after_its_frame(Counts const &counts) {
+    const std::string owned = "body " + std::to_string(counts.made);
+    const auto        frame = std::find(counts.ended.begin(), counts.ended.end(), "frame");
+    const auto        body  = std::find(counts.ended.begin(), counts.ended.end(), owned);
+    ASSERT_NE(frame, counts.ended.end()) << "the frame of the body's coroutine never ended";
+    ASSERT_NE(body, counts.ended.end()) << "the unit's body never ended";
+    EXPECT_LT(frame - counts.ended.begin(), body - counts.ended.begin()) << "the body ended before the frame of its own coroutine";
+    EXPECT_EQ(std::count(counts.ended.begin(), counts.ended.end(), owned), 1) << "the unit's body ended twice";
+}
+
+/// Every object of the body ended, each once.
+void
+expect_every_body_ended_once(Counts const &counts) {
+    for (int serial = 1; serial <= counts.made; ++serial)
+        EXPECT_EQ(std::count(counts.ended.begin(), counts.ended.end(), "body " + std::to_string(serial)), 1) << "body " << serial;
+}
 
 /// A body that can be neither copied nor moved.
 struct PinnedBody {
@@ -297,14 +337,16 @@ protected:
 };
 INSTANTIATE_TEST_SUITE_P(Overloads, UnitBody, ::testing::Bool());
 
-// The defect of 3.3.0 for a temporary: the closure ended with the expression that made the unit.
+// The defect of 3.3.0 for a temporary: the closure ended with the expression that made the unit. What the closure
+// holds says whether it is alive, before anything is read through it.
 TEST_P(UnitBody, MadeFromATemporaryAndAwaitedLaterOwnsItsBody) {
-    auto unit =
-        unit_of(root, GetParam(), [first = std::make_shared<int>(40), text = std::string(64, 'x')](Transaction &tr) -> async::task<int> {
-            const int  before = *first;
-            const auto reply  = co_await tr.execute("SELECT 1");
-            co_return reply.ok() ? before + static_cast<int>(text.size()) + *first : -1;
-        });
+    const auto first = std::make_shared<int>(40);
+    auto       unit  = unit_of(root, GetParam(), [first, text = std::string(64, 'x')](Transaction &tr) -> async::task<int> {
+        const int  before = *first;
+        const auto reply  = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? before + static_cast<int>(text.size()) + *first : -1;
+    });
+    ASSERT_EQ(first.use_count(), 2) << "the closure ended with the expression that made the unit";
     await_and_run(std::move(unit));
     EXPECT_TRUE(seen.ok) << seen.said;
     EXPECT_EQ(seen.value, 144);
@@ -316,31 +358,31 @@ TEST_P(UnitBody, MadeFromANameAndAwaitedLaterOwnsACopyOfItsBody) {
     {
         auto named = std::make_unique<CountedBody>(counts, 7);
         auto unit  = unit_of(root, GetParam(), *named);
-        EXPECT_EQ(counts.copies, 1) << "the unit keeps the caller's object, not one of its own";
-        EXPECT_EQ(counts.moves, 1) << "the copy, moved into the frame";
+        ASSERT_EQ(counts.copies, 1) << "the unit keeps the caller's object, not one of its own";
+        ASSERT_EQ(counts.moves, 1) << "the copy, moved into the frame";
         named.reset();
-        EXPECT_EQ(counts.alive, 1) << "the unit's body ended with the caller's";
+        ASSERT_EQ(counts.alive, 1) << "the unit's body ended with the caller's";
         await_and_run(std::move(unit));
     }
     EXPECT_TRUE(seen.ok) << seen.said;
     EXPECT_EQ(seen.value, 7);
     EXPECT_EQ(counts.calls, 1);
-    EXPECT_EQ(counts.read_at_exit, 7) << "the body was destroyed before its own coroutine's frame";
-    EXPECT_EQ(counts.alive, 0) << "the unit's body outlived the unit, or was destroyed twice";
+    expect_the_owned_body_ended_after_its_frame(counts);
+    EXPECT_EQ(counts.alive, 0) << "the unit's body outlived the unit";
 }
 
 TEST_P(UnitBody, ATemporaryBodyIsMovedInNeverCopied) {
     Counts counts;
     {
         auto unit = unit_of(root, GetParam(), CountedBody(counts, 9));
-        EXPECT_EQ(counts.copies, 0);
-        EXPECT_EQ(counts.moves, 2) << "into the coroutine's parameter, then into its frame: what a unit costs against 3.3.0";
-        EXPECT_EQ(counts.alive, 1);
+        ASSERT_EQ(counts.copies, 0);
+        ASSERT_EQ(counts.moves, 2) << "into the coroutine's parameter, then into its frame: what a unit costs against 3.3.0";
+        ASSERT_EQ(counts.alive, 1) << "the temporary ended with its expression, and no unit holds its body";
         await_and_run(std::move(unit));
     }
     EXPECT_EQ(seen.value, 9);
     EXPECT_EQ(counts.copies, 0);
-    EXPECT_EQ(counts.read_at_exit, 9);
+    expect_the_owned_body_ended_after_its_frame(counts);
     EXPECT_EQ(counts.alive, 0);
 }
 
@@ -366,13 +408,15 @@ TEST_P(UnitBody, ANamedBodyThatCannotBeCopiedIsKeptByReference) {
 
 // The most ordinary edit there is: the lambda given a name, constant, in a scope that ends before the unit is awaited.
 TEST_P(UnitBody, MadeFromAConstantNamedLambdaOwnsACopyOfIt) {
-    async::task<qb::pg::Reply<int>> unit = [this] {
-        const auto body = [first = std::make_shared<int>(40), text = std::string(64, 'x')](Transaction &tr) -> async::task<int> {
+    const auto                      first = std::make_shared<int>(40);
+    async::task<qb::pg::Reply<int>> unit  = [this, &first] {
+        const auto body = [first, text = std::string(64, 'x')](Transaction &tr) -> async::task<int> {
             const auto reply = co_await tr.execute("SELECT 1");
             co_return reply.ok() ? *first + static_cast<int>(text.size()) : -1;
         };
         return unit_of(root, GetParam(), body);
     }();
+    ASSERT_EQ(first.use_count(), 2) << "no copy of the named lambda outlived the scope that named it";
     await_and_run(std::move(unit));
     EXPECT_TRUE(seen.ok) << seen.said;
     EXPECT_EQ(seen.value, 104);
@@ -404,35 +448,29 @@ TEST_P(UnitBody, ATemporaryBodyThatCannotMoveIsAwaitedInItsExpression) {
     EXPECT_EQ(seen.value, 21);
 }
 
-// A body that throws after its resumption: what it threw is built from its captures.
+// A body that throws after its resumption: what it threw is built from its own state.
 TEST_P(UnitBody, ABodyThatThrowsIsOwnedUntilItsFrameIsGone) {
-    auto unit =
-        unit_of(root, GetParam(),
-                [why = std::string("the body refused, with a text long enough to live on the heap")](Transaction &tr) -> async::task<int> {
-                    const auto reply = co_await tr.execute("SELECT 1");
-                    if (reply.ok())
-                        throw std::runtime_error(why);
-                    co_return -1;
-                });
+    Counts counts;
+    auto   unit = unit_of(root, GetParam(), CountedBody(counts, 0, Ends::throwing));
+    ASSERT_EQ(counts.alive, 1) << "the temporary ended with its expression, and no unit holds its body";
     await_and_run(std::move(unit));
     EXPECT_TRUE(seen.threw);
-    EXPECT_EQ(seen.said, "the body refused, with a text long enough to live on the heap");
+    EXPECT_EQ(seen.said, "the body's own text, long enough to live on the heap");
+    expect_the_owned_body_ended_after_its_frame(counts);
+    EXPECT_EQ(counts.alive, 0);
 }
 
-// A body that aborts: the unit answers the failure it was given, read out of the body's captures.
+// A body that aborts: the unit answers the failure it was given, read out of the body's own state.
 TEST_P(UnitBody, ABodyThatAbortsIsOwnedUntilItsFrameIsGone) {
-    auto unit =
-        unit_of(root, GetParam(),
-                [why = std::string("the body aborted, with a text long enough to live on the heap")](Transaction &tr) -> async::task<int> {
-                    const auto reply = co_await tr.execute("SELECT 1");
-                    if (reply.ok())
-                        throw qb::pg::transaction_abort{qb::pg::error::db_error{why}};
-                    co_return -1;
-                });
+    Counts counts;
+    auto   unit = unit_of(root, GetParam(), CountedBody(counts, 0, Ends::aborting));
+    ASSERT_EQ(counts.alive, 1) << "the temporary ended with its expression, and no unit holds its body";
     await_and_run(std::move(unit));
     EXPECT_FALSE(seen.threw);
     EXPECT_FALSE(seen.ok);
-    EXPECT_EQ(seen.said, "the body aborted, with a text long enough to live on the heap");
+    EXPECT_EQ(seen.said, "the body's own text, long enough to live on the heap");
+    expect_the_owned_body_ended_after_its_frame(counts);
+    EXPECT_EQ(counts.alive, 0);
 }
 
 // A unit never awaited sends nothing, and its body ends with it.
@@ -441,9 +479,10 @@ TEST_P(UnitBody, AUnitNeverAwaitedDestroysItsBodyOnce) {
     {
         CountedBody named(counts, 1);
         const auto  unit = unit_of(root, GetParam(), named);
-        EXPECT_EQ(counts.alive, 2);
+        ASSERT_EQ(counts.alive, 2);
     }
     EXPECT_EQ(counts.alive, 0);
+    expect_every_body_ended_once(counts);
     EXPECT_EQ(counts.calls, 0);
     EXPECT_EQ(root.next_transaction(), nullptr);
 }
@@ -458,7 +497,7 @@ TEST_P(UnitBody, AUnitDestroyedWhileItsBodyWaitsDestroysTheBodysFrameFirst) {
     ASSERT_FALSE(seen.done);
     ASSERT_EQ(counts.calls, 1) << "the body is not waiting on its statement";
     async::coro_scheduler().recycle(); // every coroutine of the thread, the unit and its caller, destroyed where it waits
-    EXPECT_EQ(counts.read_at_exit, 5) << "the body was destroyed before its own coroutine's frame";
+    expect_the_owned_body_ended_after_its_frame(counts);
     EXPECT_EQ(counts.alive, 0);
     answer(root); // the body's statement: nobody waits on it any more
     EXPECT_FALSE(seen.done);
