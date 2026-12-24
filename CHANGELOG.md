@@ -278,7 +278,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   string in flight opened on an idle session (`BEGIN; ...`, `begin()` itself) is recorded too, where 3.3.0 and the
   record before sent that `commit()` and told ok. A COMMIT or a PREPARE TRANSACTION of the string that had something to
   end stays in doubt whatever follows it -- `INSERT ...; COMMIT; ROLLBACK` committed --; a COMMIT right behind a
-  ROLLBACK commits nothing.
+  ROLLBACK commits nothing. Where memory for one of these texts is refused, the statement in flight is told the loss with
+  those queued behind it, once, and nothing of it stays on the connection
+  (`AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainAndNothingStaysInFlight`); a later session's refusal throws from
+  the call, and the next call goes on (`ARefusalWhoseTextCannotBeBuiltLeavesTheSessionGoing`).
   A string in flight is read under every setting the server may have read it with: the session's reported settings are
   not the ones in force when the server parsed it -- a string that sets one is read whole with the value before, and a
   configuration reload changes one unreported until the end of the next string (PostgreSQL 18.7) --, so it is read with
