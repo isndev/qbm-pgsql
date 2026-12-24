@@ -89,10 +89,19 @@ PreparedStorage::swap(PreparedStorage &other) {
 
 void
 PreparedStorage::set_max_size(size_t max_size) {
-    _max_size = max_size > 0 ? max_size : 100;
+    if (max_size == 0)
+        max_size = 100;
     // Down to the new bound, not one below it: the pre-insertion rule (make room for ONE more)
     // applied here left a shrunk cache one entry short of its capacity.
-    evict_down_to(_max_size);
+    evict_down_to(max_size); // what throws here leaves the bound with the entries it held
+    _max_size = max_size;
+}
+
+std::string const *
+PreparedStorage::evicts_for(std::string_view name) const {
+    if (_prepared_queries.size() < _max_size || _lru_list.empty() || _lru_list.back().empty() || has(name))
+        return nullptr;
+    return &_lru_list.back();
 }
 
 void
@@ -169,41 +178,58 @@ PreparedStorage::refresh(std::string_view name, row_description_type &&descripti
 
 void
 PreparedStorage::evict_down_to(size_t limit) {
+    if (_prepared_queries.size() <= limit)
+        return;
+    // The one allocation, before anything is evicted.
+    if (const auto owed = _pending_close.size() + (_prepared_queries.size() - limit); owed > _pending_close.capacity())
+        _pending_close.reserve(std::max(owed, 2 * _pending_close.capacity()));
     while (_prepared_queries.size() > limit && !_lru_list.empty())
         evict_lru();
 }
 
 void
-PreparedStorage::evict_lru() {
+PreparedStorage::evict_lru() noexcept {
     // Least recently used = back of the list. The backend keeps a named statement until it is
     // closed; the unnamed one is replaced by the next unnamed Parse and never needs a Close.
-    // The Close is queued first: if that allocation throws, nothing has been evicted yet.
-    std::string const &lru_name = _lru_list.back();
+    std::string &lru_name = _lru_list.back();
+    const auto   entry    = _prepared_queries.find(lru_name);
+    if (entry != _prepared_queries.end()) {
+        if (entry->second.stale)
+            --_stale_count;
+        _prepared_queries.erase(entry);
+    }
     if (!lru_name.empty())
-        _pending_close.push_back(lru_name);
-    const auto entry = _prepared_queries.find(lru_name);
-    if (entry != _prepared_queries.end() && entry->second.stale)
-        --_stale_count;
-    _prepared_queries.erase(lru_name);
+        _pending_close.push_back(std::move(lru_name));
     _lru_list.pop_back();
     ++_evicted_count;
 }
 
 message
-close_evicted_statements_before(PreparedStorage &storage, message &&tail) {
-    const auto names = storage.take_pending_close();
-    if (names.empty())
-        return std::move(tail);
-    message out(close_tag);
-    out.write('S');
-    out.write(names.front());
-    for (std::size_t i = 1; i < names.size(); ++i) {
+close_evicted_statements_before(PreparedStorage &storage, message &&tail, std::string const *parsed) {
+    auto const              &names    = storage.pending_close();
+    std::string const *const evicted  = parsed != nullptr ? storage.evicts_for(*parsed) : nullptr;
+    std::string const *const first    = names.empty() ? evicted : &names.front();
+    const auto               close_of = [](std::string const &name) {
         message close(close_tag);
         close.write('S');
-        close.write(names[i]);
-        out.pack(close);
+        close.write(name);
+        return close;
+    };
+    if (first == nullptr) {
+        if (parsed != nullptr)
+            storage.make_room_for(*parsed); // the unnamed statement's, or none
+        return std::move(tail);
     }
+    message out = close_of(*first);
+    for (std::size_t i = 1; i < names.size(); ++i)
+        out.pack(close_of(names[i]));
+    if (evicted != nullptr && evicted != first)
+        out.pack(close_of(*evicted));
     out.pack(tail);
+    // The message is made: the cache changes now, whole -- make_room_for() throws before it evicts, or not at all.
+    if (parsed != nullptr)
+        storage.make_room_for(*parsed);
+    (void) storage.take_pending_close();
     return out;
 }
 
