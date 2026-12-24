@@ -223,30 +223,48 @@ scan_civil_day(std::string_view text, std::size_t &pos) noexcept {
     int year = 0, month = 0, day = 0;
     if (!scan_day_fields(text, pos, year, month, day) || month < 1 || month > 12 || day < 1 || day > 31)
         return std::nullopt;
-    // The year 1 BC is the year 0 of the arithmetic, 2 BC the year -1.
-    const std::int64_t civil_year = text.ends_with(" BC") ? 1 - static_cast<std::int64_t>(year) : year;
+    // The year 1 BC is the year 0 of the arithmetic, 2 BC the year -1; before the year 1 BC there is no year 0 BC.
+    const bool before = text.ends_with(" BC");
+    if (before && year < 1)
+        return std::nullopt;
+    const std::int64_t civil_year = before ? 1 - static_cast<std::int64_t>(year) : year;
     const std::int64_t days       = qb::detail::days_from_civil(civil_year, static_cast<unsigned>(month), static_cast<unsigned>(day));
     if (day > 28 && qb::detail::civil_from_days(days).day != static_cast<unsigned>(day)) // 30 February
         return std::nullopt;
     return days;
 }
 
-/// The microseconds of the fraction at @p pos, 0 where there is none, and @p pos past it. More digits than the six PostgreSQL
-/// holds are no fraction of its own: none.
+/// The microseconds of the fraction at @p pos, 0 where there is none or its point has no digit after it, and @p pos past it. What
+/// is below a microsecond is rounded as PostgreSQL rounds it, in a double and to the even one from half way, which can be a whole
+/// second. None for more than nine digits: the server writes six at most.
 std::optional<std::int64_t>
 scan_fraction(std::string_view text, std::size_t &pos) noexcept {
-    std::int64_t micros = 0;
+    std::int64_t value = 0;
     if (!qb::detail::scan_literal(text, pos, '.'))
-        return micros;
-    int digits = 0;
+        return value;
+    std::size_t digits = 0;
     for (; pos < text.size() && text[pos] >= '0' && text[pos] <= '9'; ++pos)
-        if (++digits <= 6)
-            micros = micros * 10 + (text[pos] - '0');
-    if (digits > 6)
+        if (++digits <= 9)
+            value = value * 10 + (text[pos] - '0');
+    if (digits > 9)
         return std::nullopt;
+    if (digits > 6) {
+        constexpr double units[] = {1e7, 1e8, 1e9};
+        return static_cast<std::int64_t>(std::rint(static_cast<double>(value) / units[digits - 7] * 1e6));
+    }
     for (; digits < 6; ++digits)
-        micros *= 10;
-    return micros;
+        value *= 10;
+    return value;
+}
+
+/// The microseconds from midnight of what a clock shows. None where PostgreSQL has none: a field past its own end, or a time past
+/// 24:00:00, which "23:59:60" is.
+std::optional<std::int64_t>
+micros_of_day(int hour, int minute, int second, std::int64_t micros) noexcept {
+    const std::int64_t total = (static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60 + second) * 1000000 + micros;
+    if (hour < 0 || minute < 0 || minute > 59 || second < 0 || second > 60 || total > std::int64_t{86400} * 1000000)
+        return std::nullopt;
+    return total;
 }
 
 /// The value of a type of @p width bytes: the span itself, or what follows the length to_binary() writes before it. Any other
@@ -293,13 +311,16 @@ scan_clock(std::string_view clock) noexcept {
         pos    = 8;
     } else if (!qb::detail::scan_int_field(clock, pos, hour) || !qb::detail::scan_literal(clock, pos, ':')
                || !qb::detail::scan_int_field(clock, pos, minute) || !qb::detail::scan_literal(clock, pos, ':')
-               || !qb::detail::scan_int_field(clock, pos, second) || hour < 0 || minute < 0 || second < 0) {
+               || !qb::detail::scan_int_field(clock, pos, second)) {
         return std::nullopt;
     }
     const auto micros = scan_fraction(clock, pos);
     if (!micros || pos != clock.size())
         return std::nullopt;
-    return qb::time_of_day::from_hms(hour, minute, second, static_cast<int>(*micros));
+    const auto of_day = micros_of_day(hour, minute, second, *micros);
+    if (!of_day)
+        return std::nullopt;
+    return qb::time_of_day::from_micros(*of_day);
 }
 
 [[noreturn]] QB_NOINLINE void
@@ -430,25 +451,28 @@ TypeConverter<qb::wall_time>::from_text(const std::string &text) {
         throw_no_wall_time(text);
 
     // Locale-free and overflow-safe. Each field is a signed integer prefix that skips leading whitespace, so the hour takes the
-    // space before it; '-' and ':' are matched as they are. All six are required, each within what it counts: their sum fits.
+    // space before it; '-' and ':' are matched as they are. All six are required.
     const std::string_view sv   = text;
     std::size_t            pos  = 0;
     int                    hour = 0, min = 0, sec = 0;
-    const auto             take = [&](int &out, int last) noexcept {
-        return qb::detail::scan_int_field(sv, pos, out) && out >= 0 && out <= last;
+    const auto             take = [&](int &out) noexcept {
+        return qb::detail::scan_int_field(sv, pos, out);
     };
     const auto lit = [&](char c) noexcept {
         return qb::detail::scan_literal(sv, pos, c);
     };
     const auto days = scan_civil_day(sv, pos);
-    if (!days || !take(hour, 24) || !lit(':') || !take(min, 59) || !lit(':') || !take(sec, 60))
+    if (!days || !take(hour) || !lit(':') || !take(min) || !lit(':') || !take(sec))
         throw_unreadable("timestamp", text);
 
     const auto usec = scan_fraction(sv, pos);
     if (!usec)
         throw error::client_error("invalid microsecond fraction in timestamp text: '" + text + "'");
+    const auto of_day = micros_of_day(hour, min, sec, *usec);
+    if (!of_day)
+        throw_unreadable("timestamp", text);
 
-    std::int64_t unix_secs = *days * 86400 + static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(min) * 60 + sec;
+    std::int64_t midnight = *days * 86400 - pg_epoch_usecs / 1000000; // of that zone's day, in seconds from PostgreSQL's epoch
 
     // Apply the trailing timestamptz offset if present (east-positive): the parsed
     // fields are local to that zone, so the UTC instant is (local - offset). Without
@@ -463,15 +487,18 @@ TypeConverter<qb::wall_time>::from_text(const std::string &text) {
         const auto offset = scan_zone(zone);
         if (!offset)
             throw_unreadable("timestamp", text);
-        unix_secs -= *offset;
+        midnight -= *offset;
     }
 
-    // In seconds first: a year PostgreSQL does not hold, before 4714-11-24 BC or past 294276, can have more microseconds than an
-    // int64.
-    const std::int64_t pg_secs = unix_secs - pg_epoch_usecs / 1000000;
-    if (pg_secs < -211813488000 || pg_secs >= 9223371331200)
+    // PostgreSQL's timestamps run from 4714-11-24 BC to 294276-12-31. In seconds first, a day wider for the clock: a year past them
+    // can have more microseconds than an int64.
+    constexpr std::int64_t first = -211813488000, end = 9223371331200;
+    if (midnight < first - 86400 || midnight >= end)
         throw_no_wall_time(text);
-    return wall_time_from_pg(pg_secs * 1000000 + *usec);
+    const std::int64_t pg_usecs = midnight * 1000000 + *of_day;
+    if (pg_usecs < first * 1000000) // the last one is past every clock's
+        throw_no_wall_time(text);
+    return wall_time_from_pg(pg_usecs);
 }
 
 // ============================================================================

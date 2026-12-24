@@ -396,11 +396,61 @@ TEST(TypeConverterTemporalText, TimestampMicrosAndTz) {
         EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text(text), error::client_error) << text;
 }
 
-// PostgreSQL writes at most six digits after the second: more of them are no fraction it sent, and must throw the module's
-// client_error — never silently mis-scale one (nine digits were read as that many microseconds, seventeen minutes of them).
+// PostgreSQL writes at most six digits after the second. Seven to nine are rounded as it rounds them -- nine were read as that many
+// microseconds, seventeen minutes of them -- and more throw the module's client_error: never silently mis-scale one.
 TEST(TypeConverterTemporalText, TimestampMicrosFractionOverflowThrows) {
-    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.123456789"), qb::pg::error::client_error);
-    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.99999999999999999999"), qb::pg::error::client_error);
+    EXPECT_EQ(TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.123456789"),
+              TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.123457"));
+    EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.1234567890"), qb::pg::error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.99999999999999999999"), qb::pg::error::client_error);
+}
+
+// A clock reads as PostgreSQL reads it, whatever the type: `read` is PostgreSQL 18's own answer to `time '...'`, or nullptr for its
+// error. A day ends at 24:00:00, which 23:59:60 is as well; "25:00:00" was a time past it, "-1:00:00" one before midnight.
+TEST(TypeConverterTemporalText, AClockReadsAsTheServerReadsIt) {
+    const struct {
+        const char *clock;
+        const char *read;
+    } clocks[] = {
+        {"12:00:00.1234567", "12:00:00.123457"},
+        {"12:00:00.1234565", "12:00:00.123456"}, // half way: the even one, as the server's double has it
+        {"12:00:00.1234575", "12:00:00.123458"},
+        {"12:00:00.9999999", "12:00:01"},
+        {"23:59:59.9999999", "24:00:00"},
+        {"12:00:00.", "12:00:00"},
+        {"24:00:00", "24:00:00"},
+        {"23:59:60", "24:00:00"},
+        {"12:00:60.5", "12:01:00.500000"},
+        {"1:2:3", "01:02:03"},
+        {"24:00:01", nullptr},
+        {"24:00:00.000001", nullptr},
+        {"23:59:60.5", nullptr},
+        {"12:00:61", nullptr},
+        {"12:60:00", nullptr},
+        {"25:00:00", nullptr},
+        {"-1:00:00", nullptr},
+    };
+    for (const auto &c : clocks) {
+        SCOPED_TRACE(c.clock);
+        const std::string clock = c.clock, stamp = "2024-01-01 " + clock;
+        if (c.read == nullptr) {
+            EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_text(clock), error::client_error);
+            EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_text(clock + "+00"), error::client_error);
+            EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text(stamp), error::client_error);
+            continue;
+        }
+        const auto time = TypeConverter<qb::time_of_day>::from_text(clock);
+        EXPECT_EQ(time.to_string(), c.read);
+        EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text(clock + "+00").tod, time);
+        EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(stamp),
+                  TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00") + time.since_midnight());
+    }
+    // A sign inside is no time of ours: the server reads it as a zone, which a `time` drops.
+    for (const char *clock : {"12:-1:00", "12:00:-1"})
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_text(clock), error::client_error) << clock;
+    // There is no year 0 BC, nor one before it.
+    for (const char *day : {"0000-01-01 BC", "-043-03-15 BC"})
+        EXPECT_THROW((void) TypeConverter<qb::date>::from_text(day), error::client_error) << day;
 }
 
 // A wrong date separator ('/' instead of '-') fails the literal-'-' match in the field
@@ -632,10 +682,19 @@ TEST(TypeConverterTemporalRange, TheReadIsExactUpToTheLastInstantOfTheTwo) {
     EXPECT_GE(read, 40u); // 40 with a clock of nanoseconds, more with the others
     EXPECT_GE(refused, 12u);
     // 584 542 years are the microseconds an int64 comes round in: these years no server writes were ones of today's.
-    for (const char *text : {"586542-06-01 00:00:00+00", "300000-01-01 00:00:00+00", "582542-06-01 00:00:00+00 BC"})
+    for (const char *text :
+         {"586542-06-01 00:00:00+00", "300000-01-01 00:00:00+00", "582542-06-01 00:00:00+00 BC",
+          // and at the server's own ends, a time or a zone that crosses one, as the server refuses them
+          "4714-11-24 01:00:00+02 BC", "4714-11-23 23:59:59.999999+00 BC", "294276-12-31 24:00:00+00", "294276-12-31 23:00:00-02"})
         EXPECT_NE(refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(text); }).find("is outside what a qb::wall_time holds"),
                   std::string::npos)
             << text;
+    if (clock_holds(server_first)) {
+        EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(TypeConverter<qb::wall_time>::from_text("4714-11-23 24:00:00+00 BC")),
+                  "4714-11-24 00:00:00+00 BC");
+        EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(TypeConverter<qb::wall_time>::from_text("4714-11-23 23:00:00-02 BC")),
+                  "4714-11-24 01:00:00+00 BC");
+    }
 }
 
 TEST(TypeConverterTemporalRange, AnInstantWrittenIsReadAsItselfOrRefused) {
