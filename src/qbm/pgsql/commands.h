@@ -1476,7 +1476,9 @@ Transaction::error(CB_ERROR &&on_error) {
  *
  * This method reads the SQL query from a file and prepares it with the specified
  * parameter types. If the file cannot be read, the error callback is invoked
- * and an exception is thrown.
+ * and an exception is thrown. Only the file's own failure is reported so: what
+ * the statement throws as it takes its callables -- a copy that throws --
+ * propagates as it is, and the error callback is not called for it.
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
@@ -1493,6 +1495,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::prepare_file(std::string_view query_name, const std::filesystem::path &file_path, type_oid_sequence &&types,
                           CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    std::string sql_query; // read inside the try, used after it
     try {
         // Check if file exists
         if (!std::filesystem::exists(file_path))
@@ -1506,15 +1509,15 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
         // Read the entire file content into a string
         std::stringstream buffer;
         buffer << file.rdbuf();
-        std::string sql_query = buffer.str();
-
-        // Call the regular prepare method with the file content
-        return prepare(query_name, sql_query, std::move(types), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
+        sql_query = buffer.str();
     } catch (const std::exception &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
         throw err;
     }
+    // Call the regular prepare method with the file content, out of the try: what it throws as it takes its callables
+    // -- a copy that throws -- is not the file's, propagates as it is, and is told to no callback (Huly QB-1284).
+    return prepare(query_name, sql_query, std::move(types), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
 /**
@@ -1542,7 +1545,9 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
  *
  * This method reads the SQL query from a file and executes it.
  * If the file cannot be read, the error callback is invoked
- * and an exception is thrown.
+ * and an exception is thrown. Only the file's own failure is reported so: what
+ * the statement throws as it takes its callables -- a copy that throws --
+ * propagates as it is, and the error callback is not called for it.
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
@@ -1556,6 +1561,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    std::string sql_query; // read inside the try, used after it
     try {
         // Check if file exists
         if (!std::filesystem::exists(file_path))
@@ -1569,15 +1575,15 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
         // Read the entire file content into a string
         std::stringstream buffer;
         buffer << file.rdbuf();
-        std::string sql_query = buffer.str();
-
-        // Call the regular execute method with the file content
-        return execute(sql_query, std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
+        sql_query = buffer.str();
     } catch (const std::exception &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
         throw err;
     }
+    // Call the regular execute method with the file content, out of the try: what it throws as it takes its callables
+    // -- a copy that throws -- is not the file's, propagates as it is, and is told to no callback (Huly QB-1284).
+    return execute(sql_query, std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
 /**
@@ -1601,25 +1607,31 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::notify(std::string_view channel, std::string_view payload, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    // The SQL is built inside the try and used after it: a refused channel is told to on_error; what execute() throws
+    // as it takes its callables -- a copy that throws -- is not, and propagates as it is (Huly QB-1284).
+    std::string sql;
     try {
-        std::string sql = build_notify_sql(channel, payload);
-        return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
+        sql = build_notify_sql(channel, payload);
     } catch (error::db_error const &e) {
         on_error(e);
         throw;
     }
+    return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::notify(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    // The SQL is built inside the try and used after it: a refused channel is told to on_error; what execute() throws
+    // as it takes its callables -- a copy that throws -- is not, and propagates as it is (Huly QB-1284).
+    std::string sql;
     try {
-        std::string sql = build_notify_sql(channel, {});
-        return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
+        sql = build_notify_sql(channel, {});
     } catch (error::db_error const &e) {
         on_error(e);
         throw;
     }
+    return execute(std::string_view(sql), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error));
 }
 
 namespace detail_subscription {
@@ -1645,29 +1657,31 @@ recording(Transaction::subscription_change change, std::string_view channel, CB_
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::listen(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    std::string sql; // built inside the try, used after it: as notify()
     try {
-        std::string sql = build_listen_sql(channel);
-        return execute(std::string_view(sql),
-                       detail_subscription::recording(subscription_change::listen, channel, std::forward<CB_SUCCESS>(on_success)),
-                       std::forward<CB_ERROR>(on_error));
+        sql = build_listen_sql(channel);
     } catch (error::db_error const &e) {
         on_error(e);
         throw;
     }
+    return execute(std::string_view(sql),
+                   detail_subscription::recording(subscription_change::listen, channel, std::forward<CB_SUCCESS>(on_success)),
+                   std::forward<CB_ERROR>(on_error));
 }
 
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::unlisten(std::string_view channel, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
+    std::string sql; // built inside the try, used after it: as notify()
     try {
-        std::string sql = build_unlisten_sql(channel);
-        return execute(std::string_view(sql),
-                       detail_subscription::recording(subscription_change::unlisten, channel, std::forward<CB_SUCCESS>(on_success)),
-                       std::forward<CB_ERROR>(on_error));
+        sql = build_unlisten_sql(channel);
     } catch (error::db_error const &e) {
         on_error(e);
         throw;
     }
+    return execute(std::string_view(sql),
+                   detail_subscription::recording(subscription_change::unlisten, channel, std::forward<CB_SUCCESS>(on_success)),
+                   std::forward<CB_ERROR>(on_error));
 }
 
 template <typename CB_SUCCESS, typename CB_ERROR>
