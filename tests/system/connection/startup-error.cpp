@@ -15203,11 +15203,15 @@ a_string_in_flight_then_commits(qb::pg::tcp::database &db, bool in_block, std::s
         (void) co_await db.begin();
         (void) co_await db.execute(insert(4));
     }
-    *sent             = true;
-    std::string out   = held == "begin()"    ? said(co_await db.begin())
-                        : held == "commit()" ? said(co_await db.commit())
-                                             : said(co_await db.execute(held));
-    const bool  again = co_await db.connect(second);
+    *sent = true;
+    std::string out;
+    if (held == "begin()") // no conditional expression: g++ 14 runs the co_await of more than one of its arms
+        out = said(co_await db.begin());
+    else if (held == "commit()")
+        out = said(co_await db.commit());
+    else
+        out = said(co_await db.execute(held));
+    const bool again = co_await db.connect(second);
     out += std::string{" | "} + (again ? "connected" : "not connected");
     out += " | " + said(co_await db.execute("COMMIT"));
     out += " | " + said(co_await db.execute("COMMIT"));
@@ -16260,8 +16264,8 @@ TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainA
             ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 2; }, 5s)) << "the premise: the COMMIT is in flight";
         }
         asked       = {};
-        asked.from  = doubt.size(); // the text's blocks, and no other of a session's end
-        asked.below = 3 * doubt.size();
+        asked.from  = doubt.size();                                 // the text's blocks, and no other of a session's end
+        asked.below = std::min<std::size_t>(3 * doubt.size(), 512); // libstdc++ asks 512 for an empty std::queue: the drain's own
         refuse      = row.refused;
         counting    = true;
         if (row.end == End::client)
