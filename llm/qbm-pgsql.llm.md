@@ -351,37 +351,25 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   embedded `"` doubled) on **both** the coroutine and callback paths before it
   goes into the simple-query string, so a savepoint name can never inject SQL.
 - A block lost with its session (the link lost, or `disconnect()` then `connect()`):
-  the first string that ends a block before opening one -- any of its statements, a
-  COMMIT / COMMIT AND CHAIN / END / PREPARE TRANSACTION (not `PREPARE name AS`), read
-  as the server's scanner reads it (a literal continued past a newline keeps its mode)
-  and split as its grammar splits it (a `;` in parentheses or in a CREATE FUNCTION /
-  PROCEDURE's `BEGIN ATOMIC ... END` body ends nothing; the body opens at those two
-  tokens outside parentheses and closes at the END standing where a statement of it
-  would begin -- a column labelled `case` or `end` is a name) -- is refused, never sent, on
-  whatever session or server comes next, once; a BEGIN answered first ends that. That
-  string is read with the settings the session reported (standard_conforming_strings;
-  the client encoding where a character's later byte may be 0x5C: SJIS, BIG5, GBK,
-  GB18030 ...), a prepared statement by its first statement; a setting a configuration
-  reload changed and the server has not reported yet is not known to the client. The
-  block is the one open at the session's end (a string in flight read to its last
-  statement that ends or opens one: `COMMIT; BEGIN; ...` leaves the BEGIN's; one opened
-  in flight on an idle session, `begin()` included, counts). Its end never left the
-  client: `transaction block lost with its session; query rejected (its end was never
-  sent; nothing done since it began was committed)`, a `connection_error`, and a `rollback()` goes out, told ok.
+  the first string that ends a block before opening one -- a COMMIT / COMMIT AND CHAIN
+  / END / PREPARE TRANSACTION anywhere in it, read as the server reads it -- is refused,
+  never sent, once, on whatever session or server comes next; a BEGIN answered first
+  ends that. `transaction block lost with its session; query rejected (nothing done in
+  that block, the last one of the session, was committed)`, a `connection_error`; a
+  `rollback()` goes out, told ok.
 - A COMMIT / END / PREPARE TRANSACTION in flight when the session ends (sent, never
-  answered -- or its string answered by the FATAL that ended the session: that string
-  is told the FATAL) may have been committed (or prepared): the statement, the unit,
-  the last stream out and -- that end one that had something to end under a reading
-  the server may have made of the string (a backslash before a quote as the session had
-  reported standard_conforming_strings when the string was sent, both ways if it never
-  did; each client encoding whose characters hold bytes under 0x80, where PostgreSQL
-  takes the string's bytes) -- that later refusal are told so -- `error().sqlstate ==
-  sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
-  committed (its outcome is unknown)"; a `rollback()` is refused too. Where those
-  readings differ on whether a block was open at all, the refusal carries 08007 too:
-  "... may have opened a transaction block, lost with it, or may have been committed
-  (their outcome is unknown)". Never retry
-  such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.
+  answered) may have run on the server. The statement, the unit or the last stream whose
+  end it was are told so: `error().sqlstate == sqlstate::transaction_resolution_unknown`
+  (08007), "the transaction may have been committed (its outcome is unknown)". A string
+  the server's FATAL answered is told that FATAL. In both cases the next COMMIT -- and a
+  `rollback()` too -- is refused with 08007, `BEGIN; ...; COMMIT` sent as one string on an
+  idle session included. Never retry such a block blindly: read the data, or
+  COMMIT/ROLLBACK PREPARED it.
+- That refusal speaks of the last block of the session, the string in flight included:
+  `COMMIT; BEGIN; ...` in flight leaves the BEGIN's, lost, the string itself told 08007. A
+  string is read with standard_conforming_strings and the client encoding the session had
+  reported when it was sent; where it never reported them, the answer is the one that
+  promises less (08007). The rules: `readme/transaction.md`.
 
 **Callback** — `begin(on_success, on_error, mode = {})`; chain on the inner
 `transaction&` with `then` / `success` / `error`; commit is automatic on chain
