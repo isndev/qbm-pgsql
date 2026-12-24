@@ -783,7 +783,9 @@ TEST_P(UnitBody, AUnitNeverAwaitedDestroysItsBodyOnce) {
 // A unit destroyed while its body waits on a statement: the body's own frame goes first, then the body.
 TEST_P(UnitBody, AUnitDestroyedWhileItsBodyWaitsDestroysTheBodysFrameFirst) {
     Counts counts;
-    async::coro_scheduler().spawn(await_later(unit_of(root, GetParam(), CountedBody(counts, 5)), &seen));
+    auto   unit = unit_of(root, GetParam(), CountedBody(counts, 5));
+    ASSERT_EQ(counts.alive, 1) << "the temporary ended with its expression, and no unit holds its body";
+    async::coro_scheduler().spawn(await_later(std::move(unit), &seen));
     ASSERT_TRUE(queued_or_done(root, seen));
     answer(root); // BEGIN
     ASSERT_TRUE(queued_or_done(root, seen));
