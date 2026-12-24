@@ -640,7 +640,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2668-2707,2715-2732,3953-3969,5065-5074)_
+_(src/qbm/pgsql/pgsql.h:2670-2709,2717-2734,3955-3971,5067-5076)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -713,7 +713,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5482-5493`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5484-5495`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -897,8 +897,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   one written by the program's own call outside the loop's run, a statement refused at its
   turn in `execute()`, is reported by the `await()` chained on that call whatever is
   queued: 3.3.0 said ok when its callback queued more; another call before that `await()`
-  (`execute(a).execute(b).await()` is two calls) or a turn of the loop makes it an earlier
-  operation's, and one written while the loop runs -- a coroutine, a timer, a deferred
+  (`execute(a).execute(b).await()` is two calls), a turn of the loop, or the core's next
+  event handler or tick callback makes it an earlier operation's, and one written while the loop runs -- a coroutine, a timer, a deferred
   call, a callback -- is told to its own caller only, as 3.3.0); never a success for a failure recorded on that node (a savepoint's recovery is
   none). If what it waits on is destroyed meanwhile (a hook destroying the connection, a
   block awaited outside its callbacks completing), it returns at once: false `the

@@ -820,7 +820,8 @@ private:
     std::uint64_t                   _link_lifecycle  = 0; ///< the lifecycle the installed link belongs to
     std::uint64_t                   _handshake_seq   = 0;
     std::optional<error::db_error>  _found_cause     = std::nullopt; ///< the first cause since the result was made true
-    std::size_t                     _failed_in_call  = 0; ///< a failure of the program's own call: the loop's count then, + 1; else 0
+    std::size_t                     _failed_in_call  = 0;  ///< a failure of the program's own call: the loop's count then, + 1; else 0
+    qb::io::async::detail::run_mark _failed_in_run   = {}; ///< and the run of the program's code a core was in then
     std::shared_ptr<handshake_gate> _gate            = std::make_shared<handshake_gate>();
     std::shared_ptr<startup_slot>   _startup{};
     std::shared_ptr<replay_slot>    _replay{};
@@ -1055,7 +1056,8 @@ private:
     /// read dispatch, its drain and its hooks: a statement refused at its turn --, for the await() chained on that call
     /// (failed_in_call_()); what a coroutine, a timer or a callback writes is told to its own caller only. Both live as long
     /// as the false result they explain: cleared where the root's result is made true (an await()'s exit, result(true), a
-    /// session's ready, prepare_reconnect()); that failure, too, by another call (on_new_command()) or the loop (QB-1283).
+    /// session's ready, prepare_reconnect()); that failure, too, by another call (on_new_command()), the loop, or the next
+    /// run of the program's code -- another event handler or tick callback of the core (QB-1283).
     void keep_found_cause_(error::db_error const &why) override;
     [[nodiscard]] error::db_error const *
     found_cause_() const noexcept override {
@@ -6551,27 +6553,33 @@ Database<QB_IO_, NotifyDerived>::connection_liveness_(liveness_key) const noexce
 [[nodiscard]] inline bool
 loop_runs() noexcept {
     auto const &thread = qb::io::async::detail::thread_loop();
-    return thread.inline_resumes != 0 || (thread.scheduler != nullptr && thread.scheduler->is_draining_ready())
+    return thread.resuming_inline() || (thread.scheduler != nullptr && thread.scheduler->is_draining_ready())
            || (thread.raw != nullptr && ev_depth(thread.raw) != 0) || qb::io::async::listener::current.is_draining_deferred();
 }
 
 /// The failure's mark is the loop's count of events at that moment, + 1: an event it counts since -- a watcher, a timer, a
-/// coroutine, a deferred call drained at the tail of a run -- means the loop ran between that call and an await() (QB-1283).
+/// coroutine, a deferred call drained at the tail of a run -- means the loop ran between that call and an await(). And the
+/// run a core was in: between two event handlers or tick callbacks of a pass, two events it replays, the loop counts
+/// nothing (`current_run()`; one and the same off a core) (QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 void
 Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) {
     if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
         _found_cause = why;
     if (_dispatching == dispatch_state::off && (_drain_depth | _hooks_told) == 0 && _await_frames == nullptr
-        && _state == qb::io::connection_state::ready && !loop_runs()) [[unlikely]]
+        && _state == qb::io::connection_state::ready && !loop_runs()) [[unlikely]] {
         _failed_in_call = qb::io::async::listener::current.total_events_processed() + 1;
+        _failed_in_run  = qb::io::async::detail::current_run();
+    }
 }
 
-/// That failure, for the await() chained on its call: neither another call (on_new_command()) nor the loop ran since.
+/// That failure, for the await() chained on its call: neither another call (on_new_command()) nor the loop ran since, and
+/// the program is still in the run that made it.
 template <typename QB_IO_, typename NotifyDerived>
 bool
 Database<QB_IO_, NotifyDerived>::failed_in_call_() const noexcept {
-    return _failed_in_call != 0 && _failed_in_call == qb::io::async::listener::current.total_events_processed() + 1;
+    return _failed_in_call != 0 && _failed_in_call == qb::io::async::listener::current.total_events_processed() + 1
+           && _failed_in_run == qb::io::async::detail::current_run();
 }
 
 template <typename QB_IO_, typename NotifyDerived>

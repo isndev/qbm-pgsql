@@ -1252,8 +1252,8 @@ public:
 protected:
     /// On the ROOT, the Database overrides it: a failure written by the program's own call outside the loop's run -- a
     /// statement refused at its turn before anything of it left, as execute() queued it --, neither another call nor the
-    /// loop run since: the await() chained on that call reports it, whatever that statement's callback queued after it
-    /// (`execute(...).await()`); any other failure is told to its own caller only (Huly QB-1283).
+    /// loop run since, in the same event handler or tick callback: the await() chained on that call reports it, whatever
+    /// that statement's callback queued (`execute(...).await()`); any other is told to its own caller only (Huly QB-1283).
     [[nodiscard]] virtual bool
     failed_in_call_() const noexcept {
         return false;

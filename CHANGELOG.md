@@ -204,10 +204,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   train), no `await()` of the connection, its read dispatch, its drain or its hooks on the stack -- is
   now reported by the `await()` chained on that call whatever is queued at entry. Everything else keeps 3.3.0's rule, an
   `await()` reports its own work, never an earlier operation's: another call of the program before that `await()`
-  (`execute(a).execute(b).await()` is two calls, as two statements are), or a turn of the loop -- one event it counts --,
-  makes that failure an earlier operation's; one written while the loop runs -- by a coroutine, a timer, a deferred
+  (`execute(a).execute(b).await()` is two calls, as two statements are), a turn of the loop -- one event it counts --, or
+  another run of the program's code on a core -- the next event handler, tick callback or replayed event, of this actor
+  or of another one that shares the connection --, makes that failure an earlier operation's; one written while the loop runs -- by a coroutine, a timer, a deferred
   call, a callback -- is told to its own caller only; a failure found with nothing queued is reported as 3.3.0 did; a
-  chain with no failure is ok. The mark is the loop's count of events at the failure, kept beside the connection's
+  chain with no failure is ok. The mark is the loop's count of events at the failure and the run the core was in (qb's
+  `current_run()`, the same train), kept beside the connection's
   found cause; a statement the program queues pays one test of it. Cases (`tests/system/connection/startup-error.cpp`):
   `AnAwaitReportsTheFailureOfTheStatementItCoversWhateverItsCallbackQueues` (an unregistered prepared statement and a
   lost block's COMMIT, their callback queuing a `SELECT 1` or nothing; a statement that succeeds and queues one), red
@@ -218,7 +220,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   its own SELECT, or of what the error callback queued, ok; another coroutine's in the same turn, another deferred
   call's in the same drain, ok; an `await()` that finds nothing queued reports it, as 3.3.0), each red on its queued
   rows when every failure written outside the read dispatch was marked for the connection's next `await()`, the
-  same-drain row red too when a deferred call drained at a run's tail was not read as the loop's; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued`
+  same-drain row red too when a deferred call drained at a run's tail was not read as the loop's; the nine of
+  `tests/integration/api/await-in-actors.cpp` (one or two actors on a core: a refusal in a handler, a tick callback or a
+  replayed event, a bare `await()` in the next one: ok, as 3.3.0; chained on the refused call: its failure), four red
+  when the mark was the loop's count alone; `AFailureFoundAtEntryIsReportedByAnAwaitThatFindsNothingQueued`
   still holds 3.3.0's rule.
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** A
   session's end hands the frames its drain failed to the scheduler; a connection destroyed before the scheduler's next

@@ -120,7 +120,8 @@ at entry is that work's await()'s to leave: the await() reports its own work, ne
 statement's ERROR and its ReadyForQuery reports that ERROR; one written by the program's own call outside the loop's
 run -- a statement refused at its turn inside `execute()`, before anything of it left -- is reported by the `await()` chained on that call whatever is queued at entry: 3.3.0 reported success
 when that statement's callback had queued more work; another call of the program before that `await()`
-(`execute(a).execute(b).await()` is two calls), or a turn of the loop, makes it an earlier operation's, and one written
+(`execute(a).execute(b).await()` is two calls), a turn of the loop, or another run of the program's code on a core (the
+next event handler or tick callback, whichever actor's) makes it an earlier operation's, and one written
 while the loop runs -- by a coroutine, a timer, a deferred call, a callback -- is told to its own caller only, as 3.3.0
 did); else success -- never a
 success for a failure recorded on the awaiting node (a statement a savepoint recovered is none). The record is per node:
@@ -656,7 +657,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4623-4628,6111-6400 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4625-4630,6113-6402 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -751,7 +752,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5851`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5853`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.
