@@ -276,7 +276,7 @@ A `results::field` is a non-owning view of one cell. Its core members:
 `std::decay_t<T>` (`resultset.h:553-565`):
 
 ```cpp
-<!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:287-292 -->
+<!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:290-295 -->
 qb::pg::smallint s   = result[0][0].as<qb::pg::smallint>();
 qb::pg::integer  i   = result[0][0].as<qb::pg::integer>();
 qb::pg::bigint   b   = result[0][0].as<qb::pg::bigint>();
@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:586-599`).
+(`resultset.cpp:610-623`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,7 +330,7 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:586-599 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:610-623 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
@@ -350,12 +350,13 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:424-500,586-599 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525,610-623 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
-The UTC formatter uses a stack buffer for years 1970–9999 and retains the previous path outside that interval;
-the text format and microsecond precision are unchanged. <!-- src: src/qbm/pgsql/type_converter.cpp:392-410 -->
+A date is written from its own value, not through `qb::wall_time`: every one PostgreSQL holds has its text, its year with
+as many digits as it has (`9999-12-31`, `10000-01-01`), counted through 0 before the year 1 (`-043-03-15` is 44 BC), and
+`infinity` and `-infinity` are written so, as the server's `to_json` does. <!-- src: src/qbm/pgsql/type_converter.cpp:310-322,374-376,1125-1133,1188-1190 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---

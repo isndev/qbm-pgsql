@@ -409,6 +409,17 @@ binary_field_text(const resultset::row::value_type &field) {
     return detail::TypeConverter<T>::to_text(field.as<T>());
 }
 
+/// A date or a timestamp column, written from its value: `qb::wall_time` holds neither every date PostgreSQL does nor its
+/// infinities, and json() has a text for each row.
+template <typename AppendValue>
+std::string
+binary_date_text(const resultset::row::value_type &field, AppendValue append_value) {
+    const auto  wire = field.view();
+    std::string text;
+    append_value(text, std::span<const byte>(reinterpret_cast<const byte *>(wire.data()), wire.size()));
+    return text;
+}
+
 std::int32_t
 array_header_int(std::span<const std::byte> wire, std::size_t offset) {
     if (wire.size() < offset + sizeof(std::int32_t))
@@ -483,6 +494,20 @@ binary_array_text(const resultset::row::value_type &field) {
 }
 
 std::string
+binary_timestamp_array_text(const resultset::row::value_type &field) {
+    // Each element as its column would be, quoted for the space in it as array_out quotes: an infinity has none.
+    return render_binary_array(field, [](std::string &out, std::string_view element) {
+        const std::size_t start = out.size();
+        out += '"';
+        detail::append_pg_timestamp(out, std::span<const byte>(element.data(), element.size()));
+        if (out.find(' ', start) == std::string::npos)
+            out.erase(start, 1);
+        else
+            out += '"';
+    });
+}
+
+std::string
 binary_json_array_text(const resultset::row::value_type &field, bool jsonb) {
     // Projection exports text. A JSON DOM would round long decimal values or
     // reject them through the typed JSONB codec, and would rewrite whitespace:
@@ -532,21 +557,20 @@ json_field_text(const resultset::row::value_type &field) {
         case oid::jsonb:
             return field.jsonb_text_copy();
         case oid::date:
-            return binary_field_text<qb::date>(field);
+            return binary_date_text(field, detail::append_pg_date);
         case oid::time:
             return binary_field_text<qb::time_of_day>(field);
         case oid::timetz:
             return binary_field_text<qb::time_of_day_tz>(field);
         case oid::timestamp: {
-            // wall_time's canonical text includes UTC's +00; timestamp has no zone.
-            std::string text = binary_field_text<qb::wall_time>(field);
-            if (text.size() < 3 || text.compare(text.size() - 3, 3, "+00") != 0)
-                throw error::client_error("results::json(): timestamp formatter did not produce a UTC suffix");
-            text.resize(text.size() - 3);
+            // The canonical text of an instant includes UTC's +00; timestamp has no zone, and an infinity has none.
+            std::string text = binary_date_text(field, detail::append_pg_timestamp);
+            if (text.ends_with("+00"))
+                text.resize(text.size() - 3);
             return text;
         }
         case oid::timestamptz:
-            return binary_field_text<qb::wall_time>(field);
+            return binary_date_text(field, detail::append_pg_timestamp);
         case oid::interval:
             return binary_field_text<qb::calendar_interval>(field);
         // Nullable element vectors preserve SQL NULL elements when rendering the
@@ -568,7 +592,7 @@ json_field_text(const resultset::row::value_type &field) {
         case oid::uuid_array:
             return binary_array_text<qb::uuid>(field);
         case oid::timestamptz_array:
-            return binary_array_text<qb::wall_time>(field);
+            return binary_timestamp_array_text(field);
         case oid::numeric_array:
             return binary_array_text<detail::numeric>(field);
         case oid::json_array:

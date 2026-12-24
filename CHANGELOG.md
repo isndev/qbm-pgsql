@@ -186,6 +186,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   gives the binary form's value or throws `error::client_error`; an `interval`'s text always does. So do a `date`,
   `time`, `timetz`, `interval` or `numeric` binary value of another width, and a `bool`, `uuid` or `bytea` text that is
   none.
+- **`results.json()` writes every date PostgreSQL holds (Huly QB-1284).** It went through `qb::wall_time`: on Linux
+  `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as before for a date the
+  clock holds, the real year past it, and `infinity` and `-infinity` as the server's `to_json` writes them.
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues

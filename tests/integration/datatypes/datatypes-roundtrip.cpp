@@ -30,9 +30,12 @@
  *     multi-dimensional + NULL-element arrays, empty-bytea-as-param protocol path.
  */
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <string>
@@ -614,6 +617,133 @@ TEST_F(DataTypesRoundTrip, Date_InfinitySentinels_RenderAsText) {
                         .await());
         EXPECT_TRUE(ok);
     }
+}
+
+// A column gives one value or one error, whichever wire format it came in: query() returns text, a prepared statement binary
+// (Huly QB-1284). '9999-12-31'::timestamptz was the year 1816 in both on Linux, 'infinity'::date was 1970-01-01 in text and
+// the year -5877611 in binary, and '0044-03-15 BC' the year 44 in text alone.
+TEST_F(DataTypesRoundTrip, DatesAndTimestamps_ReadTheSameFromBothFormats) {
+    const struct {
+        const char *text;
+        bool        day;  ///< whether the date is one
+        const char *json; ///< what results::json() writes for the timestamptz, or nullptr for the server's own text
+    } rows[] = {
+        {"4714-11-24 00:00:00+00 BC", true, "-4713-11-24 00:00:00+00"},
+        {"0044-03-15 12:00:00+00 BC", true, "-043-03-15 12:00:00+00"},
+        {"0001-01-01 00:00:00+00", true, nullptr},
+        {"1677-09-21 00:12:43.145224+00", true, nullptr}, // around the ends of a clock of nanoseconds
+        {"1677-09-21 00:12:43.145225+00", true, nullptr},
+        {"1999-12-31 23:59:59.999999+00", true, nullptr},
+        {"2024-03-15 14:30:45.5+00", true, "2024-03-15 14:30:45.500000+00"},
+        {"2262-04-11 23:47:16.854775+00", true, nullptr},
+        {"2262-04-11 23:47:16.854776+00", true, nullptr},
+        {"9999-12-31 23:59:59.999999+00", true, nullptr},
+        {"294276-12-31 23:59:59.999999+00", true, nullptr},
+        {"infinity", false, nullptr},
+        {"-infinity", false, nullptr},
+    };
+    // What a field reads as: its value, or the words of its error.
+    const auto read = []<typename T>(const auto &field, T) -> std::string {
+        try {
+            return qb::pg::detail::TypeConverter<T>::to_text(field.template as<T>());
+        } catch (const error::client_error &e) {
+            return std::string("refused: ") + e.what();
+        }
+    };
+    bool ok = false;
+    qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+        const auto zone = co_await db_->execute("SET TimeZone = 'UTC'");
+        EXPECT_TRUE(zone.ok());
+        for (std::size_t i = 0; i < std::size(rows); ++i) {
+            SCOPED_TRACE(rows[i].text);
+            const std::string value = std::string("'") + rows[i].text + "'";
+            const std::string sql   = "SELECT " + value + "::timestamptz AS tz, " + value + "::timestamp AS ts, " + value + "::date AS d, "
+                                      + value + "::timestamptz::text AS tz_text, " + value + "::date::text AS d_text, ARRAY[" + value
+                                      + "::timestamptz] AS a";
+            const std::string name  = "both_formats_" + std::to_string(i);
+            const auto        text  = co_await db_->query(sql);
+            const auto        plan  = co_await db_->prepare(name, sql);
+            EXPECT_TRUE(text.ok() && plan.ok());
+            const auto binary = co_await db_->execute(name, params{});
+            if (!text.ok() || !binary.ok())
+                co_return;
+            const auto t = text.result()[0], b = binary.result()[0];
+            EXPECT_EQ(b[2].description().format_code, protocol_data_format::Binary);
+            for (int column : {0, 1}) {
+                const std::string from_text = read(t[column], qb::wall_time{}), from_binary = read(b[column], qb::wall_time{});
+                if (from_text.starts_with("refused: ")) {
+                    EXPECT_TRUE(from_binary.starts_with("refused: ")) << from_binary;
+                    EXPECT_NE(from_binary.find("column::text"), std::string::npos) << from_binary;
+                } else {
+                    EXPECT_EQ(from_text, from_binary);
+                    EXPECT_EQ(qb::pg::detail::TypeConverter<qb::wall_time>::from_text(rows[i].text),
+                              qb::pg::detail::TypeConverter<qb::wall_time>::from_text(from_text));
+                }
+            }
+            if (rows[i].day) {
+                EXPECT_EQ(read(t[2], qb::date{}), t[4].template as<std::string>());
+                EXPECT_EQ(read(b[2], qb::date{}), t[4].template as<std::string>());
+            } else {
+                EXPECT_NE(read(t[2], qb::date{}).find("column::text"), std::string::npos);
+                EXPECT_EQ(read(b[2], qb::date{}), read(t[2], qb::date{}));
+                EXPECT_THROW((void) t[0].template as<qb::wall_time>(), error::client_error);
+                EXPECT_THROW((void) b[5].template as<std::vector<qb::wall_time>>(), error::client_error);
+                EXPECT_THROW((void) t[5].template as<std::vector<qb::wall_time>>(), error::client_error);
+            }
+            // The way out, and the export, write what the server does.
+            EXPECT_EQ(b[3].template as<std::string>(), t[3].template as<std::string>());
+            EXPECT_EQ(binary.result().json()[0]["tz"], rows[i].json ? rows[i].json : rows[i].text);
+        }
+        ok = true;
+    }());
+    EXPECT_TRUE(ok);
+}
+
+// What is written is what is read back, or it is refused before it is sent.
+TEST_F(DataTypesRoundTrip, DatesAndTimestamps_WrittenThenReadAreThemselves) {
+    using std::chrono::microseconds;
+    const std::vector<qb::wall_time> instants{
+        std::chrono::ceil<microseconds>(qb::wall_time::min()),
+        qb::wall_from_unix_seconds(-62135596800), // 0001-01-01
+        qb::wall_time{} - microseconds(1),
+        qb::wall_time{},
+        qb::wall_from_unix_seconds(253402300799), // 9999-12-31, where the clock has it
+        std::chrono::floor<microseconds>(qb::wall_time::max())
+    };
+    const std::vector<qb::date> days{
+        qb::date::from_ymd(-4713, 11, 24), qb::date::from_ymd(-43, 3, 15), qb::date::from_ymd(9999, 12, 31), qb::date::from_ymd(5874897, 12, 31)
+    };
+    std::size_t same = 0;
+    qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
+        const auto a = co_await db_->prepare("write_tz", "SELECT $1::timestamptz", type_oid_sequence{oid::timestamptz});
+        const auto b = co_await db_->prepare("write_date", "SELECT $1::date", type_oid_sequence{oid::date});
+        const auto c = co_await db_->prepare("write_end", "SELECT $1::text::timestamptz = 'infinity'", type_oid_sequence{oid::text});
+        EXPECT_TRUE(a.ok() && b.ok() && c.ok());
+        for (const auto instant : instants) {
+            // libc++'s clock goes past what PostgreSQL holds on both sides: there the server, or the converter, says so.
+            const std::int64_t s = std::chrono::floor<std::chrono::seconds>(instant.time_since_epoch()).count();
+            if (s < -210866803200 || s > 9224318015999)
+                continue;
+            const auto reply = co_await db_->execute("write_tz", params{instant});
+            EXPECT_TRUE(reply.ok());
+            if (reply.ok() && reply.result()[0][0].template as<qb::wall_time>() == instant)
+                ++same;
+        }
+        for (const auto day : days) {
+            const auto reply = co_await db_->execute("write_date", params{day});
+            EXPECT_TRUE(reply.ok());
+            if (reply.ok() && reply.result()[0][0].template as<qb::date>() == day)
+                ++same;
+        }
+        // "No end", bound as its text.
+        const auto end = co_await db_->execute("write_end", params{std::string("infinity")});
+        EXPECT_TRUE(end.ok() && end.result()[0][0].template as<bool>());
+    }());
+    const auto held = std::count_if(instants.begin(), instants.end(), [](qb::wall_time t) {
+        const std::int64_t s = std::chrono::floor<std::chrono::seconds>(t.time_since_epoch()).count();
+        return s >= -210866803200 && s <= 9224318015999;
+    });
+    EXPECT_EQ(same, static_cast<std::size_t>(held) + days.size());
 }
 
 // ===========================================================================
