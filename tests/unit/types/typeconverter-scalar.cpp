@@ -219,6 +219,9 @@ TEST(TypeConverterScalarToText, PostgreSQLFloatTextBetweenNeighbours) {
 
     // The question itself. 1e23 lies halfway between its two neighbours; 1e22 is a float8.
     using qb::pg::detail::pg_float_text_is_halfway;
+    EXPECT_FALSE(pg_float_text_is_halfway(0x1.8p117, 0, 0));
+    EXPECT_FALSE(pg_float_text_is_halfway(std::numeric_limits<double>::infinity(), 1, 0));
+    EXPECT_FALSE(pg_float_text_is_halfway(1e23, 2, std::numeric_limits<int>::max()));
     EXPECT_TRUE(pg_float_text_is_halfway(9.999999999999999e22, 1, 23));
     EXPECT_TRUE(pg_float_text_is_halfway(1.0000000000000001e23, 1, 23));
     EXPECT_FALSE(pg_float_text_is_halfway(1.0000000000000003e23, 1, 23));
