@@ -14641,6 +14641,10 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "INSERT INTO t VALUES (7); /* the end */ COMMIT; SELECT 1", "doubt", "doubt"},
           Row{true, "SELECT 1 /* ;/* ;/* ;/* ;/* ;/* ;/* ;/* */*/*/*/*/*/*/*/; COMMIT", "doubt", "doubt"},
           Row{true, "SELECT 1 /* ;/* ; COMMIT */*/", "loss", "lost"},
+          // AND CHAIN opens a block where one is open; elsewhere PostgreSQL refuses it, and the string opened nothing.
+          Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "lost"},
+          Row{false, "INSERT INTO t VALUES (8); COMMIT AND CHAIN", "doubt", "ok"},
+          Row{false, "BEGIN; ROLLBACK; ROLLBACK AND CHAIN", "loss", "ok"},
           // UTF-8 characters beside a quote or a backslash, a BEGIN or a COMMIT in the literal behind them: a server that cut
           // them two or four bytes at a time would find it outside, but takes no such character -- it refuses the string.
           Row{false, "INSERT INTO t VALUES (8); SELECT '5\xE2\x82\xAC', 'a; begin b'", "loss", "ok"},
