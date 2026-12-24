@@ -2754,9 +2754,10 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     if (info.kind != query_kind::simple && info.kind != query_kind::execute)
         return found;
     const block_words words{info.sql, any_second};
-    // No reading tells less than this: the end the words allow, the block they leave open.
-    const plain_end  end = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
-    const ends_found least{end, words.opens && !plain ? plain_end::open_in_doubt : left({false, false, end}).open};
+    // The most the readings can add up to: the end the words allow, and of the block at the end the greater doubt.
+    const plain_end  end    = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
+    const plain_end  opened = words.opens && !plain ? plain_end::open_in_doubt : plain_end::none;
+    const ends_found least{end, std::max(opened, left({false, false, end}).open)};
     const bool       one    = info.kind == query_kind::execute;
     bool             walked = false;
     const auto       read   = [&](bool on, scan_encoding encoding) {
