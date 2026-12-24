@@ -419,7 +419,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   leaves its block to the rule of an abandoned block (Fixed, below). What a connection with no wrapper and no stream
   pays for the blocks' records, their count of ends and the status the client keeps, read in the source against v3.3.0,
   not measured: at each statement it sends, the callback-depth test, the walk of its node's ancestors -- for a node
-  under the root, three reads of a node's parent, one virtual `failed_block()` call and the loop's tests --
+  under the root, three reads of a node's parent, one virtual call (did its block fail) and the loop's tests --
   and the test of what it found, the test of its node's turn flag and one store (the next tag is its first); at each
   CommandComplete, the first-tag exchange, one null test (a kept block), a live-session test on the LISTEN line and
   another on the BEGIN line, the BEGIN test (a length, then up to two comparisons) and, on its string's first tag with a
@@ -698,8 +698,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   them. `disconnect()` puts the word back only where it ends something: on a connection that is idle or `down`, a
   refused query whose error callback calls it still reports its refusal to its statement. An `await()` follows the one
   rule the entry on `await()` and `error()` below states.
-  `detail::drained_query_observer`, the observer `fail_all_pending()` takes, gained `on_drained_node()` -- virtual, with
-  an empty default. So a spent run's words and the error of a `connect()` awaited under a callback are no longer
+  `detail::drained_query_observer`, the observer `fail_all_pending()` takes, gained a virtual hook per drained node,
+  its default empty. So a spent run's words and the error of a `connect()` awaited under a callback are no longer
   replaced by the refused push of the drain that callback's return runs, and what a client's end left queued is told
   `database disconnected by client` whatever was lost under the callback (it was told `database disconnected`, and the
   hooks of that window read a refused push). On a live session what a fluent callback threw stays in `error()`: it is
@@ -1030,7 +1030,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   own statements (the LISTEN replay, the hook's) and reports them. A session begins at `ready`, with the result true and
   `error()` neutral, whatever its handshake failed; the link's install sets no result, as in 3.3.0, so an `await()` with
   nothing queued made during a later handshake reports the earlier drain's failure if no `await()` reported it.
-  `detail::Transaction::calling_back()` and `refuses_await()` are virtual, the `Database` overriding them. Relative to
+  `detail::Transaction::calling_back()` and `refuses_await()` are answered by the `Database`. The virtual functions
+  that `detail::Transaction`, `detail::ISqlQuery` and `detail::drained_query_observer` gained since 3.3.0 each take a
+  type 3.3.0 does not have (`detail::hook_key`, for most): a member of a class of the program derived from one of
+  them, whatever its name, is never called in the library's place. Relative to
   3.3.0, whose `await()` read its status from the connection's shared `error()` and result when it returned, and reset
   both after every call -- the awaiting node's too, a block's: a commit on a failed transaction now reports the failure
   (3.3.0 answered ok: `co_await db.commit()` after a failed statement, and `with_transaction` whose body did not look at

@@ -62,11 +62,11 @@ class End final : public Transaction {
 
 public:
     void
-    keep(std::unique_ptr<Transaction> node) noexcept override {
+    hook_keep(std::unique_ptr<Transaction> node, hook_key) noexcept override {
         _kept = std::move(node);
     }
     [[nodiscard]] Transaction *
-    kept() const noexcept override {
+    hook_kept(hook_key) const noexcept override {
         return _kept.get();
     }
     /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
@@ -137,17 +137,17 @@ class Begin final : public Transaction {
     bool                        _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
 
     void
-    failed_() noexcept override {
+    hook_failed(hook_key) noexcept override {
         _aborted = true;
     }
 
 public:
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return _aborted;
     }
     [[nodiscard]] Transaction *
-    closer() const noexcept override {
+    hook_closer(hook_key) const noexcept override {
         return _end;
     }
 
@@ -234,11 +234,11 @@ class EndSavePoint final : public Transaction {
 
 public:
     void
-    keep(std::unique_ptr<Transaction> node) noexcept override {
+    hook_keep(std::unique_ptr<Transaction> node, hook_key) noexcept override {
         _kept = std::move(node);
     }
     [[nodiscard]] Transaction *
-    kept() const noexcept override {
+    hook_kept(hook_key) const noexcept override {
         return _kept.get();
     }
     /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
@@ -386,21 +386,21 @@ class SavePoint final : public Transaction {
     bool                        _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
 
     void
-    failed_() noexcept override {
+    hook_failed(hook_key) noexcept override {
         _aborted = true;
     }
     [[nodiscard]] bool
-    recovers_() const noexcept override {
+    hook_recovers(hook_key) const noexcept override {
         return true; // its cleanup rolls back to it: a failure below stops here
     }
 
 public:
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return _aborted;
     }
     [[nodiscard]] Transaction *
-    closer() const noexcept override {
+    hook_closer(hook_key) const noexcept override {
         return _end;
     }
 
@@ -489,7 +489,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class Query final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -546,7 +546,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class ResultQuery final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -731,7 +731,7 @@ inline void give_back_begin(Transaction &tr, block_watch &watch) noexcept; // th
  */
 class BlockBegin final : public Transaction {
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -756,7 +756,7 @@ public:
         for (Transaction *t = this; t != nullptr; t = t->parent()) // built: the link (block_watch::root), the connection
             _watch->root = t;
         _watch->counted = true; // until given back (give_back_begin()), another unit is refused at its entry
-        note_block_begin_(+1);
+        hook_note_block_begin(+1, hook_key{});
     }
 
     ~BlockBegin() { // its end -- answered, refused, drained, discarded: the link cut if no block opened, the count given back
@@ -766,7 +766,7 @@ public:
 
     /// Not sent at its turn: a block open there (the unit refused, the stream its guest), or its owner gone (QB-1283).
     void
-    at_its_turn_(bool block_open) override {
+    hook_at_its_turn(bool block_open, hook_key) override {
         if (next_query() == nullptr) // its BEGIN sent and answered: nothing to decide
             return;
         _watch->ends_at_turn = block_ends_now(); // the block it opens, or finds open, lives while this count holds
@@ -778,19 +778,19 @@ public:
     }
 
     void
-    on_block_begin_() noexcept override {
+    hook_on_block_begin(hook_key) noexcept override {
         watch_block_(_watch); // it opened the block, always: sent only on an idle status, and its tag reads that status
     }
 };
 
 /**
  * @brief A stream's DECLARE, FETCH, CLOSE, its block's COMMIT or ROLLBACK, or an abandoned block's ROLLBACK: at its turn,
- *        sent only while the block is the one `block` records (at_its_turn_()); else a DECLARE or a FETCH completes with
+ *        sent only while the block is the one `block` records (hook_at_its_turn()); else a DECLARE or a FETCH completes with
  *        the client's own `34000`, no server fields, the rest is dropped. Sent, it runs as execute()'s (Huly QB-1283).
  */
 class StreamStatement final : public Transaction {
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -823,7 +823,7 @@ public:
     }
 
     void
-    at_its_turn_(bool /*block_open*/) override {
+    hook_at_its_turn(bool /*block_open*/, hook_key) override {
         // A stream's statement -- the streams' abandoned block's ROLLBACK too --: sent while its record's count of block
         // ends (taken at its BEGIN's turn) holds and the record is not ended, abandoned only while it lives: the streams
         // never chain, a chain in their block is another's. A unit's abandoned block's ROLLBACK: sent while its record
@@ -910,7 +910,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class Prepare final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -982,7 +982,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class ExecutePrepared final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -1043,7 +1043,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class QueryPrepared final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -1838,7 +1838,7 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 class InlineQuery final : public Transaction {
     /// Failed -- its callback threw, or a statement it queued failed --, it sends nothing more it queued.
     [[nodiscard]] bool
-    failed_block() const noexcept override {
+    hook_failed_block(hook_key) const noexcept override {
         return !_result;
     }
 
@@ -2126,12 +2126,12 @@ rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &
     }
 }
 
-/// The count of the BEGINs queued (note_block_begin_()) given back for one record, once: by its BEGIN node's end or by its
+/// The count of the BEGINs queued (hook_note_block_begin()) given back for one record, once: by its BEGIN node's end or by its
 /// abandonment before that BEGIN's turn, whichever comes first -- the record holds it until then (Huly QB-1283).
 inline void
 give_back_begin(Transaction &tr, block_watch &watch) noexcept {
     if (std::exchange(watch.counted, false))
-        tr.note_block_begin_(-1);
+        tr.hook_note_block_begin(-1, hook_key{});
 }
 
 /// The statement `op()` queues while the connection lives -- `alive`, its liveness, held by value by the coroutine that

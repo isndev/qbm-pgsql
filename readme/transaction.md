@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:417-554, src/qbm/pgsql/transaction.h:1200-1256 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:417-554, src/qbm/pgsql/transaction.h:1230-1286 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -359,7 +359,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1149-1177, src/qbm/pgsql/commands.h:669-701,865-898 -->
+<!-- src: src/qbm/pgsql/transaction.h:1179-1207, src/qbm/pgsql/commands.h:669-701,865-898 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -584,7 +584,7 @@ roll back to it, or release it aborts the outer block. The `name` is **quoted as
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
 simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
-<!-- src: src/qbm/pgsql/commands.h:333-369,452-478, src/qbm/pgsql/transaction.cpp:165-180, src/qbm/pgsql/queries.h:729-746,784-787,827-830,870-873 -->
+<!-- src: src/qbm/pgsql/commands.h:333-369,452-478, src/qbm/pgsql/transaction.cpp:165-180, src/qbm/pgsql/queries.h:736-753,791-794,834-837,877-880 -->
 
 **Coroutine — explicit control:**
 
@@ -653,7 +653,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1122-1147, src/qbm/pgsql/commands.h:1702-1710, src/qbm/pgsql/queries.h:605-638 -->
+<!-- src: src/qbm/pgsql/transaction.h:1152-1177, src/qbm/pgsql/commands.h:1702-1710, src/qbm/pgsql/queries.h:612-645 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -688,7 +688,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:901-965; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4695-4700,6194-6483 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:931-995; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4695-4700,6194-6483 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 

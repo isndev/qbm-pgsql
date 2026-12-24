@@ -801,7 +801,7 @@ private:
     await_frame               *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
     std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
     std::uint64_t              _ready_times   = 0;                         ///< sessions begun: enter_ready_()
-    std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: block_ends_()
+    std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: hook_block_ends()
     std::uint64_t              _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
     plain_end                  _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
     /// What the session's end finds of a string answered before it, its ReadyForQuery not read: by the server's FATAL, or by
@@ -1043,41 +1043,41 @@ private:
     /// How many sessions of this connection have ended -- a live link lost (a FATAL ends it there), a client's end
     /// (disconnect()): an `await()` under which it moves keeps the connection's word (Huly QB-1283).
     [[nodiscard]] std::uint64_t
-    sessions_ended_() const noexcept override {
+    hook_sessions_ended(hook_key) const noexcept override {
         return _session_ends;
     }
     /// How many transaction blocks this connection has seen end (`_block_ends`) (Huly QB-1283).
     [[nodiscard]] std::uint64_t
-    block_ends_() const noexcept override {
+    hook_block_ends(hook_key) const noexcept override {
         return _block_ends;
     }
     [[nodiscard]] await_frame **
-    await_frames_() noexcept override {
+    hook_await_frames(hook_key) noexcept override {
         return &_await_frames;
     }
     [[nodiscard]] std::uint64_t
-    sessions_begun_() const noexcept override {
+    hook_sessions_begun(hook_key) const noexcept override {
         return _ready_times;
     }
 
     /// The first cause that reached the connection since its result was last made true (error() left alone), and a failure
     /// written by the program's own call on a ready session -- outside the loop's run, every await() of this connection, its
     /// read dispatch, its drain and its hooks: a statement refused at its turn --, for the await() chained on that call
-    /// (failed_in_call_()); what a coroutine, a timer or a callback writes is told to its own caller only. Both live as long
+    /// (hook_failed_in_call()); what a coroutine, a timer or a callback writes is told to its own caller only. Both live as long
     /// as the false result they explain: cleared where the root's result is made true (an await()'s exit, result(true), a
     /// session's ready, prepare_reconnect()); that failure, too, by another call (on_new_command()), the loop, or the next
     /// run of the program's code -- another event handler or tick callback of the core (QB-1283).
-    void keep_found_cause_(error::db_error const &why) noexcept override;
+    void hook_keep_found_cause(error::db_error const &why, hook_key) noexcept override;
     [[nodiscard]] error::db_error const *
-    found_cause_() const noexcept override {
+    hook_found_cause(hook_key) const noexcept override {
         return _found_cause ? &*_found_cause : nullptr;
     }
     void
-    forget_found_cause_() noexcept override {
+    hook_forget_found_cause(hook_key) noexcept override {
         _found_cause.reset();
         _failed_in_call = 0;
     }
-    [[nodiscard]] bool failed_in_call_() const noexcept override;
+    [[nodiscard]] bool hook_failed_in_call(hook_key) const noexcept override;
     /// What a session's end finds of its blocks: what the query in flight leaves (string_ends_found()); else what a string
     /// answered early left (_ends_answered), read with its query still in flight -- a string the server's FATAL cut is one the
     /// link cut --; else what the last string's tags said, its ReadyForQuery not read.
@@ -1104,7 +1104,7 @@ private:
     }
 
     [[nodiscard]] bool
-    connection_ready_() const noexcept override {
+    hook_connection_ready(hook_key) const noexcept override {
         return _state == qb::io::connection_state::ready;
     }
 
@@ -1596,7 +1596,7 @@ private:
         _replay.reset();
         _held_notifications.clear(); // a session that never became ready has no notifications to give
         // error() was reset above: the connection's own word. The kept cause stays: this install keeps the result, false
-        // while a loss is still owed, and the cause lives as long as that result (keep_found_cause_()). And this link
+        // while a loss is still owed, and the cause lives as long as that result (hook_keep_found_cause()). And this link
         // belongs to the lifecycle that installs it.
         _error_kept.reset();
         _link_lifecycle = _lifecycle;
@@ -1664,7 +1664,7 @@ private:
         const bool follows_gap = _ever_ready; // an earlier ready session of this lifecycle: the server published meanwhile
         if (follows_gap)
             ++_stats.reconnects; // a ready connection reached after a lost one
-        ++_ready_times;          // a session begins (sessions_begun_())
+        ++_ready_times;          // a session begins (hook_sessions_begun())
         _state         = qb::io::connection_state::ready;
         _session_ready = true;
         _result        = true; // the session begins here: a drain's, a handshake's failure is not its (QB-1283)
@@ -2222,7 +2222,7 @@ private:
 
     /**
      * @brief Handles new command events in the transaction: the program's call that queues it, outside the callbacks of
-     *        this connection, makes an earlier failure of its own call an earlier operation's (failed_in_call_()) (QB-1283)
+     *        this connection, makes an earlier failure of its own call an earlier operation's (hook_failed_in_call()) (QB-1283)
      */
     void on_new_command() final;
 
@@ -2355,7 +2355,7 @@ private:
         }
 
         void
-        on_drained_node() noexcept override {
+        hook_drained_node(hook_key) noexcept override {
             db.restore_error_(); // a fluent `.error()` READS error() as its node goes
         }
     };
@@ -2373,12 +2373,12 @@ private:
         }
 
         void
-        on_drained_node() noexcept override {}
+        hook_drained_node(hook_key) noexcept override {}
     };
     refusal_counter _refusals{*this};
 
     [[nodiscard]] drained_query_observer *
-    refusal_observer_() noexcept override {
+    hook_refusal_observer(hook_key) noexcept override {
         return &_refusals;
     }
 
@@ -2485,14 +2485,14 @@ private:
         // alive by its closing node until its ROLLBACK / ROLLBACK TO is answered (QB-1283).
         Transaction *failed = nullptr;
         for (auto *node = _current_command; node != nullptr && node->_parent != nullptr; node = node->_parent)
-            if (node->failed_block())
+            if (node->hook_failed_block(hook_key{}))
                 failed = node;
         if (failed != nullptr) [[unlikely]] {
             auto *parent = failed->parent();
             {
                 ++_completion_callback_depth;
                 auto        callback_guard = qb::scope_guard([this] { finish_query_callback(); });
-                auto *const closer         = failed->closer();
+                auto *const closer         = failed->hook_closer(hook_key{});
                 failed->fail_queued(
                     [failed, closer] {
                         return error::client_error{
@@ -2506,7 +2506,7 @@ private:
                     &_refusals); // a completed query: counted, and told to on_query_complete
                 auto popped = parent->pop_transaction();
                 if (closer != nullptr)
-                    closer->keep(std::move(popped)); // alive until its ROLLBACK / ROLLBACK TO is answered
+                    closer->hook_keep(std::move(popped), hook_key{}); // alive until its ROLLBACK / ROLLBACK TO is answered
             }
             return _session_live && process_query(parent);
         }
@@ -2520,7 +2520,7 @@ private:
             {
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
-                _current_command->at_its_turn_(_txn_status != 'I');
+                _current_command->hook_at_its_turn(_txn_status != 'I', hook_key{});
             }
             if (!_session_live)
                 return false;
@@ -2603,7 +2603,7 @@ private:
                     return false;
                 // A node that failed inside the pop of one of its children (a `.then()` that threw) takes a failed
                 // node's own step, at once: what it queued is refused, a block kept.
-                if (next_cmd->_result || next_cmd->failed_block())
+                if (next_cmd->_result || next_cmd->hook_failed_block(hook_key{}))
                     break;
                 next_cmd = next_cmd->_parent;
             } while (next_cmd);
@@ -3368,7 +3368,7 @@ public:
             block_tag_(cmpl.command_tag);
         if (_session_live && begins) [[unlikely]] {
             if (_current_command)
-                _current_command->on_block_begin_();
+                _current_command->hook_on_block_begin(hook_key{});
             _txn_status      = 'T';
             _last_txn_failed = false;
             _owed            = owed_word::none; // the block open now is this one, whatever its string ended before it
@@ -3506,7 +3506,7 @@ public:
     keep_for_replan_() {
         if (!_current_query)
             return false;
-        const auto name = _current_query->prepared_statement();
+        const auto name = _current_query->hook_prepared_statement(hook_key{});
         if (name.empty() || _query_bound)
             return false;
         storage_.mark_stale(name);
@@ -3526,7 +3526,7 @@ public:
      */
     QB_NOINLINE QB_COLD bool
     reprepare_before_execute_() {
-        const auto name = _current_query->prepared_statement();
+        const auto name = _current_query->hook_prepared_statement(hook_key{});
         if (name.empty() || _txn_status == 'E' || !storage_.is_stale(name))
             return false;
         _query_sent_at = clock_now();
@@ -3566,7 +3566,7 @@ public:
             _last_txn_failed = true;
         if (_block) [[unlikely]]
             block_ready_(stat);
-        PreparedQuery const *const statement = storage_.find(_current_query->prepared_statement());
+        PreparedQuery const *const statement = storage_.find(_current_query->hook_prepared_statement(hook_key{}));
         const char                *failure   = nullptr;
         if (!statement)
             failure = "the prepared statement was evicted while it was re-prepared";
@@ -4907,7 +4907,7 @@ public:
 
     /// Whether the transaction block has FAILED (`E`): an ERROR inside it, or the last ReadyForQuery (Huly QB-1283).
     [[nodiscard]] bool
-    in_failed_transaction() const noexcept override {
+    hook_in_failed_transaction(hook_key) const noexcept override {
         return _txn_status == 'E';
     }
 
@@ -4915,23 +4915,23 @@ public:
     /// each statement that ends a block sets it -- false for a COMMIT, a ROLLBACK accepted --, a BEGIN and a session's end
     /// clear it (QB-1283).
     [[nodiscard]] bool
-    last_transaction_failed() const noexcept override {
+    hook_last_transaction_failed(hook_key) const noexcept override {
         return _last_txn_failed;
     }
 
     /// The BEGINs of units queued and not answered (BlockBegin) (Huly QB-1283).
     void
-    note_block_begin_(int delta) noexcept override {
+    hook_note_block_begin(int delta, hook_key) noexcept override {
         _block_begins_queued = static_cast<unsigned>(static_cast<int>(_block_begins_queued) + delta);
     }
 
     [[nodiscard]] bool
-    block_begin_queued() const noexcept override {
+    hook_block_begin_queued(hook_key) const noexcept override {
         return _block_begins_queued != 0;
     }
 
     [[nodiscard]] bool
-    block_owned() const noexcept override {
+    hook_block_owned(hook_key) const noexcept override {
         return _block != nullptr && _block->live();
     }
 
@@ -5021,7 +5021,7 @@ public:
     /// `await()` then leaves error() and the result as it found them; its status is still its own record (await_frame).
     /// A hook of a live session (`on_connected`) is not (Huly QB-1283).
     [[nodiscard]] bool
-    calling_back() const noexcept override {
+    hook_calling_back(hook_key) const noexcept override {
         return _drain_depth != 0 || ((_completion_callback_depth | _hooks_told) != 0 && _state != qb::io::connection_state::ready);
     }
 
@@ -5031,7 +5031,7 @@ public:
     /// queued is told once it returns (Transaction::tell_queued_(), in place); under a handler of its read dispatch
     /// (`on_notify`, `on_notice`) nothing of this connection is read until the handler returns (Huly QB-1283).
     [[nodiscard]] char const *
-    refuses_await() const noexcept override {
+    hook_refuses_await(hook_key) const noexcept override {
         if (_completion_callback_depth != 0)
             return "await() under a completion callback of its own connection would never return: the queue does not "
                    "advance under the callback -- refused";
@@ -6644,7 +6644,7 @@ loop_runs() noexcept {
 /// nothing (`current_run()`; one and the same off a core) (QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 void
-Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) noexcept {
+Database<QB_IO_, NotifyDerived>::hook_keep_found_cause(error::db_error const &why, hook_key) noexcept {
     if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
         _found_cause = copy_error(why);
     if (_dispatching == dispatch_state::off && (_drain_depth | _hooks_told) == 0 && _await_frames == nullptr
@@ -6658,7 +6658,7 @@ Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) n
 /// the program is still in the run that made it.
 template <typename QB_IO_, typename NotifyDerived>
 bool
-Database<QB_IO_, NotifyDerived>::failed_in_call_() const noexcept {
+Database<QB_IO_, NotifyDerived>::hook_failed_in_call(hook_key) const noexcept {
     return _failed_in_call != 0 && _failed_in_call == qb::io::async::listener::current.total_events_processed() + 1
            && _failed_in_run == qb::io::async::detail::current_run();
 }

@@ -67,7 +67,7 @@ Transaction::result(bool value) {
     if (!value)
         note_failure_();
     else if (_parent == nullptr)
-        forget_found_cause_(); // the root's result made true: its found cause goes with the failure (QB-1283)
+        hook_forget_found_cause(hook_key{}); // the root's result made true: its found cause goes with the failure (QB-1283)
 }
 
 error::db_error
@@ -91,7 +91,7 @@ void
 Transaction::note_failure_up_(error::db_error const &why) noexcept {
     for (auto *node = this; node != nullptr; node = node->_parent) {
         node->note_failure_(why);
-        if (node->recovers_())
+        if (node->hook_recovers(hook_key{}))
             break;
     }
 }
@@ -103,17 +103,17 @@ Transaction::holds_no_cause_() const noexcept {
 
 void
 Transaction::note_failure_(error::db_error const &why) noexcept {
-    failed_();
+    hook_failed(hook_key{});
     // A node below the root keeps why it failed -- the first cause, as its frames do: its await(), a fluent .error()
     // chained on it, and its parent at its pop read it (QB-1283). The root's error() is the connection's word.
     if (_parent != nullptr && &why != &_error && holds_no_cause_())
         _error = copy_error(why);
     if (_parent == nullptr)
-        keep_found_cause_(why); // the root: the first cause since its result was made true, beside error() (QB-1283)
+        hook_keep_found_cause(why, hook_key{}); // the root: the first cause since its result was made true, beside error() (QB-1283)
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
-    auto **const head = root->await_frames_();
+    auto **const head = root->hook_await_frames(hook_key{});
     if (head == nullptr)
         return;
     for (auto *frame = *head; frame != nullptr; frame = frame->prev)
@@ -128,7 +128,7 @@ Transaction::end_frames_() noexcept {
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
-    auto **link = root->await_frames_(); // null once the connection's destruction began: its frames are told already
+    auto **link = root->hook_await_frames(hook_key{}); // null once the connection's destruction began: its frames are told already
     if (link == nullptr)
         return;
     while (*link != nullptr) {
@@ -249,7 +249,7 @@ Transaction::fail_all_pending(error::db_error const &err, drained_query_observer
     tell_queued_(err, observer);
     // A closing node's kept block or savepoint: what was queued on it meanwhile is told this drain's error, as every
     // other statement of the drain is (QB-1283).
-    if (auto *const kept_node = kept())
+    if (auto *const kept_node = hook_kept(hook_key{}))
         kept_node->fail_queued(err, observer);
 }
 
@@ -285,7 +285,7 @@ Transaction::tell_kept_(Transaction *kept, bool savepoint) {
                 + kept->error().what()
             };
         },
-        root->refusal_observer_());
+        root->hook_refusal_observer(hook_key{}));
 }
 
 void
@@ -330,7 +330,7 @@ Transaction::tell_queued_(error::db_error const &why, drained_query_observer *ob
         if (sub) {
             sub->fail_all_pending(why, observer);
             if (observer)
-                observer->on_drained_node(); // before `sub` goes: a fluent callback runs in its destructor
+                observer->hook_drained_node(hook_key{}); // before `sub` goes: a fluent callback runs in its destructor
         }
     }
 }
@@ -355,7 +355,7 @@ bool
 Transaction::told_() const noexcept {
     // A statement's node calls itself failed on its own result and has no closing node; its query leaves it answered. A
     // fluent node -- its callback runs as it goes, and reads an error --, a block, its end: none of them.
-    return _queries.empty() && failed_block() && closer() == nullptr
+    return _queries.empty() && hook_failed_block(hook_key{}) && hook_closer(hook_key{}) == nullptr
            && (_sub_commands.empty() || (_sub_commands.size() == 1 && _sub_commands.front() && _sub_commands.front()->told_()));
 }
 
@@ -365,7 +365,7 @@ Transaction::drop_told_(drained_query_observer *observer) {
     _sub_commands.pop();
     told->fail_all_pending(_error, observer); // nobody hears it: no callback, no query, no node kept under it
     if (observer)
-        observer->on_drained_node();
+        observer->hook_drained_node(hook_key{});
 }
 
 void
@@ -430,7 +430,7 @@ Transaction::await() {
     Transaction *root = this;
     while (root->_parent != nullptr)
         root = root->_parent;
-    if (char const *why = root->refuses_await(); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
+    if (char const *why = root->hook_refuses_await(hook_key{}); why && !(_sub_commands.empty() && _queries.empty())) [[unlikely]]
         return status{result_impl{}, error::db_error{error::client_error{why}}, false};
     // An await() NEVER changes a node's state below the root: a block's result is its accumulated outcome, which its
     // COMMIT / ROLLBACK, its fluent nodes and the queue read -- its status is its record, else that state (QB-1283).
@@ -440,11 +440,11 @@ Transaction::await() {
     // error() and the word kept beside it as found (the connection's word, which disconnect() and every "once down"
     // reading read), the result reset; otherwise the neutral baseline, as in 3.3.0.
     const bool                     is_root        = _parent == nullptr;
-    const bool                     owned          = root->calling_back();
-    const bool                     not_ready      = !owned && !root->connection_ready_();
+    const bool                     owned          = root->hook_calling_back(hook_key{});
+    const bool                     not_ready      = !owned && !root->hook_connection_ready(hook_key{});
     const bool                     found_result   = _result;
-    const std::uint64_t            sessions_ended = root->sessions_ended_();
-    const std::uint64_t            sessions_begun = root->sessions_begun_();
+    const std::uint64_t            sessions_ended = root->hook_sessions_ended(hook_key{});
+    const std::uint64_t            sessions_begun = root->hook_sessions_begun(hook_key{});
     std::optional<error::db_error> found_error;
     if (owned || not_ready)
         found_error = _error;
@@ -458,23 +458,23 @@ Transaction::await() {
     std::optional<error::db_error> pre_failure_error;
     std::optional<error::db_error> found_cause;
     if (is_root) {
-        if (auto const *const kept_cause = found_cause_())
+        if (auto const *const kept_cause = hook_found_cause(hook_key{}))
             found_cause = *kept_cause;
     }
-    if ((empty_at_entry || (is_root && !_result && failed_in_call_())) && !pre_success) // its own call's: whatever is queued
+    if ((empty_at_entry || (is_root && !_result && hook_failed_in_call(hook_key{}))) && !pre_success) // its own call's: whatever is queued
         pre_failure_error = is_root && holds_no_cause_() && found_cause ? *found_cause : _error;
 
     if (is_root) {
         _error  = error::db_error{no_error_yet};
         _result = true;
-        forget_found_cause_();
+        hook_forget_found_cause(hook_key{});
     }
 
     // The record of its own window: linked on the root while it pumps, the first failure written on this node meanwhile
     // is recorded in it at that moment (note_failure_()); what resets the shared state afterwards in the same loop turn
     // -- a link's install, the session's start, a nested await()'s exit -- does not touch it. No allocation (QB-1283).
     await_frame   frame;
-    await_frame **head = root->await_frames_();
+    await_frame **head = root->hook_await_frames(hook_key{});
     frame.node         = this;
     if (head != nullptr) {
         frame.prev = *head;
@@ -520,15 +520,15 @@ Transaction::await() {
     if (!is_root)
         return out;
 
-    const bool ended_under = root->sessions_ended_() != sessions_ended;
-    const bool began_under = root->sessions_begun_() != sessions_begun;
+    const bool ended_under = root->hook_sessions_ended(hook_key{}) != sessions_ended;
+    const bool began_under = root->hook_sessions_begun(hook_key{}) != sessions_begun;
     // The found cause goes with the result: put back with it as found (owned), forgotten wherever it is made true.
     if (owned) {
         _error  = std::move(*found_error);
         _result = found_result;
-        forget_found_cause_();
+        hook_forget_found_cause(hook_key{});
         if (found_cause)
-            keep_found_cause_(*found_cause);
+            hook_keep_found_cause(*found_cause, hook_key{});
     } else if (ended_under) {
         // The connection's word at return: the loss, the FATAL, the client's end -- or, a new attempt begun meanwhile,
         // that attempt's (install_link_(): from this link on, error() is its). Reported: the next empty await() succeeds.
@@ -550,7 +550,7 @@ Transaction::await() {
         _reported = false;
     }
     if (!owned)
-        forget_found_cause_();
+        hook_forget_found_cause(hook_key{});
     return out;
 }
 } // namespace qb::pg::detail
