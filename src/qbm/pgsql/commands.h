@@ -70,8 +70,11 @@ public:
         return _kept.get();
     }
     /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
-    /// too, never dropped (QB-1283).
-    ~End() override {
+    /// too, never dropped (QB-1283). noexcept by its declaration, as ~Transaction is, and so is the destructor of every
+    /// node that keeps a callable: a callable whose own destructor is `noexcept(false)` compiles, by name as through
+    /// 3.3.0, which kept a reference to it and destroyed nothing. Should that destructor throw while its node ends, the
+    /// program ends (std::terminate), as for any exception that leaves a destructor (Huly QB-1284).
+    ~End() noexcept override {
         tell_kept_(_kept.get(), false);
     }
 
@@ -206,6 +209,9 @@ public:
         if (!status)
             _aborted = true;
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~Begin() noexcept override {}
 };
 
 /**
@@ -236,7 +242,7 @@ public:
         return _kept.get();
     }
     /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
-    ~EndSavePoint() override {
+    ~EndSavePoint() noexcept override {
         tell_kept_(_kept.get(), true);
     }
 
@@ -434,7 +440,7 @@ public:
     /// Its own outcome comes back before it goes (Huly QB-1283): on_before_pop() handed the enclosing block the cleanup's
     /// result (true), but what was rolled back failed -- an await() of the savepoint reports why, a fluent .error()
     /// chained in it runs and a .then() does not, as for a block.
-    ~SavePoint() override {
+    ~SavePoint() noexcept override {
         if (_aborted)
             _result = false;
     }
@@ -523,6 +529,9 @@ public:
                     _parent->on_sub_command_failed(err);
             })));
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~Query() noexcept override {}
 };
 
 /**
@@ -642,6 +651,9 @@ public:
     on_command_complete(const std::string &tag) final {
         _results.set_command_tag(tag);
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~ResultQuery() noexcept override {}
 };
 
 /**
@@ -675,7 +687,7 @@ public:
      * has a successful result status. Any exceptions thrown from the callback
      * will be caught and will cause the parent transaction to be marked as failed.
      */
-    ~Then() {
+    ~Then() noexcept {
         if (discarded_() || !parent()->result())
             return;
         try {
@@ -871,7 +883,7 @@ public:
      * has an unsuccessful result status. Any exceptions thrown from the callback
      * will be caught and will cause the parent transaction to be marked as failed.
      */
-    ~Error() {
+    ~Error() noexcept {
         if (discarded_() || parent()->result())
             return;
 
@@ -952,6 +964,9 @@ public:
     on_new_row_description(row_description_type &&desc) override {
         _query.row_description = std::move(desc);
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~Prepare() noexcept override {}
 };
 
 /**
@@ -1010,6 +1025,9 @@ public:
                     _parent->on_sub_command_failed(err);
             })));
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~ExecutePrepared() noexcept override {}
 };
 
 /**
@@ -1092,6 +1110,9 @@ public:
     on_command_complete(const std::string &tag) final {
         _results.set_command_tag(tag);
     }
+
+    /// noexcept whatever the destructor of what it keeps says: see ~End().
+    ~QueryPrepared() noexcept override {}
 };
 
 } // namespace qb::pg::detail

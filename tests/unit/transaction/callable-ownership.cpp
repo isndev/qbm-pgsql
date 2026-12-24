@@ -273,6 +273,31 @@ struct ConstOnly {
     void operator()(Args...) & = delete;
 };
 
+/// A callable whose destructor may throw, by its declaration; it never does. It copies and declares no move.
+template <typename... Args>
+class Risky {
+    Counts *_counts;
+
+public:
+    explicit Risky(Counts &counts)
+        : _counts(&counts) {
+        ++_counts->alive;
+    }
+    Risky(Risky const &other)
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->copies;
+    }
+    ~Risky() noexcept(false) {
+        --_counts->alive;
+    }
+
+    void
+    operator()(Args...) {
+        ++_counts->calls;
+    }
+};
+
 /// Who answered a call made through a base class, and the copies made of it.
 struct Answers {
     int base    = 0;
@@ -1024,6 +1049,26 @@ TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCopiesAndCannotMoveIsCopied) 
         auto     named = std::make_unique<Given>(counts);
         TypeParam::submit(root, *named);
         ASSERT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
+        named.reset();
+        ASSERT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(counts.calls, 1);
+    }
+    EXPECT_EQ(counts.alive, 0);
+}
+
+// What compiled against 3.3.0 compiles: a node's destructor is noexcept by its declaration, as ~Transaction is,
+// whatever the destructor of the callable it keeps says. (3.3.0 kept a reference to such a name and refused a temporary
+// of it; the functions that copied refused both.) Each copy stands for a move: the type declares none.
+TYPED_TEST(CallbackStatement, ACallableWhoseDestructorMayThrowIsKeptByName) {
+    using Given = typename TypeParam::template callable<Risky>;
+    Counts counts;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        auto     named = std::make_unique<Given>(counts);
+        TypeParam::submit(root, *named);
+        ASSERT_EQ(counts.copies, TypeParam::moves) << "the statement keeps the caller's object, not one of its own";
         named.reset();
         ASSERT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
         answer_head(root, TypeParam::ok);
