@@ -16256,8 +16256,9 @@ TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainA
             "SELECT 2", [&](auto &&...) { behind.emplace_back("ok"); },
             [&](qb::pg::error::db_error const &e) { behind.emplace_back(e.what()); });
         const std::string doubt = qb::pg::detail::pg_end_in_doubt_error(loss, qb::pg::detail::plain_end::commit_in_doubt).what();
-        if (row.end != End::after_fatal)
+        if (row.end != End::after_fatal) {
             ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 2; }, 5s)) << "the premise: the COMMIT is in flight";
+        }
         asked       = {};
         asked.from  = doubt.size(); // the text's blocks, and no other of a session's end
         asked.below = 3 * doubt.size();
