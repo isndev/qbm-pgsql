@@ -14632,7 +14632,16 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{true, "ROLLBACK AND CHAIN; COMMIT", "loss", "lost"}, Row{true, "ROLLBACK; SELECT f(); COMMIT", "doubt", "doubt"},
           // A label `case` or `end` in a routine's body hides nothing of what follows the body, and ends nothing.
           Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; COMMIT", "doubt", "doubt"},
-          Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END; SELECT 1", "loss", "lost"}}) {
+          Row{true, "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS end; END; SELECT 1", "loss", "lost"},
+          // UTF-8 characters beside a quote or a backslash, a BEGIN or a COMMIT in the literal behind them: a server that cut
+          // them two or four bytes at a time would find it outside, but takes no such character -- it refuses the string.
+          Row{false, "INSERT INTO t VALUES (8); SELECT '5\xE2\x82\xAC', 'a; begin b'", "loss", "ok"},
+          Row{false,
+              "SELECT '\xE2\x82\xAC"
+              "5', 'a; begin b'",
+              "loss", "ok"},
+          Row{false, "SELECT E'\xC3\xA0\\\\', 'a; begin b'", "loss", "ok"}, Row{false, "SELECT E'\xC3\x80\\\\', 'a; begin b'", "loss", "ok"},
+          Row{true, "SELECT '5\xE2\x82\xAC', 'a; commit b'", "loss", "lost"}}) {
         SCOPED_TRACE((row.in_block ? "in a block: " : "on an idle session: ") + row.held);
         const int                       held_at = row.in_block ? 2 : 0;
         startup_error_test::TxResponder first([held_at](std::string const &, int index) {
@@ -14783,7 +14792,8 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClien
 // knows the ones the session reported, not the ones in force when the server parsed the string -- a string that sets one
 // is read whole with the value before, and a configuration reload changes one under the session, unreported until the
 // end of the next string. Where the text holds a backslash it is read with standard_conforming_strings on and off; where
-// it holds a byte above 0x7F, in each client encoding whose characters hold bytes under 0x80. A COMMIT that one of those
+// it holds a byte above 0x7F, in each client encoding whose characters hold bytes under 0x80, but where a server in that
+// encoding refuses the string for its bytes: it runs nothing of it (measured on PostgreSQL 18.7). A COMMIT that one of those
 // readings finds is in flight: the string and the next session's COMMIT are told the outcome is unknown, never "nothing
 // of it was committed". Where every reading agrees -- no backslash and no such byte, or none that changes where a
 // literal ends -- the answer is exact (Huly QB-1283).
@@ -14845,10 +14855,10 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
               {"client_encoding", "UTF8"},
               "doubt",
               "doubt"},
-          // The price: a quote one rule takes, a COMMIT inside a literal for the session and behind it for that rule.
-          Row{"SJIS: one single-byte katakana before a quote, which a two-byte rule takes",
-              {{"client_encoding", "SJIS"}},
-              "SELECT '\xB1'; SELECT '; COMMIT; --'",
+          // A server in EUC_TW takes any second byte in a character of BIG5: there a quote is one.
+          Row{"BIG5 on a server in EUC_TW: a COMMIT behind '<A4 27>'",
+              {{"client_encoding", "BIG5"}, {"server_encoding", "EUC_TW"}},
+              "SELECT '\xA4''; COMMIT; --'",
               {},
               "doubt",
               "doubt"},
@@ -14856,6 +14866,12 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
           Row{"no backslash, no byte above 0x7F: a COMMIT inside a literal", {}, "SELECT 'a'; SELECT '; COMMIT; --'", {}, "loss", "lost"},
           Row{"an E'' literal escapes its quote whatever the setting", {}, "SELECT E'a\\'; COMMIT; --'", {}, "loss", "lost"},
           Row{"a UTF-8 character before a quote no rule takes", {}, "SELECT '\xC3\xA9'; SELECT '; COMMIT; --'", {}, "loss", "lost"},
+          Row{"SJIS: one single-byte katakana before a quote, no second byte of a character to any other server",
+              {{"client_encoding", "SJIS"}},
+              "SELECT '\xB1'; SELECT '; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
           Row{"SJIS: a single-byte katakana before a quote no rule takes",
               {{"client_encoding", "SJIS"}},
               "SELECT '\xB1\xB2'; SELECT '; COMMIT; --'",
