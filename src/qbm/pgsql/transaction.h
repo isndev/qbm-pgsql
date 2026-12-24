@@ -370,7 +370,8 @@ protected:
     discard_() noexcept {
         _discarded = true;
     }
-    /// Whether the connection this node belongs to is being destroyed: a fluent node then runs nothing.
+    /// Whether the connection this node belongs to is being destroyed, or the call that queued it threw (push_threw_()): a
+    /// fluent node, a sync point, then runs nothing.
     [[nodiscard]] bool
     discarded_() const noexcept {
         for (auto const *node = this; node != nullptr; node = node->_parent)
