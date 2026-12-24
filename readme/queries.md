@@ -126,7 +126,9 @@ callback
 leaves the session as it was before the call: nothing of it is queued, none of its callbacks is called, no COPY is
 active, no prepared statement is evicted, and the next statement goes out. What the error callback of a statement
 refused in the call queues was taken by a call that returned: where its message is refused too, that statement is tried
-again, then told `query not sent: the memory its message needs was refused` (Huly QB-1283).
+again, then told `query not sent: the memory its message needs was refused`. **`execute_file`** and **`prepare_file`**
+report it as any other file error: awaited, in the **`Reply`**; with callbacks, to the error callback, then thrown
+(Huly QB-1283).
 
 ---
 
