@@ -383,6 +383,56 @@ struct Fragile {
     operator()(Args...) {}
 };
 
+/// What the copy of a Brittle throws.
+enum class Throws { runtime_error, db_error };
+
+/// A callable whose copy throws what it is told to, and that counts the calls made on it: none is expected.
+template <typename... Args>
+class Brittle {
+    Counts *_counts;
+    Throws  _throws;
+
+public:
+    Brittle(Counts &counts, Throws throws)
+        : _counts(&counts)
+        , _throws(throws) {}
+    Brittle(Brittle const &other)
+        : _counts(other._counts)
+        , _throws(other._throws) {
+        if (_throws == Throws::db_error)
+            throw qb::pg::error::db_error{"the callable's copy threw"};
+        throw std::runtime_error("the callable's copy threw");
+    }
+    Brittle(Brittle &&) noexcept = default;
+
+    void
+    operator()(Args...) {
+        ++_counts->calls;
+    }
+};
+
+/// What a call threw: whether anything, whether an error of the module and which, and its text.
+struct Thrown {
+    bool        anything    = false;
+    bool        db_error    = false;
+    bool        query_error = false;
+    std::string what;
+};
+template <typename Call>
+[[nodiscard]] Thrown
+thrown_by(Call &&call) {
+    try {
+        call();
+    } catch (qb::pg::error::query_error const &e) {
+        return {true, true, true, e.what()};
+    } catch (qb::pg::error::db_error const &e) {
+        return {true, true, false, e.what()};
+    } catch (std::exception const &e) {
+        return {true, false, false, e.what()};
+    }
+    return {};
+}
+
 // The four shapes a callable of the callback API has.
 template <template <typename...> class Kind>
 using on_done = Kind<Transaction &>;
@@ -1203,6 +1253,82 @@ TEST(CallbackStatementPaths, ACopyThatThrowsLeavesNothingBehind) {
     EXPECT_EQ(counts.alive, 1);
     EXPECT_EQ(root.next_transaction(), nullptr) << "a statement whose callable could not be copied was queued";
     EXPECT_EQ(counts.calls, 0);
+}
+
+// "Error reading SQL file" is said of the file, and of nothing else. A callable whose copy throws as the statement
+// takes it -- its error callable's own copy may be the one -- is not the file's failure: it propagates as it is, and
+// no callable is called for it.
+TEST(CallbackStatementPaths, ACopyThatThrowsInAFileFormIsNotAFileError) {
+    Counts               counts;
+    Prepared             prepared;
+    Root                 root(prepared.storage);
+    on_done<Brittle>     done(counts, Throws::runtime_error);
+    on_prepared<Brittle> ready(counts, Throws::runtime_error);
+    on_error<Brittle>    brittle(counts, Throws::runtime_error);
+    on_error<Counted>    failed(counts);
+
+    const Thrown thrown[] = {
+        thrown_by([&] { root.execute_file(sql_file(), done, failed); }),
+        thrown_by([&] { root.execute_file(sql_file(), done); }),
+        thrown_by([&] { root.execute_file(sql_file(), [](Transaction &) {}, brittle); }),
+        thrown_by([&] { root.prepare_file("q", sql_file(), {}, ready, failed); }),
+        thrown_by([&] { root.prepare_file("q", sql_file(), {}, ready); }),
+        thrown_by([&] { root.prepare_file("q", sql_file(), {}, discard_prepare, brittle); }),
+    };
+    for (Thrown const &one : thrown) {
+        EXPECT_TRUE(one.anything);
+        EXPECT_FALSE(one.db_error) << "the copy's exception was replaced by an error of the module";
+        EXPECT_EQ(one.what, "the callable's copy threw");
+    }
+    EXPECT_EQ(counts.calls, 0) << "a callable was called for a copy that threw";
+    EXPECT_EQ(root.next_transaction(), nullptr);
+
+    // The control: the file's own failure is still told to the error callable, then thrown as the module's error.
+    Counts            told;
+    on_error<Counted> tell(told);
+    const Thrown      missing = thrown_by([&] { root.execute_file(sql_file().string() + ".missing", [](Transaction &) {}, std::ref(tell)); });
+    EXPECT_TRUE(missing.query_error);
+    EXPECT_EQ(missing.what.rfind("Error reading SQL file: ", 0), 0u) << missing.what;
+    EXPECT_EQ(told.calls, 1);
+}
+
+// The same of a notification and of a subscription: what is told to the error callable is a refused channel, and
+// nothing else -- not a callable's copy that throws an error of the module's own class.
+TEST(CallbackStatementPaths, ACopyThatThrowsInANotificationFormIsNotARefusedChannel) {
+    Counts            counts;
+    Prepared          prepared;
+    Root              root(prepared.storage);
+    on_done<Brittle>  done(counts, Throws::db_error);
+    on_error<Brittle> brittle(counts, Throws::db_error);
+    on_error<Counted> failed(counts);
+    const auto        nothing = [](Transaction &) {
+    };
+
+    const Thrown thrown[] = {
+        thrown_by([&] { root.notify("channel", "payload", done, failed); }),
+        thrown_by([&] { root.notify("channel", "payload", nothing, brittle); }),
+        thrown_by([&] { root.notify("channel", done, failed); }),
+        thrown_by([&] { root.notify("channel", nothing, brittle); }),
+        thrown_by([&] { root.listen("channel", done, failed); }),
+        thrown_by([&] { root.listen("channel", nothing, brittle); }),
+        thrown_by([&] { root.unlisten("channel", done, failed); }),
+        thrown_by([&] { root.unlisten("channel", nothing, brittle); }),
+    };
+    for (Thrown const &one : thrown) {
+        EXPECT_TRUE(one.db_error);
+        EXPECT_EQ(one.what, "the callable's copy threw");
+    }
+    EXPECT_EQ(counts.calls, 0) << "the error callable was called for a copy that threw";
+    EXPECT_EQ(root.next_transaction(), nullptr);
+
+    // The control: a refused channel is still told to the error callable, then thrown.
+    Counts            told;
+    on_error<Counted> tell(told);
+    EXPECT_TRUE(thrown_by([&] { root.notify("", "payload", nothing, std::ref(tell)); }).db_error);
+    EXPECT_TRUE(thrown_by([&] { root.notify("", nothing, std::ref(tell)); }).db_error);
+    EXPECT_TRUE(thrown_by([&] { root.listen("", nothing, std::ref(tell)); }).db_error);
+    EXPECT_TRUE(thrown_by([&] { root.unlisten("", nothing, std::ref(tell)); }).db_error);
+    EXPECT_EQ(told.calls, 4);
 }
 
 // What a 3.3.0 program can see change: a callable with state of its own, given twice by name, is two objects.
