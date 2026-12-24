@@ -2719,9 +2719,10 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// What `query`, sent and not answered, leaves at its session's end (Huly QB-1283): the end it may have run -- a COMMIT, an
 /// END or a PREPARE TRANSACTION, string_block_at_end()'s `how` --, and the plain block open once it ran: the one a BEGIN of
 /// it opened, lost -- in a watched block, the one a BEGIN opened behind that block's end, which no unit and no stream
-/// watches --; else the last one it ended, in doubt with that end, one it opened itself too: told 08007, the program that
-/// sends its COMMIT again is not told ok --; else the one open before it, lost. `rolled_back`: the block it was sent in had
-/// failed, and ended at the string's first end, answered ROLLBACK (string_block_at_end()).
+/// watches --; else, sent in a plain block, that block, in doubt with the last end of the string, lost where it holds none.
+/// Sent outside any block, a string that ended what it began leaves none, whether it ran or not: the doubt is its own, told
+/// to it, and the next COMMIT has nothing to end. `rolled_back`: the block it was sent in had failed, and ended at the
+/// string's first end, answered ROLLBACK (string_block_at_end()).
 ///
 /// Whether a backslash escapes in '', and where a character ends, are the session's own words: `sent`, the two settings as the
 /// server had reported them when the string was sent -- a server reads a string whole, with the values before what it sets.
@@ -2743,7 +2744,7 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     const bool plain = before == block_before::plain && !rolled_back; // one was open: one is, or its end is in flight, by every reading
     const auto left  = [before, plain](block_at_end last) {
         const bool lost = last.opens ? before != block_before::watched || last.begun : plain && last.how == plain_end::none;
-        return ends_found{last.how, lost ? plain_end::lost : before == block_before::watched ? plain_end::none : last.how};
+        return ends_found{last.how, lost ? plain_end::lost : before == block_before::plain ? last.how : plain_end::none};
     };
     const auto info = query.describe();
     if (info.kind == query_kind::begin)

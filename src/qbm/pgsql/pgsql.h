@@ -1088,7 +1088,7 @@ private:
         const ends_found found = ends_at_session_end_();
         _in_flight_end         = _current_query != nullptr ? found.in_flight : plain_end::none; // read once: that query is told by it
         _ends_answered.reset();
-        if (found.open != plain_end::none) [[unlikely]] // a plain block open at the end: the trace, the record its session's units read
+        if (leaves_a_word_(found)) [[unlikely]] // the trace, the record its session's units read
             lose_plain_block_(_session_ends, found);
         _txn_status      = 'I';
         _last_txn_failed = false;
@@ -3239,10 +3239,20 @@ public:
     static constexpr std::string_view scs_name_ = "standard_conforming_strings", encoding_name_ = "client_encoding";
 
 private:
-    /// A session that ends with a plain block open (`ended` sessions counted): the trace, and its units' record (liveness).
+    /// A session's end leaves a word of its plain blocks: one open at the end, or a string in flight, sent outside any block,
+    /// that may have committed one it began. That one leaves nothing to the next COMMIT, but a unit whose body sent it
+    /// answers for it.
+    [[nodiscard]] bool
+    leaves_a_word_(ends_found found) const noexcept {
+        return found.open != plain_end::none
+               || (found.in_flight != plain_end::none && _current_query != nullptr && sent_in_() == block_before::none);
+    }
+    /// That word (`ended` sessions counted): the trace, and its units' record (liveness). A string that leaves no block open
+    /// ends the trace of an earlier session's: a statement of it that ends a block comes behind its own BEGIN, or it had been
+    /// refused.
     QB_NOINLINE QB_COLD void
     lose_plain_block_(std::uint64_t ended, ends_found found) {
-        _lost_block = ended;
+        _lost_block = found.open != plain_end::none ? ended : 0;
         _lost_how   = found.open;
         _alive.end_session_(ended, told_to_units_(found));
     }
@@ -3284,15 +3294,15 @@ private:
         const auto server = parameter_status("server_encoding");
         return server && (*server == "EUC_TW" || *server == "MULE_INTERNAL");
     }
-    /// The destruction ends a live session: a plain block open in it is lost (or in doubt) for its units, which read their
-    /// record after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
+    /// The destruction ends a live session: what it leaves of a plain block is told to its units, which read their record
+    /// after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
     void
     end_session_by_destruction_() noexcept {
         ends_found found;
         try {
             if (_session_live)
                 found = ends_at_session_end_();
-            if (found.open != plain_end::none)
+            if (leaves_a_word_(found))
                 _alive.end_session_(_session_ends + 1, told_to_units_(found));
         } catch (...) {
         }
