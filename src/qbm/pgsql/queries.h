@@ -76,9 +76,10 @@ struct PreparedQuery {
  * session until a `Close('S', name)` reaches it, so every eviction queues that name
  * (`has_pending_close()` / `take_pending_close()`), and the next Parse or Bind the client
  * sends carries the Close messages ahead of its own (Huly QB-207). A Parse makes room for
- * itself BEFORE it is written (`make_room_for()`), so the Close of the statement it pushes
+ * itself as it is written (`make_room_for()`), so the Close of the statement it pushes
  * out travels in the same message. The unnamed statement `""` is never closed: the next
- * unnamed Parse replaces it on the server.
+ * unnamed Parse replaces it on the server. The message is made first, and the cache changed
+ * last: one that cannot be made evicts nothing and loses no Close (Huly QB-1283).
  *
  * A statement whose cached plan the server reported stale -- SQLSTATE 0A000 from
  * `RevalidateCachedQuery`: a DDL changed its result columns -- is marked (`mark_stale()`), and
@@ -236,6 +237,15 @@ public:
         return !_pending_close.empty();
     }
 
+    /// Their names, oldest eviction first: what the next message closes.
+    [[nodiscard]] std::vector<std::string> const &
+    pending_close() const noexcept {
+        return _pending_close;
+    }
+
+    /// The named statement `make_room_for(name)` would evict, if any.
+    [[nodiscard]] std::string const *evicts_for(std::string_view name) const;
+
     /**
      * @brief Take the names of the evicted statements the server still holds
      *
@@ -323,14 +333,14 @@ public:
 
 private:
     /**
-     * @brief Evict least recently used entries until at most @p limit remain
+     * @brief Evict least recently used entries until at most @p limit remain: all of them, or none if it throws
      */
     void evict_down_to(size_t limit);
 
     /**
-     * @brief Evict the least recently used entry, queuing its server-side Close when named
+     * @brief Evict the least recently used entry, queuing its server-side Close when named: its room is reserved
      */
-    void evict_lru();
+    void evict_lru() noexcept;
 
     void swap(PreparedStorage &other);
 };
@@ -346,11 +356,13 @@ using PreparedQueryStorage = PreparedStorage;
  * the extended-query cycle that Sync closes. Out of line: the queue is empty on every message
  * but the one that follows an eviction.
  *
- * @param storage The session's statement cache; its pending-close queue is drained
+ * @param storage The session's statement cache; its pending-close queue is drained, last: what throws leaves it as it was
  * @param tail The message the Closes precede
+ * @param parsed The name of the statement @p tail is the Parse of, if it is one: room is made for it, and what that evicts
+ *        is closed too, after the others
  * @return message The Closes, then @p tail
  */
-[[nodiscard]] message close_evicted_statements_before(PreparedStorage &storage, message &&tail);
+[[nodiscard]] message close_evicted_statements_before(PreparedStorage &storage, message &&tail, std::string const *parsed = nullptr);
 
 /**
  * @brief Parse + Describe('S') + Sync of @p query: the message a preparation sends
@@ -976,10 +988,9 @@ public:
     [[nodiscard]] message
     get() const final {
         QB_LOG_DEBUG("[pgsql] Send PARSE QUERY \"" << _query.expression << "\"");
-        _storage.make_room_for(_query.name);
-        if (_storage.has_pending_close())
-            return close_evicted_statements_before(_storage, parse_describe_sync(_query));
-        return parse_describe_sync(_query);
+        if (_storage.size() < _storage.max_size() && !_storage.has_pending_close())
+            return parse_describe_sync(_query);
+        return close_evicted_statements_before(_storage, parse_describe_sync(_query), &_query.name);
     }
 
     [[nodiscard]] query_info
