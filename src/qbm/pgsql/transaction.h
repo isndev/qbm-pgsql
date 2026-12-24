@@ -106,6 +106,8 @@ class Transaction;
 struct end_words {
     error::connection_error by_client{"database disconnected by client"};
     error::client_error     lost{"database disconnected"};
+    /// A statement no call reports -- its own had returned -- whose message was refused its memory (go_on_()).
+    error::client_error unsent{"query not sent: the memory its message needs was refused"};
 
     [[nodiscard]] static end_words const &
     get() {
@@ -644,7 +646,8 @@ public:
         return nullptr;
     }
 
-    /// Adds a sub-transaction to the queue.
+    /// Adds a sub-transaction to the queue, and sends it if its turn is now. A throw leaves the session as it was before the
+    /// call: `cmd` is not queued, and none of its callbacks is called (push_threw_()) (Huly QB-1283).
     void push_transaction(std::unique_ptr<Transaction> cmd);
 
     /// Removes and returns the next sub-transaction from the queue, or nullptr if empty.
@@ -1306,24 +1309,35 @@ protected:
     hook_failed_in_call(hook_key) const noexcept {
         return false;
     }
-    /// On the ROOT, the Database overrides it: the dispatch push_block_() made threw, `opening` still queued. Whether the
-    /// block may be taken back: false once its BEGIN has left -- an earlier statement's callback threw after it --; else the
-    /// session is put back as before the call (Huly QB-1283).
+    /// On the ROOT, the Database overrides it: the dispatch a push made threw, `first` -- what it queued, or a block's
+    /// opening node -- still queued. Whether the call may take it back: false once its statement has left, or was told: an
+    /// error callback threw after it (Huly QB-1283).
     [[nodiscard]] virtual bool
-    hook_take_back(Transaction const *, hook_key) noexcept {
+    hook_take_back(Transaction *first, hook_key) noexcept {
+        (void) first;
         return true;
+    }
+    /// On the ROOT, the Database overrides it: the dispatch a push made threw. Whether it left the session waiting for the
+    /// answer of a statement never sent: the queue then goes on, now or once the read handler on the stack has returned.
+    /// False where an error callback threw, the queue gone on (Huly QB-1283).
+    [[nodiscard]] virtual bool
+    hook_go_on(hook_key) noexcept {
+        return false;
     }
 
 private:
     /**
      * @brief Queues a block's two nodes as one, `opening` then `closing`, and dispatches once: the opening node names the
      *        closing one, and neither is ever queued without the other, nor a statement between them.
-     * @details A throw -- the queue that grows, the BEGIN's message -- leaves the queue as it was, the session ready where it
-     *          was, and both nodes destroyed. One exception: an earlier statement's callback, run by the dispatch, that
-     *          throws once the BEGIN has left; the block goes on then, and the caller has that exception, as
-     *          push_transaction()'s does (Huly QB-1283).
+     * @details As push_transaction(), a throw leaves the session as it was before the call (push_threw_()) (Huly QB-1283).
      */
     void push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing);
+    /// What a push does with the exception it caught -- memory refused to the queue, to the statement's message or to the
+    /// output buffer; an error callback's own --: `first`, and a block's closing node behind it, are taken back into their
+    /// owners unless their statement has left or was told, and `first` runs nothing as it is destroyed: a fluent callback, a
+    /// sync point's coroutine run in their node's destructor. The session goes on. Whether the caller returns instead of
+    /// rethrowing: its statement was told, and what could not be sent is another, which that callback had queued.
+    [[nodiscard]] bool push_threw_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> *closing) noexcept;
     /// `node` refused, never queued: the connection is not usable, `err` says so here and up to the root, then to its callback.
     void refuse_push_(Transaction &node, error::connection_error const &err);
 };

@@ -2225,17 +2225,11 @@ private:
      *        this connection, makes an earlier failure of its own call an earlier operation's (hook_failed_in_call()) (QB-1283)
      */
     void on_new_command() final;
-    /// Nothing in flight: whatever threw, nothing of the block was sent, and the session waits for nothing (Huly QB-1283).
     [[nodiscard]] bool
-    hook_take_back(Transaction const *opening, hook_key) noexcept override {
-        if (_query_sent)
-            return _current_command != opening;
-        _current_command       = root_transaction();
-        _current_query         = nullptr;
-        _active_copy_operation = nullptr;
-        _ready_for_query       = _session_live;
-        return true;
+    hook_take_back(Transaction *first, hook_key) noexcept override {
+        return _current_command != first || (!_query_sent && first->next_query() != nullptr);
     }
+    [[nodiscard]] bool hook_go_on(hook_key) noexcept override;
 
     /**
      * @brief Handles sub-command status updates
@@ -2543,16 +2537,20 @@ private:
 
         if (_current_query) {
             if (qb::likely(_current_query->is_valid())) {
-                if (_lost_block != 0 && refuse_lost_block_end_()) [[unlikely]] // the trace of a plain block lost: below
-                    return _session_live && process_query(_current_command);
                 _query_bound   = false;
-                _first_tag     = true;  // the next CommandComplete is this query's first
-                _settings_kept = false; // sent with what the session has reported by now
-                _block_kept    = false; // and in the block open now
+                _first_tag     = true;               // the next CommandComplete is this query's first
+                _settings_kept = false;              // sent with what the session has reported by now
+                _block_kept    = false;              // and in the block open now
+                if (_lost_block != 0) [[unlikely]] { // the trace of a plain block lost
+                    if (const auto turn = end_lost_block_(); turn != lost_turn::goes_on)
+                        return turn == lost_turn::sent || (_session_live && process_query(_current_command));
+                }
                 if (storage_.has_stale()) [[unlikely]] {
                     if (reprepare_before_execute_())
                         return true;
                 }
+                // Marked sent once its message is made: what throws there leaves the statement to the call that queued it,
+                // which takes it back (push_threw_()) (Huly QB-1283).
                 const auto msg = _current_query->get();
                 _query_sent_at = clock_now();
                 _query_sent    = true;
@@ -2561,6 +2559,8 @@ private:
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
                 // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
+                // Made before anything is told: what throws there is memory refused, not the callback.
+                const error::client_error refusal{"query couldn't be processed check logs for more infos"};
                 // A callback that THROWS, called from execute(): the queue goes on as if it had returned, then the
                 // exception reaches the caller -- it left `_ready_for_query` false on a live session, and every later
                 // query waited for a ReadyForQuery no query had asked for. A second refusal reached as the queue goes
@@ -2572,7 +2572,7 @@ private:
                 // next step, containing what a refusal reached there throws (QB-1283).
                 std::exception_ptr thrown;
                 try {
-                    on_error_query(error::client_error{"query couldn't be processed check logs for more infos"});
+                    on_error_query(refusal);
                 } catch (...) {
                     if (_dispatching != dispatch_state::off) {
                         _ready_for_query = _session_live;
@@ -2583,7 +2583,14 @@ private:
                 }
                 bool dispatched = false;
                 if (_session_live) {
-                    dispatched = process_query(_current_command);
+                    try {
+                        dispatched = process_query(_current_command);
+                    } catch (...) {
+                        // What it queued could not be sent: told to it (go_on_()), and the callback's exception is the caller's.
+                        if (!thrown || !hook_go_on(hook_key{}))
+                            throw;
+                        dispatched = true; // or the session is ready already
+                    }
                     if (!dispatched && _session_live)
                         _ready_for_query = true;
                 }
@@ -2623,6 +2630,12 @@ private:
         }
         return false;
     }
+
+    /// A dispatch threw with nothing in flight, and the session not put back: the queue is, and goes on -- outside the read
+    /// dispatch at once, under it when the handler has returned (on(message)'s last step). A statement whose own call had
+    /// returned -- an error callback queued it -- is tried again, then told it was not sent, by an error no refused memory
+    /// prevents; what its callback throws is contained, as on(message) contains it (Huly QB-1283).
+    void go_on_() noexcept;
 
     /**
      * @brief Processes queries if the client is ready
@@ -2800,7 +2813,16 @@ private:
             using Command = ResultQuery<decltype(success), decltype(failure)>;
             auto command  = std::make_unique<Command>(this, std::move(sql), std::move(success), std::move(failure));
             owner->query  = command->next_query();
-            this->push_transaction(std::move(command));
+            // The connection's one COPY from here, no sooner: nothing before this may leave it reserved and throw. A push
+            // that throws has taken its command back, unless it is in flight (Huly QB-1283).
+            _copy_operation = owner;
+            try {
+                this->push_transaction(std::move(command));
+            } catch (...) {
+                if (_current_query != owner->query)
+                    finish_copy(owner);
+                throw;
+            }
         }};
     }
     char _txn_status{'I'}; ///< Last ReadyForQuery transaction status: 'I' idle, 'T' in a block, 'E' failed block
@@ -3310,32 +3332,37 @@ private:
         }
         let_go_block_(found.in_flight);
     }
+    /// What the statement at its turn does with the trace of a plain block lost: it goes out as any other; its message has
+    /// left, sent here; it is refused, and told.
+    enum class lost_turn : std::uint8_t { goes_on, sent, refused };
     /// A statement about to be sent while the trace is armed (process_query()'s one test): read statement by statement, one
     /// that ends a block before any BEGIN of its string ends nothing of the lost one -- the session is idle (the BEGIN tag's
-    /// clearing) -- and is refused, never sent (true), once: pg_block_lost_error() (its end never left), pg_end_in_doubt_error()
+    /// clearing) -- and is refused, never sent, once: pg_block_lost_error() (its end never left), pg_end_in_doubt_error()
     /// (it left, unanswered); recorded on its node, then counted and told, contained. A ROLLBACK goes out only if nothing was
-    /// committed. Either ends the trace -- unless the refusal's text cannot be built: that throws with the statement queued,
-    /// the trace armed and the session ready, as before the call (Huly QB-1283).
-    QB_NOINLINE QB_COLD bool
-    refuse_lost_block_end_() {
+    /// committed. Either ends the trace, once told or sent: what throws first -- the refusal's text, the ROLLBACK's message
+    /// -- leaves it armed, and the statement to the call that queued it (Huly QB-1283).
+    QB_NOINLINE QB_COLD lost_turn
+    end_lost_block_() {
         if (!_session_live)
-            return false;
+            return lost_turn::goes_on;
         const auto end = string_ends_first(*_current_query, scan_settings_());
         if (end == txn_end::none)
-            return false;
+            return lost_turn::goes_on;
         const plain_end how = _lost_how;
         if ((end == txn_end::rollback || end == txn_end::rollback_chain) && how == plain_end::lost) {
-            _lost_how   = plain_end::none;
-            _lost_block = 0;
-            return false; // nothing of that block was committed: what its ROLLBACK says is so
+            const auto msg = _current_query->get(); // nothing of that block was committed: what its ROLLBACK says is so
+            _query_sent_at = clock_now();
+            _query_sent    = true;
+            _lost_how      = plain_end::none;
+            _lost_block    = 0;
+            send_message(msg);
+            return lost_turn::sent;
         }
-        _ready_for_query = true; // nothing was sent: what throws here leaves the session taking the next call
         const error::db_error why =
             how == plain_end::lost ? error::db_error{pg_block_lost_error()} : pg_end_in_doubt_error("query rejected", how);
         _current_command->query_failed(why); // recorded before its callback runs, as a statement's failure is
-        _ready_for_query = false;
-        _lost_how        = plain_end::none;
-        _lost_block      = 0;
+        _lost_how   = plain_end::none;
+        _lost_block = 0;
         ++_completion_callback_depth;
         auto callback_guard    = qb::scope_guard([this] { finish_query_callback(); });
         auto refused           = _current_command->pop_query();
@@ -3346,7 +3373,7 @@ private:
             refused->on_error(why);
         } catch (...) {
         }
-        return true;
+        return lost_turn::refused;
     }
 
 public:
@@ -3541,8 +3568,8 @@ public:
         if (name.empty() || _txn_status == 'E' || !storage_.is_stale(name))
             return false;
         _query_sent_at = clock_now();
-        _query_sent    = true;
         send_reprepare_(*storage_.find(name));
+        _query_sent = true;
         return true;
     }
 
@@ -3550,11 +3577,12 @@ public:
     void
     send_reprepare_(PreparedQuery const &statement) {
         QB_LOG_DEBUG("[pgsql] Re-prepare \"" << statement.name << "\": its cached plan is stale");
-        _replan = replan_phase::parsing;
+        const auto msg = reprepare_statement(storage_, statement); // may throw: nothing is marked before it is made
+        _replan        = replan_phase::parsing;
         _replan_columns.clear();
         _replan_columns_ok = true;
         ++_stats.prepared_replans;
-        send_message(reprepare_statement(storage_, statement));
+        send_message(msg);
     }
 
     /**
@@ -5172,9 +5200,8 @@ public:
     copy_out(std::string sql, std::function<void(std::string_view)> sink) {
         if (_copy_operation)
             co_return ::qb::pg::Reply<resultset>::failure(error::client_error{"another COPY is active on this connection"});
-        auto owner      = std::make_shared<CopyOperation>();
-        owner->sink     = std::make_shared<std::function<void(std::string_view)>>(std::move(sink));
-        _copy_operation = owner;
+        auto owner  = std::make_shared<CopyOperation>();
+        owner->sink = std::make_shared<std::function<void(std::string_view)>>(std::move(sink));
         // A destroyed awaiting frame may own the sink's captures. Detach it now,
         // while the command keeps the reservation until its query callback runs.
         auto guard = qb::scope_guard([owner] { owner->detach_sink(); });
@@ -5206,10 +5233,9 @@ public:
     copy_in(std::string sql, std::function<std::optional<std::string>()> source) {
         if (_copy_operation)
             co_return ::qb::pg::Reply<resultset>::failure(error::client_error{"another COPY is active on this connection"});
-        auto owner      = std::make_shared<CopyOperation>();
-        owner->source   = std::make_shared<std::function<std::optional<std::string>()>>(std::move(source));
-        _copy_operation = owner;
-        auto guard      = qb::scope_guard([owner] { owner->source.reset(); });
+        auto owner    = std::make_shared<CopyOperation>();
+        owner->source = std::make_shared<std::function<std::optional<std::string>()>>(std::move(source));
+        auto guard    = qb::scope_guard([owner] { owner->source.reset(); });
         co_return co_await execute_copy(std::move(sql), owner);
     }
 
@@ -6680,6 +6706,49 @@ Database<QB_IO_, NotifyDerived>::on_new_command() {
     if (_failed_in_call != 0 && (_completion_callback_depth | _drain_depth) == 0 && _dispatching == dispatch_state::off) [[unlikely]]
         _failed_in_call = 0; // another call: what failed before it is an earlier operation's, told to its own caller
     process_if_query_ready();
+}
+
+template <typename QB_IO_, typename NotifyDerived>
+QB_NOINLINE QB_COLD bool
+Database<QB_IO_, NotifyDerived>::hook_go_on(hook_key) noexcept {
+    if (!_session_live || _ready_for_query || _query_sent)
+        return false; // a callback threw, and the queue went on
+    _current_command       = root_transaction();
+    _current_query         = nullptr;
+    _active_copy_operation = nullptr;
+    if (_dispatching == dispatch_state::off)
+        go_on_();
+    else {
+        _ready_for_query = true;
+        _dispatching     = dispatch_state::refused;
+    }
+    return true;
+}
+
+template <typename QB_IO_, typename NotifyDerived>
+void
+Database<QB_IO_, NotifyDerived>::go_on_() noexcept {
+    while (_session_live) {
+        try {
+            if (!process_query(nullptr) && _session_live)
+                _ready_for_query = true;
+            return;
+        } catch (...) {
+            if (!_session_live || _ready_for_query || _query_sent)
+                return; // a callback's, contained: the queue went on
+        }
+        _active_copy_operation = nullptr;
+        _current_command       = next_transaction(root_transaction());
+        _current_query         = _current_command->next_query();
+        if (_current_query == nullptr) {
+            _ready_for_query = true;
+            return;
+        }
+        try {
+            on_error_query(end_words::get().unsent);
+        } catch (...) {
+        }
+    }
 }
 
 /// One reading of the string in flight for both answers (Huly QB-1283). A unit's or a stream's block is watched, from its
