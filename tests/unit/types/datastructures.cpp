@@ -935,6 +935,26 @@ wire_bytes(std::string_view hex) {
     return std::string(data.begin(), data.end());
 }
 
+TEST(ResultsetPopulated, JsonFloatText) {
+    const auto f = wire_bytes("47c35000");
+    const auto d = wire_bytes("3f1a36e2eb1c432d");
+    EXPECT_EQ(project(oid::float4, f), "100000");
+    EXPECT_EQ(project(oid::float8, d), "0.0001");
+    EXPECT_EQ(project(oid::float4, wire_bytes("4996b438")), "1.234567e+06");
+    EXPECT_EQ(project(oid::float8, wire_bytes("437b69b4ba630f35")), "1.2345678901234568e+17");
+    EXPECT_EQ(project(oid::float4_array, array_wire(700, 1,
+                                                    {f, wire_bytes("38d1b717"), std::nullopt, wire_bytes("7fc00000"), wire_bytes("ff800000"),
+                                                     wire_bytes("4996b438")})),
+              "{100000,0.0001,NULL,NaN,-Infinity,1.234567e+06}");
+    EXPECT_EQ(project(oid::float8_array,
+                      array_wire(701, 1,
+                                 {wire_bytes("40f86a0000000000"), d, std::nullopt, wire_bytes("7ff8000000000000"),
+                                  wire_bytes("7ff0000000000000"), wire_bytes("8000000000000000"), wire_bytes("430c6bf526340000")})),
+              "{100000,0.0001,NULL,NaN,Infinity,-0,1e+15}");
+    EXPECT_EQ(project(oid::float8_array, array_wire(701, {{1, 1}, {2, 0}}, {d, wire_bytes("430c6bf526340000")})),
+              "[1:1][0:1]={{0.0001,1e+15}}");
+}
+
 TEST(ResultsetPopulated, JsonArrayDimensions) {
     // One present value per element codec. Include array quoting in the expected spelling.
     const struct {

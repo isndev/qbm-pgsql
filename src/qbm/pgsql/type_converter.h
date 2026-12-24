@@ -216,6 +216,26 @@ checked_duration_cast(const std::chrono::duration<Rep, Period> &span, Refuse &&r
     }
 }
 
+// PostgreSQL chooses the notation by decimal exponent. Compare in the input
+// type so that 0.0001f, which rounds below the double threshold, stays plain.
+// Both to_chars formats give the shortest round-trip digits without a precision.
+template <typename Float>
+std::string_view
+pg_float_text(Float value, char (&buf)[64]) {
+    if (std::isnan(value))
+        return "NaN";
+    if (std::isinf(value))
+        return value < 0 ? "-Infinity" : "Infinity";
+
+    constexpr Float limit     = std::is_same_v<Float, float> ? 1e6 : 1e15;
+    const auto      magnitude = std::abs(value);
+    const bool      plain     = magnitude == 0 || (magnitude >= static_cast<Float>(1e-4) && magnitude < limit);
+    const auto [end, ec]      = std::to_chars(buf, buf + sizeof(buf), value, plain ? std::chars_format::fixed : std::chars_format::scientific);
+    if (ec != std::errc{})
+        throw error::client_error("failed to format floating-point value as text");
+    return {buf, static_cast<std::size_t>(end - buf)};
+}
+
 /**
  * @brief Unified PostgreSQL type conversion system
  *
@@ -386,20 +406,8 @@ public:
         } else if constexpr (std::is_integral_v<value_type>) {
             return std::to_string(value);
         } else if constexpr (std::is_floating_point_v<value_type>) {
-            // PostgreSQL spells the non-finite values out in full.
-            if (std::isnan(value))
-                return "NaN";
-            if (std::isinf(value)) {
-                return value > 0 ? "Infinity" : "-Infinity";
-            }
-            // std::to_chars gives the SHORTEST round-trip-exact decimal. std::to_string
-            // is fixed at 6 fractional digits, which both loses precision (1234.56789012
-            // -> "1234.567890") and pads trailing zeros — wrong for a value sent to the DB.
             char buf[64];
-            const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-            if (ec != std::errc())
-                throw error::client_error("failed to format floating-point value as text");
-            return std::string(buf, ptr);
+            return std::string(pg_float_text(value, buf));
         } else if constexpr (std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
             std::string result = "\\x";
             char        hex[3];
@@ -1724,8 +1732,8 @@ append_pg_array_quoted(std::string &out, std::string_view text) {
  * @details Every string element is quoted (with `\` and `"` escaped), so it round-trips
  *          whatever it holds. Timestamp and JSON/JSONB text is quoted too: their whitespace,
  *          delimiters and JSON `null` are element content, not array syntax; a timestamp's
- *          text holds nothing to escape. UUID, timestamp and NUMERIC text is written in place;
- *          other scalars use their own `to_text`.
+ *          text holds nothing to escape. UUID, timestamp and NUMERIC text is written in place.
+ *          Floats share the scalar writer and append directly from its stack buffer.
  */
 template <typename T>
 void
@@ -1742,6 +1750,9 @@ append_pg_array_element(std::string &out, const T &value) {
         out += value.str();
     } else if constexpr (std::is_same_v<T, qb::uuid>) {
         TypeConverter<qb::uuid>::append_text(out, value);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        char buf[64];
+        out += pg_float_text(value, buf);
     } else {
         out += TypeConverter<T>::to_text(value);
     }

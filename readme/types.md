@@ -33,7 +33,7 @@ here so you can navigate the implementation — application code never includes 
   `type_mapping<T>` specialization for any new supported type. <!-- src: src/qbm/pgsql/type_mapping.h:69-74 -->
 - **`numeric` is mapped too.** Its `type_mapping<numeric>` specialization lives in
   [`src/qbm/pgsql/type_converter.h`](../src/qbm/pgsql/type_converter.h) (where `numeric` is declared), so `get_type_oid<numeric>()` returns
-  `1700`, not `705`. <!-- src: src/qbm/pgsql/type_converter.h:1216-1219 -->
+  `1700`, not `705`. <!-- src: src/qbm/pgsql/type_converter.h:1224-1227 -->
 - **`TypeConverter<T>`.** The encode/decode engine ([`src/qbm/pgsql/type_converter.h`](../src/qbm/pgsql/type_converter.h)): `to_binary` /
   `to_text` (send) and `from_binary` / `from_text` (receive). Unsupported types fail to compile via `static_assert`.
 
@@ -69,7 +69,7 @@ epoch). The converter performs an exact integer shift between that epoch and the
 no floating-point rounding. <!-- src: src/qbm/pgsql/type_converter.h:113-145 -->
 
 Reads of **both** `timestamp` (OID `1114`) and `timestamptz` (OID `1184`) columns decode into `qb::wall_time` — the two
-share an identical micros-since-2000 wire layout. <!-- src: src/qbm/pgsql/type_converter.h:762-764 -->
+share an identical micros-since-2000 wire layout. <!-- src: src/qbm/pgsql/type_converter.h:770-772 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -150,16 +150,16 @@ works regardless of the declared parameter OID.
 
 Integers and floats round-trip in fixed-width binary. `int4` decode also accepts a 2-byte (`int2`) or 8-byte (`int8`)
 field — useful because aggregates such as `COUNT(*)` return `int8`; an out-of-range `int8` throws `std::runtime_error`
-rather than silently truncating. <!-- src: src/qbm/pgsql/type_converter.h:456-468 -->
+rather than silently truncating. <!-- src: src/qbm/pgsql/type_converter.h:464-476 -->
 
 `float` / `double` carry `NaN`, `Infinity`, and `-Infinity` correctly in both binary and
-text. <!-- src: src/qbm/pgsql/type_converter.h:563-599 -->
+text. <!-- src: src/qbm/pgsql/type_converter.h:571-607 -->
 
 The NUMERIC binary decoder retains scale and its existing special-value behavior. It writes the digits in place
 (`append_pg_numeric_text`): into the owning `numeric` carrier, or, for a binary `numeric[]` that `results::json()`
 exports, straight into the array literal (Huly QB-1087); the public value remains an owned string. Typed array
 rendering reads that carrier directly without an intermediate text copy.
-<!-- src: src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1741-1742 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1749-1750 -->
 
 ### Text and binary blobs
 
@@ -167,19 +167,19 @@ rendering reads that carrier directly without an intermediate text copy.
   sent verbatim with a length prefix; no null terminator is transmitted.
 - **`bytea`.** `qb::pg::bytea` is a `std::vector<char>` subclass (OID 17). Binary form is the raw bytes; text form is
   PostgreSQL hex (`\x...`). Plain `std::vector<char>` and `std::vector<unsigned char>` map to `bytea` as
-  well. <!-- src: src/qbm/pgsql/type_converter.h:323-330, 403-412 -->
+  well. <!-- src: src/qbm/pgsql/type_converter.h:343-350, 411-420 -->
 
 ### Boolean
 
 `bool` sends a single `0`/`1` byte. On decode, the binary path reads one raw byte; the text path accepts `t`, `true`,
-`1`, `yes`, `y`, `on` as true. <!-- src: src/qbm/pgsql/type_converter.h:476-483, 600-606 -->
+`1`, `yes`, `y`, `on` as true. <!-- src: src/qbm/pgsql/type_converter.h:484-491, 608-614 -->
 
 ### JSON and JSONB
 
 - **`qb::json` → `json` (114).** Sent and received as JSON text with a length prefix.
 - **`qb::jsonb` → `jsonb` (3802).** Sent in PostgreSQL's `jsonb_recv` binary form (a version byte `1` followed by UTF-8
   JSON). Unlike string-like types, **`jsonb` stays binary on the result wire** — it is not in the text-preferring
-  set. <!-- src: src/qbm/pgsql/type_converter.h:944-985; src/qbm/pgsql/common.h:497 (jsonb binary case) -->
+  set. <!-- src: src/qbm/pgsql/type_converter.h:952-993; src/qbm/pgsql/common.h:497 (jsonb binary case) -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -230,7 +230,7 @@ OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.
 
 `qb::uuid` ↔ `uuid` (2950). Binary form is the 16 raw bytes; text form is the canonical
 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Decode accepts either the bare 16 bytes or a 4-byte-prefixed 20-byte
-buffer. <!-- src: src/qbm/pgsql/type_converter.h:670-760 -->
+buffer. <!-- src: src/qbm/pgsql/type_converter.h:678-768 -->
 
 ```cpp
 qb::uuid id = result[0][0].as<qb::uuid>(); // src: tests/integration/datatypes/datatypes-roundtrip.cpp:362
@@ -245,7 +245,7 @@ specializations), and a column whose array can hold NULL elements is read as `st
 same specialisations, for every element type below, on both the result and the parameter side (a `nullopt` element
 binds as the NULL element, has-null flag raised). The TEXT format (a column served by the simple query protocol) is
 parsed and rendered too: `from_text` reads the `{a,"b c",NULL}` literal with its quoting and escapes, `to_text` writes
-it. <!-- src: src/qbm/pgsql/param_serializer.h:579-605; src/qbm/pgsql/type_converter.h:1435-1858 -->
+it. <!-- src: src/qbm/pgsql/param_serializer.h:579-605; src/qbm/pgsql/type_converter.h:1443-1869 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -283,14 +283,14 @@ From a `const qb::json`, build the element explicitly — `std::optional<qb::jso
 nlohmann 3.12, MSVC rejects copy-initialising the optional from it, and a brace list such as
 `{doc, std::nullopt}` then fails to compile or falls back to `vector(count, value)`, converting
 the document to a count.
-<!-- src: src/qbm/pgsql/common.h:505-518; src/qbm/pgsql/type_converter.h:1706-1797 -->
+<!-- src: src/qbm/pgsql/common.h:505-518; src/qbm/pgsql/type_converter.h:1714-1808 -->
 
 Limits:
 
 - **1-D only, loudly.** A multi-dimensional array — `ndim > 1` on the binary wire, a nested `{` in the text literal —
   throws `field_type_mismatch`: a flat `std::vector<T>` cannot hold its shape, and until 3.2 the decoder flattened it
   row-major in silence. Unnest it in SQL (`ARRAY(SELECT unnest(col))`) or read the column as text. The send path
-  declares a 1-D array. <!-- src: src/qbm/pgsql/type_converter.h:1458-1461 -->
+  declares a 1-D array. <!-- src: src/qbm/pgsql/type_converter.h:1466-1469 -->
 - **Decoding covers the element types above; binding goes further.** `as<std::vector<T>>()` decodes the listed types. A
   `std::vector<T>` *parameter* binds for any element type with a scalar converter and a PostgreSQL array companion —
   including `qb::date`, `qb::time_of_day`, `qb::time_of_day_tz` and `qb::calendar_interval`
@@ -303,7 +303,7 @@ Limits:
   element, and until 3.2 it default-constructed the slot (`{1,NULL,3}` read as `{1,0,3}`). Read the column as
   `std::vector<std::optional<T>>` and the element is `std::nullopt`. A malformed value (a truncated header, an element
   running past the buffer, an unterminated literal) throws `client_error`, never an empty or partial vector.
-  <!-- src: src/qbm/pgsql/type_converter.h:1480-1487, :1668-1677 -->
+  <!-- src: src/qbm/pgsql/type_converter.h:1488-1495, :1676-1685 -->
 
 To declare an array parameter type explicitly in `prepare`, pass the array OID (the `oid` enum carries `*_array`
 members, e.g. `oid::int4_array`).
@@ -313,7 +313,7 @@ members, e.g. `oid::int4_array`).
 ## NULL handling
 
 - **Sending NULL.** Put `std::nullopt` or an empty `std::optional<T>` in `params`. The binary encoder writes the `-1`
-  length sentinel for a disengaged optional. <!-- src: src/qbm/pgsql/type_converter.h:346-355 -->
+  length sentinel for a disengaged optional. <!-- src: src/qbm/pgsql/type_converter.h:366-375 -->
 - **Reading NULL.** Use `field.is_null()`, or extract into `std::optional<U>` for a non-throwing decode (`std::nullopt`
   on NULL).
 - **Reading NULL into a non-optional `T`** raises `qb::pg::error::value_is_null`.
@@ -331,7 +331,7 @@ std::optional<std::string> label = row[1].as<std::optional<std::string>>();
 
 `std::optional<T>` inherits `T`'s OID, so an `std::optional<int32_t>` parameter is still declared as `int4` (23). SQL
 NULL is detected by the caller via `field.is_null()` before any converter runs (decode receives the value bytes
-only). <!-- src: src/qbm/pgsql/type_mapping.h:184-187; src/qbm/pgsql/type_converter.h:501-509 -->
+only). <!-- src: src/qbm/pgsql/type_mapping.h:184-187; src/qbm/pgsql/type_converter.h:509-517 -->
 
 ---
 
@@ -424,7 +424,7 @@ not convert its bytes into PostgreSQL's binary NUMERIC layout. Use the exact-dec
 | `qb::pg::detail::numeric`            | `numeric` / `decimal` | 1700 | Wraps an exact decimal **string**; the binary digit-array codec preserves arbitrary precision. Not an arithmetic type (value-equality only).                                                                        |
 | `std::chrono::duration<Rep, Period>` | `interval`            | 1186 | Convenience "total span" mapping. **Lossy**: on receive, months/days are folded into the span (per `EXTRACT(EPOCH)`); on send only the microseconds component is written. Use `qb::calendar_interval` for fidelity. |
 
-<!-- src: src/qbm/pgsql/type_mapping.h:161-181; src/qbm/pgsql/type_converter.h:1216-1219 -->
+<!-- src: src/qbm/pgsql/type_mapping.h:161-181; src/qbm/pgsql/type_converter.h:1224-1227 -->
 
 The `qb::*` civil types are public (`qb` namespace, `qb/system/time.h`). For an exact-decimal prepared parameter, bind
 `qb::pg::detail::numeric`: its `TypeConverter` writes the binary NUMERIC header and digits, and its `type_mapping`
