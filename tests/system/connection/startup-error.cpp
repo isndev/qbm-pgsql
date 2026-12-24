@@ -17401,7 +17401,8 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
 // The queue itself may be what cannot grow. A fluent callback, a coroutine's sync point run as their node goes: destroyed by
 // the call that threw, the node ran the callback the program was told would not be, and scheduled the frame the exception
 // had just left. Over more calls than one buffer of the queue holds, behind a statement in flight; then on a handle with
-// no connection, where the refusal's text is what cannot be made (Huly QB-1283).
+// no connection, where the refusal's text is what cannot be made (Huly QB-1283). A coroutine whose own answer cannot be
+// allocated is told nothing, as in 3.3.0: not held here.
 TEST(PgsqlStartupError, ACallTheQueueCannotGrowForRunsNothing) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
@@ -17499,13 +17500,20 @@ TEST(PgsqlStartupError, ACallTheQueueCannotGrowForRunsNothing) {
         EXPECT_TRUE(qb::pg::test::pump_until(
             [&ended] { return std::all_of(ended.begin(), ended.end(), [](Ended const &e) { return e.ends == 1; }); }, 20s));
         s.db.disconnect();
-        for (int nth = 0; refused_in_place(nth, point, ended.emplace_back()); ++nth)
-            ++refused;
+        const auto told = [&ended] {
+            return std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return !e.threw && e.ok; });
+        };
+        EXPECT_EQ(told(), calls);
+        // Thrown, or absorbed by the refusal (libstdc++) and told.
+        for (int nth = 0; refused_in_place(nth, point, ended.emplace_back()); ++nth) {
+        }
         qb::pg::test::pump_for(5ms);
         EXPECT_GT(refused, calls);
         EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return e.resumed_after != 0; }), 0)
             << "a frame whose co_await threw was resumed";
-        EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return !e.threw && e.ok; }), calls + 1);
+        EXPECT_GT(told(), calls) << "the last point, nothing refused, on the handle with no connection";
+        EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return e.ends > 1 || (e.threw && e.ok); }), 0)
+            << "a point told twice, or told and refused";
     }
 }
 
