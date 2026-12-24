@@ -304,9 +304,15 @@ TEST(DsnParse, DefaultsAreStableAfterParse) {
 /// 3.3.0's fields, initialised positionally, keep what they were given; the appended options keep their defaults.
 TEST(DsnParse, APositionalInitialisationOf330sFieldsStillCompiles) {
     EXPECT_EQ(static_cast<std::string const &>(kAsIn330.alias), "primary");
+    EXPECT_EQ(kAsIn330.schema, "tcp");
     EXPECT_EQ(kAsIn330.uri, "127.0.0.1:5432");
+    EXPECT_EQ(kAsIn330.database, "shop");
+    EXPECT_EQ(kAsIn330.user, "bob");
+    EXPECT_EQ(kAsIn330.password, "pw");
     EXPECT_EQ(kAsIn330.connect_timeout, std::chrono::seconds(5));
     EXPECT_EQ(kAsIn330.ssl_verify, ssl_verify_mode::full);
+    EXPECT_EQ(kAsIn330.ssl_root_cert, "ca.pem");
+    EXPECT_EQ(kAsIn330.ssl_cert, "client.pem");
     EXPECT_EQ(kAsIn330.ssl_key, "client.key");
     EXPECT_EQ(kAsIn330.keepalive_interval, 30);
     EXPECT_EQ(kAsIn330.keepalive_probes, 4);

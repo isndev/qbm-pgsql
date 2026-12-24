@@ -747,8 +747,8 @@ client members so it unregisters before their destruction. _(metrics.h:21)_
 qb::pg::stats s = db.stats();          // a snapshot, by value: monotonic since construction
 // s.queries, s.errors, s.bytes_sent, s.bytes_received, s.notifications_received,
 // s.notifications_dropped, s.prepared_hits, s.prepared_misses, s.prepared_evicted,
-// s.prepared_replans (Huly QB-114),
-// s.reconnects, s.gaps (Huly QB-111), s.last_query_duration (qb::duration)
+// s.reconnects, s.gaps (Huly QB-111), s.last_query_duration (qb::duration), then what came after
+// 3.3.0, appended: s.prepared_replans (Huly QB-114)
 
 db.on_query_complete([](qb::pg::query_info const &q) {    // one call per completed query
     // q.kind (qb::pg::query_kind), q.name, q.sql (string_views, valid during the call only),

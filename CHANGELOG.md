@@ -87,7 +87,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the marks' bookkeeping; every mutant tried -- eight of the logic, then sixteen of the logic and the bookkeeping, then
   nine of the BindComplete and failed-block guards and of the moved-from storage -- was caught. ABI: `PreparedStorage`
   gains the stale marks and an out-of-line move constructor that leaves the source empty, `Database` the
-  re-preparation state, `qb::pg::stats` the `prepared_replans` field and the internal `ISqlQuery` the virtual
+  re-preparation state, `qb::pg::stats` the `prepared_replans` field, last (a positional
+  initializer of 3.3.0's twelve members gives each what it gave) and the internal `ISqlQuery` the virtual
   `prepared_statement()` -- additive growth in qbm classes; consumers recompile with the train.
 
 ### Changed
