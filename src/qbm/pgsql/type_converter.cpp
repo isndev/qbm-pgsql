@@ -233,6 +233,10 @@ scan_civil_day(std::string_view text, std::size_t &pos) noexcept {
     int year = 0, month = 0, day = 0;
     if (!scan_day_fields(text, pos, year, month, day) || month < 1 || month > 12 || day < 1 || day > 31)
         return std::nullopt;
+    // The server writes four digits of year at least. Two at the front are the month or the day of another DateStyle:
+    // "12-11-0030" is of the year 30, not of the year 12.
+    if (year < 100 && text.find('-') < 3)
+        return std::nullopt;
     // The year 1 BC is the year 0 of the arithmetic, 2 BC the year -1; before the year 1 BC there is no year 0 BC.
     const bool before = text.ends_with(" BC");
     if (before && year < 1)
@@ -301,6 +305,9 @@ std::optional<std::int32_t>
 scan_zone(std::string_view zone) noexcept {
     if (zone.size() > 1 && zone.find_first_not_of("0123456789:", 1) != std::string_view::npos)
         return std::nullopt;
+    // Two digits of hour at most: the server writes no "+0100", which would be a hundred hours.
+    if (zone.size() > 3 && zone[2] != ':' && zone[3] != ':')
+        return std::nullopt;
     return qb::parse_utc_offset(zone);
 }
 
@@ -331,6 +338,15 @@ scan_clock(std::string_view clock) noexcept {
     if (!of_day)
         return std::nullopt;
     return qb::time_of_day::from_micros(*of_day);
+}
+
+/// Read @p text again without the blanks a `char(n)` column pads it with; one that has none is no @p type.
+template <typename T>
+[[nodiscard]] QB_NOINLINE typename TypeConverter<T>::value_type
+unpadded(const char *type, const std::string &text) {
+    if (!text.ends_with(' '))
+        throw error::client_error("Cannot parse " + std::string(type) + " from text: '" + text + "'");
+    return TypeConverter<T>::from_text(text.substr(0, text.find_last_not_of(' ') + 1));
 }
 
 [[noreturn]] QB_NOINLINE void
@@ -496,7 +512,7 @@ TypeConverter<qb::wall_time>::from_text(const std::string &text) {
     if (!zone.empty() && zone != "UTC" && zone != "GMT") {
         const auto offset = scan_zone(zone);
         if (!offset)
-            throw_unreadable("timestamp", text);
+            return unpadded<qb::wall_time>("timestamp", text);
         midnight -= *offset;
     }
 
@@ -1254,7 +1270,7 @@ TypeConverter<qb::time_of_day>::value_type
 TypeConverter<qb::time_of_day>::from_text(const std::string &text) {
     const auto time = scan_clock(text);
     if (!time)
-        throw_unreadable("time", text);
+        return unpadded<qb::time_of_day>("time", text);
     return *time;
 }
 
@@ -1304,7 +1320,7 @@ TypeConverter<qb::time_of_day_tz>::from_text(const std::string &text) {
     const auto time   = scan_clock(std::string_view{text}.substr(0, zone_pos));
     const auto offset = scan_zone(std::string_view{text}.substr(zone_pos));
     if (!time || !offset)
-        throw_unreadable("timetz", text);
+        return unpadded<qb::time_of_day_tz>("timetz", text);
     return qb::time_of_day_tz{*time, std::chrono::seconds{*offset}};
 }
 

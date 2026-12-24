@@ -1222,9 +1222,15 @@ private:
             return "PostgreSQL interval '" + interval.to_string()
                    + "' is longer than the std::chrono::duration it is read as holds: read a qb::calendar_interval, which holds every interval";
         };
-        const auto total = interval.to_micros();
-        if (total == std::chrono::microseconds::max() || total == std::chrono::microseconds::min())
-            throw error::client_error(refuse());
+        const auto     total = interval.to_micros();
+        constexpr auto last = std::chrono::microseconds::max(), first = std::chrono::microseconds::min();
+        if (total == last || total == first) {
+            // The two ends are spans as well, "2562047788:00:54.775807" the longest: only a fold that stopped there is none.
+            const auto calendar = qb::calendar_interval{interval.months, interval.days, std::chrono::microseconds{0}}.to_micros();
+            const auto clock    = interval.micros;
+            if (calendar == last || calendar == first || (clock.count() > 0 ? calendar > last - clock : calendar < first - clock))
+                throw error::client_error(refuse());
+        }
         return checked_duration_cast<value_type>(total, refuse);
     }
 };

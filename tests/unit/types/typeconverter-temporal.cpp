@@ -955,6 +955,64 @@ TEST(TypeConverterTemporalText, IntervalSyntaxAndFieldLimits) {
     EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_text("9223372036855 seconds"), error::client_error);
 }
 
+TEST(TypeConverterTemporalText, TheLongestIntervalsAreSpans) {
+    using micros         = TypeConverter<std::chrono::microseconds>;
+    constexpr auto last  = std::chrono::microseconds::max();
+    constexpr auto first = std::chrono::microseconds::min();
+    EXPECT_EQ(micros::from_binary(interval_wire(0, 0, INT64_MAX)), last);
+    EXPECT_EQ(micros::from_binary(interval_wire(0, 0, INT64_MIN)), first);
+    EXPECT_EQ(micros::from_text("2562047788:00:54.775807"), last);
+    EXPECT_EQ(micros::from_text("-2562047788:00:54.775808"), first);
+    EXPECT_EQ(micros::from_binary(interval_wire(0, 1, INT64_MAX - 86400000000)), last);
+    EXPECT_EQ(micros::from_binary(interval_wire(0, -1, INT64_MIN + 86400000000)), first);
+    // std::chrono::hours counts in an int with Microsoft's library: these hold the count everywhere.
+    using hours = std::chrono::duration<std::int64_t, std::ratio<3600>>;
+    EXPECT_EQ(TypeConverter<hours>::from_binary(interval_wire(0, 0, INT64_MAX)).count(), 2562047788);
+    if constexpr (sizeof(std::chrono::hours::rep) == 4)
+        EXPECT_THROW((void) TypeConverter<std::chrono::hours>::from_binary(interval_wire(0, 0, INT64_MAX)), error::client_error);
+    // One microsecond past them, and the infinities, are none.
+    EXPECT_THROW((void) micros::from_binary(interval_wire(0, 1, INT64_MAX - 86400000000 + 1)), error::client_error);
+    EXPECT_THROW((void) micros::from_binary(interval_wire(0, -1, INT64_MIN + 86400000000 - 1)), error::client_error);
+    EXPECT_THROW((void) micros::from_binary(interval_wire(INT32_MAX, INT32_MAX, INT64_MAX)), error::client_error);
+    EXPECT_THROW((void) micros::from_binary(interval_wire(INT32_MIN, INT32_MIN, INT64_MIN)), error::client_error);
+    EXPECT_THROW((void) micros::from_binary(interval_wire(INT32_MAX, 0, INT64_MIN)), error::client_error);
+}
+
+TEST(TypeConverterTemporalText, AMonthBeforeTheYearIsNoYear) {
+    using date = TypeConverter<qb::date>;
+    // DateStyle = 'Postgres': the 11th of December, or the 12th of November, of the year 30.
+    for (const char *text : {"12-11-0030", "12-11-0030 BC", "1-2-0003", "24-12-2026"}) {
+        EXPECT_THROW((void) date::from_text(text), error::client_error) << text;
+        EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text(std::string(text) + " 14:00:00"), error::client_error) << text;
+    }
+    EXPECT_EQ(date::from_text("0012-11-30").to_string(), "0012-11-30");
+    EXPECT_EQ(date::from_text("999-01-02").to_string(), "0999-01-02");
+    EXPECT_EQ(date::from_text(" 0030-12-11").to_string(), "0030-12-11");
+}
+
+TEST(TypeConverterTemporalText, AZoneWithoutItsColonIsNoHour) {
+    for (const char *zone : {"+0100", "-0530", "+0015", "+010000", "+100"}) {
+        EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text(std::string("2024-12-24 14:00:00") + zone), error::client_error) << zone;
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_text(std::string("14:30:45") + zone), error::client_error) << zone;
+    }
+    for (const char *zone : {"+01", "+1", "+1:00", "+01:00", "+01:00:00", "+1:0"})
+        EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text(std::string("14:30:45") + zone).offset.count(), 3600) << zone;
+}
+
+TEST(TypeConverterTemporalText, TheBlanksOfACharColumnArePassedOver) {
+    const std::string blanks(11, ' ');
+    using wall = TypeConverter<qb::wall_time>;
+    for (const char *text : {"2024-12-24 14:00:00", "2024-12-24 14:00:00.5+02", "2024-12-24 14:00:00 UTC", "0044-03-15 14:00:00 BC"})
+        EXPECT_EQ(refusal([&] { EXPECT_EQ(wall::from_text(text + blanks), wall::from_text(text)); }),
+                  refusal([&] { (void) wall::from_text(text); }))
+            << text;
+    EXPECT_EQ(TypeConverter<qb::time_of_day>::from_text("14:30:45" + blanks), TypeConverter<qb::time_of_day>::from_text("14:30:45"));
+    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("14:30:45+02" + blanks),
+              TypeConverter<qb::time_of_day_tz>::from_text("14:30:45+02"));
+    for (const std::string &text : {std::string("garbage "), blanks, std::string("14:30:45 PM  ")})
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_text(text), error::client_error) << text;
+}
+
 // A text that is not the default style's is refused with the way out, whatever it begins with: no first field announces the
 // sql_standard text PostgreSQL 14 writes for the smallest count of days, read from a 14.25 server.
 TEST(TypeConverterTemporalText, AnUnreadableIntervalNamesTheWayOut) {
