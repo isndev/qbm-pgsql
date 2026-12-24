@@ -1025,7 +1025,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   queued, one queued after a failing one -- is told, a client error naming the block's failure (`not sent: the block it
   was queued in had failed -- ...`); a statement queued under a statement's callback after one that failed is told the
   same (`not sent: the statement it was queued under had failed -- ...`); a coroutine awaiting one is resumed with it.
-  Each is a completed query: `on_query_complete` is told and `stats()` counts it. What is queued on a failed block while
+  Each is a completed query: `on_query_complete` is told and `stats()` counts it. The text, which repeats the server's
+  message, is made only where a statement hears it: one refused with nothing queued behind it costs the allocations it
+  cost in 3.3.0 (case: `ATextNoStatementHearsIsNotMade`). What is queued on a failed block while
   it is kept is told when its ROLLBACK is answered, a second text (`not sent: the block it was queued in has ended,
   rolled back -- ...`; on a kept SAVEPOINT, whose ROLLBACK TO the block goes on after, `not sent: the savepoint it was
   queued in was rolled back -- ...`): after it the handle is gone. A statement that must run after a failure is queued

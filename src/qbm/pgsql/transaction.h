@@ -34,6 +34,7 @@
  */
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -261,6 +262,21 @@ protected:
      *        that awaits one of them is resumed). Called before the node is popped (Huly QB-1283).
      */
     void fail_queued(error::db_error const &why, drained_query_observer *observer = nullptr);
+    /// The same, its text made by `why()` only where a statement hears it: most often nothing is queued on the node, or
+    /// only the statement whose failure failed it, told its own outcome before -- and the text is a string that repeats
+    /// the server's message (Huly QB-1283).
+    template <std::invocable Why>
+    void
+    fail_queued(Why const &why, drained_query_observer *observer = nullptr) {
+        if (_queries.empty() && _sub_commands.size() == 1 && _sub_commands.front() && _sub_commands.front()->told_())
+            drop_told_(observer);
+        if (!_queries.empty() || !_sub_commands.empty()) [[unlikely]]
+            fail_queued(why(), observer);
+    }
+    /// Whether this node is a statement's, failed and told, with nothing queued under it -- or one such node alone.
+    [[nodiscard]] bool told_() const noexcept;
+    /// The front node, of which that is true, leaves as fail_queued() has it leave.
+    void drop_told_(drained_query_observer *observer);
 
     /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
     /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
