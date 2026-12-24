@@ -240,6 +240,39 @@ public:
     }
 };
 
+/// Which of a callable's two calls answered: the one of a plain object, or the one of a const object.
+struct Called {
+    int plain    = 0;
+    int constant = 0;
+};
+
+/// A callable whose call differs with the object it is made on.
+template <typename... Args>
+class Qualified {
+    Called *_called;
+
+public:
+    explicit Qualified(Called &called)
+        : _called(&called) {}
+
+    void
+    operator()(Args...) & {
+        ++_called->plain;
+    }
+    void
+    operator()(Args...) const & {
+        ++_called->constant;
+    }
+};
+
+/// A callable only a const object can call: through 3.3.0 a const name of it compiled, and so did `std::move` of one.
+template <typename... Args>
+struct ConstOnly {
+    void
+         operator()(Args...) const      &{}
+    void operator()(Args...) & = delete;
+};
+
 /// Who answered a call made through a base class, and the copies made of it.
 struct Answers {
     int base    = 0;
@@ -338,7 +371,10 @@ using on_error = Kind<qb::pg::error::db_error const &>;
 // What a function keeps, as a type: the rule itself.
 static_assert(std::is_same_v<kept_callable_t<on_done<Counted>>, on_done<Counted>>, "a temporary: itself, moved in");
 static_assert(std::is_same_v<kept_callable_t<on_done<Counted> &>, on_done<Counted>>, "a name: a copy");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted>>, "a constant name: a copy, a plain object");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted> const>, "a const name: a copy, kept const");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const>, on_done<Counted> const>, "a const object moved: itself, kept const");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> volatile &>, on_done<Counted> volatile &>,
+              "a volatile name, which builds nothing: the reference");
 static_assert(std::is_same_v<kept_callable_t<on_done<Movable>>, on_done<Movable>>, "a temporary that cannot be copied: itself");
 static_assert(std::is_same_v<kept_callable_t<on_done<Movable> &>, on_done<Movable> &>, "a name that cannot be copied: the reference");
 static_assert(std::is_same_v<kept_callable_t<on_done<Pinned> &>, on_done<Pinned> &>, "a name that cannot be copied: the reference");
@@ -354,7 +390,12 @@ static_assert(std::is_same_v<kept_callable_t<on_done<Sealed> &>, on_done<Sealed>
 static_assert(std::is_same_v<kept_callable_t<on_done<Abstract> &>, on_done<Abstract> &>, "an abstract class by name: the reference");
 static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>>>, std::reference_wrapper<on_done<Pinned>>>,
               "std::ref: the wrapper, which shares the caller's object");
-static_assert(std::is_same_v<kept_callable_t<void (&)(Transaction &)>, void (*)(Transaction &)>, "a function: its address");
+static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>> const &>, std::reference_wrapper<on_done<Pinned>> const>,
+              "a const name of the wrapper: a copy of the wrapper, kept const");
+static_assert(std::is_same_v<kept_callable_t<void (&)(Transaction &)>, void (&)(Transaction &)>,
+              "a function: the reference to it, as through 3.3.0 -- a function builds nothing");
+static_assert(std::is_same_v<kept_callable_t<void (*&)(Transaction &)>, void (*)(Transaction &)>, "a named address of a function: a copy");
+static_assert(std::is_same_v<kept_callable_t<void (*)(Transaction &)>, void (*)(Transaction &)>, "the address of a function: itself");
 
 /// A file that holds one statement, for the file forms; removed with the case.
 class SqlFile {
@@ -887,7 +928,75 @@ TYPED_TEST(CallbackStatement, AFinalPolymorphicClassGivenByNameIsCopied) {
     EXPECT_EQ(answers.derived, 1);
 }
 
-// A constant name is copied as a plain object, once: no holder copies again what it could move.
+/// One statement on a root of its own, given `given`, then answered.
+template <typename Door, typename Given>
+void
+submit_and_answer(Given &&given) {
+    Prepared prepared;
+    Root     root(prepared.storage);
+    Door::submit(root, std::forward<Given>(given));
+    answer_head(root, Door::ok);
+}
+
+// What is kept has the type that was given, less its reference: a const name is kept const and called as a const
+// object, `std::move` of a const name likewise; a name that is not const and a temporary are called as plain objects.
+// As through 3.3.0, which kept `const C &` and `const C`: a callable with both calls ran the same one there.
+TYPED_TEST(CallbackStatementThatBorrowed, IsCalledWithTheQualificationItWasGivenIn) {
+    using Given = typename TypeParam::template callable<Qualified>;
+    Called      by_const_name;
+    const Given const_name(by_const_name);
+    submit_and_answer<TypeParam>(const_name);
+    EXPECT_EQ(by_const_name.constant, 1);
+    EXPECT_EQ(by_const_name.plain, 0) << "a const name was called as a plain object";
+
+    Called      by_moved_const;
+    const Given moved_const(by_moved_const);
+    submit_and_answer<TypeParam>(std::move(moved_const));
+    EXPECT_EQ(by_moved_const.constant, 1);
+    EXPECT_EQ(by_moved_const.plain, 0) << "a const object given by std::move was called as a plain object";
+
+    Called by_name;
+    Given  name(by_name);
+    submit_and_answer<TypeParam>(name);
+    EXPECT_EQ(by_name.plain, 1);
+    EXPECT_EQ(by_name.constant, 0);
+
+    Called by_temporary;
+    submit_and_answer<TypeParam>(Given(by_temporary));
+    EXPECT_EQ(by_temporary.plain, 1);
+    EXPECT_EQ(by_temporary.constant, 0);
+
+    // What compiled against 3.3.0 compiles: a callable that only a const object can call, by const name and moved.
+    const typename TypeParam::template callable<ConstOnly> only{};
+    submit_and_answer<TypeParam>(only);
+    submit_and_answer<TypeParam>(std::move(only));
+}
+
+// The closure that records a subscription holds its copy as a plain object and is itself `mutable`: a const name is
+// called as a plain object there, as through 3.3.0.
+TYPED_TEST(CallbackStatementThatCopied, AConstNameIsCalledAsAPlainObjectAsThrough330) {
+    using Given = typename TypeParam::template callable<Qualified>;
+    Called      called;
+    const Given named(called);
+    submit_and_answer<TypeParam>(named);
+    EXPECT_EQ(called.plain, 1);
+    EXPECT_EQ(called.constant, 0);
+}
+
+// A function is given by its name, as through 3.3.0, which kept the reference to it.
+void
+free_callback(Transaction &) {}
+TEST(CallbackStatementPaths, AFunctionIsGivenByItsNameAndKeptAsTheReferenceItWas) {
+    Prepared prepared;
+    Root     root(prepared.storage);
+    root.execute("SELECT 1", free_callback);
+    root.then(free_callback);
+    answer_head(root, true);
+    answer_head(root, true);
+    EXPECT_EQ(root.next_transaction(), nullptr);
+}
+
+// A const name is copied once, and kept const: no holder copies again what it could move.
 TYPED_TEST(CallbackStatement, AConstantNameCostsOneCopy) {
     using Given = typename TypeParam::template callable<Steady>;
     Counts counts;
