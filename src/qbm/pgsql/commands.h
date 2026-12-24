@@ -2521,6 +2521,12 @@ struct sql_scan {
     }
 };
 
+/// The two settings the server reads a string with, as the session reported them (ParameterStatus); nothing where it never did.
+struct reported_settings {
+    std::optional<bool>          scs{};
+    std::optional<scan_encoding> encoding{};
+};
+
 /// The name the server reports for a client encoding (its canonical one, whatever alias the session asked with), as the
 /// rule its characters are cut by. A name this list does not hold reads ascii_safe: an encoding a later server adds
 /// whose characters hold bytes under 0x80 is not read.
@@ -2718,22 +2724,23 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// sends its COMMIT again is not told ok --; else the one open before it, lost. `rolled_back`: the block it was sent in had
 /// failed, and ended at the string's first end, answered ROLLBACK (string_block_at_end()).
 ///
-/// Whether a backslash escapes in '' is the session's own word: `scs`, standard_conforming_strings as the server had reported
-/// it when the string was sent -- a server reads a string whole, with the value before what it sets. Where it never reported
-/// it, a text that holds a backslash is read with both values; and by each rule of scan_encoding that cuts it otherwise than
-/// byte by byte (cuts_otherwise()). Once in any other case: a prepared statement is its first statement, which no setting
-/// changes. Where two readings differ the answer is the one that tells less: in doubt before lost, and in doubt too where
-/// one finds a block open at the end and another none (open_in_doubt) -- never a word that may be false. Not known here, nor to
-/// any client: a value a configuration reload changed under the session, unreported until the end of the next string, which
-/// the server reads with the new value. One walk gives both answers; none is made where no statement of the text can end or
-/// open a block (block_words), nor once the answers tell as little as any could.
+/// Whether a backslash escapes in '', and where a character ends, are the session's own words: `sent`, the two settings as the
+/// server had reported them when the string was sent -- a server reads a string whole, with the values before what it sets.
+/// One reading then, and its answer is exact. Where the server never reported standard_conforming_strings, a text that holds
+/// a backslash is read with both values; where it never reported the client encoding, by each rule of scan_encoding that
+/// cuts the text otherwise than byte by byte (cuts_otherwise()). A prepared statement is its first statement, which no
+/// setting changes. Where two readings differ the answer is the one that tells less: in doubt before lost, and in doubt too
+/// where one finds a block open at the end and another none (open_in_doubt) -- never a word that may be false. Not known here,
+/// nor to any client: a value a configuration reload changed under the idle session, unreported until the end of the next
+/// string, which the server reads with the new value. One walk gives both answers; none is made where no statement of the
+/// text can end or open a block (block_words), nor once the answers tell as little as any could.
 ///
 /// The text is read whole, whatever its size: it happens once, at the session's end, and a false "in doubt" costs a program
 /// more -- it must read its data to know. A MiB costs 33 million instructions with a COMMIT at its end (2 ms on an Apple M4),
 /// 137 million at the worst shape found, a `; commit` in the data of each row (9 ms), twice that where the server never
 /// reported the setting; 4 to 5 million for rows alone.
 [[nodiscard]] inline ends_found
-string_ends_found(ISqlQuery const &query, block_before before, bool any_second, std::optional<bool> scs, bool rolled_back) {
+string_ends_found(ISqlQuery const &query, block_before before, bool any_second, reported_settings sent, bool rolled_back) {
     const bool plain = before == block_before::plain && !rolled_back; // one was open: one is, or its end is in flight, by every reading
     const auto left  = [before, plain](block_at_end last) {
         const bool lost = last.opens ? before != block_before::watched || last.begun : plain && last.how == plain_end::none;
@@ -2753,7 +2760,7 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     const ends_found least{end, (words.opens || rolled_back) && !plain ? plain_end::open_in_doubt : left({false, false, end}).open};
     const bool       one    = info.kind == query_kind::execute;
     bool             walked = false;
-    const auto       read   = [&](bool on, scan_encoding encoding) { // true: nothing more to learn
+    const auto       read   = [&](bool on, scan_encoding encoding) {
         const ends_found here = left(string_block_at_end(info.sql, {on, encoding}, one, before != block_before::none, rolled_back, words.last));
         const bool       both = !std::exchange(walked, true) || (found.open == plain_end::none) == (here.open == plain_end::none);
         found.in_flight       = std::max(found.in_flight, here.in_flight);
@@ -2762,12 +2769,14 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     };
     if (found == least)
         return found;
-    const bool slash = info.sql.find('\\') != std::string_view::npos, unsaid = slash && !scs; // unsaid: both values are read
-    const bool on = !slash || scs.value_or(true);
-    if (read(on, scan_encoding::ascii_safe) || one || (unsaid && read(!on, scan_encoding::ascii_safe)))
+    const bool both_values = !one && !sent.scs && info.sql.find('\\') != std::string_view::npos;
+    const auto by          = [&](scan_encoding rule) { // true: nothing more to learn
+        return read(sent.scs.value_or(true), rule) || (both_values && read(false, rule));
+    };
+    if (by(sent.encoding.value_or(scan_encoding::ascii_safe)) || one || sent.encoding)
         return found;
     for (const auto rule : {scan_encoding::sjis, scan_encoding::two, scan_encoding::gb18030})
-        if (cuts_otherwise(info.sql, rule, any_second) && (read(on, rule) || (unsaid && read(!on, rule))))
+        if (cuts_otherwise(info.sql, rule, any_second) && by(rule))
             break;
     return found;
 }
