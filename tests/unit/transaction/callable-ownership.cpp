@@ -157,6 +157,19 @@ struct Pinned {
     }
 };
 
+/// A callable whose copy throws.
+template <typename... Args>
+struct Fragile {
+    Fragile() = default;
+    Fragile(Fragile const &) {
+        throw std::runtime_error("the callable's copy threw");
+    }
+    Fragile(Fragile &&) noexcept = default;
+
+    void
+    operator()(Args...) {}
+};
+
 // The four shapes a callable of the callback API has.
 template <template <typename...> class Kind>
 using on_done = Kind<Transaction &>;
@@ -733,6 +746,25 @@ TEST(CallbackStatementPaths, AStatementDroppedUnansweredDestroysItsCallableOnce)
     }
     EXPECT_EQ(counts.calls, 0);
     EXPECT_EQ(counts.alive, 0);
+}
+
+// A copy may throw, where a reference never did: the call that would queue the statement throws it, and leaves nothing
+// behind -- no statement queued, and of a block or a savepoint no closing node, built first, with its callable in it.
+TEST(CallbackStatementPaths, ACopyThatThrowsLeavesNothingBehind) {
+    Counts            counts;
+    Prepared          prepared;
+    Root              root(prepared.storage);
+    on_error<Counted> failed(counts);
+    on_done<Fragile>  fragile;
+
+    EXPECT_THROW(root.begin(fragile, failed), std::runtime_error);
+    EXPECT_EQ(counts.alive, 1) << "the block's closing node outlived the call that threw";
+    EXPECT_THROW(root.savepoint("s", fragile, failed), std::runtime_error);
+    EXPECT_EQ(counts.alive, 1) << "the savepoint's closing node outlived the call that threw";
+    EXPECT_THROW(root.execute("SELECT 1", fragile, failed), std::runtime_error);
+    EXPECT_EQ(counts.alive, 1);
+    EXPECT_EQ(root.next_transaction(), nullptr) << "a statement whose callable could not be copied was queued";
+    EXPECT_EQ(counts.calls, 0);
 }
 
 // What a 3.3.0 program can see change: a callable with state of its own, given twice by name, is two objects.
