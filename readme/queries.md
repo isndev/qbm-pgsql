@@ -38,12 +38,13 @@ the caller's object may be gone before the answer --, with the type the name has
 called as a const object. The copy is made by the call, which throws what the copy throws and queues nothing.
 `std::ref` shares the caller's object instead: it must then live until the last call. A named callable is kept by
 reference when its type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that
-is not final (a copy could slice it): keep it alive until its last call, or move it in. The success callback of
-`listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given by name
-it is always copied, as the type named, and one that cannot be copied does not compile -- move it in. A callable is
-destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`, `prepare_file`,
-`notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a callable throws as
-it is copied propagates as it is.
+is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by
+the type it is named with, as in 3.3.0: `std::move` of a reference to a base class moves the base alone. The success
+callback of `listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it:
+given by name it is always copied, as the type named, and one that cannot be copied does not compile -- move it in. A
+callable is destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`,
+`prepare_file`, `notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a
+callable throws as it is copied propagates as it is.
 <!-- src: src/qbm/pgsql/commands.h:33-48 -->
 
 ---
