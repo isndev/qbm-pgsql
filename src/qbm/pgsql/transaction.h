@@ -100,6 +100,22 @@ protected:
  * in a natural and readable syntax.
  */
 class Transaction;
+/// What a session's end tells its statements: the client's end, the link's loss. Made with the process's first connection
+/// and never destroyed -- a connection in static storage ends after what is --: no text is made between a session's end and
+/// its queue being told, where an allocation refused left it untold (Huly QB-1283).
+struct end_words {
+    error::connection_error by_client{"database disconnected by client"};
+    error::client_error     lost{"database disconnected"};
+
+    [[nodiscard]] static end_words const &
+    get() {
+        static end_words const &words = *new end_words{};
+        return words;
+    }
+};
+/// A copy of `why` that no allocation refused prevents: what() and the SQLSTATE alone, where its other texts' copy is.
+[[nodiscard]] error::db_error copy_error(error::db_error const &why) noexcept;
+
 class liveness;     // a connection's liveness: defined after Transaction, at the end of this file
 class liveness_key; // the key to its accessors: defined beside it
 /// An await()'s record of its own window (Huly QB-1283): a frame on the await()'s stack, linked on the connection's
@@ -208,8 +224,8 @@ protected:
     }
     /// Records this node's failure -- its error() now, or `why` -- in every await() open on it that holds none
     /// (await_frame); a block remembers it (failed_()).
-    void note_failure_();
-    void note_failure_(error::db_error const &why);
+    void note_failure_() noexcept;
+    void note_failure_(error::db_error const &why) noexcept;
     /// A failure was written on this node: a block (Begin) keeps an abort mark that nothing clears (Huly QB-1283).
     virtual void
     failed_() noexcept {}
@@ -220,7 +236,7 @@ protected:
     }
     /// Records `why` on this node and on every ancestor it fails -- up to the root, or to the first node that recovers
     /// it (a savepoint, inclusive) -- each in the await() frames open on it, and below the root in its error() too.
-    void note_failure_up_(error::db_error const &why);
+    void note_failure_up_(error::db_error const &why) noexcept;
     /// Whether this node's error() holds no cause: nothing was written on it.
     [[nodiscard]] bool holds_no_cause_() const noexcept;
     /// On the ROOT, the Database overrides it: the head of the await() frames open on the connection's nodes.
@@ -277,6 +293,8 @@ protected:
     [[nodiscard]] bool told_() const noexcept;
     /// The front node, of which that is true, leaves as fail_queued() has it leave.
     void drop_told_(drained_query_observer *observer);
+    /// Tells `why` to every statement queued on this node now, and to those under it: what a drain does.
+    void tell_queued_(error::db_error const &why, drained_query_observer *observer);
 
     /// Whether this node is a block or a savepoint that has failed -- a statement of it, a callback of it that threw:
     /// it sends nothing more, and what it queued is told "not sent" (Huly QB-1283). An End's or an EndSavePoint's false
@@ -326,7 +344,7 @@ protected:
     /// no cause), forgotten where the root's result is made true and nowhere else: it lives exactly as long as the false
     /// result it explains (Huly QB-1283).
     virtual void
-    keep_found_cause_(error::db_error const &why) {
+    keep_found_cause_(error::db_error const &why) noexcept {
         (void) why;
     }
     [[nodiscard]] virtual error::db_error const *

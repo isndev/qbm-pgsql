@@ -809,8 +809,10 @@ private:
     /// that follows the end of a watched block in its string, that end, should a later statement fail (Huly QB-1283).
     std::optional<ends_found> _ends_answered{};
     plain_end                 _in_flight_end = plain_end::none; ///< the end the query in flight carried at the session's end
-    /// Kept when standard_conforming_strings or the client encoding is reported while a string is in flight: what the session
-    /// had reported when that string was sent, which it is read with (reported_settings_(), settings_in_flight_()) (Huly QB-1283).
+    /// standard_conforming_strings and the client encoding as the session last reported them; nothing for one it never did.
+    detail::reported_settings _settings{};
+    /// Kept when one of the two is reported while a string is in flight: what the session had reported when that string was
+    /// sent, which it is read with (settings_in_flight_()) (Huly QB-1283).
     detail::reported_settings _settings_sent{};
     bool                      _settings_kept = false; ///< `_settings_sent` is the query in flight's
     /// Kept when the answer of a string in flight ends or opens a block: the block that string was sent in, from which it is
@@ -1065,7 +1067,7 @@ private:
     /// as the false result they explain: cleared where the root's result is made true (an await()'s exit, result(true), a
     /// session's ready, prepare_reconnect()); that failure, too, by another call (on_new_command()), the loop, or the next
     /// run of the program's code -- another event handler or tick callback of the core (QB-1283).
-    void keep_found_cause_(error::db_error const &why) override;
+    void keep_found_cause_(error::db_error const &why) noexcept override;
     [[nodiscard]] error::db_error const *
     found_cause_() const noexcept override {
         return _found_cause ? &*_found_cause : nullptr;
@@ -1097,7 +1099,7 @@ private:
         for (auto *frame = _await_frames; frame != nullptr; frame = frame->prev)
             if (!frame->failed) {
                 frame->failed = true;
-                frame->error  = _error;
+                frame->error  = copy_error(_error);
             }
     }
 
@@ -1557,6 +1559,7 @@ private:
         this->reset_for_reconnect();
         storage_.clear();
         server_params_.clear();
+        _settings = {};
         // No status, no mark of a failed block and no block's record of an earlier session: its end cleared them
         // (note_session_end_()), and a link starts from none all the same, as through 3.3.0 (Huly QB-1283).
         ++_block_ends;
@@ -1705,7 +1708,7 @@ private:
     /// put back (restore_error_()), and what its connect() or disconnect() makes the connection say stands (QB-1283).
     void
     say_client_end_() {
-        own_error_(_server_failed ? _server_error : error::db_error{error::connection_error("database disconnected by client")});
+        own_error_(_server_failed ? copy_error(_server_error) : error::db_error{end_words::get().by_client});
     }
 
     /// The error of a run that spent its policy: its words, then the last attempt's error after them -- its SQLSTATE
@@ -2420,9 +2423,9 @@ private:
             const auto reason    = _deferred_disconnect;
             _deferred_disconnect = DeferredDisconnect::none;
             if (reason == DeferredDisconnect::client) {
-                fail_all_pending_counted(error::connection_error("database disconnected by client"));
+                fail_all_pending_counted(end_words::get().by_client);
             } else {
-                fail_all_pending_counted(error::client_error("database disconnected"));
+                fail_all_pending_counted(end_words::get().lost);
             }
             // Nothing is in flight, and the root is current: fail_all_pending_counted().
             _replan          = replan_phase::none;
@@ -3216,25 +3219,13 @@ public:
     }
     /// What a string about to leave is read with, as the session reports it: standard_conforming_strings, the client encoding.
     [[nodiscard]] detail::scan_settings
-    scan_settings_() const {
-        const auto reported = reported_settings_();
-        return {reported.scs.value_or(true), reported.encoding.value_or(detail::scan_encoding::ascii_safe)};
+    scan_settings_() const noexcept {
+        return {_settings.scs.value_or(true), _settings.encoding.value_or(detail::scan_encoding::ascii_safe)};
     }
-    /// The two as the session last reported them; nothing for one it never did.
+    /// The two as the session had reported them when the query in flight was sent.
     [[nodiscard]] detail::reported_settings
-    reported_settings_() const {
-        const auto                scs = parameter_status(scs_name_), encoding = parameter_status(encoding_name_);
-        detail::reported_settings reported;
-        if (scs)
-            reported.scs = *scs != "off";
-        if (encoding)
-            reported.encoding = detail::scan_encoding_of(*encoding);
-        return reported;
-    }
-    /// And as it had when the query in flight was sent.
-    [[nodiscard]] detail::reported_settings
-    settings_in_flight_() const {
-        return _settings_kept ? _settings_sent : reported_settings_();
+    settings_in_flight_() const noexcept {
+        return _settings_kept ? _settings_sent : _settings;
     }
     static constexpr std::string_view scs_name_ = "standard_conforming_strings", encoding_name_ = "client_encoding";
 
@@ -3636,10 +3627,15 @@ public:
         // 55P02 ("parameter ... cannot be changed") if sent back in a StartupMessage.
         // Echoing them on reconnect (see create_startup_message) used to abort the
         // re-handshake right after authentication.
-        // The string in flight was sent, and is read, with the value before.
-        if (_query_sent && !_settings_kept && (key == scs_name_ || key == encoding_name_)) {
-            _settings_sent = reported_settings_();
-            _settings_kept = true;
+        if (key == scs_name_ || key == encoding_name_) {
+            if (_query_sent && !_settings_kept) { // the string in flight was sent, and is read, with the value before
+                _settings_sent = _settings;
+                _settings_kept = true;
+            }
+            if (key == scs_name_)
+                _settings.scs = value != "off";
+            else
+                _settings.encoding = detail::scan_encoding_of(value);
         }
         server_params_[key] = value;
     }
@@ -4133,7 +4129,9 @@ public:
      * Use the connect() method with connection options to establish a connection.
      */
     Database()
-        : Transaction(storage_) {}
+        : Transaction(storage_) {
+        (void) end_words::get();
+    }
 
     /**
      * @brief Constructs a database client with connection options
@@ -4146,7 +4144,9 @@ public:
      */
     explicit Database(std::string const &opts)
         : Transaction(storage_)
-        , conn_opts_(connection_options::parse(opts)) {}
+        , conn_opts_(connection_options::parse(opts)) {
+        (void) end_words::get();
+    }
 
     /**
      * @brief Destructor
@@ -5027,13 +5027,17 @@ public:
 
     /// Why an `await()` made now on this connection, that finds work queued, could never return, or null: under a
     /// completion callback of it the queue does not advance -- nothing is sent, and the drain of an ended session waits
-    /// for the callback's return (no drain is ever on the stack there); under a handler of its read dispatch
+    /// for the callback's return (no drain is ever on the stack there); under a callback the drain runs, what is still
+    /// queued is told once it returns (Transaction::tell_queued_(), in place); under a handler of its read dispatch
     /// (`on_notify`, `on_notice`) nothing of this connection is read until the handler returns (Huly QB-1283).
     [[nodiscard]] char const *
     refuses_await() const noexcept override {
         if (_completion_callback_depth != 0)
             return "await() under a completion callback of its own connection would never return: the queue does not "
                    "advance under the callback -- refused";
+        if (_drain_depth != 0)
+            return "await() under a failure callback of its own connection's ended session would never return: what is still "
+                   "queued there is failed once the callback returns -- refused";
         if (_dispatching != dispatch_state::off)
             return "await() under a handler of its own connection's read dispatch would never return: nothing of the "
                    "connection is read until the handler returns -- refused";
@@ -5900,12 +5904,12 @@ public:
         if (_lifecycle == _link_lifecycle) {
             restore_error_();
             if (_server_failed)
-                own_error_(_server_error);
+                own_error_(copy_error(_server_error));
             else if (was_live)
-                own_error_(error::client_error("database disconnected"));
+                own_error_(end_words::get().lost);
             else if (no_error_of_its_own_(_error))
-                own_error_(cause == qb::io::down_reason::user ? error::db_error{error::connection_error("database disconnected by client")}
-                                                              : error::db_error{error::client_error("database disconnected")});
+                own_error_(cause == qb::io::down_reason::user ? error::db_error{end_words::get().by_client}
+                                                              : error::db_error{end_words::get().lost});
         }
         if (was_live)
             note_session_end_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
@@ -5917,7 +5921,7 @@ public:
                 // exception is contained here, as the drain's are. Left through here, it skipped all three: no hook,
                 // no run, `reconnecting` for ever with a policy armed (QB-1283).
                 try {
-                    fail_current_query_(loss_of_query_in_flight_(error::client_error("database disconnected")));
+                    fail_current_query_(loss_of_query_in_flight_(end_words::get().lost));
                 } catch (std::exception const &thrown) {
                     QB_LOG_WARN("[pgsql] the error callback of the query in flight threw at the link's loss: " << thrown.what());
                 } catch (...) {
@@ -5942,7 +5946,7 @@ public:
             // The query in flight among them, where the server's error that ended the session had not answered it: it was sent
             // after that error was read and before the link's end was. It is told its loss first, through the node that owns
             // it, and the root is current before the drain destroys that node.
-            fail_all_pending_counted(error::client_error("database disconnected"));
+            fail_all_pending_counted(end_words::get().lost);
             _replan          = replan_phase::none;
             _ready_for_query = false;
         }
@@ -6025,6 +6029,7 @@ public:
         serverPid_    = 0;
         serverSecret_ = 0;
         server_params_.clear(); // server ParameterStatus is per-backend; drop the stale cache
+        _settings = {};
         // P7: prepared statements are per-backend: a fresh backend does not know a cached name.
         storage_.clear();
         // No session: its end cleared the transaction status, the mark of a failed block and the block's record
@@ -6133,7 +6138,7 @@ public:
                 // connection's own word: this is where disconnect() reads error() to decide.
                 restore_error_();
                 if (_error_stale || no_error_of_its_own_(_error))
-                    own_error_(error::connection_error("database disconnected by client"));
+                    own_error_(end_words::get().by_client);
                 enter_down_(qb::io::down_reason::user);
                 if (thrown) [[unlikely]]
                     std::rethrow_exception(thrown);
@@ -6175,14 +6180,14 @@ private:
             // word, and in disconnect() the drop --, and disconnect() throws it again last. Left through here, it
             // skipped all three: the link stayed installed, and the next session sent this one's queue (QB-1283).
             try {
-                fail_current_query_(loss_of_query_in_flight_(error::connection_error("database disconnected by client")));
+                fail_current_query_(loss_of_query_in_flight_(end_words::get().by_client));
             } catch (...) {
                 thrown = std::current_exception();
             }
             // The drain destroys the Transaction of the query just failed while the link is still open: the root is current
             // before it (fail_all_pending_counted()), and that query's answer, read under a drained callback that runs the
             // loop, finds no command (QB-1283).
-            fail_all_pending_counted(error::connection_error("database disconnected by client"));
+            fail_all_pending_counted(end_words::get().by_client);
         }
         return thrown;
     }
@@ -6639,9 +6644,9 @@ loop_runs() noexcept {
 /// nothing (`current_run()`; one and the same off a core) (QB-1283).
 template <typename QB_IO_, typename NotifyDerived>
 void
-Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) {
+Database<QB_IO_, NotifyDerived>::keep_found_cause_(error::db_error const &why) noexcept {
     if (!_found_cause && (why.sqlstate != sqlstate::unknown_code || std::string_view{why.what()} != std::string_view{no_error_yet}))
-        _found_cause = why;
+        _found_cause = copy_error(why);
     if (_dispatching == dispatch_state::off && (_drain_depth | _hooks_told) == 0 && _await_frames == nullptr
         && _state == qb::io::connection_state::ready && !loop_runs()) [[unlikely]] {
         _failed_in_call = qb::io::async::listener::current.total_events_processed() + 1;
