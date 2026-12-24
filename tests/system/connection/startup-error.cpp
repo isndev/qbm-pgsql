@@ -15765,8 +15765,8 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
         std::string              middle; ///< set, and reported, by a statement before the string; empty: none
         std::string              held;
         std::vector<std::string> flight; ///< reported while the string is in flight
-        char const              *own;    ///< what the string is told: "doubt", or the "loss"
-        char const              *next;   ///< the next session's COMMIT: "lost", "doubt", "open" (a block may have been open), "ok"
+        char const              *own;    ///< what the string is told: "doubt", "prepared" (that doubt, of one), or the "loss"
+        char const              *next;   ///< the next session's COMMIT: "lost", "doubt", "prepared", "open" (a block may have been open), "ok"
         Settings                 others = {};
     };
     for (auto const &row :
@@ -15809,6 +15809,15 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
               {},
               "doubt",
               "open"},
+          // Three answers: nothing (on), a PREPARE TRANSACTION and a BEGIN (off, byte by byte), a PREPARE TRANSACTION alone (off, SJIS).
+          Row{"idle, never reported, nor the encoding: a PREPARE TRANSACTION, and a BEGIN behind it one reading finds",
+              false,
+              never,
+              never,
+              "SELECT 'a\\' || '; PREPARE TRANSACTION $$g$$; SELECT E'\x83\x5C\\'; BEGIN; --'",
+              {},
+              "prepared",
+              "prepared"},
           Row{"idle, on then off", false, on, off, ghost, {}, "loss", "lost"},
           Row{"idle, sent when on, off reported in flight", false, on, never, ghost, {off}, "loss", "ok"},
           // The client encoding never reported, a reading of its own beside the byte by byte one: the same rule.
@@ -15878,10 +15887,14 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
         const std::string own = row.own, next = row.next;
         if (own == "doubt")
             EXPECT_EQ(parts[0].rfind("IN DOUBT: " + loss + ": the block's COMMIT left the client", 0), 0u) << parts[0];
+        else if (own == "prepared")
+            EXPECT_EQ(parts[0].rfind("IN DOUBT: " + loss + ": the block's PREPARE TRANSACTION left the client", 0), 0u) << parts[0];
         else
             EXPECT_EQ(parts[0], loss);
         EXPECT_EQ(parts[1], "connected");
-        if (next == "lost")
+        if (next == "prepared")
+            EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected: the block's PREPARE TRANSACTION left the client", 0), 0u) << parts[2];
+        else if (next == "lost")
             EXPECT_EQ(parts[2], lost);
         else if (next == "doubt")
             EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected: the block's COMMIT left the client", 0), 0u) << parts[2];
