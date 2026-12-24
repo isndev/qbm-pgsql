@@ -23,7 +23,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the method of the mechanism the client would run, SCRAM when offered, else OAUTHBEARER; a method the list allows and
   this client does not implement (gss, sspi, oauth) is refused all the same -- until now nothing let a client forbid a
   cleartext or MD5 password request. Both are APPENDED at the end of `connection_options`, after `keepalive_*`: no field
-  of 3.3.0 moves, and a positional aggregate initialisation of 3.3.0's fields compiles as it did. The connection string
+  of 3.3.0 moves, and a positional aggregate initialisation of 3.3.0's fields compiles as it did; a structured binding
+  names every field, so `auto const &[alias, ..., keepalive_idle] = options;`, written for 3.3.0's fourteen, no longer
+  compiles until it names `channel_binding` and `require_auth` after them. The connection string
   carries them, libpq's way: `...[database]?channel_binding=require&require_auth=scram-sha-256` (and `ssl_verify=none` or
   `full`), read by `connection_options::parse()` -- an unknown parameter, a value that is not one, a parameter given
   twice or any other text after the database is a refusal at parse that names it. Each connect form's argument defines
@@ -88,7 +90,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   nine of the BindComplete and failed-block guards and of the moved-from storage -- was caught. ABI: `PreparedStorage`
   gains the stale marks and an out-of-line move constructor that leaves the source empty, `Database` the
   re-preparation state, `qb::pg::stats` the `prepared_replans` field, last (a positional
-  initializer of 3.3.0's twelve members gives each what it gave) and the internal `ISqlQuery` the virtual
+  initializer of 3.3.0's twelve members gives each what it gave; a structured binding names every member, so
+  `auto [queries, ..., last_query_duration] = db.stats();`, written for those twelve, no longer compiles until it
+  names `prepared_replans` after them) and the internal `ISqlQuery` the virtual
   `prepared_statement()` -- additive growth in qbm classes; consumers recompile with the train.
 
 ### Changed
