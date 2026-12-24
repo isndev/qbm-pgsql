@@ -162,6 +162,12 @@ TEST(TypeConverterScalarToText, PostgreSQLFloatText) {
         EXPECT_EQ(TypeConverter<float>::to_text(TypeConverter<float>::from_text(input)), expected) << input;
 }
 
+TEST(TypeConverterScalarToText, FirstHalfwayFloatText) {
+    // The first value of each type for which the shortest decimal is a tie (PostgreSQL 18.7).
+    EXPECT_EQ(TypeConverter<float>::to_text(33554448.0f), "3.3554448e+07");
+    EXPECT_EQ(TypeConverter<double>::to_text(18014398509481992.0), "1.8014398509481992e+16");
+}
+
 TEST(TypeConverterScalarToText, PostgreSQLFloatTextBetweenNeighbours) {
     // PostgreSQL does not write the decimal exactly halfway between a value and a neighbour, which
     // the standard shortest form takes when the value's last bit is even. Input literals and output
