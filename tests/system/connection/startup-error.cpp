@@ -15366,14 +15366,14 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClien
     }
 }
 
-// A string in flight when its session ends is read under every setting the server may have read it with. Where it holds a
-// byte above 0x7F, in each client encoding whose characters hold bytes under 0x80, but where a server in that encoding
-// refuses the string for its bytes: it runs nothing of it (measured on PostgreSQL 18.7). Where it holds a backslash, with
-// standard_conforming_strings as the session had reported it when the string was sent, on and off where it never did (the
-// next case holds that rule). A COMMIT that one of those readings finds is in flight: the string and the next session's
-// COMMIT are told the outcome is unknown, never "nothing of it was committed". Where every reading agrees the answer is
-// exact (Huly QB-1283).
-TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith) {
+// A string in flight when its session ends is read as the server reads it, with the two settings the session had reported when
+// the string was sent: the client encoding, and standard_conforming_strings (the next case holds that one's rule). One reading,
+// and its answer is exact: a COMMIT inside a literal is none, whatever another encoding would find. Where the session never
+// reported the encoding -- a pooler, a server that is not PostgreSQL -- a string with a byte above 0x7F is read by the rule of
+// each client encoding whose characters hold bytes under 0x80, but where a server in that encoding refuses the string for
+// its bytes: it runs nothing of it (measured on PostgreSQL 18.7). A COMMIT that one of those readings finds is in flight: the
+// string and the next session's COMMIT are told the outcome is unknown, never "nothing ... was committed" (Huly QB-1283).
+TEST(PgsqlStartupError, AStringInFlightIsReadWithTheClientEncodingTheSessionHadReportedWhenItWasSent) {
     using namespace startup_error_test;
     const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
     const std::string loss = "database disconnected by client";
@@ -15389,9 +15389,53 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
          {Row{"SJIS: a COMMIT behind E'<83 5C>'", {{"client_encoding", "SJIS"}}, "SELECT E'\x83\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
           Row{"BIG5: a COMMIT behind E'<A4 5C>'", {{"client_encoding", "BIG5"}}, "SELECT E'\xA4\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
           Row{"nothing reported, the bytes of a session a reload made SJIS", {}, "SELECT E'\x83\x5C'; COMMIT; --'", {}, "doubt", "doubt"},
+          // One reading, the session's: exact, whatever another encoding's would find.
           Row{"SJIS: a COMMIT inside E'<83 5C>\\'...', behind it for a session read as UTF8",
               {{"client_encoding", "SJIS"}},
               "SELECT E'\x83\x5C\\'; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
+          Row{"UTF8: the same bytes, the COMMIT behind the literal",
+              {{"client_encoding", "UTF8"}},
+              "SELECT E'\x83\x5C\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"UTF8: a COMMIT inside E'<C3 5C>'...', behind it for a session read as GBK",
+              {{"client_encoding", "UTF8"}},
+              "SELECT E'\xC3\x5C'; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
+          Row{"GBK: a COMMIT inside E'<81 5C>\\'...', standard_conforming_strings never reported",
+              {{"client_encoding", "GBK"}},
+              "SELECT E'\x81\x5C\\'; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
+          Row{"GBK, that setting never reported: a COMMIT one value of it finds",
+              {{"client_encoding", "GBK"}},
+              "SELECT 'a\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          // Never reported: by each encoding's rule, with the other setting as reported, or both its values.
+          Row{"the encoding never reported: a COMMIT inside E'<83 5C>\\'...' for one rule, behind it for another",
+              {},
+              "SELECT E'\x83\x5C\\'; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"the encoding never reported, the setting off: a COMMIT behind the literal only where it is on",
+              {{"standard_conforming_strings", "off"}},
+              "SELECT E'\x83\x5Cn', 'a\\'; COMMIT; --'",
+              {},
+              "loss",
+              "lost"},
+          Row{"neither reported: a COMMIT one encoding finds, and only where the setting is off",
+              {},
+              "SELECT 'a\\' || ', E'\x83\x5C'; COMMIT; --'",
               {},
               "doubt",
               "doubt"},
@@ -15420,6 +15464,18 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
               {"client_encoding", "UTF8"},
               "doubt",
               "doubt"},
+          Row{"the string sets the client encoding, reported in flight: the COMMIT inside the literal for the one before",
+              {{"client_encoding", "SJIS"}},
+              "SET client_encoding = 'UTF8'; SELECT E'\x83\x5C\\'; COMMIT; --'",
+              {"client_encoding", "UTF8"},
+              "loss",
+              "lost"},
+          Row{"the same, the other way round",
+              {{"client_encoding", "UTF8"}},
+              "SET client_encoding = 'SJIS'; SELECT E'\x83\x5C'; COMMIT; --'",
+              {"client_encoding", "SJIS"},
+              "loss",
+              "lost"},
           Row{"GB18030: a COMMIT behind E'<81 30 81 30><E9 5C>', whose first character is no two-byte one",
               {{"client_encoding", "GB18030"}},
               "SELECT E'\x81\x30\x81\x30\xE9\x5C'; COMMIT; --'",
@@ -15429,6 +15485,12 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
           // A server in EUC_TW takes any second byte in a character of BIG5: there a quote is one.
           Row{"BIG5 on a server in EUC_TW: a COMMIT behind '<A4 27>'",
               {{"client_encoding", "BIG5"}, {"server_encoding", "EUC_TW"}},
+              "SELECT '\xA4''; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"the encoding never reported, on a server in MULE_INTERNAL: the same",
+              {{"server_encoding", "MULE_INTERNAL"}},
               "SELECT '\xA4''; COMMIT; --'",
               {},
               "doubt",
@@ -15576,6 +15638,7 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
           Row{"sent when on, off reported in flight: behind", true, on, never, behind, {off}, "doubt", "doubt"},
           Row{"sent when off, on reported in flight: inside", true, off, never, behind, {on}, "loss", "lost"},
           Row{"sent when on, off then on then off reported in flight", true, on, never, inside, {off, on, off}, "loss", "lost"},
+          Row{"sent when on, off then on reported in flight", true, on, never, inside, {off, on}, "loss", "lost"},
           Row{"set on in the middle, off reported in flight", true, off, on, inside, {off}, "loss", "lost"},
           Row{"never reported when it was sent, on reported in flight", true, never, never, inside, {on}, "doubt", "doubt"},
           // On an idle session: a BEGIN one value alone finds.
@@ -15597,16 +15660,26 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
               "open"},
           Row{"idle, on then off", false, on, off, ghost, {}, "loss", "lost"},
           Row{"idle, sent when on, off reported in flight", false, on, never, ghost, {off}, "loss", "ok"},
-          // A client encoding's reading beside the byte by byte one: the same rule, whoever reported the other setting.
-          Row{"idle, on: a BEGIN one encoding's reading alone finds",
+          // The client encoding never reported, a reading of its own beside the byte by byte one: the same rule.
+          Row{"idle, on: a BEGIN one encoding's reading alone finds", false, on, never, "SELECT E'\x83\x5C'; BEGIN; --'", {}, "loss", "open"},
+          Row{"idle, on: the encoding reported, which finds none",
               false,
               on,
               never,
               "SELECT E'\x83\x5C'; BEGIN; --'",
               {},
               "loss",
-              "open",
-              {{"client_encoding", "LATIN1"}}}}) {
+              "ok",
+              {{"client_encoding", "LATIN1"}}},
+          Row{"idle, on: the encoding reported, which finds it",
+              false,
+              on,
+              never,
+              "SELECT E'\x83\x5C'; BEGIN; --'",
+              {},
+              "loss",
+              "lost",
+              {{"client_encoding", "SJIS"}}}}) {
         SCOPED_TRACE(row.name);
         const int ahead = row.in_block ? 2 : 0, held_at = ahead + (row.middle.empty() ? 0 : 1);
         Settings  settings = row.others;
