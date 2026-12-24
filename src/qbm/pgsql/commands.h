@@ -24,7 +24,6 @@
 #include "./result_impl.h"
 #include "./resultset.h"
 #include "./transaction.h"
-#include <concepts>
 #include <optional>
 #include <type_traits>
 
@@ -35,13 +34,18 @@ using namespace qb::pg;
  * @brief What a function keeps of a callable it calls after it has returned (Huly QB-1284).
  *
  * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
- * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call --, and a
- * reference to it would be called dead. `std::ref` shares the caller's object. A name whose type cannot be copied
- * is kept by reference, as through 3.3.0, so that what compiled compiles: its caller keeps it alive until its last
- * call, or moves it in.
+ * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call. `std::ref`
+ * shares the caller's object. Kept by reference, as through 3.3.0, to be kept alive or moved in: a name whose type
+ * cannot be built from it, so that what compiled compiles; and one whose class is polymorphic and not final, for a
+ * copy could be a slice -- `Base &b = derived;` given by name is answered by the derived class. A const name is
+ * copied as a plain object, as `std::thread` and `std::bind` copy it. The same text in qb and the three modules.
  */
 template <typename F>
-using kept_callable_t = std::conditional_t<std::is_lvalue_reference_v<F> && !std::copy_constructible<std::decay_t<F>>, F, std::decay_t<F>>;
+using kept_callable_t =
+    std::conditional_t<std::is_lvalue_reference_v<F>
+                           && (!std::is_constructible_v<std::decay_t<F>, F>
+                               || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
+                       F, std::decay_t<F>>;
 
 /**
  * @brief Command for ending a transaction
@@ -1137,8 +1141,9 @@ namespace qb::pg::detail {
 // unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
 // QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
 // object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the
-// last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or
-// move it in. A callable is destroyed with its statement: answered, refused, or dropped with the connection.
+// last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that is
+// not final (a copy could slice it): keep it alive until its last call, or move it in. A callable is destroyed with its
+// statement: answered, refused, or dropped with the connection.
 
 /**
  * @brief Begins a new transaction with success and error callbacks
@@ -1602,12 +1607,18 @@ namespace detail_subscription {
 template <typename CB_SUCCESS>
 [[nodiscard]] auto
 recording(Transaction::subscription_change change, std::string_view channel, CB_SUCCESS &&on_success) {
-    return [change, ch = std::string(channel), cb = std::forward<CB_SUCCESS>(on_success)](Transaction &t, resultset rs) mutable {
+    // The user's callable is kept as every callback statement keeps one (kept_callable_t) -- through 3.3.0 this closure
+    // copied a name whatever its type: a base class by name was sliced here, a name that cannot be copied refused. A
+    // closure captures a value or a reference, not "whichever the rule says": hence the one member.
+    struct kept {
+        kept_callable_t<CB_SUCCESS> callable;
+    };
+    return [change, ch = std::string(channel), cb = kept{std::forward<CB_SUCCESS>(on_success)}](Transaction &t, resultset rs) mutable {
         t.on_subscription_changed(change, ch);
         if constexpr (std::is_invocable_v<std::decay_t<CB_SUCCESS> &, Transaction &, resultset>)
-            cb(t, std::move(rs));
+            cb.callable(t, std::move(rs));
         else
-            cb(t);
+            cb.callable(t);
     };
 }
 
