@@ -363,7 +363,7 @@ namespace qb::pg {
 - `on_error` for all operations: `void(const qb::pg::error::db_error& err)`
 - `then`/`success`: `void(qb::pg::transaction& tr)`
 - `error` (error handler attachment): `void(const qb::pg::error::db_error& err)`
-- Ownership, every callback above and the body of `qb::pg::with_transaction`: a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or move it in.
+- Ownership, every callback above and the body of `qb::pg::with_transaction`: a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that is not final (a copy could slice it): keep it alive until its last call, or move it in.
 
 ## Connection Handling
 

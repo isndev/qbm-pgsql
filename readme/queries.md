@@ -35,8 +35,9 @@ see [actors.md](./actors.md#callbacks-inside-an-actor). See [transaction.md](./t
 **What a statement keeps of its callbacks.** Every callback overload calls its callables after it has returned, so it
 owns them (Huly QB-1284). A callable given as a temporary or by `std::move` is moved in; one given by name is copied --
 the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live
-until the last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last
-call, or move it in. A callable is destroyed with its statement: answered, refused, or dropped with the connection.
+until the last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class
+that is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable is destroyed
+with its statement: answered, refused, or dropped with the connection.
 <!-- src: src/qbm/pgsql/commands.h:33-48 -->
 
 ---
