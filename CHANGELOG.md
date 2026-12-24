@@ -264,17 +264,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   not the ones in force when the server parsed it -- a string that sets one is read whole with the value before, and a
   configuration reload changes one unreported until the end of the next string (PostgreSQL 18.7) --, so it is read with
   backslash escapes on and off where it holds a backslash, and by the rule of each client encoding whose characters
-  hold bytes under 0x80 (SJIS, SHIFT_JIS_2004, BIG5, GBK, UHC, GB18030, JOHAB) where it holds a byte above 0x7F; where
-  a reading finds a COMMIT the outcome is unknown, and where every reading agrees the answer is exact. A prepared
-  statement is the one statement the server parsed. The client does not guess: a program that must know reads its data, or ends
-  the transaction it prepared with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
+  hold bytes under 0x80 (SJIS, SHIFT_JIS_2004, BIG5, GBK, UHC, GB18030) where that rule cuts it otherwise -- unless the
+  server refuses the string for its bytes in that encoding, and runs nothing of it: no character of one holds a quote,
+  a blank or a `;`, but in BIG5 on a server in EUC_TW or MULE_INTERNAL; where a reading finds a COMMIT the outcome is
+  unknown, and where every reading agrees the answer is exact. A prepared statement is the one statement the
+  server parsed. The client does not guess: a program that must know reads its data, or ends the transaction it prepared
+  with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
   close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
-  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (twenty strings
+  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (25 strings
   in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
   session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
   routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`
-  (fifteen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
+  (seventeen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
   setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
   `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
   `AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown` (fifteen answers: a FATAL with the

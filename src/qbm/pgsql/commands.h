@@ -2607,26 +2607,53 @@ string_block_at_end(ISqlQuery const &query, scan_settings read) {
     return last;
 }
 
+/// Whether a server that cuts the characters of `sql` by `rule` may read it otherwise than byte by byte (Huly QB-1283).
+/// Not when it refuses the string for its bytes, and runs nothing of it: a character no server takes -- a first byte 0x80
+/// or 0xFF, or, in sjis, 0xA0 or above 0xFC; a second under 0x40, so no quote, no blank and no `;` --, but where the server's
+/// encoding is EUC_TW or MULE_INTERNAL (`any_second`), whose conversion from BIG5 takes any second byte. Nor where every
+/// second byte reads the same behind a byte above 0x7F as inside a character: a letter, a digit, `_`, a byte above 0x7F. So
+/// for a backslash and the few signs that stand beside it there; never for JOHAB, whose second bytes PostgreSQL takes above
+/// 0x7F alone.
+[[nodiscard]] inline bool
+cuts_otherwise(std::string_view sql, scan_encoding rule, bool any_second) noexcept {
+    const sql_scan chars{sql, true, rule};
+    const auto     byte = [sql](std::size_t at) -> unsigned char {
+        return at < sql.size() ? static_cast<unsigned char>(sql[at]) : 0;
+    };
+    any_second     = any_second && rule == scan_encoding::two;
+    bool otherwise = false;
+    for (std::size_t at = 0, n = 0; at < sql.size(); at += n) {
+        n = chars.char_at(at);
+        if (n == 1)
+            continue;
+        const unsigned char first = byte(at), second = byte(at + 1);
+        if (first == 0x80 || first == 0xFF || (rule == scan_encoding::sjis && (first == 0xA0 || first > 0xFC)))
+            return false;
+        if (n == 4 ? byte(at + 2) < 0x81 || byte(at + 3) < '0' || byte(at + 3) > '9' : second < 0x40 && !any_second)
+            return false;
+        otherwise = otherwise || second == '$' || !sql_scan::ident_cont(second);
+    }
+    return otherwise;
+}
+
 /// Every reading a server may have made of a string in flight, `f(scan_settings)` once for each. The session's reported
 /// settings are not the ones the server read the string with: a string that sets one is read whole with the value before,
 /// and a configuration reload changes one under the session, unreported until the end of the next string, which the
 /// server reads with the new value. So a simple query is read with backslash escapes off and on where its text holds a
-/// backslash, and by each rule of scan_encoding where it holds a byte above 0x7F; once when it holds neither, as is any
-/// other query (a prepared statement is its first statement, which no setting changes).
+/// backslash, and by each rule of scan_encoding that cuts it otherwise than byte by byte (cuts_otherwise()); once when it
+/// holds neither, as is any other query (a prepared statement is its first statement, which no setting changes).
 template <typename F>
 inline void
-each_reading(ISqlQuery const &query, F &&f) {
+each_reading(ISqlQuery const &query, bool any_second, F &&f) {
     const auto info  = query.describe();
-    bool       slash = false, high = false;
-    if (info.kind == query_kind::simple)
-        for (const char c : info.sql) {
-            slash |= c == '\\';
-            high |= static_cast<unsigned char>(c) > 0x7F;
-        }
-    for (unsigned rule = 0; rule <= (high ? static_cast<unsigned>(scan_encoding::johab) : 0u); ++rule) {
-        f(scan_settings{true, static_cast<scan_encoding>(rule)});
+    const bool many  = info.kind == query_kind::simple;
+    const bool slash = many && info.sql.find('\\') != std::string_view::npos;
+    for (const auto rule : {scan_encoding::ascii_safe, scan_encoding::sjis, scan_encoding::two, scan_encoding::gb18030}) {
+        if (rule != scan_encoding::ascii_safe && !(many && cuts_otherwise(info.sql, rule, any_second)))
+            continue;
+        f(scan_settings{true, rule});
         if (slash)
-            f(scan_settings{false, static_cast<scan_encoding>(rule)});
+            f(scan_settings{false, rule});
     }
 }
 
@@ -2635,9 +2662,9 @@ each_reading(ISqlQuery const &query, F &&f) {
 /// answer is the one that tells less, in doubt --: what makes a block's end sent and unanswered when the session ends
 /// (Database::end_in_flight_()).
 [[nodiscard]] inline plain_end
-string_commits(ISqlQuery const &query) {
+string_commits(ISqlQuery const &query, bool any_second) {
     plain_end worst = plain_end::none;
-    each_reading(query, [&](scan_settings read) {
+    each_reading(query, any_second, [&](scan_settings read) {
         if (const plain_end how = string_block_at_end(query, read).how; worst < how)
             worst = how;
     });

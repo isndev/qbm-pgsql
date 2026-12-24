@@ -3205,7 +3205,13 @@ private:
     /// something under a reading the server may have made of its string, sent and not answered --, or none (Huly QB-1283).
     [[nodiscard]] plain_end
     end_in_flight_() const {
-        return _current_query == nullptr || !_query_sent ? plain_end::none : string_commits(*_current_query);
+        return _current_query == nullptr || !_query_sent ? plain_end::none : string_commits(*_current_query, any_second_byte_());
+    }
+    /// A server in EUC_TW or MULE_INTERNAL takes any second byte in a character of BIG5 (cuts_otherwise()).
+    [[nodiscard]] bool
+    any_second_byte_() const {
+        const auto server = parameter_status("server_encoding");
+        return server && (*server == "EUC_TW" || *server == "MULE_INTERNAL");
     }
     /// The destruction ends a live session: a plain block open in it is lost (or in doubt) for its units, which read their
     /// record after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
@@ -6535,7 +6541,7 @@ Database<QB_IO_, NotifyDerived>::plain_block_at_end_() const {
     // Under every reading the server may have made of the string (each_reading()): the one that tells less -- in doubt
     // before lost, lost before none.
     plain_end worst = plain_end::none;
-    each_reading(*_current_query, [&](scan_settings read) {
+    each_reading(*_current_query, any_second_byte_(), [&](scan_settings read) {
         if (const plain_end left = open(string_block_at_end(*_current_query, read)); worst < left)
             worst = left;
     });

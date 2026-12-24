@@ -358,7 +358,7 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   is told the FATAL) may have been committed (or prepared): the statement, the unit, the last
   stream out and -- that end one that had something to end under a reading the server
   may have made of the string (backslash escapes on or off, each client encoding whose
-  characters hold bytes under 0x80) -- that later refusal are told so -- `error().sqlstate ==
+  characters hold bytes under 0x80, where PostgreSQL takes the string's bytes) -- that later refusal are told so -- `error().sqlstate ==
   sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
   committed (its outcome is unknown)"; a `rollback()` is refused too. Never retry
   such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.

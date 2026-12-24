@@ -427,8 +427,9 @@ unknown, that block's end never left --, and a block a string in flight opened o
 `begin()` itself) is recorded too. A `COMMIT` or a `PREPARE TRANSACTION` of the string that had something to end stays
 in doubt whatever follows it (`INSERT ...; COMMIT; ROLLBACK` committed); a `COMMIT` right behind a `ROLLBACK` commits
 nothing. A string in flight is read under every setting the server may have read it with -- backslash escapes on and
-off where it holds a backslash, each of those client encodings' rules where it holds a byte above 0x7F --: where a
-reading finds a `COMMIT`, the outcome is unknown; where every reading agrees, the answer is exact.
+off where it holds a backslash, each of those client encodings' rules where it cuts the text otherwise and PostgreSQL
+takes the bytes --: where a reading finds a `COMMIT`, the outcome is unknown; where every reading agrees, the answer is
+exact.
 
 
 - its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
