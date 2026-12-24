@@ -14648,6 +14648,10 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
               "SELECT '\xE2\x82\xAC"
               "5', 'a; begin b'",
               "loss", "ok"},
+          Row{false,
+              "SELECT '\xE2\x82\xAC"
+              "5', '\xE2\x82\xAC\\; begin b'",
+              "loss", "ok"},
           Row{false, "SELECT E'\xC3\xA0\\\\', 'a; begin b'", "loss", "ok"}, Row{false, "SELECT E'\xC3\x80\\\\', 'a; begin b'", "loss", "ok"},
           Row{true, "SELECT '5\xE2\x82\xAC', 'a; commit b'", "loss", "lost"}}) {
         SCOPED_TRACE((row.in_block ? "in a block: " : "on an idle session: ") + row.held);
@@ -14693,6 +14697,52 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
             EXPECT_EQ(second.read(), "COMMIT | COMMIT");
         }
         EXPECT_EQ(parts[3], "ok");
+        first.release();
+        db.disconnect();
+        qb::pg::test::pump_for(5ms);
+    }
+}
+
+namespace startup_error_test {
+/// A unit, or a stream outside any block, then, once the session ended under it, connect() to `second` and COMMIT: each
+/// answer in `*told`, " | " between them.
+qb::io::async::task<void>
+a_begin_in_flight_then_commit(qb::pg::tcp::database &db, bool unit, std::string second, std::shared_ptr<std::string> told) {
+    std::string out;
+    if (unit)
+        out = said(co_await qb::pg::with_transaction(
+            db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(5)); }));
+    else
+        out = said(co_await db.query_stream("SELECT g", 10, [](auto const &) {}));
+    const bool again = co_await db.connect(second);
+    out += std::string{" | "} + (again ? "connected" : "not connected");
+    *told = out + " | " + said(co_await db.execute("COMMIT"));
+}
+} // namespace startup_error_test
+
+// The BEGIN of a unit or of a stream in flight when the session ends opened a block of theirs, none of the program's: they
+// are told the loss, and the next session's COMMIT is sent, as 3.3.0 sent it (Huly QB-1283).
+TEST(PgsqlStartupError, AUnitsOrAStreamsBeginInFlightWhenTheSessionEndsLeavesNoBlockOfTheProgram) {
+    for (const bool unit : {true, false}) {
+        SCOPED_TRACE(unit ? "a unit" : "a stream");
+        startup_error_test::TxResponder first([](std::string const &, int) {
+            startup_error_test::Wish w;
+            w.hold = true;
+            return w;
+        }),
+            second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn(startup_error_test::a_begin_in_flight_then_commit(db, unit, second.dsn(), told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.saw("BEGIN"); }, 5s)) << first.read();
+        ASSERT_EQ(*told, "<not told>") << "the premise: the BEGIN in flight";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        EXPECT_EQ(*told, "database disconnected by client | connected | ok");
+        EXPECT_EQ(first.read(), "BEGIN");
+        EXPECT_EQ(second.read(), "COMMIT");
         first.release();
         db.disconnect();
         qb::pg::test::pump_for(5ms);
@@ -14861,6 +14911,12 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
               {{"client_encoding", "SJIS"}},
               "SET client_encoding = 'UTF8'; SELECT E'\x83\x5C'; COMMIT; --'",
               {"client_encoding", "UTF8"},
+              "doubt",
+              "doubt"},
+          Row{"GB18030: a COMMIT behind E'<81 30 81 30><E9 5C>', whose first character is no two-byte one",
+              {{"client_encoding", "GB18030"}},
+              "SELECT E'\x81\x30\x81\x30\xE9\x5C'; COMMIT; --'",
+              {},
               "doubt",
               "doubt"},
           // A server in EUC_TW takes any second byte in a character of BIG5: there a quote is one.

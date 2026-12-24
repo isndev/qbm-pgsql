@@ -272,13 +272,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
   close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
-  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (33 strings
+  each red before), `TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne` (34 strings
   in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
   session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
   routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`
-  (seventeen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
+  (eighteen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
   setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
   `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
+  `AUnitsOrAStreamsBeginInFlightWhenTheSessionEndsLeavesNoBlockOfTheProgram`,
   `AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown` (fifteen answers: a FATAL with the
   COMMIT's tag before it or not, a FATAL the peer went on after, an ERROR, a success, `disconnect()` under their
   callback), `AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringLeaves`,
