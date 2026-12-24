@@ -33,6 +33,11 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 
 // Audited upstream releases only; a newer patch or minor keeps the public path.
@@ -63,6 +68,7 @@
 #include <optional>
 #endif
 #include <qb/system/parse.h> // qb::to_number (locale-free, throw-free string->number)
+#include <qb/utility/branch_hints.h>
 
 namespace qb::pg::detail {
 
@@ -117,21 +123,269 @@ TypeConverter<qb::uuid>::from_text(const std::string &text) {
 // TypeConverter<qb::wall_time>
 // ============================================================================
 
+namespace {
+
+/// How a year before the year 1 is written.
+enum class year_form {
+    era,         ///< PostgreSQL's: counted back from the year 1, " BC" after the text ("0044-03-15 00:00:00+00 BC")
+    astronomical ///< qb::date's: 0, then below it ("-043-03-15 00:00:00+00")
+};
+
+/// Write "YYYY-MM-DD" at @p out, the year with four digits or as many as it has; returns the end. At most 26 characters. @p before
+/// says whether the day is before the year 1.
+char *
+put_civil_day(char *out, std::int64_t days_since_epoch, year_form form, bool &before) noexcept {
+    const auto day = qb::detail::civil_from_days(days_since_epoch);
+    before         = day.year <= 0;
+    out            = qb::detail::put_year(out, before && form == year_form::era ? 1 - day.year : day.year);
+    *out++         = '-';
+    out            = qb::detail::put_two(out, day.month);
+    *out++         = '-';
+    return qb::detail::put_two(out, day.day);
+}
+
+/// Append "YYYY-MM-DD[ BC]".
+void
+append_civil_day(std::string &out, std::int64_t days_since_epoch, year_form form) {
+    char       text[32];
+    bool       before = false;
+    const auto end    = put_civil_day(text, days_since_epoch, form, before);
+    out.append(text, static_cast<std::size_t>(end - text));
+    if (before && form == year_form::era)
+        out += " BC";
+}
+
+/// Append "YYYY-MM-DD HH:MM:SS[.ffffff]+00[ BC]" for the instant @p micros, below a second, after the second @p unix_secs.
+void
+append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, year_form form) {
+    std::int64_t days = unix_secs / 86400;
+    std::int64_t secs = unix_secs % 86400;
+    if (secs < 0) { // the day that contains it, not the one after
+        secs += 86400;
+        --days;
+    }
+    const auto of_day = static_cast<unsigned>(secs);
+    char       text[48];
+    bool       before = false;
+    char      *p      = put_civil_day(text, days, form, before);
+    *p++              = ' ';
+    p                 = qb::detail::put_two(p, of_day / 3600);
+    *p++              = ':';
+    p                 = qb::detail::put_two(p, of_day / 60 % 60);
+    *p++              = ':';
+    p                 = qb::detail::put_two(p, of_day % 60);
+    if (micros > 0) {
+        *p++ = '.';
+        for (int i = 5; i >= 0; --i) {
+            p[i] = static_cast<char>('0' + micros % 10);
+            micros /= 10;
+        }
+        p += 6;
+    }
+    out.append(text, static_cast<std::size_t>(p - text));
+    out += before && form == year_form::era ? "+00 BC" : "+00";
+}
+
+/// The number the two digits at @p at spell, or 100 when one of them is no digit.
+unsigned
+two_digits(const char *at) noexcept {
+    const unsigned high = static_cast<unsigned char>(at[0]) - unsigned{'0'};
+    const unsigned low  = static_cast<unsigned char>(at[1]) - unsigned{'0'};
+    return high > 9 || low > 9 ? 100 : high * 10 + low;
+}
+
+/// The three numbers of the date @p text starts with, and @p pos past it.
+bool
+scan_day_fields(std::string_view text, std::size_t &pos, int &year, int &month, int &day) noexcept {
+    // "YYYY-MM-DD", every date but those of a year past 9999, in one step.
+    if (text.size() == 10 || (text.size() > 10 && (text[10] < '0' || text[10] > '9'))) {
+        const unsigned century = two_digits(text.data()), rest = two_digits(text.data() + 2);
+        const unsigned m = two_digits(text.data() + 5), d = two_digits(text.data() + 8);
+        if (century < 100 && rest < 100 && m < 100 && d < 100 && text[4] == '-' && text[7] == '-') {
+            year  = static_cast<int>(century * 100 + rest);
+            month = static_cast<int>(m);
+            day   = static_cast<int>(d);
+            pos   = 10;
+            return true;
+        }
+    }
+    return qb::detail::scan_int_field(text, pos, year) && qb::detail::scan_literal(text, pos, '-')
+           && qb::detail::scan_int_field(text, pos, month) && qb::detail::scan_literal(text, pos, '-')
+           && qb::detail::scan_int_field(text, pos, day);
+}
+
+/// The days from 1970 of the date @p text starts with, "YYYY-MM-DD", whose end goes to @p pos: its year is counted back from the
+/// year 1 when the text ends in " BC". None when it is no date.
+std::optional<std::int64_t>
+scan_civil_day(std::string_view text, std::size_t &pos) noexcept {
+    int year = 0, month = 0, day = 0;
+    if (!scan_day_fields(text, pos, year, month, day) || month < 1 || month > 12 || day < 1 || day > 31)
+        return std::nullopt;
+    // The year 1 BC is the year 0 of the arithmetic, 2 BC the year -1.
+    const std::int64_t civil_year = text.ends_with(" BC") ? 1 - static_cast<std::int64_t>(year) : year;
+    const std::int64_t days       = qb::detail::days_from_civil(civil_year, static_cast<unsigned>(month), static_cast<unsigned>(day));
+    if (day > 28 && qb::detail::civil_from_days(days).day != static_cast<unsigned>(day)) // 30 February
+        return std::nullopt;
+    return days;
+}
+
+/// The microseconds of the fraction at @p pos, 0 where there is none, and @p pos past it. More digits than the six PostgreSQL
+/// holds are no fraction of its own: none.
+std::optional<std::int64_t>
+scan_fraction(std::string_view text, std::size_t &pos) noexcept {
+    std::int64_t micros = 0;
+    if (!qb::detail::scan_literal(text, pos, '.'))
+        return micros;
+    int digits = 0;
+    for (; pos < text.size() && text[pos] >= '0' && text[pos] <= '9'; ++pos)
+        if (++digits <= 6)
+            micros = micros * 10 + (text[pos] - '0');
+    if (digits > 6)
+        return std::nullopt;
+    for (; digits < 6; ++digits)
+        micros *= 10;
+    return micros;
+}
+
+/// The value of a type of @p width bytes: the span itself, or what follows the length to_binary() writes before it. Any other
+/// span holds a value of another type, whose first bytes are no @p type.
+QB_NOINLINE std::span<const byte>
+prefixed_value(std::span<const byte> buffer, std::size_t width, const char *type) {
+    integer length = 0;
+    if (buffer.size() >= sizeof(length) + width) {
+        std::memcpy(&length, buffer.data(), sizeof(length));
+        if (qb::endian::from_big_endian(length) == static_cast<integer>(width))
+            return buffer.subspan(sizeof(length), width);
+    }
+    throw error::client_error("a binary value of " + std::to_string(buffer.size()) + " bytes is no PostgreSQL " + type
+                              + ": select the column as one (column::" + type + ")");
+}
+
+inline std::span<const byte>
+fixed_width_value(std::span<const byte> buffer, std::size_t width, const char *type) {
+    return buffer.size() == width ? buffer : prefixed_value(buffer, width, type);
+}
+
+/// The seconds east of UTC that @p zone spells, whole: "+HH[:MM[:SS]]" or "Z".
+std::optional<std::int32_t>
+scan_zone(std::string_view zone) noexcept {
+    if (zone.size() > 1 && zone.find_first_not_of("0123456789:", 1) != std::string_view::npos)
+        return std::nullopt;
+    return qb::parse_utc_offset(zone);
+}
+
+/// The time of day @p clock spells, whole, "HH:MM:SS[.ffffff]": read without the zone or the "PM" after it, it is another.
+std::optional<qb::time_of_day>
+scan_clock(std::string_view clock) noexcept {
+    std::size_t pos  = 0;
+    int         hour = 0, minute = 0, second = 0;
+    // Two digits for each, as PostgreSQL writes every time, in one step.
+    const bool     fixed = clock.size() >= 8 && clock[2] == ':' && clock[5] == ':' && (clock.size() == 8 || clock[8] == '.');
+    const unsigned h     = fixed ? two_digits(clock.data()) : 100;
+    const unsigned m     = fixed ? two_digits(clock.data() + 3) : 100;
+    const unsigned s     = fixed ? two_digits(clock.data() + 6) : 100;
+    if (h < 100 && m < 100 && s < 100) {
+        hour   = static_cast<int>(h);
+        minute = static_cast<int>(m);
+        second = static_cast<int>(s);
+        pos    = 8;
+    } else if (!qb::detail::scan_int_field(clock, pos, hour) || !qb::detail::scan_literal(clock, pos, ':')
+               || !qb::detail::scan_int_field(clock, pos, minute) || !qb::detail::scan_literal(clock, pos, ':')
+               || !qb::detail::scan_int_field(clock, pos, second) || hour < 0 || minute < 0 || second < 0) {
+        return std::nullopt;
+    }
+    const auto micros = scan_fraction(clock, pos);
+    if (!micros || pos != clock.size())
+        return std::nullopt;
+    return qb::time_of_day::from_hms(hour, minute, second, static_cast<int>(*micros));
+}
+
+[[noreturn]] QB_NOINLINE void
+throw_unreadable(const char *type, const std::string &text) {
+    throw error::client_error("Cannot parse " + std::string(type) + " from text: '" + text + "'");
+}
+
+/// The same from what PostgreSQL sends, `infinity` and `-infinity` included.
+void
+append_timestamp(std::string &out, std::int64_t pg_usecs, year_form form) {
+    if (pg_usecs == pg_timestamp_infinity || pg_usecs == pg_timestamp_minus_infinity) {
+        out += pg_usecs < 0 ? "-infinity" : "infinity";
+        return;
+    }
+    std::int64_t secs   = pg_usecs / 1000000;
+    std::int64_t micros = pg_usecs % 1000000;
+    if (micros < 0) { // the second that contains it, not the one after
+        micros += 1000000;
+        --secs;
+    }
+    append_instant(out, secs + pg_epoch_usecs / 1000000, micros, form);
+}
+
+/// Append a value the wire gives its length: the length, then the octets of @p value, in one insertion.
+template <typename Integer>
+void
+append_sized(std::vector<byte> &buffer, Integer value) {
+    const integer length  = qb::endian::to_big_endian(static_cast<integer>(sizeof(value)));
+    const Integer network = qb::endian::to_big_endian(value);
+    byte          wire[sizeof(length) + sizeof(network)];
+    std::memcpy(wire, &length, sizeof(length));
+    std::memcpy(wire + sizeof(length), &network, sizeof(network));
+    buffer.insert(buffer.end(), wire, wire + sizeof(wire));
+}
+
+[[noreturn]] QB_NOINLINE void
+throw_no_pg_timestamp(const qb::wall_time &value) {
+    throw error::client_error("qb::wall_time " + TypeConverter<qb::wall_time>::to_text(value)
+                              + " is before the first timestamp PostgreSQL holds, 4714-11-24 BC: bind the text '-infinity' for no beginning");
+}
+
+/// @p value is the timestamp as PostgreSQL writes it.
+[[noreturn]] QB_NOINLINE void
+throw_no_wall_time(const std::string &value) {
+    if (value == "infinity" || value == "-infinity")
+        throw error::client_error("PostgreSQL timestamp '" + value
+                                  + "' is no instant, and a qb::wall_time holds nothing else: select the column as text "
+                                    "(column::text) and read a std::string");
+    throw error::client_error("PostgreSQL timestamp '" + value + "' is outside what a qb::wall_time holds on this platform ("
+                              + qb::date::from_wall_time(qb::wall_time::min()).to_string() + " to "
+                              + qb::date::from_wall_time(qb::wall_time::max()).to_string()
+                              + "): select the column as text (column::text) and read a std::string, or as a date (column::date) and read a "
+                                "qb::date");
+}
+
+} // namespace
+
+// Out of line, and so are the texts of its errors: from_binary() below takes in all it calls, and reads a column's every row.
+QB_NOINLINE void
+check_wall_time(std::int64_t pg_usecs) {
+    if (pg_usecs >= first_wall_usecs - pg_epoch_usecs && pg_usecs <= last_wall_usecs - pg_epoch_usecs)
+        return;
+    std::string value;
+    append_timestamp(value, pg_usecs, year_form::era);
+    throw_no_wall_time(value);
+}
+
+QB_NOINLINE void
+throw_malformed_timestamp(std::size_t size) {
+    throw std::runtime_error(size < 8 ? "Buffer too small for timestamp" : "Malformed timestamp buffer size");
+}
+
+void
+append_pg_timestamp(std::string &out, std::span<const byte> buffer) {
+    append_timestamp(out, pg_timestamp_from_binary(buffer), year_form::astronomical);
+}
+
 void
 TypeConverter<qb::wall_time>::to_binary(const qb::wall_time &value, std::vector<byte> &buffer) {
     // PostgreSQL timestamptz binary: 4-byte length (8) + 8-byte microseconds
     // since 2000-01-01 UTC in big-endian.
-
-    // Difference between PostgreSQL epoch (2000-01-01) and Unix epoch (1970-01-01)
-    constexpr int64_t POSTGRES_EPOCH_DIFF = 946684800LL;
-
-    // Exact integer micros since the PostgreSQL epoch (no double rounding).
-    const int64_t pg_usecs = qb::unix_micros(value) - POSTGRES_EPOCH_DIFF * 1000000LL;
-
-    write_integer(buffer, 8);
-    int64_t     be    = qb::endian::to_big_endian(pg_usecs);
-    const byte *bytes = reinterpret_cast<const byte *>(&be);
-    buffer.insert(buffer.end(), bytes, bytes + sizeof(int64_t));
+    //
+    // Exact integer micros since the PostgreSQL epoch (no double rounding). A clock that counts microseconds goes back
+    // further than an int64 of them counted from 2000, whose lowest value would be sent as `-infinity`.
+    const int64_t unix_usecs = qb::unix_micros(value);
+    if (unix_usecs < first_wall_usecs)
+        throw_no_pg_timestamp(value);
+    append_sized(buffer, unix_usecs - pg_epoch_usecs);
 }
 
 std::string
@@ -152,63 +406,7 @@ TypeConverter<qb::wall_time>::append_text(std::string &out, const qb::wall_time 
         microsecs += 1000000;
         --whole_sec;
     }
-    // The common modern range uses the existing qb calendar. Outside it, keep
-    // the former formatter unchanged (including platform-specific year spelling).
-    constexpr std::int64_t year_10000 = qb::date::from_ymd(10000, 1, 1).days_since_epoch() * 86400;
-    if (whole_sec >= 0 && whole_sec < year_10000) {
-        std::tm utc{};
-        if (!qb::safe_gmtime(static_cast<std::time_t>(whole_sec), utc))
-            throw error::client_error("timestamp out of range for text conversion");
-        char      text[32];
-        const int year  = utc.tm_year + 1900;
-        text[0]         = static_cast<char>('0' + year / 1000);
-        text[1]         = static_cast<char>('0' + (year / 100) % 10);
-        text[2]         = static_cast<char>('0' + (year / 10) % 10);
-        text[3]         = static_cast<char>('0' + year % 10);
-        const auto pair = [](char *dest, int value) {
-            dest[0] = static_cast<char>('0' + value / 10);
-            dest[1] = static_cast<char>('0' + value % 10);
-        };
-        text[4] = '-';
-        pair(text + 5, utc.tm_mon + 1);
-        text[7] = '-';
-        pair(text + 8, utc.tm_mday);
-        text[10] = ' ';
-        pair(text + 11, utc.tm_hour);
-        text[13] = ':';
-        pair(text + 14, utc.tm_min);
-        text[16] = ':';
-        pair(text + 17, utc.tm_sec);
-        std::size_t size = 19;
-        if (microsecs > 0) {
-            text[size++]  = '.';
-            auto fraction = microsecs;
-            for (int i = 5; i >= 0; --i) {
-                text[size + static_cast<std::size_t>(i)] = static_cast<char>('0' + fraction % 10);
-                fraction /= 10;
-            }
-            size += 6;
-        }
-        text[size++] = '+';
-        text[size++] = '0';
-        text[size++] = '0';
-        out.append(text, size);
-        return;
-    }
-    // Date and time parts (UTC) via the canonical formatter.
-    const std::string date_time = qb::format_utc(qb::wall_from_unix_seconds(whole_sec), "%Y-%m-%d %H:%M:%S");
-    if (date_time.empty())
-        throw error::client_error("timestamp out of range for text conversion");
-    out += date_time;
-
-    // Add microseconds (already normalized to [0, 1e6) above)
-    if (microsecs > 0) {
-        char usec_buf[8];
-        std::snprintf(usec_buf, sizeof(usec_buf), ".%06ld", static_cast<long>(microsecs));
-        out += usec_buf;
-    }
-
-    out += "+00";
+    append_instant(out, whole_sec, microsecs, year_form::era);
 }
 
 // Flattened: the canonical entry carries the template's body. Left to itself, Apple clang 21 emitted the template once,
@@ -224,96 +422,54 @@ TypeConverter<qb::wall_time>::from_binary(std::span<const byte> buffer) {
 
 qb::wall_time
 TypeConverter<qb::wall_time>::from_text(const std::string &text) {
-    // Expected format: "YYYY-MM-DD HH:MM:SS.ssssss" or "YYYY-MM-DD HH:MM:SS"
-    std::tm tm   = {};
-    int     usec = 0;
+    // What the server writes: "YYYY-MM-DD HH:MM:SS[.ffffff][+HH[:MM[:SS]]][ BC]", the year with as many digits as it has past
+    // 9999, and "infinity" or "-infinity".
+    if (text == "infinity" || text == "-infinity")
+        throw_no_wall_time(text);
 
-    // Parse date and time
-    if (text.empty()) {
-        throw std::runtime_error("Empty timestamp string");
-    }
-
-    int year = 0, month = 0, day = 0, hour = 0, min = 0, sec = 0;
-
-    // Faithful, locale-free, overflow-safe replacement for
-    // sscanf("%d-%d-%d %d:%d:%d") == 6. Each take() parses a signed integer prefix
-    // (skipping leading whitespace, like %d), so the date/time separator space is
-    // absorbed by the hour field's own whitespace skip; the '-'/':' separators are
-    // matched literally. All six fields are required.
+    // Locale-free and overflow-safe. Each field is a signed integer prefix that skips leading whitespace, so the hour takes the
+    // space before it; '-' and ':' are matched as they are. All six are required, each within what it counts: their sum fits.
     const std::string_view sv   = text;
     std::size_t            pos  = 0;
-    const auto             take = [&](int &out) noexcept -> bool {
-        if (pos >= sv.size())
-            return false;
-        std::size_t used = 0;
-        const auto  v    = qb::to_number_prefix<int>(sv.substr(pos), &used);
-        if (!v)
-            return false;
-        out = *v;
-        pos += used;
-        return true;
+    int                    hour = 0, min = 0, sec = 0;
+    const auto             take = [&](int &out, int last) noexcept {
+        return qb::detail::scan_int_field(sv, pos, out) && out >= 0 && out <= last;
     };
-    const auto lit = [&](char c) noexcept -> bool {
-        if (pos >= sv.size() || sv[pos] != c)
-            return false;
-        ++pos;
-        return true;
+    const auto lit = [&](char c) noexcept {
+        return qb::detail::scan_literal(sv, pos, c);
     };
-    if (!(take(year) && lit('-') && take(month) && lit('-') && take(day) && take(hour) && lit(':') && take(min) && lit(':') && take(sec))) {
-        throw std::runtime_error("Invalid timestamp format");
-    }
+    const auto days = scan_civil_day(sv, pos);
+    if (!days || !take(hour, 24) || !lit(':') || !take(min, 59) || !lit(':') || !take(sec, 60))
+        throw_unreadable("timestamp", text);
 
-    // Read fractional part if it exists. timestamptz text carries a trailing
-    // timezone (e.g. ".789+00"), so the fractional digits must be delimited at
-    // the first non-digit — not the rest of the string — otherwise the digit
-    // count is wrong and the value is mis-scaled.
-    size_t dot_pos = text.find('.');
-    if (dot_pos != std::string::npos && dot_pos + 1 < text.length()) {
-        size_t end_pos = dot_pos + 1;
-        while (end_pos < text.length() && std::isdigit(static_cast<unsigned char>(text[end_pos]))) {
-            end_pos++;
-        }
-        std::string usec_str = text.substr(dot_pos + 1, end_pos - (dot_pos + 1));
-        // usec_str is the run of ASCII digits after the '.' (delimited by the
-        // first non-digit), i.e. an exact, sign-free, whitespace-free whole field
-        // -> STRICT parse. The only failure mode is an overflow (more digits than
-        // fit in int) on hostile wire input; fail loud with the module's domain
-        // error instead of std::stoi's raw std::out_of_range.
-        if (auto parsed = qb::to_number<int>(usec_str))
-            usec = *parsed;
-        else
-            throw error::client_error("invalid microsecond fraction in timestamp text: '" + usec_str + "'");
+    const auto usec = scan_fraction(sv, pos);
+    if (!usec)
+        throw error::client_error("invalid microsecond fraction in timestamp text: '" + text + "'");
 
-        // Adjust to the correct scale (microseconds)
-        int digits = static_cast<int>(usec_str.length());
-        for (int i = digits; i < 6; i++) {
-            usec *= 10;
-        }
-    }
-
-    // Set up tm structure
-    tm.tm_year = year - 1900;
-    tm.tm_mon  = month - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min  = min;
-    tm.tm_sec  = sec;
-
-    // Convert the broken-down UTC time to an epoch (UTC-native, portable:
-    // handles pre-1970 instants that the Windows CRT _mkgmtime rejects).
-    tm.tm_isdst           = 0;
-    std::time_t time_secs = safe_timegm(tm);
+    std::int64_t unix_secs = *days * 86400 + static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(min) * 60 + sec;
 
     // Apply the trailing timestamptz offset if present (east-positive): the parsed
-    // fields are local to that zone, so the UTC instant is (local - offset). The
-    // date's '-' separators sit at fixed early positions, so the zone sign is the
-    // first +/- at index >= 10. Without this, "12:00:00+02" decoded as "12:00:00Z".
-    if (const auto sign_pos = text.find_first_of("+-", 10); sign_pos != std::string::npos) {
-        if (auto off = qb::parse_utc_offset(text.substr(sign_pos)))
-            time_secs -= *off;
+    // fields are local to that zone, so the UTC instant is (local - offset). Without
+    // this, "12:00:00+02" decoded as "12:00:00Z". Without one the text is a timestamp's, which is read as UTC. A zone by
+    // its name is not known here: read as UTC, it was another instant.
+    std::string_view zone = sv.substr(pos);
+    if (zone.ends_with(" BC"))
+        zone.remove_suffix(3);
+    if (zone.starts_with(' '))
+        zone.remove_prefix(1);
+    if (!zone.empty() && zone != "UTC" && zone != "GMT") {
+        const auto offset = scan_zone(zone);
+        if (!offset)
+            throw_unreadable("timestamp", text);
+        unix_secs -= *offset;
     }
 
-    return qb::wall_from_unix_seconds(time_secs) + std::chrono::microseconds(usec);
+    // In seconds first: a year PostgreSQL does not hold, before 4714-11-24 BC or past 294276, can have more microseconds than an
+    // int64.
+    const std::int64_t pg_secs = unix_secs - pg_epoch_usecs / 1000000;
+    if (pg_secs < -211813488000 || pg_secs >= 9223371331200)
+        throw_no_wall_time(text);
+    return wall_time_from_pg(pg_secs * 1000000 + *usec);
 }
 
 // ============================================================================
@@ -917,27 +1073,115 @@ TypeConverter<numeric>::append_text_from_binary(std::string &out, std::span<cons
 // TypeConverter<qb::date>
 // ============================================================================
 
+namespace {
+
+[[noreturn]] QB_NOINLINE void
+throw_no_pg_date(const qb::date &day) {
+    throw error::client_error("qb::date " + TypeConverter<qb::date>::to_text(day)
+                              + " is before the first date PostgreSQL holds, 4714-11-24 BC: bind the text '-infinity' for no beginning");
+}
+
+} // namespace
+
 void
 TypeConverter<qb::date>::to_binary(const value_type &d, std::vector<byte> &buffer) {
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(4);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    int32_t     net_days = qb::endian::to_big_endian(static_cast<int32_t>(d.days_since_epoch() - DAYS_1970_TO_2000));
-    const byte *bytes    = reinterpret_cast<const byte *>(&net_days);
-    buffer.insert(buffer.end(), bytes, bytes + sizeof(int32_t));
+    // Counted from 2000, the first days of qb::date have no int32, whose lowest value would be sent as `-infinity`.
+    const std::int64_t pg_days = d.days_since_epoch() - DAYS_1970_TO_2000;
+    if (pg_days <= PG_MINUS_INFINITY)
+        throw_no_pg_date(d);
+    append_sized(buffer, static_cast<std::int32_t>(pg_days));
 }
+
+std::string
+TypeConverter<qb::date>::to_text(const value_type &d) {
+    std::string text;
+    append_civil_day(text, d.days_since_epoch(), year_form::era);
+    return text;
+}
+
+namespace {
+
+/// The days of a binary DATE value, whatever they stand for.
+inline std::int32_t
+pg_days_from_binary(std::span<const byte> buffer) {
+    std::int32_t net_days = 0;
+    std::memcpy(&net_days, fixed_width_value(buffer, sizeof(net_days), "date").data(), sizeof(net_days));
+    return qb::endian::from_big_endian(net_days);
+}
+
+[[noreturn]] QB_NOINLINE void
+throw_no_date(const std::string &value) {
+    throw error::client_error("PostgreSQL date '" + value
+                              + "' is no day a qb::date holds: select the column as text (column::text) and read a std::string");
+}
+
+/// Append the text of @p pg_days, the value of a binary DATE.
+void
+append_pg_days(std::string &out, std::int32_t pg_days) {
+    using days = TypeConverter<qb::date>;
+    if (pg_days == days::PG_INFINITY)
+        out += "infinity";
+    else if (pg_days == days::PG_MINUS_INFINITY)
+        out += "-infinity";
+    else
+        append_civil_day(out, static_cast<std::int64_t>(pg_days) + days::DAYS_1970_TO_2000, year_form::astronomical);
+}
+
+/// The same for a binary value.
+[[noreturn]] QB_NOINLINE void
+throw_no_date(std::int32_t pg_days) {
+    std::string value;
+    append_pg_days(value, pg_days);
+    throw_no_date(value);
+}
+
+/// The day of a binary value far from today, where the infinities are.
+QB_NOINLINE qb::date
+far_date(std::int32_t pg_days) {
+    using days = TypeConverter<qb::date>;
+    // The last day PostgreSQL holds, 5874897-12-31, is one of qb::date's. What is past them is `infinity`, or no date at all.
+    if (pg_days == days::PG_MINUS_INFINITY || pg_days > days::PG_INFINITY - days::DAYS_1970_TO_2000)
+        throw_no_date(pg_days);
+    return qb::date::from_days_since_epoch(pg_days + days::DAYS_1970_TO_2000);
+}
+
+QB_NOINLINE qb::date
+prefixed_date(std::span<const byte> buffer) {
+    return TypeConverter<qb::date>::from_binary(prefixed_value(buffer, sizeof(std::int32_t), "date"));
+}
+
+} // namespace
 
 TypeConverter<qb::date>::value_type
 TypeConverter<qb::date>::from_binary(std::span<const byte> buffer) {
-    int32_t net_days = 0;
-    if (buffer.size() == sizeof(int32_t))
-        std::memcpy(&net_days, buffer.data(), sizeof(int32_t));
-    else if (buffer.size() >= sizeof(integer) + sizeof(int32_t))
-        std::memcpy(&net_days, buffer.data() + sizeof(integer), sizeof(int32_t));
-    else
-        return qb::date{};
-    return qb::date::from_days_since_epoch(static_cast<std::int64_t>(qb::endian::from_big_endian(net_days)) + DAYS_1970_TO_2000);
+    // A column's every row is read here: what is rare is called last, out of line, and the function needs no frame.
+    if (buffer.size() != sizeof(std::int32_t))
+        return prefixed_date(buffer);
+    const std::int32_t     pg_days  = pg_days_from_binary(buffer);
+    constexpr std::int32_t ordinary = std::int32_t{1} << 30; // 2.9 million years
+    if (pg_days < -ordinary || pg_days >= ordinary)
+        return far_date(pg_days);
+    return qb::date::from_days_since_epoch(pg_days + DAYS_1970_TO_2000);
+}
+
+TypeConverter<qb::date>::value_type
+TypeConverter<qb::date>::from_text(const std::string &text) {
+    if (text == "infinity" || text == "-infinity")
+        throw_no_date(text);
+    std::size_t pos  = 0;
+    const auto  days = scan_civil_day(text, pos);
+    // What follows the day, if anything does, is the time of a timestamp, or " BC".
+    if (!days || (pos < text.size() && text[pos] != ' ' && text[pos] != 'T'))
+        throw_unreadable("date", text);
+    const qb::date day = qb::date::from_days_since_epoch(*days);
+    if (day.days_since_epoch() != *days)
+        throw_no_date(text);
+    return day;
+}
+
+void
+append_pg_date(std::string &out, std::span<const byte> buffer) {
+    append_pg_days(out, pg_days_from_binary(buffer));
 }
 
 // ============================================================================
@@ -958,13 +1202,16 @@ TypeConverter<qb::time_of_day>::to_binary(const value_type &t, std::vector<byte>
 TypeConverter<qb::time_of_day>::value_type
 TypeConverter<qb::time_of_day>::from_binary(std::span<const byte> buffer) {
     int64_t net_micros = 0;
-    if (buffer.size() == sizeof(int64_t))
-        std::memcpy(&net_micros, buffer.data(), sizeof(int64_t));
-    else if (buffer.size() >= sizeof(integer) + sizeof(int64_t))
-        std::memcpy(&net_micros, buffer.data() + sizeof(integer), sizeof(int64_t));
-    else
-        return qb::time_of_day{};
+    std::memcpy(&net_micros, fixed_width_value(buffer, sizeof(net_micros), "time").data(), sizeof(net_micros));
     return qb::time_of_day::from_micros(qb::endian::from_big_endian(net_micros));
+}
+
+TypeConverter<qb::time_of_day>::value_type
+TypeConverter<qb::time_of_day>::from_text(const std::string &text) {
+    const auto time = scan_clock(text);
+    if (!time)
+        throw_unreadable("time", text);
+    return *time;
 }
 
 // ============================================================================
@@ -973,6 +1220,9 @@ TypeConverter<qb::time_of_day>::from_binary(std::span<const byte> buffer) {
 
 void
 TypeConverter<qb::time_of_day_tz>::to_binary(const value_type &z, std::vector<byte> &buffer) {
+    // east+ -> west+ wire, an int32: an offset it does not hold has no other to be sent as.
+    if (!std::in_range<std::int32_t>(z.offset.count()) || !std::in_range<std::int32_t>(-z.offset.count()))
+        throw error::client_error("a UTC offset of " + std::to_string(z.offset.count()) + " seconds is outside what a PostgreSQL timetz holds");
     buffer.resize(buffer.size() + sizeof(integer));
     byte   *dest = &buffer[buffer.size() - sizeof(integer)];
     integer nbo  = qb::endian::to_big_endian(12);
@@ -980,27 +1230,21 @@ TypeConverter<qb::time_of_day_tz>::to_binary(const value_type &z, std::vector<by
     int64_t     net_micros = qb::endian::to_big_endian(static_cast<int64_t>(z.tod.since_midnight().count()));
     const byte *b1         = reinterpret_cast<const byte *>(&net_micros);
     buffer.insert(buffer.end(), b1, b1 + sizeof(int64_t));
-    int32_t     net_offset = qb::endian::to_big_endian(-static_cast<int32_t>(z.offset.count())); // east+ -> west+ wire
+    int32_t     net_offset = qb::endian::to_big_endian(static_cast<int32_t>(-z.offset.count()));
     const byte *b2         = reinterpret_cast<const byte *>(&net_offset);
     buffer.insert(buffer.end(), b2, b2 + sizeof(int32_t));
 }
 
 TypeConverter<qb::time_of_day_tz>::value_type
 TypeConverter<qb::time_of_day_tz>::from_binary(std::span<const byte> buffer) {
-    std::size_t base = 0;
-    if (buffer.size() == sizeof(int64_t) + sizeof(int32_t))
-        base = 0;
-    else if (buffer.size() >= sizeof(integer) + sizeof(int64_t) + sizeof(int32_t))
-        base = sizeof(integer);
-    else
-        return qb::time_of_day_tz{};
-    int64_t net_micros = 0;
-    int32_t net_offset = 0;
-    std::memcpy(&net_micros, buffer.data() + base, sizeof(int64_t));
-    std::memcpy(&net_offset, buffer.data() + base + sizeof(int64_t), sizeof(int32_t));
+    int64_t    net_micros = 0;
+    int32_t    net_offset = 0;
+    const auto value      = fixed_width_value(buffer, sizeof(net_micros) + sizeof(net_offset), "timetz");
+    std::memcpy(&net_micros, value.data(), sizeof(net_micros));
+    std::memcpy(&net_offset, value.data() + sizeof(net_micros), sizeof(net_offset));
     return qb::time_of_day_tz{
         qb::time_of_day::from_micros(qb::endian::from_big_endian(net_micros)),
-        std::chrono::seconds{-static_cast<int>(qb::endian::from_big_endian(net_offset))}
+        std::chrono::seconds{-static_cast<std::int64_t>(qb::endian::from_big_endian(net_offset))}
     };
 }
 
@@ -1008,18 +1252,16 @@ TypeConverter<qb::time_of_day_tz>::value_type
 TypeConverter<qb::time_of_day_tz>::from_text(const std::string &text) {
     // PostgreSQL TIMETZ text: "HH:MM:SS[.ffffff]±HH[:MM[:SS]]" (e.g.
     // "14:30:45.123456+02:00", "08:00:00-05"). Split the time from the
-    // trailing signed offset (the first +/- after position 0), parse each.
-    const auto      sign_pos  = text.find_first_of("+-", 1);
-    std::string     time_part = (sign_pos == std::string::npos) ? text : text.substr(0, sign_pos);
-    qb::time_of_day tod{};
-    if (auto micros = qb::parse_time_of_day(time_part))
-        tod = qb::time_of_day::from_micros(*micros);
-    std::chrono::seconds offset{0};
-    if (sign_pos != std::string::npos) {
-        if (auto secs = qb::parse_utc_offset(std::string_view{text}.substr(sign_pos)))
-            offset = std::chrono::seconds{*secs};
-    }
-    return qb::time_of_day_tz{tod, offset};
+    // trailing offset (the first +/- or Z after position 0), parse each. A time
+    // without one is a TIME's, and its offset is not known to be zero.
+    const std::size_t zone_pos = text.find_first_of("+-Zz", 1);
+    if (zone_pos == std::string::npos)
+        throw_unreadable("timetz", text);
+    const auto time   = scan_clock(std::string_view{text}.substr(0, zone_pos));
+    const auto offset = scan_zone(std::string_view{text}.substr(zone_pos));
+    if (!time || !offset)
+        throw_unreadable("timetz", text);
+    return qb::time_of_day_tz{*time, std::chrono::seconds{*offset}};
 }
 
 // ============================================================================
@@ -1045,13 +1287,6 @@ TypeConverter<qb::calendar_interval>::to_binary(const value_type &iv, std::vecto
 
 TypeConverter<qb::calendar_interval>::value_type
 TypeConverter<qb::calendar_interval>::from_binary(std::span<const byte> buffer) {
-    std::size_t base = 0;
-    if (buffer.size() == 16)
-        base = 0;
-    else if (buffer.size() >= sizeof(integer) + 16)
-        base = sizeof(integer);
-    else
-        return qb::calendar_interval{};
     auto rd64 = [](const byte *p) {
         int64_t v;
         std::memcpy(&v, p, sizeof(v));
@@ -1062,8 +1297,18 @@ TypeConverter<qb::calendar_interval>::from_binary(std::span<const byte> buffer) 
         std::memcpy(&v, p, sizeof(v));
         return qb::endian::from_big_endian(v);
     };
-    const byte *p = buffer.data() + base;
+    const byte *p = fixed_width_value(buffer, 16, "interval").data();
     return qb::calendar_interval{rd32(p + 12), rd32(p + 8), std::chrono::microseconds{rd64(p + 0)}};
+}
+
+std::string
+TypeConverter<qb::calendar_interval>::to_text(const value_type &iv) {
+    using fields = std::numeric_limits<std::int32_t>;
+    if (iv == value_type{fields::max(), fields::max(), std::chrono::microseconds::max()})
+        return "infinity";
+    if (iv == value_type{fields::min(), fields::min(), std::chrono::microseconds::min()})
+        return "-infinity";
+    return iv.to_string();
 }
 
 TypeConverter<qb::calendar_interval>::value_type
@@ -1072,8 +1317,8 @@ TypeConverter<qb::calendar_interval>::from_text(const std::string &) {
     // IntervalStyle-dependent and lossy to parse field-by-field. The binary
     // codec is the supported decode (INTERVAL routes binary by default). Fail
     // loudly rather than silently returning a zero interval.
-    throw std::runtime_error("qb::calendar_interval: text-format INTERVAL decode is not supported; read this column "
-                             "in binary (the default for interval) or as std::string");
+    throw error::client_error("qb::calendar_interval: text-format INTERVAL decode is not supported; read this column "
+                              "in binary (the default for interval) or as std::string");
 }
 
 // ============================================================================

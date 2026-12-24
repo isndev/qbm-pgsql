@@ -23,7 +23,10 @@
  */
 
 #include <chrono>
+#include <cstdint>
 #include <gtest/gtest.h>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -219,11 +222,11 @@ TEST(TypeConverterTemporalBinary, WallTimeRejectsShortPrefixedBuffer) {
             << "size " << sz << " must be rejected, not read out of bounds";
     }
     ASSERT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(std::vector<byte>(8, byte{0})));
-    ASSERT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(std::vector<byte>(12, byte{0})));
+    ASSERT_NO_THROW(TypeConverter<qb::wall_time>::from_binary(hex_to_bytes("000000080000000000000000")));
 }
 
-// A pre-2000 sub-second instant encodes to NEGATIVE pg-epoch micros; from_binary's
-// unix_usecs<0 borrow (type_converter.h:153-156) must reproduce the exact instant, not
+// A pre-2000 sub-second instant encodes to NEGATIVE pg-epoch micros; from_binary counts
+// both sides of the epoch in whole micros and must reproduce the exact instant, not
 // truncate toward zero.
 TEST(TypeConverterTemporalBinary, WallTimePre2000NegativeMicrosRoundTrip) {
     qb::wall_time in = TypeConverter<qb::wall_time>::from_text("1999-12-31 23:59:59.500000");
@@ -307,7 +310,27 @@ TEST(TypeConverterTemporalText, FromTextBehaviors) {
     EXPECT_EQ(z2.tod.to_string(), "08:00:00");
 
     // INTERVAL text decode is unsupported -> loud throw, never a silent zero interval.
-    EXPECT_THROW(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05"), std::runtime_error);
+    EXPECT_THROW(TypeConverter<qb::calendar_interval>::from_text("1 mon 2 days 03:04:05"), error::client_error);
+}
+
+// TIME and TIMETZ read the same from both forms: the server writes no trailing zero after the point, and '14:30:45.5' was read as
+// five microseconds. What is no time is refused, not read as midnight.
+TEST(TypeConverterTemporalText, ATimeReadsTheSameFromBothForms) {
+    const auto half = TypeConverter<qb::time_of_day>::from_binary(hex_to_bytes("0000000c2a131060")); // time_send('14:30:45.5')
+    EXPECT_EQ(half, qb::time_of_day::from_hms(14, 30, 45, 500000));
+    EXPECT_EQ(TypeConverter<qb::time_of_day>::from_text("14:30:45.5"), half);
+    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_text("14:30:45.5+02").tod, half);
+    EXPECT_EQ(TypeConverter<qb::time_of_day>::from_text("9:05:3"), qb::time_of_day::from_hms(9, 5, 3)); // a program's, not the server's
+    for (const char *text :
+         {"noon", "", "14:30", "14-30-45", "14:30-45", "14-30:45", "14:30:4x", "1x:30:45", "14:x0:45", "14:30:45x", "infinity", "02:30:45 PM",
+          "-01:00:00", "-1:00:00", "2024-03-15 14:30:45"}) {
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_text(text), error::client_error) << text;
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_text(text), error::client_error) << text;
+    }
+    // The text of one of the two is refused as the other's, as its binary value is.
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_text("14:30:45+02"), error::client_error);
+    for (const char *text : {"14:30:45", "14:30:45+", "14:30:45+east", "14:30:45+02 PM", "14:30:45 EST"})
+        EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_text(text), error::client_error) << text;
 }
 
 // TIME / TIMETZ text round-trips through to_text.
@@ -325,12 +348,16 @@ TEST(TypeConverterTemporalText, TimeRoundTrips) {
 // DATE and INTERVAL inline to_text / from_text (the converter delegates to
 // qb::date::to_string / qb::date::parse and qb::calendar_interval::to_string).
 TEST(TypeConverterTemporalText, DateAndIntervalToFromText) {
-    // DATE to_text == qb::date::to_string; from_text parses ISO, bad input -> default.
+    // DATE to_text and from_text are the ISO form; what is no date is refused, not read as 1970-01-01.
     qb::date d = qb::date::from_ymd(2024, 3, 15);
     EXPECT_EQ(TypeConverter<qb::date>::to_text(d), "2024-03-15");
     EXPECT_EQ(TypeConverter<qb::date>::from_text("2024-03-15"), d);
-    // Unparseable text -> the value_or(qb::date{}) fallback (epoch default), not a throw.
-    EXPECT_EQ(TypeConverter<qb::date>::from_text("not-a-date"), qb::date{});
+    for (const char *text :
+         {"not-a-date", "", "2024-03", "2024-13-01", "2024-02-30", "2024-03-15abc", "2024-03-150", "2024-0:-15", "0000-00-00",
+          "9999999999-01-01"})
+        EXPECT_THROW((void) TypeConverter<qb::date>::from_text(text), error::client_error) << text;
+    // A timestamp's text starts with its date.
+    EXPECT_EQ(TypeConverter<qb::date>::from_text("2024-03-15 14:30:45.5+00"), d);
 
     // calendar_interval to_text delegates to qb::calendar_interval::to_string.
     qb::calendar_interval iv(1, 2, std::chrono::microseconds{11045000000LL}); // 1 mon 2 day 03:04:05
@@ -339,13 +366,15 @@ TEST(TypeConverterTemporalText, DateAndIntervalToFromText) {
     EXPECT_FALSE(txt.empty());
 }
 
-// std::chrono::seconds from_text: leading integer parsed, garbage -> zero.
+// std::chrono::seconds from_text: what to_text writes. The server's own text is refused: its first number was read as that many
+// seconds, so that '02:30:00' was two of them.
 TEST(TypeConverterTemporalText, SecondsFromText) {
     using secs = std::chrono::seconds;
     EXPECT_EQ(TypeConverter<secs>::from_text("90 seconds"), secs{90});
     EXPECT_EQ(TypeConverter<secs>::from_text("-5 seconds"), secs{-5});
-    EXPECT_EQ(TypeConverter<secs>::from_text("garbage"), secs::zero());
-    EXPECT_EQ(TypeConverter<secs>::from_text(""), secs::zero());
+    EXPECT_EQ(TypeConverter<secs>::from_text("90"), secs{90});
+    for (const char *text : {"garbage", "", "02:30:00", "1 day", "1 year 2 mons 3 days 04:05:06.789", "-00:00:01", "90 secondsX"})
+        EXPECT_THROW((void) TypeConverter<secs>::from_text(text), error::client_error) << text;
     EXPECT_EQ(TypeConverter<secs>::to_text(secs{90}), "90 seconds");
 }
 
@@ -359,22 +388,29 @@ TEST(TypeConverterTemporalText, TimestampMicrosAndTz) {
     auto noz    = TypeConverter<qb::wall_time>::from_text("2024-01-01 12:00:00");
     EXPECT_EQ(qb::unix_micros(noz) - qb::unix_micros(withtz), 7200LL * 1000000LL);
 
-    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("bad ts"), std::runtime_error);
-    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text(""), std::runtime_error);
+    for (const char *utc : {"2024-01-01 12:00:00Z", "2024-01-01 12:00:00 UTC", "2024-01-01 12:00:00 GMT", "2024-01-01 14:00:00 +02"})
+        EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(utc), noz) << utc;
+    // Another zone's name was passed over, and the instant read as UTC's: another one.
+    for (const char *text :
+         {"2024-01-01 12:00:00 EST", "2024-01-01 12:00:00 PM", "2024-01-01 12:00:00+", "2024-01-01 12:00:00+02 PM", "bad ts", ""})
+        EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_text(text), error::client_error) << text;
 }
 
-// A microsecond fraction with more digits than fit in an int overflows the STRICT parse
-// and must throw the module's client_error (type_converter.cpp:282-285) — never silently
-// mis-scale a hostile fraction.
+// PostgreSQL writes at most six digits after the second: more of them are no fraction it sent, and must throw the module's
+// client_error — never silently mis-scale one (nine digits were read as that many microseconds, seventeen minutes of them).
 TEST(TypeConverterTemporalText, TimestampMicrosFractionOverflowThrows) {
+    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.123456789"), qb::pg::error::client_error);
     EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("2024-01-01 00:00:00.99999999999999999999"), qb::pg::error::client_error);
 }
 
 // A wrong date separator ('/' instead of '-') fails the literal-'-' match in the field
-// parser and throws std::runtime_error (type_converter.cpp:256-264) — a distinct path from
-// the no-leading-digit "bad ts" case above.
+// parser and throws the same error — a distinct path from the no-leading-digit "bad ts"
+// case above. So does a field past what it counts, which no server writes.
 TEST(TypeConverterTemporalText, TimestampWrongSeparatorThrows) {
-    EXPECT_THROW(TypeConverter<qb::wall_time>::from_text("2024/01/01 00:00:00"), std::runtime_error);
+    for (const char *text :
+         {"2024/01/01 00:00:00", "2024-13-01 00:00:00", "2024-00-01 00:00:00", "2024-01-32 00:00:00", "2024-01-00 00:00:00",
+          "2024-01-01 25:00:00", "2024-01-01 00:60:00", "2024-01-01 00:00:61", "2024-01-01 2147483647:00:00", "2024-03-1512:30:45"})
+        EXPECT_THROW(TypeConverter<qb::wall_time>::from_text(text), error::client_error) << text;
 }
 
 // DATE far past, BCE, and the pre-1970 boundary round-trip (pure-integer UTC
@@ -401,20 +437,348 @@ TEST(TypeConverterTemporalText, DateAndTimestampAcrossEpochBoundary) {
 }
 
 // ----------------------------------------------------------------------------
-// short/malformed span behavior (precise: civil types default, lossy interval throws)
+// short/malformed span behavior: every temporal converter refuses a span of another width
 // ----------------------------------------------------------------------------
 
 TEST(TypeConverterTemporalBinary, MalformedShortSpanBehavior) {
     std::vector<byte> three(3, static_cast<byte>(0x00));
 
-    EXPECT_EQ(TypeConverter<qb::date>::from_binary(three), qb::date{});
-    EXPECT_EQ(TypeConverter<qb::time_of_day>::from_binary(three), qb::time_of_day{});
-    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_binary(three), qb::time_of_day_tz{});
-    EXPECT_EQ(TypeConverter<qb::calendar_interval>::from_binary(three), qb::calendar_interval{});
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day_tz>::from_binary(three), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_binary(three), error::client_error);
+    // A longer one is another type's, unless it is the length and the value to_binary() writes: a timetz is no time.
+    const auto timetz = hex_to_bytes("0000000c2a0b6f40ffffe3e0");
+    EXPECT_THROW((void) TypeConverter<qb::time_of_day>::from_binary(timetz), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_binary(timetz), std::runtime_error);
 
-    // Contrast: the lossy std::chrono::seconds interval converter throws on a short
+    // The lossy std::chrono::seconds interval converter throws on a short
     // span (neither 16 nor >= 20 bytes).
     EXPECT_THROW(TypeConverter<std::chrono::seconds>::from_binary(three), std::runtime_error);
     // wall_time (TIMESTAMP) likewise requires >= 8 bytes and rejects a short span.
     EXPECT_THROW(TypeConverter<qb::wall_time>::from_binary(three), std::runtime_error);
+}
+
+// ----------------------------------------------------------------------------
+// Dates past the clock, and the infinities (Huly QB-1284)
+//
+// PostgreSQL holds 4714-11-24 BC to 294276-12-31, and two values that are no date. qb::wall_time holds what the C++ library's
+// system_clock does: 1677 to 2262 with libstdc++, 30 000 years and more elsewhere. '9999-12-31' read as the year 1816 on Linux and
+// was written back so. Each case asks the clock of the build which of the two answers it owes: the value, or an error.
+// ----------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::int64_t kEpochMicros = 946684800LL * 1000000LL;
+
+/// `pg_usecs` as PostgreSQL sends it, eight bytes from the most significant one.
+std::vector<byte>
+timestamp_wire(std::int64_t pg_usecs) {
+    const std::int64_t be = qb::endian::to_big_endian(pg_usecs);
+    std::vector<byte>  wire(sizeof(be));
+    std::memcpy(wire.data(), &be, sizeof(be));
+    return wire;
+}
+
+std::vector<byte>
+date_wire(std::int32_t pg_days) {
+    const std::int32_t be = qb::endian::to_big_endian(pg_days);
+    std::vector<byte>  wire(sizeof(be));
+    std::memcpy(wire.data(), &be, sizeof(be));
+    return wire;
+}
+
+std::vector<byte>
+interval_wire(std::int32_t months, std::int32_t days, std::int64_t micros) {
+    std::vector<byte> wire;
+    TypeConverter<qb::calendar_interval>::to_binary(qb::calendar_interval{months, days, std::chrono::microseconds{micros}}, wire);
+    return strip_prefix(std::move(wire));
+}
+
+/// Whether this build's clock holds the instant `pg_usecs` microseconds after 2000.
+bool
+clock_holds(std::int64_t pg_usecs) {
+    using std::chrono::duration_cast;
+    using std::chrono::microseconds;
+    const std::int64_t first = duration_cast<microseconds>(qb::wall_time::min().time_since_epoch()).count();
+    const std::int64_t last  = duration_cast<microseconds>(qb::wall_time::max().time_since_epoch()).count();
+    // The first is so close to the int64's own end, where the clock counts microseconds, that 2000 cannot be taken from it.
+    return (first >= std::numeric_limits<std::int64_t>::min() + kEpochMicros ? pg_usecs >= first - kEpochMicros : true)
+           && pg_usecs <= last - kEpochMicros;
+}
+
+/// The words of the client_error `read` throws, or what it did instead.
+template <typename Read>
+std::string
+refusal(Read read) {
+    try {
+        read();
+    } catch (const error::client_error &e) {
+        return e.what();
+    } catch (const std::exception &e) {
+        return std::string("another exception: ") + e.what();
+    }
+    return "no exception";
+}
+
+struct FarTimestamp {
+    const char  *text;
+    std::int64_t pg_usecs;
+};
+
+// What a PostgreSQL 16 sends for each, in both formats (SELECT x::timestamptz, timestamptz_send(x), TimeZone UTC).
+const FarTimestamp kFarTimestamps[] = {
+    {"9999-12-31 00:00:00+00", 252455529600000000LL},
+    {"9999-12-31 23:59:59.999999+00", 252455615999999999LL},
+    {"10000-01-01 00:00:00+00", 252455616000000000LL},
+    {"2262-04-11 23:47:16.854775+00", 8276687236854775LL}, // the last microsecond of a clock of nanoseconds
+    {"2262-04-11 23:47:16.854776+00", 8276687236854776LL},
+    {"1677-09-21 00:12:43.145225+00", -10170056836854775LL}, // the first
+    {"1677-09-21 00:12:43.145224+00", -10170056836854776LL},
+    {"1677-09-21 00:12:43+00", -10170056837000000LL},
+    {"0001-01-01 00:00:00+00", -63082281600000000LL},
+    {"0001-12-31 23:59:59+00 BC", -63082281601000000LL},
+    {"0044-03-15 12:00:00+00 BC", -64464465600000000LL},
+    {"4714-11-24 00:00:00+00 BC", -211813488000000000LL},       // the first PostgreSQL holds
+    {"294276-12-31 23:59:59.999999+00", 9223371331199999999LL}, // the last
+    {"294247-01-10 04:00:54.775807+00", 9222425352054775807LL}, // the last microsecond of a clock of microseconds
+    {"294247-01-10 04:00:54.775808+00", 9222425352054775808LL},
+};
+
+} // namespace
+
+TEST(TypeConverterTemporalRange, ATimestampIsItselfOrAnErrorThatNamesIt) {
+    for (const FarTimestamp &far : kFarTimestamps) {
+        SCOPED_TRACE(far.text);
+        const auto wire = timestamp_wire(far.pg_usecs);
+        if (clock_holds(far.pg_usecs)) {
+            const auto instant = TypeConverter<qb::wall_time>::from_binary(wire);
+            EXPECT_EQ(qb::unix_micros(instant), far.pg_usecs + kEpochMicros);
+            EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(far.text), instant);
+            EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(instant), far.text);
+            std::vector<byte> written;
+            TypeConverter<qb::wall_time>::to_binary(instant, written);
+            EXPECT_EQ(strip_prefix(written), wire);
+        } else {
+            for (const std::string &words :
+                 {refusal([&] { (void) TypeConverter<qb::wall_time>::from_binary(wire); }),
+                  refusal([&] { (void) TypeConverter<const qb::wall_time &>::from_binary(wire); }),
+                  refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(far.text); })}) {
+                EXPECT_NE(words.find("'" + std::string(far.text) + "'"), std::string::npos) << words;
+                EXPECT_NE(words.find("column::text"), std::string::npos) << words;
+                EXPECT_NE(words.find("column::date"), std::string::npos) << words;
+            }
+        }
+    }
+}
+
+TEST(TypeConverterTemporalRange, AnInfinityIsNoInstant) {
+    const std::int64_t last = std::numeric_limits<std::int64_t>::max(), first = std::numeric_limits<std::int64_t>::min();
+    for (const auto &[text, pg_usecs] : {FarTimestamp{"infinity", last}, FarTimestamp{"-infinity", first}}) {
+        SCOPED_TRACE(text);
+        const auto wire     = timestamp_wire(pg_usecs);
+        auto       prefixed = hex_to_bytes("00000008");
+        prefixed.insert(prefixed.end(), wire.begin(), wire.end());
+        for (const std::string &words :
+             {refusal([&] { (void) TypeConverter<qb::wall_time>::from_binary(wire); }),
+              refusal([&] { (void) TypeConverter<qb::wall_time>::from_binary(prefixed); }),
+              refusal([&] { (void) TypeConverter<std::optional<qb::wall_time>>::from_binary(wire); }),
+              refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(text); }),
+              refusal([&] { (void) TypeConverter<std::optional<qb::wall_time>>::from_text(text); }), refusal([&, t = text] {
+                  (void) TypeConverter<std::vector<std::optional<qb::wall_time>>>::from_text("{NULL,\"2000-01-01 00:00:00+00\","
+                                                                                             + std::string(t) + "}");
+              })}) {
+            EXPECT_NE(words.find("'" + std::string(text) + "'"), std::string::npos) << words;
+            EXPECT_NE(words.find("column::text"), std::string::npos) << words;
+        }
+        for (const std::string &words : {refusal([&] { (void) TypeConverter<qb::wall_time>::from_binary(wire); }), refusal([&, t = text] {
+                                             (void) TypeConverter<qb::wall_time>::from_text(t);
+                                         })})
+            EXPECT_NE(words.find("is no instant"), std::string::npos) << words; // not one of another platform either
+        // Next to the sentinel, a count no server sends, which is the instant it counts to or an error.
+        const std::int64_t next = pg_usecs + (pg_usecs < 0 ? 1 : -1);
+        if (clock_holds(next))
+            EXPECT_EQ(qb::unix_micros(TypeConverter<qb::wall_time>::from_binary(timestamp_wire(next))), next + kEpochMicros);
+        else
+            EXPECT_NE(refusal([&] {
+                          (void) TypeConverter<qb::wall_time>::from_binary(timestamp_wire(next));
+                      }).find("is outside what a qb::wall_time holds"),
+                      std::string::npos);
+    }
+    // Twelve octets hold a timestamp after its length, or something else.
+    EXPECT_THROW((void) TypeConverter<qb::wall_time>::from_binary(hex_to_bytes("0000000c0002b6b29f385180")), std::runtime_error);
+}
+
+// Every edge of the clock and of PostgreSQL's range, one unit of each scale on both sides of it.
+TEST(TypeConverterTemporalRange, TheReadIsExactUpToTheLastInstantOfTheTwo) {
+    const std::int64_t server_first = -211813488000000000LL, server_last = 9223371331200000000LL - 1;
+    const std::int64_t clock_first = -10170056836854775LL, clock_last = 8276687236854775LL;
+    std::size_t        read = 0, refused = 0;
+    for (const std::int64_t edge :
+         std::initializer_list<std::int64_t>{server_first, server_last, clock_first, clock_last, 9222425352054775807, 0, -kEpochMicros})
+        for (const std::int64_t scale : std::initializer_list<std::int64_t>{1, 1000, 1000000, 86400000000})
+            for (const std::int64_t step : std::initializer_list<std::int64_t>{-1, 0, 1}) {
+                const std::int64_t pg_usecs = edge + step * scale;
+                SCOPED_TRACE(pg_usecs);
+                const auto wire = timestamp_wire(pg_usecs);
+                if (clock_holds(pg_usecs)) {
+                    ++read;
+                    ASSERT_EQ(qb::unix_micros(TypeConverter<qb::wall_time>::from_binary(wire)), pg_usecs + kEpochMicros);
+                } else {
+                    ++refused;
+                    ASSERT_THROW((void) TypeConverter<qb::wall_time>::from_binary(wire), error::client_error);
+                }
+            }
+    EXPECT_GE(read, 40u); // 40 with a clock of nanoseconds, more with the others
+    EXPECT_GE(refused, 12u);
+    // 584 542 years are the microseconds an int64 comes round in: these years no server writes were ones of today's.
+    for (const char *text : {"586542-06-01 00:00:00+00", "300000-01-01 00:00:00+00", "582542-06-01 00:00:00+00 BC"})
+        EXPECT_NE(refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(text); }).find("is outside what a qb::wall_time holds"),
+                  std::string::npos)
+            << text;
+}
+
+TEST(TypeConverterTemporalRange, AnInstantWrittenIsReadAsItselfOrRefused) {
+    using std::chrono::microseconds;
+    // The first and the last microsecond the clock holds whole, and what is around them.
+    const qb::wall_time last{std::chrono::floor<microseconds>(qb::wall_time::max())};
+    const qb::wall_time first{std::chrono::ceil<microseconds>(qb::wall_time::min())};
+    std::size_t         same = 0;
+    for (const qb::wall_time instant :
+         {first, first + microseconds(1), first + std::chrono::hours(24 * 365 * 40), qb::wall_time{}, last, last - microseconds(1),
+          qb::wall_time{} - microseconds(1)}) {
+        SCOPED_TRACE(qb::unix_micros(instant));
+        std::vector<byte> written;
+        try {
+            TypeConverter<qb::wall_time>::to_binary(instant, written);
+            EXPECT_EQ(TypeConverter<qb::wall_time>::from_binary(strip_prefix(written)), instant);
+            ++same;
+        } catch (const error::client_error &e) {
+            // Before PostgreSQL's first date, or before its int64 (which writes nothing).
+            EXPECT_NE(std::string(e.what()).find("4714-11-24 BC") == std::string::npos,
+                      std::string(e.what()).find("is outside what") == std::string::npos)
+                << e.what();
+        }
+        // The text of PostgreSQL's own dates; what is before them, it refuses as well.
+        if (qb::unix_micros(instant) >= -211813488000000000LL + kEpochMicros)
+            EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(TypeConverter<qb::wall_time>::to_text(instant)), instant);
+    }
+    EXPECT_GE(same, 4u); // all seven where the clock lies within what PostgreSQL holds
+}
+
+TEST(TypeConverterTemporalRange, ADateOfTheYear9999IsReadOnEveryPlatform) {
+    const struct {
+        const char  *text;
+        std::int32_t pg_days;
+        const char  *iso; ///< qb::date's own spelling: astronomical years
+    } dates[] = {
+        {"9999-12-31", 2921939, "9999-12-31"},          {"10000-01-01", 2921940, "10000-01-01"},
+        {"5874897-12-31", 2145031948, "5874897-12-31"}, // the last PostgreSQL holds
+        {"0001-01-01", -730119, "0001-01-01"},          {"0001-12-31 BC", -730120, "0000-12-31"},
+        {"0044-03-15 BC", -746117, "-043-03-15"},       {"4714-11-24 BC", -2451545, "-4713-11-24"}, // the first
+    };
+    for (const auto &c : dates) {
+        SCOPED_TRACE(c.text);
+        const auto day = TypeConverter<qb::date>::from_binary(date_wire(c.pg_days));
+        EXPECT_EQ(day.to_string(), c.iso);
+        EXPECT_EQ(day.days_since_epoch(), static_cast<std::int64_t>(c.pg_days) + 10957);
+        EXPECT_EQ(TypeConverter<qb::date>::from_text(c.text), day);
+        EXPECT_EQ(TypeConverter<qb::date>::to_text(day), c.text);
+        std::vector<byte> written;
+        TypeConverter<qb::date>::to_binary(day, written);
+        EXPECT_EQ(strip_prefix(written), date_wire(c.pg_days));
+        EXPECT_EQ(TypeConverter<std::optional<qb::date>>::from_text(c.text), day);
+    }
+}
+
+TEST(TypeConverterTemporalRange, ADateOutsideTheDaysIsAnError) {
+    for (const auto &[text, pg_days] :
+         {std::pair{"infinity", std::numeric_limits<std::int32_t>::max()}, std::pair{"-infinity", std::numeric_limits<std::int32_t>::min()}}) {
+        SCOPED_TRACE(text);
+        for (const std::string &words :
+             {refusal([&, d = pg_days] { (void) TypeConverter<qb::date>::from_binary(date_wire(d)); }),
+              refusal([&, t = text] { (void) TypeConverter<qb::date>::from_text(t); })}) {
+            EXPECT_NE(words.find("'" + std::string(text) + "'"), std::string::npos) << words;
+            EXPECT_NE(words.find("column::text"), std::string::npos) << words;
+        }
+    }
+    // The days of 1970 that an int32 counted from 2000 does not reach: refused, not sent as a day 11 million years later.
+    std::vector<byte>  written;
+    const std::int64_t minus_infinity = std::numeric_limits<std::int32_t>::min() + std::int64_t{10957};
+    for (const std::int64_t day : {std::numeric_limits<std::int64_t>::min(), minus_infinity - 1, minus_infinity})
+        EXPECT_THROW(TypeConverter<qb::date>::to_binary(qb::date::from_days_since_epoch(day), written), error::client_error) << day;
+    EXPECT_TRUE(written.empty());
+    TypeConverter<qb::date>::to_binary(qb::date::from_days_since_epoch(minus_infinity + 1), written);
+    EXPECT_EQ(strip_prefix(written), date_wire(std::numeric_limits<std::int32_t>::min() + 1));
+    // The binary form is an int32 of days, and the last 10,957 of them are past qb::date's own last day.
+    constexpr std::int32_t last = std::numeric_limits<std::int32_t>::max() - 10957;
+    EXPECT_EQ(TypeConverter<qb::date>::from_binary(date_wire(last)).days_since_epoch(), std::numeric_limits<std::int32_t>::max());
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(date_wire(last + 1)), error::client_error);
+    EXPECT_EQ(TypeConverter<qb::date>::from_binary(strip_prefix(written)).days_since_epoch(), minus_infinity + 1);
+    // A year past the last of qb::date's: refused, not read as that last day.
+    EXPECT_NE(refusal([] { (void) TypeConverter<qb::date>::from_text("6000000-01-01"); }).find("'6000000-01-01'"), std::string::npos);
+    // Eight bytes are a timestamp's: half of one was read as a day.
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(hex_to_bytes("0002b6b29f385180")), error::client_error);
+}
+
+TEST(TypeConverterTemporalRange, AnIntervalReadAsADurationIsItselfOrAnError) {
+    using std::chrono::microseconds;
+    using std::chrono::milliseconds;
+    using std::chrono::nanoseconds;
+    using std::chrono::seconds;
+    // 300 years are 292 of nanoseconds and more: the cast gave a negative duration.
+    EXPECT_NE(refusal([] { (void) TypeConverter<nanoseconds>::from_binary(interval_wire(12 * 300, 0, 0)); }).find("'3600 mons"),
+              std::string::npos);
+    EXPECT_EQ(TypeConverter<microseconds>::from_binary(interval_wire(12 * 300, 0, 0)), seconds(300LL * 31557600));
+    EXPECT_EQ(TypeConverter<nanoseconds>::from_binary(interval_wire(12 * 200, 0, 1)), seconds(200LL * 31557600) + microseconds(1));
+    // More microseconds than an int64: every target refuses, whatever it counts in.
+    const auto longest = interval_wire(std::numeric_limits<std::int32_t>::max() - 1, 0, 0);
+    EXPECT_THROW((void) TypeConverter<seconds>::from_binary(longest), error::client_error);
+    EXPECT_THROW((void) TypeConverter<microseconds>::from_binary(longest), error::client_error);
+    EXPECT_THROW((void) TypeConverter<std::chrono::duration<double>>::from_binary(longest), error::client_error);
+    EXPECT_EQ(TypeConverter<qb::calendar_interval>::from_binary(longest).months, std::numeric_limits<std::int32_t>::max() - 1);
+    // A target narrower than an int64.
+    using short_seconds = std::chrono::duration<std::int16_t>;
+    EXPECT_EQ(TypeConverter<short_seconds>::from_binary(interval_wire(0, 0, 32767000000LL)).count(), 32767);
+    EXPECT_THROW((void) TypeConverter<short_seconds>::from_binary(interval_wire(0, 0, 32768000000LL)), error::client_error);
+    // PostgreSQL 17's infinite intervals are no length; the calendar type keeps them, and writes them as the server does.
+    using fields = std::numeric_limits<std::int32_t>;
+    using wide   = std::numeric_limits<std::int64_t>;
+    for (const auto &[wire, text] :
+         {std::pair{interval_wire(fields::max(), fields::max(), wide::max()), "infinity"},
+          std::pair{interval_wire(fields::min(), fields::min(), wide::min()), "-infinity"}}) {
+        EXPECT_THROW((void) TypeConverter<seconds>::from_binary(wire), error::client_error) << text;
+        EXPECT_THROW((void) TypeConverter<seconds>::from_text(text), error::client_error) << text;
+        const auto        interval = TypeConverter<qb::calendar_interval>::from_binary(wire);
+        std::vector<byte> written;
+        TypeConverter<qb::calendar_interval>::to_binary(interval, written);
+        EXPECT_EQ(strip_prefix(written), wire) << text;
+        EXPECT_EQ(TypeConverter<qb::calendar_interval>::to_text(interval), text);
+    }
+    // Written: seconds hold more than PostgreSQL's microseconds do.
+    std::vector<byte> written;
+    EXPECT_THROW(TypeConverter<seconds>::to_binary(seconds::max(), written), error::client_error);
+    EXPECT_THROW(TypeConverter<seconds>::to_binary(seconds::min(), written), error::client_error);
+    EXPECT_THROW(TypeConverter<milliseconds>::to_binary(milliseconds(wide::max() / 1000 + 1), written), error::client_error);
+    EXPECT_THROW(TypeConverter<std::chrono::duration<double>>::to_binary(std::chrono::duration<double>(1e300), written), error::client_error);
+    using hours = std::chrono::duration<std::int64_t, std::ratio<3600>>;
+    EXPECT_THROW((void) TypeConverter<hours>::to_text(hours::max()), error::client_error);
+    EXPECT_TRUE(written.empty());
+    TypeConverter<milliseconds>::to_binary(milliseconds(wide::max() / 1000), written);
+    EXPECT_EQ(TypeConverter<milliseconds>::from_binary(written), milliseconds(wide::max() / 1000));
+    EXPECT_THROW((void) TypeConverter<nanoseconds>::from_text("9223372037 seconds"), error::client_error);
+    EXPECT_EQ(TypeConverter<nanoseconds>::from_text("9223372036 seconds"), seconds(9223372036));
+}
+
+TEST(TypeConverterTemporalRange, AZoneOffsetPastTheInt32IsAnError) {
+    const auto at = [](std::int64_t offset) {
+        return qb::time_of_day_tz{qb::time_of_day{}, std::chrono::seconds{offset}};
+    };
+    std::vector<byte>  written;
+    const std::int64_t past = std::int64_t{1} << 31;
+    for (const std::int64_t offset : std::initializer_list<std::int64_t>{INT64_MAX, INT64_MIN, past, -past, -past - 1})
+        EXPECT_THROW(TypeConverter<qb::time_of_day_tz>::to_binary(at(offset), written), error::client_error) << offset;
+    EXPECT_TRUE(written.empty());
+    // The wire's own int32 has one more on the west side.
+    EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::from_binary(hex_to_bytes("000000000000000080000000")).offset.count(), 1LL << 31);
 }

@@ -99,19 +99,12 @@ TEST(TypeConverterDate, DecodeUnixEpochAndBeforeEpoch) {
     EXPECT_EQ(TypeConverter<qb::date>::from_binary(epoch).to_string(), "1970-01-01");
 }
 
-TEST(TypeConverterDate, InfinitySentinelsAreNotSpecialCasedButDecodeLosslesslyDistinct) {
-    // PostgreSQL DATE ±infinity sentinels are 0x7fffffff / 0x80000000. The codec has NO
-    // special-value mapping: it adds the epoch offset (10957) in int64 and constructs a
-    // qb::date. The day count is far outside qb::date's representable range, so the
-    // result is lossy/implementation-defined — its EXACT integer value depends on how the
-    // platform's std::chrono::days narrows an out-of-range count (it differs across
-    // libstdc++/libc++), so this test pins only the platform-INDEPENDENT contract: the
-    // sentinels decode without throwing and stay distinct. (A future change that maps the
-    // sentinels to a real +/-infinity representation will still satisfy this.)
-    const qb::date pos_inf = TypeConverter<qb::date>::from_binary(hex_to_bytes("7fffffff"));
-    const qb::date neg_inf = TypeConverter<qb::date>::from_binary(hex_to_bytes("80000000"));
-    EXPECT_NE(pos_inf, neg_inf);
-    // A normal in-range date still decodes correctly (the lossy path is only the sentinels).
+TEST(TypeConverterDate, InfinitySentinelsAreRefused) {
+    // PostgreSQL DATE ±infinity sentinels are 0x7fffffff / 0x80000000. A qb::date is a day,
+    // and they are none: read as one, they gave a date that differed between C++ libraries.
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(hex_to_bytes("7fffffff")), error::client_error);
+    EXPECT_THROW((void) TypeConverter<qb::date>::from_binary(hex_to_bytes("80000000")), error::client_error);
+    // A normal in-range date still decodes correctly.
     EXPECT_EQ(TypeConverter<qb::date>::from_binary(hex_to_bytes(gt::temporal::date_2024_03_15)).to_string(), "2024-03-15");
 }
 

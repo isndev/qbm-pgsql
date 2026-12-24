@@ -174,6 +174,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A timestamp or a date is itself or an error, never another one (Huly QB-1284).** A `qb::wall_time` does not hold every
+  timestamp PostgreSQL does: on Linux `'9999-12-31'::timestamptz` was read as the year 1816, and written back as it;
+  `infinity` was a date in the past everywhere. Both now throw `error::client_error`, which names the value and the way
+  out (`column::text`, or `column::date` read as a `qb::date`, which holds the year 9999 on every platform), for a
+  column, an array's element and an optional, and so does a parameter PostgreSQL has no value for. Years before the
+  year 1 are written and read as PostgreSQL's (`0044-03-15 BC`).
+- **A column reads the same from `query()` as from a prepared statement (Huly QB-1284).** `query()` returns text, whose
+  converters answered a default for what they could not read: `'infinity'::date` was 1970-01-01, `'0044-03-15 BC'` the
+  year 44, `time '14:30:45.5'` five microseconds past the second, an `interval` its first number as seconds. Each now
+  gives the binary form's value or throws `error::client_error`; an `interval`'s text always does. So do a `date`,
+  `time`, `timetz` or `interval` binary value of another width.
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues

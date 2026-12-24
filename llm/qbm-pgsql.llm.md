@@ -435,12 +435,10 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
 appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
 without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:424-500; src/qbm/pgsql/type_converter.cpp:681-758,891-914; src/qbm/pgsql/type_converter.h:1751-1767 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:424-500; src/qbm/pgsql/type_converter.cpp:837-914,1047-1070; src/qbm/pgsql/type_converter.h:1715-1731 -->
 
 `qb::wall_time` text remains UTC with `+00` and six fractional digits when a fraction is present.
-Years 1970–9999 use the existing qb calendar and a stack formatter; pre-1970 and later years keep
-the previous formatter. This selects an implementation path, not a new range of accepted instants.
-<!-- src: src/qbm/pgsql/type_converter.cpp:138-212 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:392-410 -->
 
 Binary JSON/JSONB decoding preserves JSON structure: `[[1,2]]` remains an array
 of arrays. A pair-shaped array is never inferred to be an object.
@@ -471,6 +469,13 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
   via the identical wire layout.
   Direct cv/ref-qualified converter instantiations use the same binary decoder,
   including its raw/prefixed-buffer acceptance and malformed-length diagnostics.
+- A timestamp `qb::wall_time` does not hold THROWS `error::client_error`, in both wire
+  formats: `infinity`/`-infinity` on every platform, and a date past the clock, which with
+  libstdc++ (nanoseconds) ends at 2262-04-11 -- `'9999-12-31'::timestamptz` throws on Linux.
+  For a column that may hold one, SELECT `col::text` and read a `std::string`, or `col::date`
+  and read a `qb::date` (every PostgreSQL date, 4714 BC to 5874897, on every platform; its own
+  infinities throw too). Bind "no end" as the text
+  `infinity` with `$1::text::timestamptz`.
 - The PostgreSQL wire epoch (int64 microseconds since 2000-01-01 UTC) is an
   **internal native encoding** inside the type layer; it is never surfaced as a
   `qb::duration`.
