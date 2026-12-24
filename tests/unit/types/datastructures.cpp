@@ -25,6 +25,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include "../../shared/interval_texts.hpp"
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 #include <qbm/pgsql/util/streambuf.h>
@@ -584,7 +585,7 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
         {"timetz", oid::timetz, qb::pg::test::gt::temporal::timetz_14_30_45_p02, "14:30:45+02"},
         {"timestamp", oid::timestamp, qb::pg::test::gt::temporal::ts_2024_03_15, "2024-03-15 14:30:45.123456"},
         {"timestamptz", oid::timestamptz, qb::pg::test::gt::temporal::ts_2024_03_15, "2024-03-15 14:30:45.123456+00"},
-        {"interval", oid::interval, "00000000000000000000000100000000", "1 day 00:00:00"},
+        {"interval", oid::interval, "00000000000000000000000100000000", "1 day"},
         {"int4_array", oid::int4_array, qb::pg::test::gt::array::int4_1_null_3, "{1,NULL,3}"},
         {"text_array", oid::text_array, qb::pg::test::gt::array::text_apple_banana, "{\"apple\",\"banana\"}"},
         {"text_array_null", oid::text_array, "00000001000000010000001900000003000000010000000361206200000003632264ffffffff",
@@ -762,6 +763,32 @@ TEST(ResultsetPopulated, JsonSerializationPreservesEmptyTextAndRejectsUnknownBin
     EXPECT_EQ(result[0]["empty"], "");
     EXPECT_TRUE(result[0]["null"].is_null());
     EXPECT_EQ(result[0]["unknown"], "raw");
+}
+
+TEST(ResultsetPopulated, JsonIntervals) {
+    const auto check = [](const qb::calendar_interval &iv, const char *expected) {
+        std::vector<byte> wire;
+        TypeConverter<qb::calendar_interval>::to_binary(iv, wire);
+        PopulatedResult pr({"iv"}, {{std::string(wire.begin() + sizeof(integer), wire.end())}});
+        auto           &field = pr.impl.row_description()[0];
+        field.type_oid        = oid::interval;
+        field.format_code     = protocol_data_format::Binary;
+        EXPECT_EQ(pr.rs().json()[0]["iv"], expected) << expected;
+    };
+    using std::chrono::microseconds;
+    for (const auto &row : qb::pg::test::interval_texts)
+        check({row.months, row.days, microseconds{row.micros}}, row.postgres);
+    check({0, 0, microseconds::min()}, "-2562047788:00:54.775808");
+    check({INT32_MIN, INT32_MIN, microseconds{1}}, "-178956970 years -8 mons -2147483648 days +00:00:00.000001");
+    check({0, -1, microseconds{1000000}}, "-1 days +00:00:01");
+    EXPECT_EQ(TypeConverter<qb::calendar_interval>::to_text({0, 1, microseconds{}}), "1 day 00:00:00");
+
+    const auto bytes = qb::pg::test::hex_to_bytes(
+        "0000000100000001000004a200000003000000010000001000000000000000000000000100000000000000100000000218711a000000000000000000ffffffff");
+    PopulatedResult pr({"iv"}, {{std::string(bytes.begin(), bytes.end())}});
+    pr.impl.row_description()[0].type_oid    = oid::interval_array;
+    pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
+    EXPECT_EQ(pr.rs().json()[0]["iv"], R"({"1 day",02:30:00,NULL})");
 }
 
 TEST(ResultsetPopulated, JsonSerializationPreservesJsonbWireTextAndArrayLowerBound) {

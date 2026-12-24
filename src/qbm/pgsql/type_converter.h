@@ -1863,4 +1863,7 @@ QB_PG_DEFINE_ARRAY_CONVERTER(qb::jsonb, static_cast<integer>(oid::jsonb_array))
 /// Append a binary TIME or TIMETZ for results::json(), including array elements.
 void append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone);
 
+/// Append a binary INTERVAL in the default postgres style, quoting spaces inside an array.
+void append_pg_interval(std::string &out, std::span<const byte> buffer, bool array_element);
+
 } // namespace qb::pg::detail

@@ -438,11 +438,11 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
 appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
 without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:883-956,1089-1112; src/qbm/pgsql/type_converter.h:1732-1748 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1732-1748 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
-<!-- src: src/qbm/pgsql/type_converter.cpp:423-441 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:425-443 -->
 
 Binary JSON/JSONB decoding preserves JSON structure: `[[1,2]]` remains an array
 of arrays. A pair-shaped array is never inferred to be an object.
@@ -1063,7 +1063,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   lower bounds (`[lower:upper]=...`), and SQL NULL becomes JSON null. A
   multi-dimensional array or unsupported binary OID throws instead of exporting
   a changed value. Each exported row owns its values and moves into the output array;
-  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:618-633 -->
+  repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:623-638 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

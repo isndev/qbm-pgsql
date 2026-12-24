@@ -151,12 +151,14 @@ append_civil_day(std::string &out, std::int64_t days_since_epoch) {
 
 // A parameter keeps its six places. A result ends at the last significant digit.
 char *
-put_clock(char *p, unsigned secs, unsigned micros, bool trim) {
-    p    = qb::detail::put_two(p, secs / 3600);
-    *p++ = ':';
-    p    = qb::detail::put_two(p, secs / 60 % 60);
-    *p++ = ':';
-    p    = qb::detail::put_two(p, secs % 60);
+put_clock(char *p, std::uint64_t secs, unsigned micros, bool trim) {
+    // An interval can have ten digits of hours. A time of day always has two.
+    const auto hours = secs / 3600;
+    p                = hours < 100 ? qb::detail::put_two(p, static_cast<unsigned>(hours)) : std::to_chars(p, p + 10, hours).ptr;
+    *p++             = ':';
+    p                = qb::detail::put_two(p, static_cast<unsigned>(secs / 60 % 60));
+    *p++             = ':';
+    p                = qb::detail::put_two(p, static_cast<unsigned>(secs % 60));
     if (micros) {
         *p++ = '.';
         p    = qb::detail::put_two(p, micros / 10000);
@@ -1379,6 +1381,60 @@ TypeConverter<qb::calendar_interval>::to_text(const value_type &iv) {
     if (iv == value_type{fields::min(), fields::min(), std::chrono::microseconds::min()})
         return "-infinity";
     return iv.to_string();
+}
+
+void
+append_pg_interval(std::string &out, std::span<const byte> buffer, bool array_element) {
+    const auto iv = TypeConverter<qb::calendar_interval>::from_binary(buffer);
+    if (iv == qb::calendar_interval{INT32_MAX, INT32_MAX, std::chrono::microseconds::max()}) {
+        out += "infinity";
+        return;
+    }
+    if (iv == qb::calendar_interval{INT32_MIN, INT32_MIN, std::chrono::microseconds::min()}) {
+        out += "-infinity";
+        return;
+    }
+
+    // At most 16 bytes for years, 9 for months, 17 for days, 25 for the clock and two quotes.
+    char       text[80];
+    char      *p        = text;
+    const bool calendar = iv.months || iv.days;
+    const bool quote    = array_element && calendar;
+    if (quote)
+        *p++ = '"';
+    bool       first    = true;
+    bool       negative = false;
+    const auto field    = [&](std::int32_t n, std::string_view unit) {
+        if (!n)
+            return;
+        if (!first)
+            *p++ = ' ';
+        if (negative && n > 0)
+            *p++ = '+';
+        p = std::to_chars(p, p + 11, n).ptr;
+        p = std::copy(unit.begin(), unit.end(), p);
+        if (n != 1)
+            *p++ = 's';
+        first    = false;
+        negative = n < 0;
+    };
+    field(iv.months / 12, " year");
+    field(iv.months % 12, " mon");
+    field(iv.days, " day");
+    const auto us = iv.micros.count();
+    if (us || !calendar) {
+        if (calendar)
+            *p++ = ' ';
+        if (us < 0)
+            *p++ = '-';
+        else if (negative)
+            *p++ = '+';
+        // Split before negation so the smallest int64 has a representable magnitude.
+        p = put_clock(p, static_cast<std::uint64_t>(std::abs(us / 1000000)), static_cast<unsigned>(std::abs(us % 1000000)), true);
+    }
+    if (quote)
+        *p++ = '"';
+    out.append(text, p);
 }
 
 namespace {

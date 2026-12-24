@@ -105,7 +105,7 @@ the same error, and `column::text` is their way out. Written, a date is the one 
 the microsecond, all PostgreSQL holds of a clock of nanoseconds; one it has no value for is refused before it is sent. To
 store "no end", bind the text `infinity` (`$1::text::timestamptz`).
 `results.json()` writes every value, the infinities included, and throws for none of them.
-<!-- src: src/qbm/pgsql/type_converter.h:116-145; src/qbm/pgsql/type_converter.cpp:373-397,1155-1158 -->
+<!-- src: src/qbm/pgsql/type_converter.h:116-145; src/qbm/pgsql/type_converter.cpp:375-399,1157-1160 -->
 
 `connect`, `statement`, and `transaction` timeouts are a different concern — they are `qb::duration` (
 see [connection.md](./connection.md) and [transaction.md](./transaction.md)), not part of the type-mapping table.
@@ -159,7 +159,7 @@ The NUMERIC binary decoder retains scale and its existing special-value behavior
 (`append_pg_numeric_text`): into the owning `numeric` carrier, or, for a binary `numeric[]` that `results::json()`
 exports, straight into the array literal (Huly QB-1087); the public value remains an owned string. Typed array
 rendering reads that carrier directly without an intermediate text copy.
-<!-- src: src/qbm/pgsql/type_converter.cpp:883-956,1089-1112; src/qbm/pgsql/type_converter.h:1741-1742 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:885-958,1091-1114; src/qbm/pgsql/type_converter.h:1741-1742 -->
 
 ### Text and binary blobs
 
@@ -197,14 +197,14 @@ PostgreSQL number would change **decimal value** when parsed into that DOM; this
 whose decimal value changes and decimals rounded by `double`, even inside arrays or objects. Equal
 values with different spellings, such as `1.2300` and `1.23`, remain readable. A valid number beyond
 the DOM floating range (for example `1e400`) also throws `client_error`; malformed JSON follows the
-separate `std::runtime_error` parse path. <!-- src: src/qbm/pgsql/type_converter.cpp:679-778 -->
+separate `std::runtime_error` parse path. <!-- src: src/qbm/pgsql/type_converter.cpp:681-780 -->
 
 Typed decoding validates each floating lexeme while building the DOM in supported
 nlohmann configurations. Other versions or configurations retain the checked public
 parser with the same value and error contract. A later rejection may follow allocation
 of an owning DOM prefix; that prefix is destroyed and never returned. Exact canonical
 text access avoids DOM construction. Library and consumer JSON build flags must agree.
-<!-- src: src/qbm/pgsql/type_converter.cpp:732-778 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:734-780 -->
 
 For an exact value, read the server's canonical JSONB text directly from the field:
 

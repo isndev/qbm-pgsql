@@ -572,7 +572,12 @@ json_field_text(const resultset::row::value_type &field, const field_description
                 field, [with_zone](std::string &out, std::span<const byte> value) { detail::append_pg_timestamp(out, value, with_zone); });
         }
         case oid::interval:
-            return binary_field_text<qb::calendar_interval>(field);
+            return binary_temporal_text(field,
+                                        [](std::string &out, std::span<const byte> value) { detail::append_pg_interval(out, value, false); });
+        case oid::interval_array:
+            return render_binary_array(field, [](std::string &out, std::string_view element) {
+                detail::append_pg_interval(out, {element.data(), element.size()}, true);
+            });
         // Nullable element vectors preserve SQL NULL elements when rendering the
         // PostgreSQL array literal; a vector<T> would silently lose that state.
         case oid::boolean_array:
