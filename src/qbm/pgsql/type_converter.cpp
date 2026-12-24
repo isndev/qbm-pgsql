@@ -1313,11 +1313,25 @@ append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone) {
     const auto us    = value.tod.since_midnight().count();
     if (us < 0 || us > 86400000000LL)
         throw error::client_error("results::json(): time outside 00:00:00 to 24:00:00");
-    char       text[16];
-    const auto end = put_clock(text, static_cast<unsigned>(us / 1000000), static_cast<unsigned>(us % 1000000), true);
+    char  text[24]; // HH:MM:SS.ffffff+HH:MM:SS
+    auto *end = put_clock(text, static_cast<unsigned>(us / 1000000), static_cast<unsigned>(us % 1000000), true);
+    if (with_zone) {
+        const auto east   = value.offset.count();
+        const auto offset = static_cast<unsigned>(east < 0 ? -east : east);
+        if (offset >= 16 * 3600)
+            throw error::client_error("results::json(): timetz offset outside -15:59:59 to +15:59:59");
+        *end++ = east < 0 ? '-' : '+';
+        end    = qb::detail::put_two(end, offset / 3600);
+        if (offset % 3600) {
+            *end++ = ':';
+            end    = qb::detail::put_two(end, offset / 60 % 60);
+        }
+        if (offset % 60) {
+            *end++ = ':';
+            end    = qb::detail::put_two(end, offset % 60);
+        }
+    }
     out.append(text, end);
-    if (with_zone)
-        out += qb::format_utc_offset(static_cast<std::int32_t>(value.offset.count()));
 }
 
 // ============================================================================

@@ -174,6 +174,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`results.json()` keeps the full offset of a binary `timetz`**, including array elements. It writes whole
+  hours as `+02` and retains seconds such as `-00:00:01`, which 3.3.0 rounds to `+00:00`.
+
 - **`results.json()` drops trailing fractional zeros from binary times and timestamps**, including those with a
   time zone and array elements. A half second reads as `.5`, where 3.3.0 writes `.500000`. Parameters keep all six places.
 

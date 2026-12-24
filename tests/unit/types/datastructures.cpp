@@ -581,7 +581,7 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
         {"jsonb", oid::jsonb, "017b2261223a317d", "{\"a\":1}"},
         {"date", oid::date, qb::pg::test::gt::temporal::date_2024_03_15, "2024-03-15"},
         {"time", oid::time, qb::pg::test::gt::temporal::time_14_30_45, "14:30:45.123456"},
-        {"timetz", oid::timetz, qb::pg::test::gt::temporal::timetz_14_30_45_p02, "14:30:45+02:00"},
+        {"timetz", oid::timetz, qb::pg::test::gt::temporal::timetz_14_30_45_p02, "14:30:45+02"},
         {"timestamp", oid::timestamp, qb::pg::test::gt::temporal::ts_2024_03_15, "2024-03-15 14:30:45.123456"},
         {"timestamptz", oid::timestamptz, qb::pg::test::gt::temporal::ts_2024_03_15, "2024-03-15 14:30:45.123456+00"},
         {"interval", oid::interval, "00000000000000000000000100000000", "1 day 00:00:00"},
@@ -715,6 +715,35 @@ TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
     const auto result = pr.rs().json();
     for (std::size_t i = 0; i < std::size(cells); ++i)
         EXPECT_EQ(result[0]["c" + std::to_string(i)], cells[i].text) << cells[i].hex;
+}
+
+TEST(ResultsetPopulated, JsonTimeZoneOffsets) {
+    struct Cell {
+        oid         type;
+        const char *hex;
+        const char *expected;
+    };
+    const Cell cells[] = {
+        {oid::timetz, "0000000c2a0b6f40ffffe3e0", "14:30:45+02"},
+        {oid::timetz, "0000000c2a131060ffffe3e0", "14:30:45.5+02"},
+        {oid::timetz, "0000000c2a0b6f4000003138", "14:30:45-03:30"},
+        {oid::timetz, "0000000c2a0b6f4000000000", "14:30:45+00"},
+        {oid::timetz, "0000000c2a0d5180ffffb299", "14:30:45.123456+05:30:15"},
+        {oid::timetz, "0000000c2a0b6f4000000001", "14:30:45-00:00:01"},
+        {oid::timetz, "000000141dd760000000e0c4", "24:00:00-15:59"},
+        {oid::timetz, "0000000000000000ffff1f01", "00:00:00+15:59:59"},
+        {oid::timetz_array, "0000000100000001000004f200000003000000010000000c0000000c2a0b6f40ffffe3e0ffffffff0000000c0000000c2a0b6f4000000001",
+         "{14:30:45+02,NULL,14:30:45-00:00:01}"},
+    };
+    for (const auto &cell : cells) {
+        SCOPED_TRACE(cell.expected);
+        const auto      bytes = qb::pg::test::hex_to_bytes(cell.hex);
+        PopulatedResult pr({"value"}, {{std::string(bytes.begin(), bytes.end())}});
+        auto           &field = pr.impl.row_description()[0];
+        field.type_oid        = cell.type;
+        field.format_code     = protocol_data_format::Binary;
+        EXPECT_NO_THROW(EXPECT_EQ(pr.rs().json()[0]["value"], cell.expected));
+    }
 }
 
 TEST(ResultsetPopulated, JsonSerializationPreservesEmptyTextAndRejectsUnknownBinaryOid) {
