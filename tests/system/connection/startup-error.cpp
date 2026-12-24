@@ -14069,14 +14069,16 @@ lose_a_plain_block(qb::pg::tcp::database &db) {
 // answered, an END, a PREPARE TRANSACTION, a COMMIT later in its string; the session ended by disconnect() or by the
 // server's close --: its outcome is unknown. The statement is told so -- the value SQLSTATE 08007, the text naming the
 // cause and what may exist --, never that nothing was committed; and the next session's COMMIT, before any BEGIN there,
-// is refused the same way, never sent, once (Huly QB-1283).
+// is refused the same way, never sent, once; so is its ROLLBACK, which would be told ok for a block it ends nothing of
+// (Huly QB-1283).
 TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown) {
     struct Row {
         char const *name;
-        std::string end;    ///< the block's end, as sent
-        std::string read;   ///< as the server reads it
-        bool        close;  ///< the server closes the link on it; else the case's disconnect()
-        char const *exists; ///< what the text says may exist
+        std::string end;             ///< the block's end, as sent
+        std::string read;            ///< as the server reads it
+        bool        close;           ///< the server closes the link on it; else the case's disconnect()
+        char const *exists;          ///< what the text says may exist
+        char const *then = "COMMIT"; ///< the next session's first statement, sent twice
     };
     for (auto const &row :
          {Row{"COMMIT, disconnect()", "COMMIT", "COMMIT", false, "may have been committed"},
@@ -14087,7 +14089,10 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
           Row{"a COMMIT later in its string", "INSERT INTO t VALUES (5); COMMIT", "INSERT INTO T VALUES (5); COMMIT", false,
               "may have been committed"},
           Row{"a COMMIT after an E'' literal continued past a newline", "SELECT E'x'\n'\\' ' ; COMMIT", "SELECT E'X'\n'\\' ' ; COMMIT", false,
-              "may have been committed"}}) {
+              "may have been committed"},
+          Row{"COMMIT, then a ROLLBACK", "COMMIT", "COMMIT", false, "may have been committed", "ROLLBACK"},
+          Row{"PREPARE TRANSACTION, then a ROLLBACK", "PREPARE TRANSACTION 'g'", "PREPARE TRANSACTION 'G'", false,
+              "prepared transaction may exist on the server", "ROLLBACK"}}) {
         SCOPED_TRACE(row.name);
         startup_error_test::TxResponder first([row](std::string const &text, int) {
             startup_error_test::Wish w;
@@ -14101,7 +14106,7 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
         auto told = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(
-            startup_error_test::a_block_whose_end_is_in_flight(db, row.end, second.dsn(), {"COMMIT", "COMMIT"}, told));
+            startup_error_test::a_block_whose_end_is_in_flight(db, row.end, second.dsn(), {row.then, row.then}, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&first, &row] { return first.saw(row.read); }, 5s)) << first.read();
         if (!row.close) {
             qb::pg::test::pump_for(10ms);
@@ -14123,9 +14128,10 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
             EXPECT_NE(parts[at].find(row.exists), std::string::npos) << parts[at];
             EXPECT_EQ(parts[at].find("nothing done in that block, the last one of the session, was committed"), std::string::npos) << parts[at];
         }
-        EXPECT_EQ(parts[4].find("IN DOUBT: query rejected"), 0u) << "the next session's COMMIT is refused, never sent: " << parts[4];
-        EXPECT_EQ(parts[5], "ok") << "once: the COMMIT after it goes out";
-        EXPECT_EQ(second.read(), "COMMIT") << second.read();
+        EXPECT_EQ(parts[4].find("IN DOUBT: query rejected"), 0u)
+            << "the next session's " << row.then << " is refused, never sent: " << parts[4];
+        EXPECT_EQ(parts[5], "ok") << "once: the one after it goes out";
+        EXPECT_EQ(second.read(), row.then) << second.read();
         first.release();
         db.disconnect();
         qb::pg::test::pump_for(5ms);
@@ -14159,6 +14165,67 @@ TEST(PgsqlStartupError, AUnitsAndAStreamsEndInFlightWhenTheSessionEndsIsToldItsO
         EXPECT_EQ(told->rfind("IN DOUBT: ", 0), 0u) << *told;
         EXPECT_NE(told->find("may have been committed"), std::string::npos) << *told;
         backend.release();
+    }
+}
+
+// The COMMIT the callback API sends at the end of a block, in flight or answered ROLLBACK when the session ends: in doubt when
+// that block was open; not when the block's own body had committed it -- the COMMIT finds an idle session, and ends nothing --,
+// nor when the server answered it ROLLBACK: the next session's COMMIT is refused with the doubt, or sent (Huly QB-1283).
+TEST(PgsqlStartupError, TheCallbackApisOwnCommitInFlightIsInDoubtOnlyWhereItHadABlockToEnd) {
+    using namespace startup_error_test;
+    struct Row {
+        char const *name;
+        bool        body_commits;
+        bool        rolled_back; ///< the server answers that COMMIT ROLLBACK, then closes the link
+        std::string told;        ///< to the block's error callback
+        bool        next_sent;   ///< the next session's COMMIT goes out
+    };
+    for (auto const &row :
+         {Row{"the block open", false, false, "08007", false}, Row{"committed by its body", true, false, "", true},
+          Row{"answered ROLLBACK, the link lost behind it", false, true, "25P02", true}}) {
+        SCOPED_TRACE(row.name);
+        Script script{
+            say(authentication_ok()),
+            say(ready_for_query()),
+            read_query(),
+            say(together({command_complete("BEGIN"), backend_msg('Z', {'T'})})),
+            read_query(),
+            say(together(
+                {command_complete(row.body_commits ? "COMMIT" : "INSERT 0 1"),
+                 backend_msg('Z', {static_cast<std::uint8_t>(row.body_commits ? 'I' : 'T')})})),
+            read_query()
+        };
+        if (row.rolled_back)
+            script.push_back(say(command_complete("ROLLBACK")));
+        else
+            script.push_back(read_until_closed());
+        Backend     first({script});
+        TxResponder second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        std::string told = "<not told>";
+        db.begin(
+            [&row](qb::pg::detail::Transaction &tr) {
+                tr.execute(row.body_commits ? std::string{"COMMIT"} : insert(4), qb::pg::discard_query, qb::pg::discard_error);
+            },
+            [&told](qb::pg::error::db_error const &e) { told = e.code; });
+        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() == 3; }, 5s));
+        if (!row.rolled_back) {
+            ASSERT_EQ(told, "<not told>") << "the premise: the COMMIT in flight";
+            db.disconnect();
+        }
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return told != "<not told>" && first.ended() && !db.is_connected(); }, 10s));
+        EXPECT_EQ(told, row.told);
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));
+        const auto next = said(qb::io::async::run_sync(db.execute("COMMIT")));
+        if (row.next_sent)
+            EXPECT_EQ(next, "ok");
+        else
+            EXPECT_EQ(next.rfind("IN DOUBT: query rejected", 0), 0u) << next;
+        EXPECT_EQ(second.read(), row.next_sent ? "COMMIT" : "");
+        db.disconnect();
+        qb::pg::test::pump_for(1ms);
     }
 }
 
@@ -15644,7 +15711,8 @@ TEST(PgsqlStartupError, AStringInFlightIsReadWithTheClientEncodingTheSessionHadR
 namespace startup_error_test {
 /// A session that reports `settings`; `ahead` statements answered (BEGIN, then others: a block open); the statement that
 /// sets standard_conforming_strings to `middle`, reported at its end (none when empty); one string read and never
-/// answered, `flight` reported while it is in flight; the link held until the client closes it.
+/// answered, `flight` reported while it is in flight, then "reports_in_flight", which says they were read; the link held
+/// until the client closes it.
 inline Script
 a_session_whose_setting_changes(Settings const &settings, int ahead, std::string const &middle, std::vector<std::string> const &flight) {
     Script script{say(authentication_ok())};
@@ -15667,7 +15735,7 @@ a_session_whose_setting_changes(Settings const &settings, int ahead, std::string
     for (auto const &value : flight)
         reports = together({reports, parameter_status("standard_conforming_strings", value)});
     if (!reports.empty())
-        script.push_back(say(reports));
+        script.push_back(say(together({reports, parameter_status("reports_in_flight", "read")})));
     script.push_back(read_until_closed());
     return script;
 }
@@ -15794,7 +15862,9 @@ TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReported
         const auto         value    = [&db] {
             return std::string{db.parameter_status("standard_conforming_strings").value_or("")};
         };
-        ASSERT_TRUE(qb::pg::test::pump_until([&] { return value() == reported; }, 5s)) << "the premise: the client read the reports";
+        ASSERT_TRUE(qb::pg::test::pump_until(
+            [&] { return value() == reported && (row.flight.empty() || db.parameter_status("reports_in_flight").has_value()); }, 5s))
+            << "the premise: the client read the reports";
         ASSERT_EQ(*told, "<not told>") << "the premise: the string in flight";
         db.disconnect();
         ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
