@@ -508,3 +508,44 @@ TEST(TypeConverterScalarOid, TypeMappingAgreesWithConverterGetOid) {
     EXPECT_EQ(get_type_oid<std::optional<numeric>>(), static_cast<integer>(oid::numeric));
     EXPECT_EQ(get_type_oid<std::optional<integer>>(), static_cast<integer>(oid::int4));
 }
+
+// `int64_t` is `long` on Linux and `long long` on macOS and Windows, where a `long` has 8 bytes and 4. Both are the integer of
+// their size on every platform, one bound or read by a program that names the other type.
+namespace {
+template <typename Long>
+void
+is_the_integer_of_its_size() {
+    using sized = std::conditional_t<sizeof(Long) == sizeof(integer), integer, bigint>;
+    static_assert(type_mapping<Long>::type_oid == type_mapping<sized>::type_oid);
+    static_assert(type_mapping<std::optional<Long>>::type_oid == type_mapping<sized>::type_oid);
+    static_assert(qb::pg::io::traits::has_parser<Long, protocol_data_format::Binary>::value);
+
+    for (const sized value : {std::numeric_limits<sized>::min(), sized{-1}, sized{0}, sized{42}, std::numeric_limits<sized>::max()}) {
+        const Long as_long = value;
+        params     bound(as_long, std::optional<Long>(as_long), std::vector<Long>{as_long, 1});
+        params     expected(value, std::optional<sized>(value), std::vector<sized>{value, 1});
+        EXPECT_EQ(bound.param_types(), expected.param_types());
+        EXPECT_EQ(bound.get(), expected.get());
+
+        const auto [length, octets] = encode_value<Long>(as_long);
+        EXPECT_EQ(length, static_cast<integer>(sizeof(Long)));
+        EXPECT_EQ(TypeConverter<Long>::from_binary(octets), as_long);
+        const std::string text = TypeConverter<sized>::to_text(value);
+        EXPECT_EQ(TypeConverter<Long>::to_text(as_long), text);
+        EXPECT_EQ(TypeConverter<Long>::from_text(text), as_long);
+
+        const std::vector<Long> both{as_long, 1};
+        const std::vector<byte> array      = encode_pg_array<Long>(both);
+        const std::string       array_text = TypeConverter<std::vector<Long>>::to_text(both);
+        EXPECT_EQ(TypeConverter<std::vector<Long>>::get_oid(), TypeConverter<std::vector<sized>>::get_oid());
+        EXPECT_EQ(TypeConverter<std::vector<Long>>::from_binary(array), both);
+        EXPECT_EQ(TypeConverter<std::vector<Long>>::from_text(array_text), both);
+    }
+    EXPECT_THROW((void) TypeConverter<Long>::from_text("9223372036854775808"), error::client_error);
+}
+} // namespace
+
+TEST(TypeConverterScalarOid, LongAndLongLongAreTheIntegerOfTheirSize) {
+    is_the_integer_of_its_size<long>();
+    is_the_integer_of_its_size<long long>();
+}

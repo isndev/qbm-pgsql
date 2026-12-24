@@ -28,6 +28,7 @@
 
 #include "./common.h"
 #include "./param_unserializer.h"
+#include "./type_mapping.h"
 
 namespace qb {
 namespace pg {
@@ -143,6 +144,12 @@ struct has_parser<bigint, pg::protocol_data_format::Text> : std::true_type {};
  */
 template <>
 struct has_parser<bigint, pg::protocol_data_format::Binary> : std::true_type {};
+
+/**
+ * @brief The `long` or `long long` that is not int64 can be parsed as the integer of its size
+ */
+template <pg::protocol_data_format F>
+struct has_parser<detail::other_long, F> : std::true_type {};
 
 /**
  * @brief float (float4) can be parsed from text format

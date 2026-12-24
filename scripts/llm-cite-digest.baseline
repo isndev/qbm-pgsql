@@ -33,8 +33,8 @@ llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:1052-1075	9612faccafbe
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:392-410	cf97dc54b3d5	TypeConverter<qb::wall_time>::to_text(const qb::wall_time &value) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:846-919	6c8d9c83e8f2	decode_pg_numeric(const byte *data, std::size_t size) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1695-1786	a15c49fd30a5	append_pg_array_quoted(std::string &out, std::string_view text) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1842-1846	393396e1e05c	QB_PG_DEFINE_ARRAY_CONVERTER(qb::uuid, static_cast<integer>(oid::uuid...
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_mapping.h:58-63	1d898ef4b879	template <typename T, typename Enable = void>
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1843-1847	393396e1e05c	QB_PG_DEFINE_ARRAY_CONVERTER(qb::uuid, static_cast<integer>(oid::uuid...
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_mapping.h:69-74	1d898ef4b879	template <typename T, typename Enable = void>
 llm/qbm-pgsql.llm.api.md	stats.h:31-31	75254081911a	enum class query_kind : std::uint8_t {
 llm/qbm-pgsql.llm.api.md	stats.h:50-50	96125e55b64b	struct query_info {
 llm/qbm-pgsql.llm.api.md	stats.h:75-75	8db3196a350c	struct stats {
