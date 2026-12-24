@@ -587,7 +587,7 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
         {"timestamptz", oid::timestamptz, qb::pg::test::gt::temporal::ts_2024_03_15, "2024-03-15 14:30:45.123456+00"},
         {"interval", oid::interval, "00000000000000000000000100000000", "1 day"},
         {"int4_array", oid::int4_array, qb::pg::test::gt::array::int4_1_null_3, "{1,NULL,3}"},
-        {"text_array", oid::text_array, qb::pg::test::gt::array::text_apple_banana, "{\"apple\",\"banana\"}"},
+        {"text_array", oid::text_array, qb::pg::test::gt::array::text_apple_banana, "{apple,banana}"},
         {"text_array_null", oid::text_array, "00000001000000010000001900000003000000010000000361206200000003632264ffffffff",
          "{\"a b\",\"c\\\"d\",NULL}"},
         {"uuid_array", oid::uuid_array, "000000010000000100000b8600000002fffffffe0000001000112233445566778899aabbccddeeffffffffff",
@@ -888,35 +888,82 @@ TEST(ResultsetPopulated, JsonSerializationJsonArraysKeepExactElementText) {
     }
 }
 
+// One-dimensional array_send bytes: header, then each element (std::nullopt is SQL NULL).
+static std::string
+array_wire(std::uint32_t element_oid, std::int32_t lower, const std::vector<std::optional<std::string>> &elements) {
+    std::string wire;
+    const auto  put = [&wire](std::uint32_t value) {
+        for (unsigned shift : {24u, 16u, 8u, 0u})
+            wire.push_back(static_cast<char>((value >> shift) & 0xffu));
+    };
+    put(1);
+    put(1);
+    put(element_oid);
+    put(static_cast<std::uint32_t>(elements.size()));
+    put(static_cast<std::uint32_t>(lower));
+    for (const auto &element : elements) {
+        if (!element) {
+            put(0xffffffffu);
+            continue;
+        }
+        put(static_cast<std::uint32_t>(element->size()));
+        wire += *element;
+    }
+    return wire;
+}
+
+TEST(ResultsetPopulated, JsonTextArrays) {
+    const auto project = [](oid type, const std::string &wire) {
+        PopulatedResult pr({"a"}, {{wire}});
+        pr.impl.row_description()[0].type_oid    = type;
+        pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
+        return pr.rs().json()[0]["a"].get<std::string>();
+    };
+    const std::pair<const char *, const char *> elements[] = {
+        {"a", "{a}"},           {"b c", "{\"b c\"}"},   {"", "{\"\"}"},           {"NULL", "{\"NULL\"}"},
+        {"null", "{\"null\"}"}, {"Null", "{\"Null\"}"}, {"nul", "{nul}"},         {"a,b", "{\"a,b\"}"},
+        {"a{b", "{\"a{b\"}"},   {"a}b", "{\"a}b\"}"},   {"a\"b", "{\"a\\\"b\"}"}, {"a\\b", "{\"a\\\\b\"}"},
+        {" a", "{\" a\"}"},     {"a ", "{\"a \"}"},     {"a\tb", "{\"a\tb\"}"},   {"a\nb", "{\"a\nb\"}"},
+        {"é", "{é}"},           {"a;b", "{a;b}"},       {"a'b", "{a'b}"},         {"{}", "{\"{}\"}"},
+        {"_", "{_}"},           {"nULl", "{\"nULl\"}"}, {"NULLx", "{NULLx}"},     {"\r", "{\"\r\"}"},
+        {"\f", "{\"\f\"}"},     {"\v", "{\"\v\"}"},
+    };
+    const auto bytes = [](const char *hex) {
+        const auto data = qb::pg::test::hex_to_bytes(hex);
+        return std::string(data.begin(), data.end());
+    };
+    EXPECT_NO_THROW(EXPECT_EQ(project(oid::text_array, bytes("000000000000000000000019")), "{}"));
+    EXPECT_NO_THROW(EXPECT_EQ(
+        project(oid::text_array, bytes("000000020000000000000019000000020000000100000002000000010000000161000000016200000001630000000164")),
+        "{{a,b},{c,d}}"));
+    EXPECT_NO_THROW(EXPECT_EQ(
+        project(oid::text_array, bytes("000000020000000100000019000000020000000000000002ffffffff0000000161ffffffff000000036220630000000164")),
+        "[0:1][-1:0]={{a,NULL},{\"b c\",d}}"));
+    for (const auto *hex :
+         {"00000002", "000000070000000000000019", "000000010000000000000019000000027fffffff",
+          "0000000200000000000000197fffffff000000017fffffff00000001", "0000000100000000000000190000000100000001fffffffe",
+          "00000001000000000000001900000001000000010000000261", "0000000100000000000000190000000100000001ffffffff00"})
+        EXPECT_THROW((void) project(oid::text_array, bytes(hex)), error::client_error) << hex;
+    EXPECT_THROW((void) project(oid::text_array, array_wire(25, INT32_MAX, {"a", "b"})), error::client_error);
+    EXPECT_EQ(project(oid::text_array, array_wire(25, 1, {})), "{}");
+    for (auto type : {oid::text_array, oid::varchar_array}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        const auto id = type == oid::text_array ? 25u : 1043u;
+        for (const auto &[element, expected] : elements)
+            EXPECT_EQ(project(type, array_wire(id, 1, {element})), expected) << element;
+        EXPECT_EQ(project(type, array_wire(id, 1, {"a", "b c", std::nullopt, ""})), R"({a,"b c",NULL,""})");
+        EXPECT_EQ(project(type, array_wire(id, 0, {"a", "b"})), "[0:1]={a,b}");
+    }
+    EXPECT_EQ(TypeConverter<std::vector<std::string>>::to_text({"a", "b"}), R"({"a","b"})");
+}
+
 // json() writes a binary array's literal in place (Huly QB-1087): no typed vector, no string per
-// element, the bounds first. Every spelling stays what the decode-then-render path wrote -- NULL
+// element, the bounds first. Check each element as PostgreSQL writes it, including NULL
 // elements, lower bounds, the quoting and escaping of TEXT, UUID case, the timestamp formatter on
 // both sides of 1970 and the fractional seconds, every NUMERIC scale and special value as a live
 // server wrote it (gt::numeric), and the integer and float extremes.
 TEST(ResultsetPopulated, JsonSerializationBinaryArraysKeepEverySpelling) {
     using qb::pg::test::hex_to_bytes;
-    // One-dimensional array_send bytes: header, then each element (std::nullopt is SQL NULL).
-    const auto array = [](std::uint32_t element_oid, std::int32_t lower, const std::vector<std::optional<std::string>> &elements) {
-        std::string wire;
-        const auto  put = [&wire](std::uint32_t value) {
-            for (unsigned shift : {24u, 16u, 8u, 0u})
-                wire.push_back(static_cast<char>((value >> shift) & 0xffu));
-        };
-        put(1);
-        put(1);
-        put(element_oid);
-        put(static_cast<std::uint32_t>(elements.size()));
-        put(static_cast<std::uint32_t>(lower));
-        for (const auto &element : elements) {
-            if (!element) {
-                put(0xffffffffu);
-                continue;
-            }
-            put(static_cast<std::uint32_t>(element->size()));
-            wire += *element;
-        }
-        return wire;
-    };
     const auto bytes = [](const char *hex) {
         const auto b = hex_to_bytes(hex);
         return std::optional<std::string>(std::string(b.begin(), b.end()));
@@ -942,22 +989,22 @@ TEST(ResultsetPopulated, JsonSerializationBinaryArraysKeepEverySpelling) {
     for (const auto &golden : qb::pg::test::gt::numeric::specials)
         add_numeric(golden);
     cases.push_back(
-        {"numeric", oid::numeric_array, array(1700, -3, numerics),
+        {"numeric", oid::numeric_array, array_wire(1700, -3, numerics),
          "[-3:" + std::to_string(-3 + static_cast<int>(numerics.size()) - 1) + "]={" + numeric_text + "}"});
 
     cases.push_back(
         {"uuid", oid::uuid_array,
-         array(2950, 1,
-               {bytes("00000000000000000000000000000000"), bytes("ffffffffffffffffffffffffffffffff"), std::nullopt,
-                bytes("550e8400e29b41d4a716446655440000"), bytes("0123456789abcdef0123456789abcdef")}),
+         array_wire(2950, 1,
+                    {bytes("00000000000000000000000000000000"), bytes("ffffffffffffffffffffffffffffffff"), std::nullopt,
+                     bytes("550e8400e29b41d4a716446655440000"), bytes("0123456789abcdef0123456789abcdef")}),
          "{00000000-0000-0000-0000-000000000000,ffffffff-ffff-ffff-ffff-ffffffffffff,NULL,"
          "550e8400-e29b-41d4-a716-446655440000,01234567-89ab-cdef-0123-456789abcdef}"});
 
     cases.push_back(
         {"timestamptz", oid::timestamptz_array,
-         array(1184, 0,
-               {bytes("ffde5dcb74228000"), bytes("fffca2fec4b8ddc1"), std::nullopt, bytes("ffffffffffffffff"), bytes("0000000000000000"),
-                bytes(qb::pg::test::gt::temporal::ts_2024_03_15), bytes("001688e5b1d43fff")}),
+         array_wire(1184, 0,
+                    {bytes("ffde5dcb74228000"), bytes("fffca2fec4b8ddc1"), std::nullopt, bytes("ffffffffffffffff"), bytes("0000000000000000"),
+                     bytes(qb::pg::test::gt::temporal::ts_2024_03_15), bytes("001688e5b1d43fff")}),
          R"([0:6]={"1700-01-01 00:00:00+00","1969-12-31 23:59:59.000001+00",NULL,"1999-12-31 23:59:59.999999+00",)"
          R"("2000-01-01 00:00:00+00","2024-03-15 14:30:45.123456+00","2200-12-31 23:59:59.999999+00"})"});
 
@@ -969,20 +1016,19 @@ TEST(ResultsetPopulated, JsonSerializationBinaryArraysKeepEverySpelling) {
     many_quotes_text += '"';
     cases.push_back(
         {"text", oid::text_array,
-         array(25, 1,
-               {std::string(), std::string("\""), std::string("\\"), std::string("NULL"), std::nullopt, std::string("a,b"), std::string("{x}"),
-                std::string("  sp  "), long_plain, many_quotes, std::string(R"(mixed "q" and \b\)")}),
-         R"({"","\"","\\","NULL",NULL,"a,b","{x}","  sp  ",)" + ('"' + long_plain + '"') + "," + many_quotes_text
-             + R"(,"mixed \"q\" and \\b\\"})"});
+         array_wire(25, 1,
+                    {std::string(), std::string("\""), std::string("\\"), std::string("NULL"), std::nullopt, std::string("a,b"),
+                     std::string("{x}"), std::string("  sp  "), long_plain, many_quotes, std::string(R"(mixed "q" and \b\)")}),
+         R"({"","\"","\\","NULL",NULL,"a,b","{x}","  sp  ",)" + long_plain + "," + many_quotes_text + R"(,"mixed \"q\" and \\b\\"})"});
 
     cases.push_back(
-        {"int8", oid::int8_array, array(20, 1, {bytes("8000000000000000"), bytes("0000000000000000"), bytes("7fffffffffffffff")}),
+        {"int8", oid::int8_array, array_wire(20, 1, {bytes("8000000000000000"), bytes("0000000000000000"), bytes("7fffffffffffffff")}),
          "{-9223372036854775808,0,9223372036854775807}"});
 
     cases.push_back(
         {"float8", oid::float8_array,
-         array(701, 1,
-               {bytes("7ff8000000000000"), bytes("7ff0000000000000"), bytes("fff0000000000000"), std::nullopt, bytes("3ff8000000000000")}),
+         array_wire(701, 1,
+                    {bytes("7ff8000000000000"), bytes("7ff0000000000000"), bytes("fff0000000000000"), std::nullopt, bytes("3ff8000000000000")}),
          "{NaN,Infinity,-Infinity,NULL,1.5}"});
 
     std::vector<std::string> names;

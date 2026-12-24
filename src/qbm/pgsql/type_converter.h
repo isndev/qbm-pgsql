@@ -1718,9 +1718,9 @@ append_pg_array_quoted(std::string &out, std::string_view text) {
 }
 
 /**
- * @brief Append one present array element's PostgreSQL text to `out`, quoted as array_out
- *        quotes it -- the one place that decides it, for render_pg_array_text and for
- *        `results::json()`'s binary arrays.
+ * @brief Append a present element of a typed array parameter to `out`.
+ *        The binary TEXT and VARCHAR projections in results::json() use PostgreSQL's
+ *        conditional quoting instead.
  * @details Every string element is quoted (with `\` and `"` escaped), so it round-trips
  *          whatever it holds. Timestamp and JSON/JSONB text is quoted too: their whitespace,
  *          delimiters and JSON `null` are element content, not array syntax; a timestamp's
