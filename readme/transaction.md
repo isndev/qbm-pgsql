@@ -469,7 +469,7 @@ The unit is lazy -- nothing of it runs before it is awaited -- and it owns its b
 callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be
 gone before the unit runs. `std::ref` shares the caller's object instead: it must then live until the last call.
 A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or move it in.
-<!-- src: src/qbm/pgsql/with_transaction.h:255-269 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:255-281 -->
 
 To abort a block from a statement failure without a noisy throw, raise `transaction_abort{reply.error()}` — the scope
 rolls back and you get a failed `Reply` instead of an attempted `COMMIT` on an aborted transaction:

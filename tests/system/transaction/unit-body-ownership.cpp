@@ -12,9 +12,10 @@
  * `with_transaction(db, body)` is lazy: nothing of it runs before it is awaited. A unit kept -- `auto unit =
  * with_transaction(db, [..] {..});` -- and awaited a statement later is as safe as one awaited in its own expression:
  * the unit's frame owns the body by the rule of the callback statements -- a temporary moved in, a name copied,
- * `std::ref` shared, a name whose type cannot be copied kept by reference. Through 3.3.0 the frame kept a reference
- * to every one of them, and a temporary ends with its expression. A body is a coroutine: it reads its captures out of
- * the object it was called on, at each of its resumptions.
+ * `std::ref` shared; kept by reference a name whose type cannot be copied or whose class is polymorphic and not final,
+ * and a body a frame cannot move into itself. Through 3.3.0 the frame kept a reference to every one of them, and a
+ * temporary ends with its expression. A body is a coroutine: it reads its captures out of the object it was called on,
+ * at each of its resumptions.
  *
  * The unit runs on a root that has no server, on the thread's event loop: its BEGIN, its body's statement and its
  * COMMIT are answered by hand, in the order the unit queues them. No daemon, no socket, no wait on a time.
@@ -25,6 +26,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <gtest/gtest.h>
 #include <qb/io/async.h>
@@ -195,6 +197,79 @@ struct PinnedBody {
     }
 };
 
+/// A body that copies and cannot be moved: no frame can take it from the parameter it is given in.
+struct CopiedOnlyBody {
+    Counts *counts;
+    int     value;
+
+    CopiedOnlyBody(Counts &c, int v)
+        : counts(&c)
+        , value(v) {}
+    CopiedOnlyBody(CopiedOnlyBody const &other)
+        : counts(other.counts)
+        , value(other.value) {
+        ++counts->copies;
+    }
+    CopiedOnlyBody(CopiedOnlyBody &&) = delete;
+
+    async::task<int>
+    operator()(Transaction &tr) {
+        ++counts->calls;
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? value : -1;
+    }
+};
+
+/// A body that is a polymorphic class: a copy made through a reference to it may be a slice.
+struct BaseBody {
+    int copies = 0;
+
+    BaseBody() = default;
+    BaseBody(BaseBody const &other)
+        : copies(other.copies + 1) {}
+    virtual ~BaseBody() = default;
+
+    virtual async::task<int>
+    operator()(Transaction &tr) {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 1 : -1;
+    }
+};
+
+/// The class a base reference really names.
+struct DerivedBody : BaseBody {
+    async::task<int>
+    operator()(Transaction &tr) override {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 2 : -1;
+    }
+};
+
+/// A caller that awaits a unit in the expression that makes it, of a body that can be neither copied nor moved: the
+/// form of 3.3.0, where the body is a temporary of that expression.
+async::task<void>
+await_in_its_expression(Transaction &root, bool with_mode, Seen *seen) {
+    // Two statements, not the two arms of one `?:`: g++ 14.2 runs both arms of a conditional that awaits in each.
+    qb::pg::Reply<int> reply = qb::pg::Reply<int>::failure(qb::pg::error::db_error{"not awaited"});
+    if (with_mode)
+        reply = co_await with_transaction(root, transaction_mode{}, PinnedBody(21));
+    else
+        reply = co_await with_transaction(root, PinnedBody(21));
+    seen->ok = reply.ok();
+    if (reply.ok())
+        seen->value = reply.result();
+    seen->done = true;
+}
+
+// What the unit's frame keeps, as a type.
+using qb::pg::detail::kept_body_t;
+static_assert(std::is_same_v<kept_body_t<CountedBody>, CountedBody>, "a temporary: itself, moved in");
+static_assert(std::is_same_v<kept_body_t<CountedBody &>, CountedBody>, "a name: a copy");
+static_assert(std::is_same_v<kept_body_t<PinnedBody &>, PinnedBody &>, "a name that cannot be copied: the reference");
+static_assert(std::is_same_v<kept_body_t<BaseBody &>, BaseBody &>, "a polymorphic class that is not final, by name: the reference");
+static_assert(std::is_same_v<kept_body_t<CopiedOnlyBody &>, CopiedOnlyBody &>, "a name no frame can move into itself: the reference");
+static_assert(std::is_same_v<kept_body_t<PinnedBody>, PinnedBody &&>, "a temporary no frame can move into itself: the reference");
+
 /// Each case by both overloads: `with_transaction(db, body)` and `with_transaction(db, mode, body)`.
 class UnitBody : public ::testing::TestWithParam<bool> {
 protected:
@@ -242,6 +317,7 @@ TEST_P(UnitBody, MadeFromANameAndAwaitedLaterOwnsACopyOfItsBody) {
         auto named = std::make_unique<CountedBody>(counts, 7);
         auto unit  = unit_of(root, GetParam(), *named);
         EXPECT_EQ(counts.copies, 1) << "the unit keeps the caller's object, not one of its own";
+        EXPECT_EQ(counts.moves, 1) << "the copy, moved into the frame";
         named.reset();
         EXPECT_EQ(counts.alive, 1) << "the unit's body ended with the caller's";
         await_and_run(std::move(unit));
@@ -258,7 +334,7 @@ TEST_P(UnitBody, ATemporaryBodyIsMovedInNeverCopied) {
     {
         auto unit = unit_of(root, GetParam(), CountedBody(counts, 9));
         EXPECT_EQ(counts.copies, 0);
-        EXPECT_GE(counts.moves, 1);
+        EXPECT_EQ(counts.moves, 2) << "into the coroutine's parameter, then into its frame: what a unit costs against 3.3.0";
         EXPECT_EQ(counts.alive, 1);
         await_and_run(std::move(unit));
     }
@@ -286,6 +362,46 @@ TEST_P(UnitBody, ANamedBodyThatCannotBeCopiedIsKeptByReference) {
     await_and_run(unit_of(root, GetParam(), pinned));
     EXPECT_EQ(seen.value, 13);
     EXPECT_EQ(pinned.calls, 1);
+}
+
+// The most ordinary edit there is: the lambda given a name, constant, in a scope that ends before the unit is awaited.
+TEST_P(UnitBody, MadeFromAConstantNamedLambdaOwnsACopyOfIt) {
+    async::task<qb::pg::Reply<int>> unit = [this] {
+        const auto body = [first = std::make_shared<int>(40), text = std::string(64, 'x')](Transaction &tr) -> async::task<int> {
+            const auto reply = co_await tr.execute("SELECT 1");
+            co_return reply.ok() ? *first + static_cast<int>(text.size()) : -1;
+        };
+        return unit_of(root, GetParam(), body);
+    }();
+    await_and_run(std::move(unit));
+    EXPECT_TRUE(seen.ok) << seen.said;
+    EXPECT_EQ(seen.value, 104);
+}
+
+// A reference to a base class names an object of another: kept by reference, the derived class answers.
+TEST_P(UnitBody, ABaseClassBodyGivenByNameIsAnsweredByTheDerivedClass) {
+    DerivedBody derived;
+    BaseBody   &base = derived;
+    await_and_run(unit_of(root, GetParam(), base));
+    EXPECT_EQ(seen.value, 2) << "the base class answered for the derived one";
+}
+
+// What compiled against 3.3.0 compiles: a body no frame can move into itself stays the reference it was.
+TEST_P(UnitBody, ANamedBodyThatCopiesAndCannotMoveIsKeptByReference) {
+    Counts         counts;
+    CopiedOnlyBody named(counts, 17);
+    await_and_run(unit_of(root, GetParam(), named));
+    EXPECT_EQ(seen.value, 17);
+    EXPECT_EQ(counts.copies, 0);
+    EXPECT_EQ(counts.calls, 1);
+}
+
+TEST_P(UnitBody, ATemporaryBodyThatCannotMoveIsAwaitedInItsExpression) {
+    async::coro_scheduler().spawn(await_in_its_expression(root, GetParam(), &seen));
+    run_to_the_end(root, seen);
+    async::coro_scheduler().recycle();
+    EXPECT_TRUE(seen.ok);
+    EXPECT_EQ(seen.value, 21);
 }
 
 // A body that throws after its resumption: what it threw is built from its captures.
