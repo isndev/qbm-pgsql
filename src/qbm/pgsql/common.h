@@ -178,7 +178,7 @@ enum class channel_binding_mode {
 struct connection_options {
     dbalias     alias;                                      /**< Database alias for convenient reference */
     std::string schema;                                     /**< Database connection schema. Currently supported are tcp and
-                                                               socket */
+                                                               socket (or unix, the same) */
     std::string uri;                                        /**< Database connection URI. `host:port` for tcp, `/path/to/file`
                                                                for socket */
     std::string  database;                                  /**< Database name to connect to */
@@ -258,7 +258,7 @@ struct connection_options {
      * "aliasname=tcp://user:password@localhost:5432[database]"_pg;
      * // SSL connection over TCP
      * opts = "ssl://localhost:5432[database]"_pg;
-     * // Connection via UNIX socket
+     * // Connection via UNIX socket (`unix://` is the same)
      * opts = "socket:///tmp/.s.PGSQL.5432[database]"_pg;
      * @endcode
      *
@@ -282,6 +282,11 @@ struct connection_options {
 };
 
 namespace detail {
+/// Whether a scheme is a Unix socket's: `socket`, or `unix`, the name qb-io knows it by (Huly QB-1283).
+[[nodiscard]] inline bool
+unix_socket(std::string_view scheme) noexcept {
+    return scheme == "socket" || scheme == "unix";
+}
 /// require_auth's methods, one bit each (libpq's names) (Huly QB-1283).
 inline constexpr std::uint8_t auth_password = 1, auth_md5 = 2, auth_scram = 4, auth_gss = 8, auth_sspi = 16, auth_none = 32, auth_oauth = 64;
 /// The methods a require_auth list accepts -- every one when it is empty -- by libpq's rules; `refusal` gets the words
@@ -680,7 +685,7 @@ qb::pg::dbalias operator""_db(const char *str, size_t n);
  * connection_options opts = "aliasname=tcp://user:password@localhost:5432[database]"_pg;
  * // SSL connection over TCP
  * opts = "ssl://localhost:5432[database]"_pg;
- * // Connection via UNIX socket
+ * // Connection via UNIX socket (`unix://` is the same)
  * opts = "socket:///tmp/.s.PGSQL.5432[database]"_pg;
  * @endcode
  *

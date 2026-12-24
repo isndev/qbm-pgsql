@@ -138,7 +138,7 @@ to_string(transaction_mode const &val) {
  * the following formats:
  * - "aliasname=tcp://user:password@localhost:5432[database]"
  * - "ssl://localhost:5432[database]"
- * - "socket:///tmp/.s.PGSQL.5432[database]"
+ * - "socket:///tmp/.s.PGSQL.5432[database]", or "unix://...", the same
  *
  * The parser extracts the connection parameters (alias, schema, user, password,
  * URI, and database name) from the string and populates a connection_options
@@ -252,7 +252,7 @@ struct connect_string_parser {
     /// A socket's path, which begins with `/`: the one place before the `[` that keeps a `=` (Huly QB-1283).
     [[nodiscard]] static bool
     socket_path(connection_options const &opts, std::string const &text) noexcept {
-        return opts.schema == "socket" && text.rfind('/', 0) == 0;
+        return detail::unix_socket(opts.schema) && text.rfind('/', 0) == 0;
     }
 
     /// The host and port, read before the `[`: a `?` list there would be dropped, as a `=` would in a host name -- refused,
@@ -266,7 +266,7 @@ struct connect_string_parser {
         if (host.find('=') != std::string::npos && !socket_path(opts, host))
             throw std::runtime_error("invalid connection string: a '=' in the host and port -- a '=' is kept only in the user, the "
                                      "password and a socket's path that begins with '/'");
-        if (opts.schema != "socket" && std::count(host.begin(), host.end(), ':') >= 2) {
+        if (!detail::unix_socket(opts.schema) && std::count(host.begin(), host.end(), ':') >= 2) {
             const auto        last    = host.rfind(':');
             const std::string port    = host.substr(last + 1);
             const bool        address = ipv6_literal(host.substr(0, last));

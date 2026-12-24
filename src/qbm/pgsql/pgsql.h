@@ -1324,7 +1324,7 @@ private:
                 sock.emplace(std::move(s));
                 qb::io::async::resume_via_current(handle);
             };
-            const qb::io::uri connect_uri{db.conn_opts_.schema + "://" + db.conn_opts_.uri};
+            const qb::io::uri connect_uri = db.server_uri_();
             if constexpr (transport_sock::is_secure()) {
 #ifdef QB_HAS_SSL
                 // PostgreSQL negotiates TLS in-band (the cleartext SSLRequest packet) BEFORE
@@ -4223,7 +4223,7 @@ public:
         auto const &now = conn_opts_;
         // Whose keepalive to compare with: when `opts` carries what enable_keepalive() set, its own.
         auto const &set = _keepalive == keepalive_settings{opts.keepalive_interval, opts.keepalive_idle, opts.keepalive_probes} ? opts : now;
-        return opts.schema != now.schema                                  ? "schema"
+        return !same_scheme_(opts.schema, now.schema)                     ? "schema"
                : opts.uri != now.uri                                      ? "uri"
                : opts.database != now.database                            ? "database"
                : opts.user != now.user                                    ? "user"
@@ -4239,6 +4239,12 @@ public:
                : opts.channel_binding != now.channel_binding              ? "channel_binding"
                : !same_require_auth_(opts.require_auth, now.require_auth) ? "require_auth"
                                                                           : nullptr;
+    }
+
+    /// The two spellings of a Unix socket's scheme are one.
+    [[nodiscard]] static bool
+    same_scheme_(std::string const &a, std::string const &b) noexcept {
+        return a == b || (detail::unix_socket(a) && detail::unix_socket(b));
     }
 
     /// Two require_auth lists that parse to the same methods -- order and blanks make no difference -- are equal.
@@ -5365,7 +5371,7 @@ public:
         // Plain TCP / unix socket to the same endpoint (scheme resolved by tcp::socket;
         // an ssl:// endpoint connects plaintext here — the TLS layer is skipped).
         qb::io::tcp::socket sock;
-        if (sock.connect(qb::io::uri{conn_opts_.schema + "://" + conn_opts_.uri}, t_out) != 0)
+        if (sock.connect(server_uri_(), t_out) != 0)
             return false;
         const int n = qb::io::socket::send_n(sock.native_handle(), pkt.data(), static_cast<int>(pkt.size()), t_out);
         sock.disconnect();
@@ -5407,7 +5413,7 @@ public:
         // SSLRequest exchange or the TLS handshake failed -- through the generic callback bridge. The
         // step reads the database's options itself (URI; TLS context when secure); nothing of `this` after.
         auto sock = co_await qb::io::async::async_awaiter<transport_sock>([this, t_out](std::function<void(transport_sock)> complete) {
-            const qb::io::uri uri{conn_opts_.schema + "://" + conn_opts_.uri};
+            const qb::io::uri uri     = server_uri_();
             auto              deliver = [complete](transport_sock &&s) mutable {
                 complete(std::move(s));
             };
@@ -5590,6 +5596,13 @@ private:
             this->push_transaction(std::move(point));
         } catch (...) { // the point the throw destroyed gave its hold back
         }
+    }
+
+    /// The server's address for qb-io, wherever the client dials it: a Unix socket is `unix` there, however the options
+    /// spell it; they keep what the program wrote (Huly QB-1283).
+    [[nodiscard]] qb::io::uri
+    server_uri_() const {
+        return qb::io::uri{(detail::unix_socket(conn_opts_.schema) ? "unix" : conn_opts_.schema) + "://" + conn_opts_.uri};
     }
 
     struct keepalive_settings {

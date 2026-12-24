@@ -176,6 +176,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`socket://` connects, as `unix://` does (Huly QB-1283).** The documents give a Unix socket as
+  `socket:///tmp/.s.PGSQL.5432[db]`; the string parsed and no connection was ever made, qb-io knowing that scheme as
+  `unix` alone, which no document named. The two spellings are now one: at each place the client dials -- a connection, a
+  reconnection run, `cancel()`, `cancel_async()` --, on a ready connection given options, and in the string, where a path
+  that begins with `/` keeps its `=` and its `:` by either (a path with two `:`, as a Cloud SQL proxy's
+  `/cloudsql/project:region:instance/.s.PGSQL.5432`, is no IPv6 address). `connection_options::schema` keeps the spelling
+  the program wrote. Cases: `AUnixSocketIsDialledByEitherSpellingOfItsScheme`,
+  `AUnixSocketsPathIsKeptByEitherSpellingOfItsScheme`, and on the server's own socket
+  `AUnixSocketIsReachedByEitherSpellingOfItsScheme`.
+
 - **The keepalive `enable_keepalive()` asks for holds over a `connect()` given a string or options (Huly QB-1283).**
   Set before `connect(dsn)`, as `readme/connection.md` shows it, or before `connect(options)`, `connect_with_retry()` or
   an adoption given either, it was lost: the options taken put their own keepalive in its place, none for a string. The
