@@ -16,7 +16,7 @@ llm/qbm-pgsql.llm.api.md	metrics.h:21-21	e2387997aabf	void describe(snapshot &sn
 llm/qbm-pgsql.llm.api.md	pgsql.h:5500-5501	174bc1d30cbd	bool
 llm/qbm-pgsql.llm.api.md	pgsql.h:5545-5546	14276ca02568	[[nodiscard]] qb::io::async::task<bool>
 llm/qbm-pgsql.llm.api.md	pgsql.h:5601-5612	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
-llm/qbm-pgsql.llm.api.md	qbm/pgsql/src/qbm/pgsql/pgsql.h:6556-6556	3e2a63be5571	using results = detail::resultset;
+llm/qbm-pgsql.llm.api.md	qbm/pgsql/src/qbm/pgsql/pgsql.h:6557-6557	3e2a63be5571	using results = detail::resultset;
 llm/qbm-pgsql.llm.api.md	queries.h:349-349	ab6ca6aa9ac4	using PreparedQueryStorage = PreparedStorage;
 llm/qbm-pgsql.llm.api.md	queries.h:89-89	e0fb44c50b81	class PreparedStorage {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/commands.h:1548-1555	66990ac08294	Transaction::notify(std::string_view channel, std::string_view payloa...
@@ -28,7 +28,7 @@ llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:2768-2785	d30fc447582e	finish_cop
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:4060-4076	e5d1a2f5a413	on_copy_data(message &msg) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:5186-5195	ffc7f5e94922	copy_out(std::string sql, std::function<void(std::string_view)> sink) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/resultset.cpp:424-500	c46dba93262f	append_binary_array_bounds(std::string &out, std::span<const std::byt...
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/transaction.h:940-952	371ffdb8d432	template <typename CB_SUCCESS, typename CB_ERROR>
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/transaction.h:941-953	371ffdb8d432	template <typename CB_SUCCESS, typename CB_ERROR>
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:138-212	c7dbcc4a91dd	TypeConverter<qb::wall_time>::to_text(const qb::wall_time &value) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:681-758	b4793b1bc9ab	decode_pg_numeric(const byte *data, std::size_t size) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:891-914	9612faccafbe	TypeConverter<numeric>::from_binary(std::span<const byte> buffer) {
