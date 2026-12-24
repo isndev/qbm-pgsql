@@ -253,43 +253,42 @@ pg_float_text_is_halfway(Float magnitude, std::uint64_t digits, int exp10) {
 // neighbour, which reads back as the value only because a tie goes to the even one. 1e23 is that
 // for a float8, and the server writes 9.999999999999999e+22. Such a decimal is shorter than the
 // value only as an integer with a trailing zero, so the value is 2^(digits+1) at least and its
-// text is scientific with a positive exponent. The server then writes the shortest decimal
-// strictly between the two halfway points, the nearest to the value: that is the value rounded to
-// one digit more at a time, until the result is no longer the halfway point itself. (A length
-// that has a decimal strictly inside rounds the value to it; max_digits10 digits always have one.)
+// text is scientific with a positive exponent.
 template <typename Float>
+requires(std::is_same_v<Float, float> || std::is_same_v<Float, double>)
 QB_NOINLINE QB_COLD std::string_view
 pg_large_float_text(Float value, char (&buf)[64]) {
     const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
     if (ec != std::errc{})
         throw error::client_error("failed to format floating-point value as text");
 
-    // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
-    struct decimal {
-        std::uint64_t digits   = 0;
-        int           count    = 0;
-        int           exponent = 0;
-    };
-    const auto read = [&buf, negative = std::signbit(value)](const char *last) {
-        decimal     text;
-        const char *p = buf + negative;
-        for (; *p != 'e'; ++p) {
-            if (*p != '.') {
-                text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
-                ++text.count;
-            }
+    // Read the shortest scientific text once, skipping the sign and the decimal point.
+    const char   *first    = buf + std::signbit(value);
+    const char   *p        = first;
+    std::uint64_t digits   = 0;
+    int           count    = 0;
+    int           exponent = 0;
+    for (; p != end && *p != 'e'; ++p) {
+        if (*p != '.') {
+            digits = digits * 10 + static_cast<std::uint64_t>(*p - '0');
+            ++count;
         }
-        std::from_chars(p + 2, last, text.exponent);
-        return text;
-    };
-    const decimal shortest = read(end);
-    const char   *last     = end;
-    if (pg_float_text_is_halfway(std::abs(value), shortest.digits, shortest.exponent - (shortest.count - 1))) {
-        std::uint64_t halfway = shortest.digits;
-        for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
-            halfway *= 10; // the halfway point, written with `count` digits
-            last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
-            if (read(last).digits != halfway)
+    }
+    if (end - p < 3 || std::from_chars(p + 2, end, exponent).ec != std::errc{})
+        throw error::client_error("failed to read floating-point exponent");
+
+    const char *last = end;
+    if (pg_float_text_is_halfway(std::abs(value), digits, exponent - (count - 1))) {
+        // The midpoint is on every finer grid. Until the step is smaller than the gap
+        // between floats, rounding gives that same midpoint padded with zeros. Then the
+        // error is less than half the gap and the last digit cannot be a redundant zero.
+        //
+        // For n digits the step exceeds |value| * 10^-n. The gap is at most |value| * 2^(1-p)
+        // for p binary digits. So at least 7 or 16 digits are needed, at most 9 or 17.
+        using limits = std::numeric_limits<Float>;
+        for (int n = std::max(count + 1, limits::digits10 + 1); n <= limits::max_digits10; ++n) {
+            last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, n - 1).ptr;
+            if (first[n] != '0') // n digits and a decimal point
                 break;
         }
     }
