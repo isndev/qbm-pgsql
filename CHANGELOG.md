@@ -92,17 +92,29 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
-- **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`,
-  `success`, `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and
-  `with_transaction` copy a callable given by name, as `std::thread` and `std::bind` do, and move in one given as a
-  temporary or by `std::move`, as 3.3.0 does. A 3.3.0 program can see two things change. A callable with state of its
-  own -- a hand-written functor, a `mutable` lambda given twice -- no longer shares that state with the caller's
-  object: `std::ref(cb)` shares it, and the object must then live until the last call. A callable whose type declares
-  a copy it cannot make -- a closure that holds a `std::vector<std::unique_ptr<T>>` -- no longer compiles when given
-  by name: give it by `std::move(cb)` or `std::ref(cb)`. Kept by reference, as in 3.3.0: a named callable whose type
-  cannot be copied, or is a polymorphic class that is not final (a copy could slice it) -- keep it alive until its
-  last call, or move it in. The success callable of `listen`, `unlisten` and `unlisten_all`, which 3.3.0 already
-  copied, is untouched: copied as the type named, whatever that type.
+- **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
+  `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and `with_transaction` copy a
+  callable given by name, as `std::thread` and `std::bind` do, and move in one given as a temporary or by `std::move`
+  -- as the statements of 3.3.0 do, where `with_transaction` keeps a reference to that one too. The copy has the type
+  the name has, const included, and is made by the call, which throws what the copy throws and queues nothing. A 3.3.0
+  program can see two things change. A callable with state of its own -- a hand-written functor, a `mutable` lambda
+  given twice -- no longer shares that state with the caller's object: `std::ref(cb)` shares it, and the object must
+  then live until the last call. A callable whose type declares a copy it cannot make -- a closure that holds a
+  `std::vector<std::unique_ptr<T>>` -- no longer compiles when given by name: give it by `std::move(cb)` or
+  `std::ref(cb)`. Kept by reference, as in 3.3.0: a named callable whose type cannot be built from the name -- no
+  usable copy; a function --, or is a polymorphic class that is not final (a copy could slice it) -- keep it alive
+  until its last call, or move it in. `with_transaction` also keeps by reference, by name or as a temporary, a body its
+  coroutine frame cannot take by value (a copy or a move that is `explicit` or deleted, a const object that only moves,
+  a type that copies and does not move), a body moved in whose class is polymorphic and not final, and one aligned past
+  a cache line: such a body, and whatever it reads, lives until the unit has ended -- await the unit in its own
+  expression, or keep the body alive. A statement destroys its copy with its node, whose destructor is `noexcept`: a
+  copy whose own destructor throws there ends the program. The success callable of `listen`, `unlisten` and
+  `unlisten_all`, which 3.3.0 already copied, is untouched: copied as the type named, whatever that type.
+- **A file form and a notification report the file or the channel, nothing else (Huly QB-1284).** `execute_file`,
+  `prepare_file`, `notify`, `listen` and `unlisten` call their error callback, and throw their own error, for a file
+  that cannot be read or a channel that is refused. What the statement throws as it is queued -- a callable's copy or
+  move that throws -- propagates as it is, and no callback is called for it; the file forms of 3.3.0 report it as
+  `Error reading SQL file` and call the error callback.
 - **PostgreSQL reads group small fragments (Huly QB-1283).** The client decodes the length once, checks the
   connection's limit as soon as the header arrives and waits for 256 bytes or the complete frame, whichever comes
   first. It copies that prefix and appends only new bytes up to the end of the frame. A handler can retain the
@@ -187,10 +199,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A callable given by name is alive when its statement calls it (Huly QB-1284).** 3.3.0 keeps a reference to it:
   `auto cb = [...] {...}; db.execute(sql, cb);` in a function that returns before the answer -- in an actor, almost
-  every call -- calls a dead object, on every callback overload. `with_transaction` keeps a reference to its body, a
-  temporary included: `auto unit = with_transaction(db, [...] {...});` awaited a statement later runs a closure that
-  has ended. The statement and the unit now own what they are given (see Changed), on every path that calls or drops
-  it: an answer, a refusal inside the call, a block rolled back, a callback that throws, the session's end.
+  every call -- calls a dead object, for every callable of the callback API but the success callable of `listen`,
+  `unlisten` and `unlisten_all`, which 3.3.0 copies. `with_transaction` keeps a reference to its body, a temporary
+  included: `auto unit = with_transaction(db, [...] {...});` awaited a statement later runs a closure that has ended.
+  The statement and the unit now own what they are given, but for what Changed lists as kept by reference, on every
+  path that calls or drops it: an answer, a refusal inside the call, a block rolled back, a callback that throws, the
+  session's end.
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
   after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
   anything of it left: an unregistered prepared statement, the COMMIT of a block lost with its session -- whose error

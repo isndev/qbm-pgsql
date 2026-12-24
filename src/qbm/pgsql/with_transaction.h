@@ -290,12 +290,13 @@ using kept_body_t = std::conditional_t<frame_can_own_v<F>, std::remove_cv_t<kept
  * @details A unit is lazy -- nothing of it runs before it is awaited --, and `auto unit = with_transaction(db, [..] {..});`
  *          awaited a statement later is as legal as a unit awaited in its own expression. So this frame keeps the body as
  *          every function that calls a callable later keeps it (kept_body_t): a temporary moved in, a name copied, by
- *          reference a name that cannot be copied or whose class is polymorphic and not final. Through 3.3.0 it kept a
- *          reference to all of them, and a temporary ends with its expression. The cost against 3.3.0: the body moved
- *          twice for a temporary -- into this parameter, then into the frame --, copied then moved for a name; no frame
- *          more. A body that is itself a coroutine reads its captures out of the object it was called on: that object is
- *          this frame's parameter, destroyed after the awaited unit and, inside it, the body's own frame. The body is
- *          called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for a temporary.
+ *          reference what no frame can own (frame_can_own_v). Through 3.3.0 it kept a reference to all of them, and a
+ *          temporary ends with its expression. The cost against 3.3.0: the body moved twice for a temporary -- into this
+ *          parameter, then into the frame --, copied then moved for a name, when the unit is made, where a copy that
+ *          throws is thrown; no frame more. A body that is itself a coroutine reads its captures out of the object it
+ *          was called on: that object is this frame's parameter, destroyed after the awaited unit and, inside it, the
+ *          body's own frame. The body is called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for
+ *          a temporary, a const object where it was const -- the frame's copy carries none, std::forward gives it back.
  */
 template <typename T, typename F>
 qb::io::async::task<::qb::pg::Reply<T>>
@@ -347,12 +348,17 @@ namespace qb::pg {
  *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
  *           is unknown; its COMMIT answered, that answer.
  * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`). The unit owns it, so that a
- *          unit kept and awaited later is as safe as one awaited in its own expression: a callable given as a
+ *          unit kept and awaited later is as safe as one awaited in its own expression. A callable given as a
  *          temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone
- *          before the unit runs. `std::ref` shares the caller's object instead: it must then live until the last
- *          call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that
- *          is not final (a copy could slice it): keep it alive until its last call, or move it in. A body that is a
- *          coroutine lambda reads its captures out of that owned object.
+ *          before the unit runs. The copy and the move are made by the call that makes the unit, which throws what
+ *          they throw. `std::ref` shares the caller's object instead. Kept by reference, as in 3.3.0, by name or as a
+ *          temporary: a body the coroutine frame cannot take by value (a copy or a move that is `explicit` or deleted,
+ *          a const object that only moves, a type that copies and does not move), one whose class is polymorphic and
+ *          not final (a copy could slice it), one aligned past a cache line, and a function. A body kept by reference,
+ *          and whatever it reads, lives until the unit has ended -- completed or destroyed --, not until its last
+ *          call: await such a unit in its own expression, or keep its body alive. An owned body runs as the unit's own
+ *          copy: a view it returns into itself ends with the unit. A body that is a coroutine lambda reads its
+ *          captures out of the object it runs as, at each resumption.
  */
 template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>

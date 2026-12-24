@@ -1161,13 +1161,15 @@ namespace qb::pg::detail {
 // --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
 // unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
 // QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
-// object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the
-// last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that is
-// not final (a copy could slice it): keep it alive until its last call, or move it in. One callable is outside these
-// two cases, as 3.3.0 already copied it whatever its type: the success callable of listen, unlisten and unlisten_all,
-// copied as the type named -- a reference there would take a program that worked into freed memory --, and refused at
-// compile time when it cannot be copied: move it in. A callable is destroyed with its statement: answered, refused, or
-// dropped with the connection.
+// object may be gone before the answer --, with the type the name has, const included: a const name is called as a
+// const object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares
+// the caller's object instead: it must then live until the last call. A named callable is kept by reference when its
+// type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that is not final (a
+// copy could slice it): keep it alive until its last call, or move it in. One callable is outside these two cases, as
+// 3.3.0 already copied it whatever its type: the success callable of listen, unlisten and unlisten_all, copied as the
+// type named -- a reference there would take a program that worked into freed memory --, and refused at compile time
+// when it cannot be copied: move it in. A callable is destroyed with its statement -- answered, refused, or dropped
+// with the connection --, whose destructor is noexcept: a copy whose own destructor throws there ends the program.
 
 /**
  * @brief Begins a new transaction with success and error callbacks
