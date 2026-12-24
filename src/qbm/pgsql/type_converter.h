@@ -269,42 +269,47 @@ pg_float_text(Float value, char (&buf)[64]) {
     const auto [end, ec]      = std::to_chars(buf, buf + sizeof(buf), value, plain ? std::chars_format::fixed : std::chars_format::scientific);
     if (ec != std::errc{})
         throw error::client_error("failed to format floating-point value as text");
-    // From here on every value is an integer two apart at least; a plain text never gets this far.
-    constexpr Float halfway_from = static_cast<Float>(std::uint64_t{1} << (std::numeric_limits<Float>::digits + 1));
-    static_assert(limit < halfway_from);
-    if (magnitude < halfway_from)
-        return {buf, static_cast<std::size_t>(end - buf)};
 
-    // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
-    struct decimal {
-        std::uint64_t digits   = 0;
-        int           count    = 0;
-        int           exponent = 0;
-    };
-    const auto read = [&buf, negative = std::signbit(value)](const char *last) {
-        decimal     text;
-        const char *p = buf + negative;
-        for (; *p != 'e'; ++p) {
-            if (*p != '.') {
-                text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
-                ++text.count;
+    if constexpr (std::is_same_v<Float, float> || std::is_same_v<Float, double>) {
+        // From here on every value is an integer two apart at least; a plain text never gets this far.
+        constexpr Float halfway_from = static_cast<Float>(std::uint64_t{1} << (std::numeric_limits<Float>::digits + 1));
+        static_assert(limit < halfway_from);
+        if (magnitude < halfway_from)
+            return {buf, static_cast<std::size_t>(end - buf)};
+
+        // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
+        struct decimal {
+            std::uint64_t digits   = 0;
+            int           count    = 0;
+            int           exponent = 0;
+        };
+        const auto read = [&buf, negative = std::signbit(value)](const char *last) {
+            decimal     text;
+            const char *p = buf + negative;
+            for (; *p != 'e'; ++p) {
+                if (*p != '.') {
+                    text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
+                    ++text.count;
+                }
+            }
+            std::from_chars(p + 2, last, text.exponent);
+            return text;
+        };
+        const decimal shortest = read(end);
+        const char   *last     = end;
+        if (pg_float_text_is_halfway(magnitude, shortest.digits, shortest.exponent - (shortest.count - 1))) {
+            std::uint64_t halfway = shortest.digits;
+            for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
+                halfway *= 10; // the halfway point, written with `count` digits
+                last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
+                if (read(last).digits != halfway)
+                    break;
             }
         }
-        std::from_chars(p + 2, last, text.exponent);
-        return text;
-    };
-    const decimal shortest = read(end);
-    const char   *last     = end;
-    if (pg_float_text_is_halfway(magnitude, shortest.digits, shortest.exponent - (shortest.count - 1))) {
-        std::uint64_t halfway = shortest.digits;
-        for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
-            halfway *= 10; // the halfway point, written with `count` digits
-            last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
-            if (read(last).digits != halfway)
-                break;
-        }
+        return {buf, static_cast<std::size_t>(last - buf)};
+    } else {
+        return {buf, static_cast<std::size_t>(end - buf)};
     }
-    return {buf, static_cast<std::size_t>(last - buf)};
 }
 
 /**

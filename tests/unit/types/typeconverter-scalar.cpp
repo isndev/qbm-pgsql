@@ -163,6 +163,12 @@ TEST(TypeConverterScalarToText, PostgreSQLFloatText) {
         EXPECT_EQ(TypeConverter<float>::to_text(TypeConverter<float>::from_text(input)), expected) << input;
 }
 
+TEST(TypeConverterScalarToText, LongDoubleText) {
+    // The standalone converter has no PostgreSQL float mapping for long double.
+    EXPECT_EQ(TypeConverter<long double>::to_text(1.L), "1");
+    EXPECT_EQ(TypeConverter<long double>::to_text(1e23L), "1e+23");
+}
+
 TEST(TypeConverterScalarToText, FirstHalfwayFloatText) {
     // The first value of each type for which the shortest decimal is a tie (PostgreSQL 18.7).
     EXPECT_EQ(TypeConverter<float>::to_text(33554448.0f), "3.3554448e+07");
