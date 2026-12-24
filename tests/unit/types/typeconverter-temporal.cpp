@@ -954,3 +954,17 @@ TEST(TypeConverterTemporalText, IntervalSyntaxAndFieldLimits) {
     EXPECT_EQ(seconds::from_text(seconds::to_text(std::chrono::seconds::min())), std::chrono::seconds::min());
     EXPECT_THROW((void) TypeConverter<qb::calendar_interval>::from_text("9223372036855 seconds"), error::client_error);
 }
+
+// A text that is not the default style's is refused with the way out, whatever it begins with: no first field announces the
+// sql_standard text PostgreSQL 14 writes for the smallest count of days, read from a 14.25 server.
+TEST(TypeConverterTemporalText, AnUnreadableIntervalNamesTheWayOut) {
+    const auto check = [](const std::string &message) {
+        EXPECT_NE(message.find("Cannot parse interval from text"), std::string::npos) << message;
+        EXPECT_NE(message.find("SET IntervalStyle = postgres"), std::string::npos) << message;
+    };
+    for (const char *text : {"--2147483648 0:00:00", "garbage", "1 day 2 days"}) {
+        SCOPED_TRACE(text);
+        check(refusal([=] { (void) TypeConverter<qb::calendar_interval>::from_text(text); }));
+        check(refusal([=] { (void) TypeConverter<std::chrono::seconds>::from_text(text); }));
+    }
+}

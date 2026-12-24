@@ -1531,7 +1531,10 @@ parse_pg_interval(const std::string &text) {
             return result;
         rest.remove_prefix(word.size() + 1);
     }
-    throw_unreadable("interval", text);
+    // Whatever the text begins with: an older server's sql_standard writes its smallest count of days "--2147483648 0:00:00",
+    // which no first field announces. The way out of another style is the same for every text that is not read.
+    throw error::client_error("Cannot parse interval from text: '" + text
+                              + "': the default IntervalStyle is read; SET IntervalStyle = postgres or use a prepared statement");
 }
 
 TypeConverter<qb::calendar_interval>::value_type
