@@ -808,10 +808,10 @@ private:
     /// the ROLLBACK that answers the COMMIT of a failed block, the server going on with the string (Huly QB-1283).
     std::optional<ends_found> _ends_answered{};
     plain_end                 _in_flight_end = plain_end::none; ///< the end the query in flight carried at the session's end
-    /// Kept when standard_conforming_strings is reported while a string is in flight: what the session had reported when that
-    /// string was sent, which it is read with (reported_scs_(), scs_in_flight_()) (Huly QB-1283).
-    std::optional<bool> _scs_sent{};
-    bool                _scs_kept = false; ///< `_scs_sent` is the query in flight's
+    /// Kept when standard_conforming_strings or the client encoding is reported while a string is in flight: what the session
+    /// had reported when that string was sent, which it is read with (reported_settings_(), settings_in_flight_()) (Huly QB-1283).
+    detail::reported_settings _settings_sent{};
+    bool                      _settings_kept = false; ///< `_settings_sent` is the query in flight's
     /// Kept when the answer of a string in flight ends or opens a block: the block that string was sent in, from which it is
     /// read whole (sent_in_()) -- what is told of it does not depend on where its answer was cut (Huly QB-1283).
     bool                 _block_kept = false; ///< `_block_sent` is the query in flight's
@@ -2514,10 +2514,10 @@ private:
             if (qb::likely(_current_query->is_valid())) {
                 if (_lost_block != 0 && refuse_lost_block_end_()) [[unlikely]] // the trace of a plain block lost: below
                     return _session_live && process_query(_current_command);
-                _query_bound = false;
-                _first_tag   = true;  // the next CommandComplete is this query's first
-                _scs_kept    = false; // sent with what the session has reported by now
-                _block_kept  = false; // and in the block open now
+                _query_bound   = false;
+                _first_tag     = true;  // the next CommandComplete is this query's first
+                _settings_kept = false; // sent with what the session has reported by now
+                _block_kept    = false; // and in the block open now
                 if (storage_.has_stale()) [[unlikely]] {
                     if (reprepare_before_execute_())
                         return true;
@@ -3200,21 +3200,26 @@ public:
     /// What a string about to leave is read with, as the session reports it: standard_conforming_strings, the client encoding.
     [[nodiscard]] detail::scan_settings
     scan_settings_() const {
-        const auto encoding = parameter_status("client_encoding");
-        return {reported_scs_().value_or(true), encoding ? detail::scan_encoding_of(*encoding) : detail::scan_encoding::ascii_safe};
+        const auto reported = reported_settings_();
+        return {reported.scs.value_or(true), reported.encoding.value_or(detail::scan_encoding::ascii_safe)};
     }
-    /// standard_conforming_strings as the session last reported it; nothing when it never did.
-    [[nodiscard]] std::optional<bool>
-    reported_scs_() const {
-        const auto scs = parameter_status(scs_name_);
-        return scs ? std::optional<bool>{*scs != "off"} : std::nullopt;
+    /// The two as the session last reported them; nothing for one it never did.
+    [[nodiscard]] detail::reported_settings
+    reported_settings_() const {
+        const auto                scs = parameter_status(scs_name_), encoding = parameter_status(encoding_name_);
+        detail::reported_settings reported;
+        if (scs)
+            reported.scs = *scs != "off";
+        if (encoding)
+            reported.encoding = detail::scan_encoding_of(*encoding);
+        return reported;
     }
     /// And as it had when the query in flight was sent.
-    [[nodiscard]] std::optional<bool>
-    scs_in_flight_() const {
-        return _scs_kept ? _scs_sent : reported_scs_();
+    [[nodiscard]] detail::reported_settings
+    settings_in_flight_() const {
+        return _settings_kept ? _settings_sent : reported_settings_();
     }
-    static constexpr std::string_view scs_name_ = "standard_conforming_strings";
+    static constexpr std::string_view scs_name_ = "standard_conforming_strings", encoding_name_ = "client_encoding";
 
 private:
     /// A session that ends with a plain block open (`ended` sessions counted): the trace, and its units' record (liveness).
@@ -3239,7 +3244,7 @@ private:
     /// The query in flight read (string_ends_found()).
     [[nodiscard]] ends_found
     ends_of_query_in_flight_(block_before before, bool rolled_back = false) const {
-        return string_ends_found(*_current_query, before, any_second_byte_(), scs_in_flight_(), rolled_back);
+        return string_ends_found(*_current_query, before, any_second_byte_(), settings_in_flight_(), rolled_back);
     }
     /// The block open now, and the one the query in flight was sent in: the same until its answer ends or opens one.
     [[nodiscard]] block_before
@@ -3601,9 +3606,10 @@ public:
         // 55P02 ("parameter ... cannot be changed") if sent back in a StartupMessage.
         // Echoing them on reconnect (see create_startup_message) used to abort the
         // re-handshake right after authentication.
-        if (_query_sent && !_scs_kept && key == scs_name_) { // the string in flight was sent, and is read, with the value before
-            _scs_sent = reported_scs_();
-            _scs_kept = true;
+        // The string in flight was sent, and is read, with the value before.
+        if (_query_sent && !_settings_kept && (key == scs_name_ || key == encoding_name_)) {
+            _settings_sent = reported_settings_();
+            _settings_kept = true;
         }
         server_params_[key] = value;
     }
