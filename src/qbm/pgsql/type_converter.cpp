@@ -125,19 +125,13 @@ TypeConverter<qb::uuid>::from_text(const std::string &text) {
 
 namespace {
 
-/// How a year before the year 1 is written.
-enum class year_form {
-    era,         ///< PostgreSQL's: counted back from the year 1, " BC" after the text ("0044-03-15 00:00:00+00 BC")
-    astronomical ///< qb::date's: 0, then below it ("-043-03-15 00:00:00+00")
-};
-
-/// Write "YYYY-MM-DD" at @p out, the year with four digits or as many as it has; returns the end. At most 26 characters. @p before
-/// says whether the day is before the year 1.
+/// Write "YYYY-MM-DD" at @p out, as PostgreSQL does: the year with four digits or as many as it has, counted back from the year 1
+/// where the day is before it, which @p before says. Returns the end. At most 26 characters.
 char *
-put_civil_day(char *out, std::int64_t days_since_epoch, year_form form, bool &before) noexcept {
+put_civil_day(char *out, std::int64_t days_since_epoch, bool &before) noexcept {
     const auto day = qb::detail::civil_from_days(days_since_epoch);
     before         = day.year <= 0;
-    out            = qb::detail::put_year(out, before && form == year_form::era ? 1 - day.year : day.year);
+    out            = qb::detail::put_year(out, before ? 1 - day.year : day.year);
     *out++         = '-';
     out            = qb::detail::put_two(out, day.month);
     *out++         = '-';
@@ -146,18 +140,19 @@ put_civil_day(char *out, std::int64_t days_since_epoch, year_form form, bool &be
 
 /// Append "YYYY-MM-DD[ BC]".
 void
-append_civil_day(std::string &out, std::int64_t days_since_epoch, year_form form) {
+append_civil_day(std::string &out, std::int64_t days_since_epoch) {
     char       text[32];
     bool       before = false;
-    const auto end    = put_civil_day(text, days_since_epoch, form, before);
+    const auto end    = put_civil_day(text, days_since_epoch, before);
     out.append(text, static_cast<std::size_t>(end - text));
-    if (before && form == year_form::era)
+    if (before)
         out += " BC";
 }
 
-/// Append "YYYY-MM-DD HH:MM:SS[.ffffff]+00[ BC]" for the instant @p micros, below a second, after the second @p unix_secs.
+/// Append "YYYY-MM-DD HH:MM:SS[.ffffff][+00][ BC]" for the instant @p micros, below a second, after the second @p unix_secs; "+00"
+/// when @p with_zone.
 void
-append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, year_form form) {
+append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, bool with_zone) {
     std::int64_t days = unix_secs / 86400;
     std::int64_t secs = unix_secs % 86400;
     if (secs < 0) { // the day that contains it, not the one after
@@ -165,9 +160,9 @@ append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, ye
         --days;
     }
     const auto of_day = static_cast<unsigned>(secs);
-    char       text[48];
+    char       text[64];
     bool       before = false;
-    char      *p      = put_civil_day(text, days, form, before);
+    char      *p      = put_civil_day(text, days, before);
     *p++              = ' ';
     p                 = qb::detail::put_two(p, of_day / 3600);
     *p++              = ':';
@@ -182,8 +177,15 @@ append_instant(std::string &out, std::int64_t unix_secs, std::int64_t micros, ye
         }
         p += 6;
     }
+    if (with_zone) {
+        std::memcpy(p, "+00", 3);
+        p += 3;
+    }
+    if (before) {
+        std::memcpy(p, " BC", 3);
+        p += 3;
+    }
     out.append(text, static_cast<std::size_t>(p - text));
-    out += before && form == year_form::era ? "+00 BC" : "+00";
 }
 
 /// The number the two digits at @p at spell, or 100 when one of them is no digit.
@@ -307,7 +309,7 @@ throw_unreadable(const char *type, const std::string &text) {
 
 /// The same from what PostgreSQL sends, `infinity` and `-infinity` included.
 void
-append_timestamp(std::string &out, std::int64_t pg_usecs, year_form form) {
+append_timestamp(std::string &out, std::int64_t pg_usecs, bool with_zone) {
     if (pg_usecs == pg_timestamp_infinity || pg_usecs == pg_timestamp_minus_infinity) {
         out += pg_usecs < 0 ? "-infinity" : "infinity";
         return;
@@ -318,7 +320,7 @@ append_timestamp(std::string &out, std::int64_t pg_usecs, year_form form) {
         micros += 1000000;
         --secs;
     }
-    append_instant(out, secs + pg_epoch_usecs / 1000000, micros, form);
+    append_instant(out, secs + pg_epoch_usecs / 1000000, micros, with_zone);
 }
 
 /// Append a value the wire gives its length: the length, then the octets of @p value, in one insertion.
@@ -361,7 +363,7 @@ check_wall_time(std::int64_t pg_usecs) {
     if (pg_usecs >= first_wall_usecs - pg_epoch_usecs && pg_usecs <= last_wall_usecs - pg_epoch_usecs)
         return;
     std::string value;
-    append_timestamp(value, pg_usecs, year_form::era);
+    append_timestamp(value, pg_usecs, true);
     throw_no_wall_time(value);
 }
 
@@ -371,8 +373,8 @@ throw_malformed_timestamp(std::size_t size) {
 }
 
 void
-append_pg_timestamp(std::string &out, std::span<const byte> buffer) {
-    append_timestamp(out, pg_timestamp_from_binary(buffer), year_form::astronomical);
+append_pg_timestamp(std::string &out, std::span<const byte> buffer, bool with_zone) {
+    append_timestamp(out, pg_timestamp_from_binary(buffer), with_zone);
 }
 
 void
@@ -406,7 +408,7 @@ TypeConverter<qb::wall_time>::append_text(std::string &out, const qb::wall_time 
         microsecs += 1000000;
         --whole_sec;
     }
-    append_instant(out, whole_sec, microsecs, year_form::era);
+    append_instant(out, whole_sec, microsecs, true);
 }
 
 // Flattened: the canonical entry carries the template's body. Left to itself, Apple clang 21 emitted the template once,
@@ -1100,7 +1102,7 @@ TypeConverter<qb::date>::to_binary(const value_type &d, std::vector<byte> &buffe
 std::string
 TypeConverter<qb::date>::to_text(const value_type &d) {
     std::string text;
-    append_civil_day(text, d.days_since_epoch(), year_form::era);
+    append_civil_day(text, d.days_since_epoch());
     return text;
 }
 
@@ -1129,7 +1131,7 @@ append_pg_days(std::string &out, std::int32_t pg_days) {
     else if (pg_days == days::PG_MINUS_INFINITY)
         out += "-infinity";
     else
-        append_civil_day(out, static_cast<std::int64_t>(pg_days) + days::DAYS_1970_TO_2000, year_form::astronomical);
+        append_civil_day(out, static_cast<std::int64_t>(pg_days) + days::DAYS_1970_TO_2000);
 }
 
 /// The same for a binary value.
