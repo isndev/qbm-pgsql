@@ -94,11 +94,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`,
   `success`, `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and
-  `with_transaction` copy a callable given by name, as `std::thread` does, and move in one given as a temporary or by
-  `std::move`, as 3.3.0 does. A callable with state of its own -- a hand-written functor, a `mutable` lambda given
-  twice -- no longer shares that state with the caller's object: `std::ref(cb)` shares it, and the object must then
-  live until the last call. A named callable whose type cannot be copied is kept by reference, as in 3.3.0: keep it
-  alive until its last call, or move it in.
+  `with_transaction` copy a callable given by name, as `std::thread` and `std::bind` do, and move in one given as a
+  temporary or by `std::move`, as 3.3.0 does. A 3.3.0 program can see two things change. A callable with state of its
+  own -- a hand-written functor, a `mutable` lambda given twice -- no longer shares that state with the caller's
+  object: `std::ref(cb)` shares it, and the object must then live until the last call. A callable whose type declares
+  a copy it cannot make -- a closure that holds a `std::vector<std::unique_ptr<T>>` -- no longer compiles when given
+  by name: give it by `std::move(cb)` or `std::ref(cb)`. Kept by reference, as in 3.3.0: a named callable whose type
+  cannot be copied, or is a polymorphic class that is not final (a copy could slice it) -- keep it alive until its
+  last call, or move it in. The success callable of `listen`, `unlisten` and `unlisten_all`, which 3.3.0 copied
+  whatever its type, follows that rule too.
 - **PostgreSQL reads group small fragments (Huly QB-1283).** The client decodes the length once, checks the
   connection's limit as soon as the header arrives and waits for 256 bytes or the complete frame, whichever comes
   first. It copies that prefix and appends only new bytes up to the end of the frame. A handler can retain the
