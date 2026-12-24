@@ -92,16 +92,15 @@ qb_register_module(
         QBM_PGSQL_VERSION="${PROJECT_VERSION}"
         # The one file under src/qbm/pgsql/ that is NOT part of this module's public surface.
         #
-        # field_handler.h is dead and broken, and it was shipped to every consumer anyway.
-        # Dead: no TU in this module, in the superproject, in the examples or in any test
-        # includes it -- the live decode path is resultset.h's merged tail (field::as<T> at
-        # resultset.h:554, resultset::row::to at resultset.h:1005). Broken: compiled alone it
-        # produces 11 errors under clang 17 (`typename specifier refers to non-type member
-        # 'field' in 'qb::pg::resultset'` x6, `no member named 'deserialize' in
-        # ParamUnserializer`, `inline declaration of 'to' follows non-inline definition` x2,
-        # and an unqualified field_is_null). The last of those is the substance: it redefines
-        # members resultset.h already defines, so it is not a missing #include -- reconciling
-        # it means deciding whether that feature comes back, which is a maintainer call.
+        # field_handler.h writes get<T>(field) and convert_to(row, tuple) over the live decode
+        # path, which is resultset.h's merged tail (field::as<T> at
+        # resultset.h:554, resultset::row::to at resultset.h:1005). No TU of this module, of the
+        # superproject or of the examples includes it; one test does, first in its unit
+        # (tests/unit/types/datastructures.cpp), so that it compiles alone as every other header
+        # does. In 3.3.0 it did not -- 11 errors: a type named through `typename`, a
+        # deserializer that is gone, an unqualified error, and a second definition of two
+        # members that resultset.h defines. Whether its functions come back as a public
+        # feature beside those is a maintainer call.
         #
         # Until that call is made the file stays in the tree (it is still swept by
         # check-header-linkage.py, check-namespace-scoped-includes.py and

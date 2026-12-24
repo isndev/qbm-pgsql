@@ -1058,6 +1058,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   of qb-io's own wakers; it was the thread's listener's scheduler, which is the same one on a core -- and dropped
   once it is gone (`qbm-pgsql-test-system-completion-after-loop`, a child process). Requires the qb of the same
   train.
+- **`field_handler.h` compiles when it is the only include (Huly QB-1283).** It gave 11 errors, in 3.3.0 too: no header
+  of the module includes it, so nothing told. `qb::pg::get<T>(field)`, `get(field, value)` and `convert_to(row, tuple)`
+  convert as `field.as<T>()` does, and its second definition of `resultset::row::to()` is gone. The file is still kept
+  out of the install, as since 3.0. The module's 25 other headers compile alone (clang, g++ 14).
 
 ### Security
 
