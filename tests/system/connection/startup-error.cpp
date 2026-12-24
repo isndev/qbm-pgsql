@@ -15172,15 +15172,13 @@ TEST(PgsqlStartupError, TheRefusalOfALostBlocksEndReadsAStringInTheSessionsClien
     }
 }
 
-// A string in flight when its session ends is read under every setting the server may have read it with: the module
-// knows the ones the session reported, not the ones in force when the server parsed the string -- a string that sets one
-// is read whole with the value before, and a configuration reload changes one under the session, unreported until the
-// end of the next string. Where the text holds a backslash it is read with standard_conforming_strings on and off; where
-// it holds a byte above 0x7F, in each client encoding whose characters hold bytes under 0x80, but where a server in that
-// encoding refuses the string for its bytes: it runs nothing of it (measured on PostgreSQL 18.7). A COMMIT that one of those
-// readings finds is in flight: the string and the next session's COMMIT are told the outcome is unknown, never "nothing
-// of it was committed". Where every reading agrees -- no backslash and no such byte, or none that changes where a
-// literal ends -- the answer is exact (Huly QB-1283).
+// A string in flight when its session ends is read under every setting the server may have read it with. Where it holds a
+// byte above 0x7F, in each client encoding whose characters hold bytes under 0x80, but where a server in that encoding
+// refuses the string for its bytes: it runs nothing of it (measured on PostgreSQL 18.7). Where it holds a backslash, with
+// standard_conforming_strings as the session had reported it when the string was sent, on and off where it never did (the
+// next case holds that rule). A COMMIT that one of those readings finds is in flight: the string and the next session's
+// COMMIT are told the outcome is unknown, never "nothing of it was committed". Where every reading agrees the answer is
+// exact (Huly QB-1283).
 TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith) {
     using namespace startup_error_test;
     const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
@@ -15209,19 +15207,8 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
               {},
               "doubt",
               "doubt"},
-          Row{"standard_conforming_strings off: a COMMIT inside 'a\\'...', behind it when on",
-              {{"standard_conforming_strings", "off"}},
-              "SELECT 'a\\'; COMMIT; --'",
-              {},
-              "doubt",
-              "doubt"},
-          Row{"nothing reported, a COMMIT inside the literal unless a reload turned it off",
-              {},
-              "SELECT 'a\\' || '; COMMIT; --'",
-              {},
-              "doubt",
-              "doubt"},
-          Row{"nothing reported, a COMMIT inside the literal behind N'a\\'... unless a reload turned it off",
+          Row{"nothing reported, a COMMIT inside the literal unless it is off", {}, "SELECT 'a\\' || '; COMMIT; --'", {}, "doubt", "doubt"},
+          Row{"nothing reported, a COMMIT inside the literal behind N'a\\'... unless it is off",
               {},
               "SELECT N'a\\' || '; COMMIT; --'",
               {},
@@ -15309,6 +15296,181 @@ TEST(PgsqlStartupError, AStringInFlightIsReadUnderEverySettingTheServerMayHaveRe
         else
             EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected", 0), 0u) << parts[2];
         EXPECT_EQ(second.read(), "COMMIT") << "refused, never sent; the COMMIT after it goes out";
+        EXPECT_EQ(parts[3], "ok");
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 5s));
+    }
+}
+
+namespace startup_error_test {
+/// A session that reports `settings`; `ahead` statements answered (BEGIN, then others: a block open); the statement that
+/// sets standard_conforming_strings to `middle`, reported at its end (none when empty); one string read and never
+/// answered, `flight` reported while it is in flight; the link held until the client closes it.
+inline Script
+a_session_whose_setting_changes(Settings const &settings, int ahead, std::string const &middle, std::vector<std::string> const &flight) {
+    Script script{say(authentication_ok())};
+    for (auto const &[key, value] : settings)
+        script.push_back(say(parameter_status(key, value)));
+    script.push_back(say(ready_for_query()));
+    const char status = ahead == 0 ? 'I' : 'T';
+    for (int at = 0; at < ahead; ++at) {
+        script.push_back(read_query());
+        script.push_back(say(together({command_complete(at == 0 ? "BEGIN" : "INSERT 0 1"), backend_msg('Z', {'T'})})));
+    }
+    if (!middle.empty()) {
+        script.push_back(read_query());
+        script.push_back(say(together(
+            {command_complete("SET"), parameter_status("standard_conforming_strings", middle),
+             backend_msg('Z', {static_cast<std::uint8_t>(status)})})));
+    }
+    script.push_back(read_query());
+    std::vector<std::uint8_t> reports; // in one piece: the client reads them all, or none
+    for (auto const &value : flight)
+        reports = together({reports, parameter_status("standard_conforming_strings", value)});
+    if (!reports.empty())
+        script.push_back(say(reports));
+    script.push_back(read_until_closed());
+    return script;
+}
+} // namespace startup_error_test
+
+// A backslash before a quote in a string in flight when its session ends: whether it escapes that quote is the word of the
+// setting the session had reported when the string was SENT -- standard_conforming_strings --, whatever was reported since:
+// a server reads a string whole, with the value before what it sets. A session that never reported it -- a pooler, a server
+// that is not PostgreSQL -- says neither: the string is read with both values, and where they differ its outcome is in
+// doubt: a COMMIT, or a BEGIN, one of them finds. Never a word that may be false: on an idle session, "nothing of it was
+// committed" of a block one reading alone opens, nor "the block's COMMIT left" of a string in which no reading finds one. Where
+// both values agree the answer is exact (Huly QB-1283).
+TEST(PgsqlStartupError, ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReportedWhenTheStringWasSent) {
+    using namespace startup_error_test;
+    const std::string lost   = qb::pg::detail::pg_block_lost_error().what();
+    const std::string loss   = "database disconnected by client";
+    const std::string behind = "SELECT 'a\\'; COMMIT; --'";            // a COMMIT behind the literal when on, inside it when off
+    const std::string inside = "SELECT 'a\\' || '; COMMIT; --'";       // the other way round
+    const std::string agreed = "SELECT 'a\\b'; SELECT '; COMMIT; --'"; // inside a literal by either value
+    const std::string ghost  = "INSERT INTO t VALUES (8); SELECT 'C:\\', 'a; begin b'";                         // a BEGIN when off alone
+    const std::string opens  = "INSERT INTO t VALUES (8); SELECT 'C:\\'; BEGIN; INSERT INTO t VALUES (9); --'"; // when on alone
+    const std::string on = "on", off = "off", never;
+    struct Row {
+        char const              *name;
+        bool                     in_block;
+        std::string              start;  ///< the value reported as the session starts; empty: none
+        std::string              middle; ///< set, and reported, by a statement before the string; empty: none
+        std::string              held;
+        std::vector<std::string> flight; ///< reported while the string is in flight
+        char const              *own;    ///< what the string is told: "doubt", or the "loss"
+        char const              *next;   ///< the next session's COMMIT: "lost", "doubt", "open" (a block may have been open), "ok"
+        Settings                 others = {};
+    };
+    for (auto const &row :
+         {Row{"on: a COMMIT behind the literal", true, on, never, behind, {}, "doubt", "doubt"},
+          Row{"on: a COMMIT inside the literal", true, on, never, inside, {}, "loss", "lost"},
+          Row{"off: a COMMIT inside the literal", true, off, never, behind, {}, "loss", "lost"},
+          Row{"off: a COMMIT behind the literal", true, off, never, inside, {}, "doubt", "doubt"},
+          Row{"never reported: one value finds the COMMIT", true, never, never, behind, {}, "doubt", "doubt"},
+          Row{"never reported: the other finds it", true, never, never, inside, {}, "doubt", "doubt"},
+          Row{"never reported, both values agree", true, never, never, agreed, {}, "loss", "lost"},
+          Row{"never reported, and an E'' literal", true, never, never, "SELECT E'a\\'; COMMIT; --'", {}, "loss", "lost"},
+          // Changed in the middle of the session.
+          Row{"on, then off: inside", true, on, off, behind, {}, "loss", "lost"},
+          Row{"on, then off: behind", true, on, off, inside, {}, "doubt", "doubt"},
+          Row{"off, then on: behind", true, off, on, behind, {}, "doubt", "doubt"},
+          Row{"off, then on: inside", true, off, on, inside, {}, "loss", "lost"},
+          Row{"reported by the middle statement alone", true, never, on, inside, {}, "loss", "lost"},
+          // Changed by the string in flight: the value before decides.
+          Row{"sent when on, off reported in flight: inside", true, on, never, inside, {off}, "loss", "lost"},
+          Row{"sent when on, off reported in flight: behind", true, on, never, behind, {off}, "doubt", "doubt"},
+          Row{"sent when off, on reported in flight: inside", true, off, never, behind, {on}, "loss", "lost"},
+          Row{"sent when on, off then on then off reported in flight", true, on, never, inside, {off, on, off}, "loss", "lost"},
+          Row{"set on in the middle, off reported in flight", true, off, on, inside, {off}, "loss", "lost"},
+          Row{"never reported when it was sent, on reported in flight", true, never, never, inside, {on}, "doubt", "doubt"},
+          // On an idle session: a BEGIN one value alone finds.
+          Row{"idle, on: a BEGIN inside the literal", false, on, never, ghost, {}, "loss", "ok"},
+          Row{"idle, on: a BEGIN behind the literal", false, on, never, opens, {}, "loss", "lost"},
+          Row{"idle, off: a BEGIN behind the literal", false, off, never, ghost, {}, "loss", "lost"},
+          Row{"idle, off: a BEGIN inside the literal", false, off, never, opens, {}, "loss", "ok"},
+          Row{"idle, never reported: off alone finds the BEGIN", false, never, never, ghost, {}, "loss", "open"},
+          Row{"idle, never reported: on alone finds the BEGIN", false, never, never, opens, {}, "loss", "open"},
+          Row{"idle, never reported, both find it", false, never, never, "SELECT 'a\\b'; BEGIN", {}, "loss", "lost"},
+          Row{"idle, never reported, neither finds it", false, never, never, "SELECT 'a\\b; begin b'", {}, "loss", "ok"},
+          Row{"idle, never reported: a COMMIT and a BEGIN one value finds",
+              false,
+              never,
+              never,
+              "INSERT INTO t VALUES (8); SELECT 'a\\'; COMMIT; BEGIN; --'",
+              {},
+              "doubt",
+              "open"},
+          Row{"idle, on then off", false, on, off, ghost, {}, "loss", "lost"},
+          Row{"idle, sent when on, off reported in flight", false, on, never, ghost, {off}, "loss", "ok"},
+          // A client encoding's reading beside the byte by byte one: the same rule, whoever reported the other setting.
+          Row{"idle, on: a BEGIN one encoding's reading alone finds",
+              false,
+              on,
+              never,
+              "SELECT E'\x83\x5C'; BEGIN; --'",
+              {},
+              "loss",
+              "open",
+              {{"client_encoding", "LATIN1"}}}}) {
+        SCOPED_TRACE(row.name);
+        const int ahead = row.in_block ? 2 : 0, held_at = ahead + (row.middle.empty() ? 0 : 1);
+        Settings  settings = row.others;
+        if (!row.start.empty())
+            settings.emplace_back("standard_conforming_strings", row.start);
+        Backend     first({a_session_whose_setting_changes(settings, ahead, row.middle, row.flight)});
+        TxResponder second;
+        ASSERT_TRUE(first.listening() && second.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(first.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        qb::io::async::coro_scheduler().spawn([](qb::pg::tcp::database &conn, bool in_block, std::string middle, std::string held,
+                                                 std::string next, std::shared_ptr<std::string> said_so) -> qb::io::async::task<void> {
+            if (in_block) {
+                (void) co_await conn.begin();
+                (void) co_await conn.execute(insert(4));
+            }
+            if (!middle.empty())
+                (void) co_await conn.execute("SET standard_conforming_strings = " + middle);
+            std::string out   = said(co_await conn.execute(held));
+            const bool  again = co_await conn.connect(next);
+            out += std::string{" | "} + (again ? "connected" : "not connected");
+            out += " | " + said(co_await conn.execute("COMMIT"));
+            out += " | " + said(co_await conn.execute("COMMIT"));
+            *said_so = out;
+        }(db, row.in_block, row.middle, row.held, second.dsn(), told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return first.queries() == held_at + 1; }, 5s));
+        const std::string &reported = !row.flight.empty() ? row.flight.back() : !row.middle.empty() ? row.middle : row.start;
+        const auto         value    = [&db] {
+            return std::string{db.parameter_status("standard_conforming_strings").value_or("")};
+        };
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return value() == reported; }, 5s)) << "the premise: the client read the reports";
+        ASSERT_EQ(*told, "<not told>") << "the premise: the string in flight";
+        db.disconnect();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s));
+        std::vector<std::string> parts;
+        for (std::size_t from = 0; from <= told->size();) {
+            const auto to = std::min(told->find(" | ", from), told->size());
+            parts.push_back(told->substr(from, to - from));
+            from = to + 3;
+        }
+        ASSERT_EQ(parts.size(), 4u) << *told;
+        const std::string own = row.own, next = row.next;
+        if (own == "doubt")
+            EXPECT_EQ(parts[0].rfind("IN DOUBT: " + loss + ": the block's COMMIT left the client", 0), 0u) << parts[0];
+        else
+            EXPECT_EQ(parts[0], loss);
+        EXPECT_EQ(parts[1], "connected");
+        if (next == "lost")
+            EXPECT_EQ(parts[2], lost);
+        else if (next == "doubt")
+            EXPECT_EQ(parts[2].rfind("IN DOUBT: query rejected: the block's COMMIT left the client", 0), 0u) << parts[2];
+        else if (next == "open")
+            EXPECT_EQ(parts[2], "IN DOUBT: query rejected: the statements in flight when the session ended may have opened a transaction "
+                                "block, lost with it, or may have been committed (their outcome is unknown)");
+        else
+            EXPECT_EQ(parts[2], "ok") << "no block was open at the end: sent, as 3.3.0 sent it";
+        EXPECT_EQ(second.read(), next == "ok" ? "COMMIT | COMMIT" : "COMMIT") << "refused once, never sent; the COMMIT after it goes out";
         EXPECT_EQ(parts[3], "ok");
         db.disconnect();
         EXPECT_TRUE(qb::pg::test::pump_until([&first] { return first.ended(); }, 5s));
