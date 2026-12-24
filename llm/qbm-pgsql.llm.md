@@ -435,10 +435,10 @@ type. NUMERIC remains an owning decimal-string carrier. The projection writes a 
 literal in place -- the bounds first, then each element's UUID, timestamp, NUMERIC or quoted text
 appended to the one output string, with no typed vector and no string per element (Huly QB-1087) --
 without changing any value, scale or spelling.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:848-921,1054-1077; src/qbm/pgsql/type_converter.h:1721-1737 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525; src/qbm/pgsql/type_converter.cpp:875-948,1081-1104; src/qbm/pgsql/type_converter.h:1721-1737 -->
 
 `qb::wall_time` text remains UTC with `+00` and six fractional digits when a fraction is present.
-<!-- src: src/qbm/pgsql/type_converter.cpp:394-412 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:415-433 -->
 
 Binary JSON/JSONB decoding preserves JSON structure: `[[1,2]]` remains an array
 of arrays. A pair-shaped array is never inferred to be an object.
@@ -477,7 +477,8 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
   infinities throw too). `results.json()` writes all of them. Bind "no end" as the text
   `infinity` with `$1::text::timestamptz`.
 - No conversion answers a default value: a text or a binary width that is not the type's throws
-  `error::client_error`. `interval` reads from binary (prepared) results only.
+  `error::client_error`. A time of day is one PostgreSQL has, up to `24:00:00`. `interval` reads
+  from binary (prepared) results only.
 - The PostgreSQL wire epoch (int64 microseconds since 2000-01-01 UTC) is an
   **internal native encoding** inside the type layer; it is never surfaced as a
   `qb::duration`.

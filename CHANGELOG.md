@@ -186,6 +186,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   gives the binary form's value or throws `error::client_error`; an `interval`'s text always does. So do a `date`,
   `time`, `timetz`, `interval` or `numeric` binary value of another width, and a `bool`, `uuid` or `bytea` text that is
   none.
+- **A time of day reads as PostgreSQL reads it (Huly QB-1284).** In a `time`, `timetz` or timestamp text, a fraction of
+  seven to nine digits is rounded to the microsecond (`12:00:00.123456789` was 12:02:03.456789), and a time past
+  `24:00:00`, a minute or a second past its last and a negative field throw `error::client_error`: `25:00:00` and
+  `-1:00:00` were read as times.
 - **`results.json()` writes every date PostgreSQL holds, as PostgreSQL does (Huly QB-1284).** It went through
   `qb::wall_time`: on Linux `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as
   before for a date the clock holds from the year 1 on, the real year past it, `infinity` and `-infinity`, and before the
