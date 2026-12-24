@@ -217,17 +217,22 @@ checked_duration_cast(const std::chrono::duration<Rep, Period> &span, Refuse &&r
     }
 }
 
-// Whether the integer `digits * 10^exp10` (exp10 >= 0) is exactly halfway between `magnitude` and
-// one of its two neighbours. With the value m * 2^e, the two halfway points are
-// (2m - 1) * 2^(e-1) and (2m + 1) * 2^(e-1): an odd number times a power of two. The decimal is
-// one of them when it holds exactly e-1 factors of two and what is left of it is 2m - 1 or
-// 2m + 1. A power of two is the one value whose lower neighbour is half as far: its halfway points
-// are (4m - 1) * 2^(e-2) and (2m + 1) * 2^(e-1), and neither holds a factor five (2^54 - 1 and
-// 2^53 + 1 for a float8, 2^25 - 1 and 2^24 + 1 for a float4), which a decimal with exp10 >= 1
-// does; with exp10 == 0 the decimal has more digits than a caller reads. So the answer is no.
+// Is the shortest scientific text of a finite float4 or float8 magnitude >= 2^(p+1)
+// a halfway point? p is the binary precision. digits is its positive coefficient (at most
+// 9 or 17 digits), exp10 its scale (0..38 or 0..308), so the decimal is digits * 10^exp10.
+//
+// For m * 2^e the two midpoints are (2m +/- 1) * 2^(e-1). Count the factors of two,
+// then compare the odd parts. At a power of two the lower midpoint is closer. Neither
+// odd part there (2^(p+1) - 1 below, 2^p + 1 above) is divisible by five for p = 24 or 53.
+// So neither can win at a positive scale, and at scale zero the exact integer is closer
+// and needs no more digits. This shortcut only answers the shortest-text question.
 template <typename Float>
+requires(std::is_same_v<Float, float> || std::is_same_v<Float, double>)
 bool
 pg_float_text_is_halfway(Float magnitude, std::uint64_t digits, int exp10) {
+    if (!std::isfinite(magnitude) || magnitude <= 0 || digits == 0 || exp10 < 0 || exp10 > std::numeric_limits<Float>::max_exponent10)
+        return false;
+
     constexpr int mantissa = std::numeric_limits<Float>::digits;
     int           e        = 0;
     const auto    m        = static_cast<std::uint64_t>(std::ldexp(std::frexp(magnitude, &e), mantissa));
