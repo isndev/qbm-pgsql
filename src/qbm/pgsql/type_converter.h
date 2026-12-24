@@ -61,6 +61,7 @@
 #include <qb/system/endian.h>
 #include <qb/system/parse.h> // qb::to_number / to_number_prefix (locale-free, non-throwing string->number)
 #include <qb/system/time.h>  // qb::safe_gmtime / safe_timegm / civil date helpers
+#include <qb/utility/branch_hints.h>
 
 #include "./common.h"
 #include "./error.h" // qb::pg::error::client_error (thrown by text/binary converters)
@@ -248,10 +249,6 @@ pg_float_text_is_halfway(Float magnitude, std::uint64_t digits, int exp10) {
     return odd == 2 * m - 1 || odd == 2 * m + 1;
 }
 
-// PostgreSQL chooses the notation by decimal exponent. Compare in the input
-// type so that 0.0001f, which rounds below the double threshold, stays plain.
-// Both to_chars formats give the shortest round-trip digits without a precision.
-//
 // One decimal to_chars takes, PostgreSQL does not: the one exactly halfway between the value and a
 // neighbour, which reads back as the value only because a tie goes to the even one. 1e23 is that
 // for a float8, and the server writes 9.999999999999999e+22. Such a decimal is shorter than the
@@ -261,60 +258,69 @@ pg_float_text_is_halfway(Float magnitude, std::uint64_t digits, int exp10) {
 // one digit more at a time, until the result is no longer the halfway point itself. (A length
 // that has a decimal strictly inside rounds the value to it; max_digits10 digits always have one.)
 template <typename Float>
-std::string_view
-pg_float_text(Float value, char (&buf)[64]) {
-    if (std::isnan(value))
-        return "NaN";
-    if (std::isinf(value))
-        return value < 0 ? "-Infinity" : "Infinity";
-
-    constexpr Float limit     = static_cast<Float>(std::is_same_v<Float, float> ? 1e6 : 1e15);
-    const auto      magnitude = std::abs(value);
-    const bool      plain     = magnitude == 0 || (magnitude >= static_cast<Float>(1e-4) && magnitude < limit);
-    const auto [end, ec]      = std::to_chars(buf, buf + sizeof(buf), value, plain ? std::chars_format::fixed : std::chars_format::scientific);
+QB_NOINLINE QB_COLD std::string_view
+pg_large_float_text(Float value, char (&buf)[64]) {
+    const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
     if (ec != std::errc{})
         throw error::client_error("failed to format floating-point value as text");
 
-    if constexpr (std::is_same_v<Float, float> || std::is_same_v<Float, double>) {
-        // From here on every value is an integer two apart at least; a plain text never gets this far.
-        constexpr Float halfway_from = static_cast<Float>(std::uint64_t{1} << (std::numeric_limits<Float>::digits + 1));
-        static_assert(limit < halfway_from);
-        if (magnitude < halfway_from)
-            return {buf, static_cast<std::size_t>(end - buf)};
-
-        // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
-        struct decimal {
-            std::uint64_t digits   = 0;
-            int           count    = 0;
-            int           exponent = 0;
-        };
-        const auto read = [&buf, negative = std::signbit(value)](const char *last) {
-            decimal     text;
-            const char *p = buf + negative;
-            for (; *p != 'e'; ++p) {
-                if (*p != '.') {
-                    text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
-                    ++text.count;
-                }
-            }
-            std::from_chars(p + 2, last, text.exponent);
-            return text;
-        };
-        const decimal shortest = read(end);
-        const char   *last     = end;
-        if (pg_float_text_is_halfway(magnitude, shortest.digits, shortest.exponent - (shortest.count - 1))) {
-            std::uint64_t halfway = shortest.digits;
-            for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
-                halfway *= 10; // the halfway point, written with `count` digits
-                last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
-                if (read(last).digits != halfway)
-                    break;
+    // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
+    struct decimal {
+        std::uint64_t digits   = 0;
+        int           count    = 0;
+        int           exponent = 0;
+    };
+    const auto read = [&buf, negative = std::signbit(value)](const char *last) {
+        decimal     text;
+        const char *p = buf + negative;
+        for (; *p != 'e'; ++p) {
+            if (*p != '.') {
+                text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
+                ++text.count;
             }
         }
-        return {buf, static_cast<std::size_t>(last - buf)};
-    } else {
-        return {buf, static_cast<std::size_t>(end - buf)};
+        std::from_chars(p + 2, last, text.exponent);
+        return text;
+    };
+    const decimal shortest = read(end);
+    const char   *last     = end;
+    if (pg_float_text_is_halfway(std::abs(value), shortest.digits, shortest.exponent - (shortest.count - 1))) {
+        std::uint64_t halfway = shortest.digits;
+        for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
+            halfway *= 10; // the halfway point, written with `count` digits
+            last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
+            if (read(last).digits != halfway)
+                break;
+        }
     }
+    return {buf, static_cast<std::size_t>(last - buf)};
+}
+
+// PostgreSQL chooses the notation by decimal exponent. Compare in the input
+// type so that 0.0001f, which rounds below the double threshold, stays plain.
+// Both to_chars formats give the shortest round-trip digits without a precision.
+template <typename Float>
+std::string_view
+pg_float_text(Float value, char (&buf)[64]) {
+    constexpr Float limit        = static_cast<Float>(std::is_same_v<Float, float> ? 1e6 : 1e15);
+    constexpr Float halfway_from = std::is_same_v<Float, float> ? 0x1p25 : 0x1p54;
+    static_assert(limit < halfway_from);
+
+    const auto magnitude = std::abs(value);
+    if (!(magnitude < halfway_from)) { // includes NaN and both infinities
+        if (std::isnan(value))
+            return "NaN";
+        if (std::isinf(value))
+            return value < 0 ? "-Infinity" : "Infinity";
+        if constexpr (std::is_same_v<Float, float> || std::is_same_v<Float, double>)
+            return pg_large_float_text(value, buf);
+    }
+
+    const bool plain     = magnitude == 0 || (magnitude >= static_cast<Float>(1e-4) && magnitude < limit);
+    const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value, plain ? std::chars_format::fixed : std::chars_format::scientific);
+    if (ec != std::errc{})
+        throw error::client_error("failed to format floating-point value as text");
+    return {buf, static_cast<std::size_t>(end - buf)};
 }
 
 /**
