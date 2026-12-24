@@ -2139,7 +2139,7 @@ a_commit_in_flight_on_the_server(qb::pg::tcp::database &db, std::string table, s
  * The block's INSERT fires a deferred constraint trigger that sleeps a second at COMMIT; the client ends the session
  * (disconnect()) 300 ms into that COMMIT. PostgreSQL commits the row. The COMMIT is told the outcome is unknown (SQLSTATE
  * 08007, "may have been committed"), and so is the next session's commit(), refused, never sent -- before, that one was
- * told "nothing of it was committed" while the row was there. PostgreSQL 18.7.
+ * told that nothing of it was committed while the row was there. PostgreSQL 18.7.
  */
 TEST_F(AdvancedTransactionTest, ACommitTheServerRanWhileTheSessionEndedIsToldItsOutcomeIsUnknown) {
     using namespace transaction_advanced_test;
@@ -2164,7 +2164,7 @@ TEST_F(AdvancedTransactionTest, ACommitTheServerRanWhileTheSessionEndedIsToldIts
     (void) qb::io::async::run_sync(db_->execute("DROP TABLE " + table));
     (void) qb::io::async::run_sync(db_->execute("DROP FUNCTION " + table + "_slow()"));
     EXPECT_NE(told->find("| rows 1"), std::string::npos) << "the premise: the server committed the row -- " << *told;
-    EXPECT_EQ(told->find("nothing of it was committed"), std::string::npos) << *told;
+    EXPECT_EQ(told->find("nothing done since it began was committed"), std::string::npos) << *told;
     EXPECT_EQ(told->rfind("ok | ok | IN DOUBT: database disconnected by client: ", 0), 0u) << *told;
     EXPECT_NE(told->find("| connected | IN DOUBT: query rejected: "), std::string::npos) << *told;
 }

@@ -13615,7 +13615,8 @@ TEST(PgsqlStartupError, AUnitResumedAfterItsConnectionsDestructionIsToldItsLostP
 // naming the cause -- the family of the refusal a lost block gets --, once: a second COMMIT goes out. A ROLLBACK goes out,
 // told ok (nothing was committed), and ends the refusal; so does a BEGIN on the new session (Huly QB-1283).
 TEST(PgsqlStartupError, TheCoroutineApisCommitOfABlockLostWithItsSessionIsRefused) {
-    const std::string refused = "transaction block lost with its session; query rejected (nothing of it was committed)";
+    const std::string refused =
+        "transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)";
     struct Row {
         char const *then;
         char const *said;        ///< what each statement was told after the reconnection; R: the refusal
@@ -14056,7 +14057,7 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
         for (const std::size_t at : {std::size_t{2}, std::size_t{4}}) {
             EXPECT_EQ(parts[at].rfind("IN DOUBT: ", 0), 0u) << parts[at];
             EXPECT_NE(parts[at].find(row.exists), std::string::npos) << parts[at];
-            EXPECT_EQ(parts[at].find("nothing of it was committed"), std::string::npos) << parts[at];
+            EXPECT_EQ(parts[at].find("nothing done since it began was committed"), std::string::npos) << parts[at];
         }
         EXPECT_EQ(parts[4].find("IN DOUBT: query rejected"), 0u) << "the next session's COMMIT is refused, never sent: " << parts[4];
         EXPECT_EQ(parts[5], "ok") << "once: the COMMIT after it goes out";
@@ -14167,7 +14168,7 @@ TEST(PgsqlStartupError, AStatementSentAfterTheServersFatalIsToldAtTheLinksLoss) 
               Row{"INSERT; COMMIT", EndBy::statement, "INSERT INTO t VALUES (5); COMMIT", in_doubt, in_doubt},
               Row{"PREPARE TRANSACTION", EndBy::statement, "PREPARE TRANSACTION 'g'", prepared, prepared},
               Row{"a unit", EndBy::unit, "", in_doubt, ""},
-              Row{"SELECT", EndBy::statement, "SELECT 1", "database disconnected", "nothing of it was committed"}}) {
+              Row{"SELECT", EndBy::statement, "SELECT 1", "database disconnected", "nothing done since it began was committed"}}) {
             SCOPED_TRACE(std::string{server.name} + ", " + row.name);
             Backend first(
                 {{say(authentication_ok()), say(ready_for_query()), read_query(),
@@ -14275,7 +14276,7 @@ TEST(PgsqlStartupError, AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlo
         std::string               next; ///< what the next session's COMMIT is told; empty: sent, ok
     };
     const std::string cut = "INSERT INTO t VALUES (5); COMMIT; SELECT 1", in_doubt = "may have been committed";
-    const std::string lost     = "nothing of it was committed";
+    const std::string lost     = "nothing done since it began was committed";
     const auto        inserted = command_complete("INSERT 0 1"), committed = command_complete("COMMIT"), end = fatal("57P01", kAdminText);
     const auto        zero  = error_response("ERROR", "22012", "division by zero");
     auto              ready = [](char status) {
@@ -14932,6 +14933,10 @@ a_string_in_flight_then_commits(qb::pg::tcp::database &db, bool in_block, std::s
 TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFlightThatEndsOrOpensOne) {
     const std::string lost = std::string{qb::pg::detail::pg_block_lost_error().what()};
     const std::string loss = "database disconnected by client";
+    // Told after `COMMIT; BEGIN; INSERT ...`, whose COMMIT may have committed the block before: the words name the block that
+    // began, and it alone.
+    EXPECT_EQ(lost,
+              "transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)");
     struct Row {
         bool        in_block;
         std::string held;
