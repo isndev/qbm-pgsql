@@ -37,8 +37,8 @@ using namespace qb::pg;
  * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call. `std::ref`
  * shares the caller's object. Kept by reference, as through 3.3.0, to be kept alive or moved in: a name whose type
  * cannot be built from it, so that what compiled compiles; and one whose class is polymorphic and not final, for a
- * copy could be a slice -- `Base &b = derived;` given by name is answered by the derived class. A const name is
- * copied as a plain object, as `std::thread` and `std::bind` copy it. The same text in qb and the three modules.
+ * copy could be a slice. A const name is copied as a plain object. Only for a function that kept a reference to every
+ * name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in qb and the three modules.
  */
 template <typename F>
 using kept_callable_t =
@@ -1142,8 +1142,11 @@ namespace qb::pg::detail {
 // QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
 // object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the
 // last call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that is
-// not final (a copy could slice it): keep it alive until its last call, or move it in. A callable is destroyed with its
-// statement: answered, refused, or dropped with the connection.
+// not final (a copy could slice it): keep it alive until its last call, or move it in. One callable is outside these
+// two cases, as 3.3.0 already copied it whatever its type: the success callable of listen, unlisten and unlisten_all,
+// copied as the type named -- a reference there would take a program that worked into freed memory --, and refused at
+// compile time when it cannot be copied: move it in. A callable is destroyed with its statement: answered, refused, or
+// dropped with the connection.
 
 /**
  * @brief Begins a new transaction with success and error callbacks
@@ -1607,18 +1610,12 @@ namespace detail_subscription {
 template <typename CB_SUCCESS>
 [[nodiscard]] auto
 recording(Transaction::subscription_change change, std::string_view channel, CB_SUCCESS &&on_success) {
-    // The user's callable is kept as every callback statement keeps one (kept_callable_t) -- through 3.3.0 this closure
-    // copied a name whatever its type: a base class by name was sliced here, a name that cannot be copied refused. A
-    // closure captures a value or a reference, not "whichever the rule says": hence the one member.
-    struct kept {
-        kept_callable_t<CB_SUCCESS> callable;
-    };
-    return [change, ch = std::string(channel), cb = kept{std::forward<CB_SUCCESS>(on_success)}](Transaction &t, resultset rs) mutable {
+    return [change, ch = std::string(channel), cb = std::forward<CB_SUCCESS>(on_success)](Transaction &t, resultset rs) mutable {
         t.on_subscription_changed(change, ch);
         if constexpr (std::is_invocable_v<std::decay_t<CB_SUCCESS> &, Transaction &, resultset>)
-            cb.callable(t, std::move(rs));
+            cb(t, std::move(rs));
         else
-            cb.callable(t);
+            cb(t);
     };
 }
 

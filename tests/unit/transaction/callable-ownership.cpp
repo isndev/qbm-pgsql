@@ -13,9 +13,11 @@
  * handler that queued it has returned. So it owns what it calls: a temporary is moved in, a callable given by name is
  * copied, `std::ref` shares the caller's object, and two names are kept by reference, as through 3.3.0, which kept a
  * reference to every name: one whose type cannot be copied, and one whose class is polymorphic and not final, for a
- * copy of it could be a slice. Every function of the callback API is a case here, once for each callable it takes:
- * queued on a root that has no server, its caller's object destroyed -- it lives on the heap, so that AddressSanitizer
- * reports a call made through a reference to it --, then answered by hand.
+ * copy of it could be a slice. Those two are for the functions that kept a reference through 3.3.0, and for them
+ * alone: the success callable of a subscription was copied there whatever its type, and is still. Every function of
+ * the callback API is a case here, once for each callable it takes: queued on a root that has no server, its caller's
+ * object destroyed -- it lives on the heap, so that AddressSanitizer reports a call made through a reference to it --,
+ * then answered by hand.
  */
 
 #include <filesystem>
@@ -643,8 +645,8 @@ struct unlisten_all_error : door<on_error, false> {
     }
 };
 // The success callable of a subscription is wrapped in the statement's own, which records the change on the connection:
-// one move into the wrapper, one with it. It was kept by value through 3.3.0 already, and a name that cannot be copied
-// was refused there at compile time: these three are not in the list of the names kept by reference.
+// one move into the wrapper, one with it. Through 3.3.0 that wrapper copied a name whatever its type, and refused at
+// compile time one that cannot be copied: these three are the functions that copied, and they keep `std::decay_t`.
 struct listen_ok : door<on_done, true, 2> {
     static constexpr char const *name = "listen_ok";
     static void
@@ -678,16 +680,22 @@ struct DoorNames {
 template <typename Door>
 class CallbackStatement : public ::testing::Test {};
 template <typename Door>
-class CallbackStatementHeldByItsNode : public ::testing::Test {};
+class CallbackStatementThatBorrowed : public ::testing::Test {};
+template <typename Door>
+class CallbackStatementThatCopied : public ::testing::Test {};
 
-// The functions whose node is the callable's only holder, built once from what the caller gave. The three success
-// callables of the subscriptions go through a closure first, which is then moved into its node.
-using every_door_held_by_its_node =
+// The two kinds of function, read at the tag v3.3.0. These kept a reference to every name there (`CB _on_success;`
+// in a node whose `CB` a forwarding reference deduced): they take kept_callable_t, whose two by-reference clauses
+// keep what such a function did. Their node is the callable's only holder, built once from what the caller gave.
+using every_door_that_borrowed =
     ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
                      prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
                      execute_file_error, execute_file_alone, prepare_file_ok, prepare_file_error, prepare_file_alone, notify_ok, notify_error,
                      notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
                      then, success, error, listen_error, unlisten_error, unlisten_all_error>;
+// These copied a name there, whatever its type (`cb = std::forward<CB_SUCCESS>(on_success)` in the closure that
+// records the subscription): they keep that copy, and the clauses of kept_callable_t are not for them.
+using every_door_that_copied = ::testing::Types<listen_ok, unlisten_ok, unlisten_all_ok>;
 using every_door =
     ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
                      prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
@@ -695,7 +703,8 @@ using every_door =
                      notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
                      then, success, error, listen_error, unlisten_error, unlisten_all_error, listen_ok, unlisten_ok, unlisten_all_ok>;
 TYPED_TEST_SUITE(CallbackStatement, every_door, DoorNames);
-TYPED_TEST_SUITE(CallbackStatementHeldByItsNode, every_door_held_by_its_node, DoorNames);
+TYPED_TEST_SUITE(CallbackStatementThatBorrowed, every_door_that_borrowed, DoorNames);
+TYPED_TEST_SUITE(CallbackStatementThatCopied, every_door_that_copied, DoorNames);
 
 // The defect of 3.3.0, on every function: the scope that queued the statement has ended when its answer comes.
 TYPED_TEST(CallbackStatement, GivenByNameIsCopiedAndCalledAfterTheCallersObjectIsGone) {
@@ -765,8 +774,9 @@ TYPED_TEST(CallbackStatement, GivenThroughStdRefSharesTheCallersObject) {
     EXPECT_EQ(counts.alive, 1);
 }
 
-// What compiled against 3.3.0 compiles, and keeps the reference it kept.
-TYPED_TEST(CallbackStatement, ANameThatCannotBeCopiedIsKeptByReference) {
+// What compiled against 3.3.0 compiles, and keeps the reference it kept. (On a function that copied, such a name did
+// not compile, and does not: no case can hold a refusal made inside a closure's capture.)
+TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCannotBeCopiedIsKeptByReference) {
     typename TypeParam::template callable<Pinned> pinned;
     {
         Prepared prepared;
@@ -791,7 +801,7 @@ TYPED_TEST(CallbackStatement, ANameThatCannotBeCopiedIsKeptByReference) {
 
 // A reference to a base class names an object of another: a copy made through it would be the base alone, and the
 // base's operator would answer, silently. It is kept by reference, as through 3.3.0.
-TYPED_TEST(CallbackStatement, ABaseClassGivenByNameIsAnsweredByTheDerivedClass) {
+TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByNameIsAnsweredByTheDerivedClass) {
     using Given  = typename TypeParam::template callable<Derived>;
     using AsBase = typename TypeParam::template callable<Base>;
     Answers answers;
@@ -806,6 +816,40 @@ TYPED_TEST(CallbackStatement, ABaseClassGivenByNameIsAnsweredByTheDerivedClass) 
     }
     EXPECT_EQ(answers.derived, 1);
     EXPECT_EQ(answers.base, 0) << "the base class answered for the derived one";
+}
+
+// A function that copied through 3.3.0 copies still, a polymorphic class as any other: there, a callable given by name
+// whose caller's object is gone before the answer worked, and works. Kept by reference, as a function that borrowed
+// keeps a polymorphic name, it would be called after its end.
+TYPED_TEST(CallbackStatementThatCopied, APolymorphicCallableGivenByNameIsAliveAfterTheCallersObject) {
+    using Given = typename TypeParam::template callable<Derived>;
+    Answers  answers;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    auto     named = std::make_unique<Given>(answers);
+    TypeParam::submit(root, *named);
+    EXPECT_EQ(answers.copies, 1) << "the statement keeps the caller's object, not one of its own";
+    named.reset();
+    answer_head(root, TypeParam::ok);
+    EXPECT_EQ(answers.derived, 1);
+    EXPECT_EQ(answers.base, 0);
+}
+
+// The copy is of the type named, as through 3.3.0: a base reference gives the base alone, and the base answers.
+TYPED_TEST(CallbackStatementThatCopied, ABaseReferenceGivenByNameIsCopiedAsTheTypeNamed) {
+    using Given  = typename TypeParam::template callable<Derived>;
+    using AsBase = typename TypeParam::template callable<Base>;
+    Answers  answers;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    auto     derived = std::make_unique<Given>(answers);
+    AsBase  &base    = *derived;
+    TypeParam::submit(root, base);
+    EXPECT_EQ(answers.copies, 1);
+    derived.reset();
+    answer_head(root, TypeParam::ok);
+    EXPECT_EQ(answers.base, 1);
+    EXPECT_EQ(answers.derived, 0);
 }
 
 // A final class is the whole object whatever names it: copied, as any name.
@@ -841,7 +885,7 @@ TYPED_TEST(CallbackStatement, AConstantNameCostsOneCopy) {
 }
 
 // A type that copies and does not move is copied all the same: the node is built once, from the name, and never moves.
-TYPED_TEST(CallbackStatementHeldByItsNode, ANameThatCopiesAndCannotMoveIsCopied) {
+TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCopiesAndCannotMoveIsCopied) {
     using Given = typename TypeParam::template callable<CopiedOnly>;
     Counts counts;
     {
