@@ -2146,6 +2146,8 @@ noted_doubt_of(block_watch::end_type noted) noexcept {
 /// What a session's end finds of its blocks: the end the query in flight carries, and the plain block it leaves.
 struct ends_found {
     plain_end in_flight = plain_end::none, open = plain_end::none;
+
+    friend bool operator==(ends_found const &, ends_found const &) = default;
 };
 /// What a session's end leaves of a watched block: lost -- its end never sent --, or in doubt -- its COMMIT or PREPARE
 /// TRANSACTION sent and never answered (`in_flight`) -- (Huly QB-1283).
@@ -2577,35 +2579,91 @@ struct block_at_end {
     bool      opens = false;
     plain_end how   = plain_end::none;
 };
+/// `last`: where in the text the last statement begins that can end or open a block (block_words); what follows it is not read.
 [[nodiscard]] inline block_at_end
-string_block_at_end(ISqlQuery const &query, scan_settings read) {
-    const auto info = query.describe();
-    if (info.kind == query_kind::begin)
-        return {true, plain_end::none};
-    if (info.kind == query_kind::commit)
-        return {false, plain_end::commit_in_doubt};
-    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
-        return {};
-    const bool   one = info.kind == query_kind::execute;
-    sql_scan     scan{info.sql, read.scs, one ? scan_encoding::ascii_safe : read.encoding};
-    block_at_end last;
+string_block_at_end(std::string_view sql, scan_settings read, bool one, std::size_t last) noexcept {
+    sql_scan     scan{sql, read.scs, read.encoding};
+    block_at_end left;
     bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
-    for (auto v = scan.statement(); !v.empty; v = one ? sql_scan::verdict{} : scan.statement()) {
+    while (sql.size() - scan.sql.size() <= last) {
+        const auto v = scan.statement();
+        if (v.empty)
+            break;
         if (v.begins) {
-            last.opens = true;
+            left.opens = true;
         } else if (v.end == txn_end::none) {
             work = true;
         } else {
             if (v.end == txn_end::prepare)
-                last.how = plain_end::prepare_in_doubt;
-            else if (work && last.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
-                last.how = plain_end::commit_in_doubt;
+                left.how = plain_end::prepare_in_doubt;
+            else if (work && left.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
+                left.how = plain_end::commit_in_doubt;
             work       = false;
-            last.opens = v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain;
+            left.opens = v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain;
+        }
+        if (one)
+            break;
+    }
+    return left;
+}
+
+/// What the statements of a text may do to a block, whatever the reading (Huly QB-1283). Under every reading a statement
+/// begins at the text's start or right behind a `;`, and ends or opens a block by its first word, which no setting changes:
+/// the text searched for `;` alone says what no reading of it can find, and a text without such a statement -- nearly every
+/// one -- is read no further. More than any reading finds: a `;` inside a literal counts. A comment before the word ends
+/// where every reading ends it; where that is not so (`any_second`, cuts_otherwise()), or would be read over and over, it stands
+/// for every word.
+struct block_words {
+    bool        commits  = false; ///< COMMIT, END
+    bool        prepares = false; ///< PREPARE
+    bool        opens    = false; ///< BEGIN, START, and an end with more behind it (AND CHAIN)
+    std::size_t last     = 0;     ///< where the last of them, or of ROLLBACK and ABORT, begins
+
+    block_words(std::string_view sql, bool any_second) noexcept {
+        std::size_t commented = 0;
+        for (std::size_t from = 0; from < sql.size();) {
+            std::size_t at = from;
+            while (at < sql.size() && sql_scan::blank(sql[at]))
+                ++at;
+            sql_scan look{sql.substr(at)};
+            if (!look.sql.empty() && (look.sql[0] == '-' || look.sql[0] == '/')) {
+                look.skip_blanks_and_comments();
+                const std::size_t skipped = sql.size() - at - look.sql.size();
+                if (skipped != 0 && (any_second || (commented += skipped) > sql.size())) {
+                    commits = prepares = opens = true;
+                    last                       = sql.size();
+                    return;
+                }
+            }
+            note(look.sql, from);
+            const auto next = sql.find(';', at);
+            from            = next == std::string_view::npos ? sql.size() : next + 1;
         }
     }
-    return last;
-}
+
+private:
+    void
+    note(std::string_view sql, std::size_t from) noexcept {
+        std::size_t n = 0;
+        while (n < sql.size() && n < sizeof("ROLLBACK") && sql_scan::ident_cont(static_cast<unsigned char>(sql[n])))
+            ++n;
+        const auto word = sql.substr(0, n);
+        const bool ends = sql_scan::is(word, "COMMIT") || sql_scan::is(word, "END");
+        if (sql_scan::is(word, "BEGIN") || sql_scan::is(word, "START")) {
+            opens = true;
+        } else if (sql_scan::is(word, "PREPARE")) {
+            prepares = true;
+        } else if (ends || sql_scan::is(word, "ROLLBACK") || sql_scan::is(word, "ABORT")) {
+            while (n < sql.size() && sql_scan::blank(sql[n]))
+                ++n;
+            commits = commits || ends;
+            opens   = opens || (n < sql.size() && sql[n] != ';');
+        } else {
+            return;
+        }
+        last = from;
+    }
+};
 
 /// Whether a server that cuts the characters of `sql` by `rule` may read it otherwise than byte by byte (Huly QB-1283).
 /// Not when it refuses the string for its bytes, and runs nothing of it: a character no server takes -- a first byte 0x80
@@ -2636,39 +2694,59 @@ cuts_otherwise(std::string_view sql, scan_encoding rule, bool any_second) noexce
     return otherwise;
 }
 
-/// Every reading a server may have made of a string in flight, `f(scan_settings)` once for each. The session's reported
-/// settings are not the ones the server read the string with: a string that sets one is read whole with the value before,
-/// and a configuration reload changes one under the session, unreported until the end of the next string, which the
-/// server reads with the new value. So a simple query is read with backslash escapes off and on where its text holds a
-/// backslash, and by each rule of scan_encoding that cuts it otherwise than byte by byte (cuts_otherwise()); once when it
-/// holds neither, as is any other query (a prepared statement is its first statement, which no setting changes).
-template <typename F>
-inline void
-each_reading(ISqlQuery const &query, bool any_second, F &&f) {
-    const auto info  = query.describe();
-    const bool many  = info.kind == query_kind::simple;
-    const bool slash = many && info.sql.find('\\') != std::string_view::npos;
-    for (const auto rule : {scan_encoding::ascii_safe, scan_encoding::sjis, scan_encoding::two, scan_encoding::gb18030}) {
-        if (rule != scan_encoding::ascii_safe && !(many && cuts_otherwise(info.sql, rule, any_second)))
-            continue;
-        f(scan_settings{true, rule});
-        if (slash)
-            f(scan_settings{false, rule});
-    }
-}
+/// The block a string in flight was sent in: none -- the session was idle --, a plain one, or one a unit or a stream
+/// watches, whose record is that watch.
+enum class block_before : std::uint8_t { none, plain, watched };
 
-/// Whether a statement of `query` may have committed, or prepared, a transaction -- string_block_at_end()'s `how` under
-/// any reading of each_reading(): where the readings differ the module does not know which the server made, and the
-/// answer is the one that tells less, in doubt --: what makes a block's end sent and unanswered when the session ends
-/// (Database::end_in_flight_()).
-[[nodiscard]] inline plain_end
-string_commits(ISqlQuery const &query, bool any_second) {
-    plain_end worst = plain_end::none;
-    each_reading(query, any_second, [&](scan_settings read) {
-        if (const plain_end how = string_block_at_end(query, read).how; worst < how)
-            worst = how;
-    });
-    return worst;
+/// What `query`, sent and not answered, leaves at its session's end (Huly QB-1283): the end it may have run -- a COMMIT, an
+/// END or a PREPARE TRANSACTION, string_block_at_end()'s `how` --, and the plain block open once it ran: the one a BEGIN of
+/// it opened, lost; else the one open before it, lost, or in doubt with that end.
+///
+/// Every reading a server may have made of it counts, and where they differ the answer is the one that tells less -- in
+/// doubt before lost, lost before none. The session's reported settings are not the ones the server read the string with:
+/// a string that sets one is read whole with the value before, and a configuration reload changes one under the session,
+/// unreported until the end of the next string, which the server reads with the new value. So a simple query is read with
+/// backslash escapes off and on where its text holds a backslash, and by each rule of scan_encoding that cuts it otherwise
+/// than byte by byte (cuts_otherwise()); once when it holds neither, as is any other query (a prepared statement is its
+/// first statement, which no setting changes). One walk gives both answers; none is made where no statement of the text can
+/// end or open a block (block_words), nor once the answers tell as little as any could.
+[[nodiscard]] inline ends_found
+string_ends_found(ISqlQuery const &query, block_before before, bool any_second) {
+    const auto left = [before](block_at_end last) {
+        const plain_end open = before == block_before::watched ? plain_end::none
+                               : last.opens                    ? plain_end::lost
+                               : before == block_before::none  ? plain_end::none
+                               : last.how == plain_end::none   ? plain_end::lost
+                                                               : last.how;
+        return ends_found{last.how, open};
+    };
+    const auto info = query.describe();
+    if (info.kind == query_kind::begin)
+        return left({true, plain_end::none});
+    if (info.kind == query_kind::commit)
+        return left({false, plain_end::commit_in_doubt});
+    ends_found found = left({});
+    if (info.kind != query_kind::simple && info.kind != query_kind::execute)
+        return found;
+    const block_words words{info.sql, any_second};
+    // No reading tells less than this: the end the words allow, the block they leave open.
+    const plain_end  end = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
+    const ends_found least{end, std::max(left({words.opens, end}).open, left({false, end}).open)};
+    const bool       one  = info.kind == query_kind::execute;
+    const auto       read = [&](bool scs, scan_encoding encoding) { // true: nothing more to learn
+        const ends_found here = left(string_block_at_end(info.sql, {scs, encoding}, one, words.last));
+        found                 = {std::max(found.in_flight, here.in_flight), std::max(found.open, here.open)};
+        return found == least;
+    };
+    if (found == least || read(true, scan_encoding::ascii_safe) || one)
+        return found;
+    const bool slash = info.sql.find('\\') != std::string_view::npos;
+    if (slash && read(false, scan_encoding::ascii_safe))
+        return found;
+    for (const auto rule : {scan_encoding::sjis, scan_encoding::two, scan_encoding::gb18030})
+        if (cuts_otherwise(info.sql, rule, any_second) && (read(true, rule) || (slash && read(false, rule))))
+            break;
+    return found;
 }
 
 } // namespace qb::pg::detail
