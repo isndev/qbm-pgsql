@@ -784,13 +784,14 @@ and JSON/JSONB text elements are quoted and escaped. Empty arrays remain empty a
 and multi-dimensional arrays throw `error::field_type_mismatch`.
 `results::json()` supports these binary arrays too: JSON/JSONB elements retain their wire text
 without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes bounds and
-elements into one string (Huly QB-1087). For binary `text[]` and `varchar[]`, `binary_string_array_text`
-walks the dimensions and quotes elements as PostgreSQL does. Other binary arrays use the element
-views from `decode_pg_array`. The parameter writer `render_pg_array_text` still quotes every string
+elements into one string (Huly QB-1087). For all supported binary arrays, `render_binary_array`
+walks up to six dimensions and passes each present element directly to its writer.
+For `text[]` and `varchar[]`, that writer quotes elements as PostgreSQL does.
+The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-618; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.h:1706-1797,1854-1858 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw
