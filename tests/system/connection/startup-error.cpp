@@ -11490,6 +11490,12 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
     auto first_word = [](std::string const &sql) {
         return sql.substr(0, sql.find(' '));
     };
+    // What must not come has 20 ms to; the ROLLBACK or COMMIT that ends the chained block, the time its answer takes.
+    auto settle = [](TxSession &s, Form const &form) {
+        qb::pg::test::pump_for(20ms);
+        if (!form.seen)
+            (void) qb::pg::test::pump_until([&s] { return !s.db.in_transaction(); }, 5s);
+    };
     for (auto const &[moment, said] : moments) {
         for (auto const &form : forms) {
             SCOPED_TRACE(std::string{said} + " | " + form.sql);
@@ -11510,7 +11516,7 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     ASSERT_TRUE(qb::pg::test::pump_until([&rows] { return *rows >= 1; }, kAnswerWait));
                     queue(s, sql);
                     ASSERT_TRUE(qb::pg::test::pump_until([&t] { return *t != "<not told>"; }, kAnswerWait)) << s.backend.read();
-                    qb::pg::test::pump_for(20ms);
+                    settle(s, form);
                     told       = *t;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
@@ -11540,7 +11546,7 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     ASSERT_TRUE(qb::pg::test::pump_until([&queued] { return *queued; }, 5s));
                     s.backend.release(); // the held statement answered: the sync point's turn, then the string's
                     ASSERT_TRUE(qb::pg::test::pump_until([&t] { return *t != "<not told>"; }, 5s)) << s.backend.read();
-                    qb::pg::test::pump_for(20ms);
+                    settle(s, form);
                     told       = *t;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
@@ -11577,7 +11583,7 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     s.backend.release(); // the held statement answered: the string, then what the streams queued
                     ASSERT_TRUE(qb::pg::test::pump_until([&s, &sql] { return s.backend.read().find(sql) != std::string::npos; }, 5s))
                         << s.backend.read();
-                    qb::pg::test::pump_for(20ms);
+                    settle(s, form);
                     told       = *first;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
