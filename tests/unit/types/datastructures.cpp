@@ -1017,6 +1017,10 @@ TEST(ResultsetPopulated, JsonArrayErrorMessages) {
 }
 
 TEST(ResultsetPopulated, JsonFloatText) {
+    // The shortest decimal is a tie in both the binary cell and the array element.
+    EXPECT_EQ(project(oid::float8, wire_bytes("44b52d02c7e14af6")), "9.999999999999999e+22");
+    EXPECT_EQ(project(oid::float4_array, array_wire(700, 1, {wire_bytes("50df8476")})), "{3.0000001e+10}");
+
     const auto f = wire_bytes("47c35000");
     const auto d = wire_bytes("3f1a36e2eb1c432d");
     EXPECT_EQ(project(oid::float4, f), "100000");
