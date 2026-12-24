@@ -13,20 +13,20 @@
 # digest <TAB> excerpt.  Keyed WITHOUT the doc's own line number, so
 # re-flowing a paragraph does not re-key the file.
 llm/qbm-pgsql.llm.api.md	metrics.h:21-21	e2387997aabf	void describe(snapshot &snap, qb::pg::stats const &stats, label_set l...
-llm/qbm-pgsql.llm.api.md	pgsql.h:5383-5384	174bc1d30cbd	bool
-llm/qbm-pgsql.llm.api.md	pgsql.h:5428-5429	14276ca02568	[[nodiscard]] qb::io::async::task<bool>
-llm/qbm-pgsql.llm.api.md	pgsql.h:5484-5495	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
-llm/qbm-pgsql.llm.api.md	qbm/pgsql/src/qbm/pgsql/pgsql.h:6438-6438	3e2a63be5571	using results = detail::resultset;
+llm/qbm-pgsql.llm.api.md	pgsql.h:5418-5419	174bc1d30cbd	bool
+llm/qbm-pgsql.llm.api.md	pgsql.h:5463-5464	14276ca02568	[[nodiscard]] qb::io::async::task<bool>
+llm/qbm-pgsql.llm.api.md	pgsql.h:5519-5530	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
+llm/qbm-pgsql.llm.api.md	qbm/pgsql/src/qbm/pgsql/pgsql.h:6473-6473	3e2a63be5571	using results = detail::resultset;
 llm/qbm-pgsql.llm.api.md	queries.h:332-332	ab6ca6aa9ac4	using PreparedQueryStorage = PreparedStorage;
 llm/qbm-pgsql.llm.api.md	queries.h:81-81	e0fb44c50b81	class PreparedStorage {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/commands.h:1618-1636	2180adbe9e0c	template <typename Build, typename CB_ERROR>
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/commands.h:2095-2097	daa78edff6fc	Transaction::notify(std::string_view channel, std::string_view payloa...
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/error.cpp:144-155	350e2276d74b	client_error::client_error(std::string const &what_arg)
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pg_notify_sql.cpp:65-74	bc316f2d0a42	build_notify_sql(std::string_view channel, std::string_view payload) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:2670-2709	061f03687138	struct CopyOperation {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:2717-2734	d30fc447582e	finish_copy(std::shared_ptr<CopyOperation> const &owner) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:3955-3971	e5d1a2f5a413	on_copy_data(message &msg) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:5067-5076	ffc7f5e94922	copy_out(std::string sql, std::function<void(std::string_view)> sink) {
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:2677-2716	061f03687138	struct CopyOperation {
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:2724-2741	d30fc447582e	finish_copy(std::shared_ptr<CopyOperation> const &owner) {
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:3989-4005	e5d1a2f5a413	on_copy_data(message &msg) {
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/pgsql.h:5102-5111	ffc7f5e94922	copy_out(std::string sql, std::function<void(std::string_view)> sink) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/resultset.cpp:451-569	a27788b9c4f4	std::string
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/transaction.h:889-901	371ffdb8d432	template <typename CB_SUCCESS, typename CB_ERROR>
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:1091-1114	9612faccafbe	TypeConverter<numeric>::from_binary(std::span<const byte> buffer) {
@@ -49,15 +49,15 @@ llm/qbm-pgsql.llm.api.md	type_converter.h:1386-1386	f295c514857a	struct TypeConv
 llm/qbm-pgsql.llm.api.md	type_converter.h:259-259	5055bd28810c	public:
 llm/qbm-pgsql.llm.api.md	type_converter.h:668-669	e9e35cf613f8	static void
 llm/qbm-pgsql.llm.md	metrics.h:21-21	e2387997aabf	void describe(snapshot &snap, qb::pg::stats const &stats, label_set l...
-llm/qbm-pgsql.llm.md	pgsql.h:5484-5495	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
+llm/qbm-pgsql.llm.md	pgsql.h:5519-5530	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/commands.h:1618-1636	2180adbe9e0c	template <typename Build, typename CB_ERROR>
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/commands.h:2095-2097	daa78edff6fc	Transaction::notify(std::string_view channel, std::string_view payloa...
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/error.cpp:144-155	350e2276d74b	client_error::client_error(std::string const &what_arg)
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/pg_notify_sql.cpp:65-74	bc316f2d0a42	build_notify_sql(std::string_view channel, std::string_view payload) {
-llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:2670-2709	061f03687138	struct CopyOperation {
-llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:2717-2734	d30fc447582e	finish_copy(std::shared_ptr<CopyOperation> const &owner) {
-llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:3955-3971	e5d1a2f5a413	on_copy_data(message &msg) {
-llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:5067-5076	ffc7f5e94922	copy_out(std::string sql, std::function<void(std::string_view)> sink) {
+llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:2677-2716	061f03687138	struct CopyOperation {
+llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:2724-2741	d30fc447582e	finish_copy(std::shared_ptr<CopyOperation> const &owner) {
+llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:3989-4005	e5d1a2f5a413	on_copy_data(message &msg) {
+llm/qbm-pgsql.llm.md	src/qbm/pgsql/pgsql.h:5102-5111	ffc7f5e94922	copy_out(std::string sql, std::function<void(std::string_view)> sink) {
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/resultset.cpp:451-569	a27788b9c4f4	std::string
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/resultset.cpp:671-686	20cf059bd9e6	qb::json
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.cpp:1091-1114	9612faccafbe	TypeConverter<numeric>::from_binary(std::span<const byte> buffer) {

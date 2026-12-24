@@ -444,7 +444,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   GB18030 character is no backslash and ends no dollar quote's tag --; a prepared statement is read by its first
   statement, the one the server parsed. No client knows a setting a configuration reload changed and the server has
   not reported yet: a string whose reading depends on it is then read with the reported value. Its end never left
-  the client: `transaction block lost with its session; query rejected (its end was never sent; nothing done since it began was committed)`, a
+  the client: `transaction block lost with its session; query rejected (nothing done in that block, the last one of the session, was committed)`, a
   `connection_error` (`detail::pg_block_lost_error()`), and a ROLLBACK goes out and is told ok. Its COMMIT or PREPARE
   TRANSACTION had left and its answer was lost: the outcome unknown (SQLSTATE 08007, above), and a ROLLBACK is refused
   the same way -- it would be told ok for a block it ends nothing of. A BEGIN answered first ends the record. The
