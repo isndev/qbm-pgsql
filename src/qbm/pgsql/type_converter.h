@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>   // errno / ERANGE — distinguish float overflow from subnormal underflow
 #include <charconv> // std::to_chars / std::from_chars (locale-independent, round-trip exact)
 #include <chrono>
@@ -216,9 +217,44 @@ checked_duration_cast(const std::chrono::duration<Rep, Period> &span, Refuse &&r
     }
 }
 
+// Whether the integer `digits * 10^exp10` (exp10 >= 0) is exactly halfway between `magnitude` and
+// one of its two neighbours. With the value m * 2^e, the two halfway points are
+// (2m - 1) * 2^(e-1) and (2m + 1) * 2^(e-1): an odd number times a power of two. The decimal is
+// one of them when it holds exactly e-1 factors of two and what is left of it is 2m - 1 or
+// 2m + 1. A power of two is the one value whose lower neighbour is half as far: its halfway points
+// are (4m - 1) * 2^(e-2) and (2m + 1) * 2^(e-1), and neither holds a factor five (2^54 - 1 and
+// 2^53 + 1 for a float8, 2^25 - 1 and 2^24 + 1 for a float4), which a decimal with exp10 >= 1
+// does; with exp10 == 0 the decimal has more digits than a caller reads. So the answer is no.
+template <typename Float>
+bool
+pg_float_text_is_halfway(Float magnitude, std::uint64_t digits, int exp10) {
+    constexpr int mantissa = std::numeric_limits<Float>::digits;
+    int           e        = 0;
+    const auto    m        = static_cast<std::uint64_t>(std::ldexp(std::frexp(magnitude, &e), mantissa));
+    const int     twos     = std::countr_zero(digits);
+    if (m == std::uint64_t{1} << (mantissa - 1) || twos + exp10 != e - mantissa - 1)
+        return false;
+    std::uint64_t odd = digits >> twos;
+    for (int i = 0; i < exp10; ++i) {
+        if (odd > 2 * m + 1) // it only grows: at most 24 turns, and no overflow
+            return false;
+        odd *= 5;
+    }
+    return odd == 2 * m - 1 || odd == 2 * m + 1;
+}
+
 // PostgreSQL chooses the notation by decimal exponent. Compare in the input
 // type so that 0.0001f, which rounds below the double threshold, stays plain.
 // Both to_chars formats give the shortest round-trip digits without a precision.
+//
+// One decimal to_chars takes, PostgreSQL does not: the one exactly halfway between the value and a
+// neighbour, which reads back as the value only because a tie goes to the even one. 1e23 is that
+// for a float8, and the server writes 9.999999999999999e+22. Such a decimal is shorter than the
+// value only as an integer with a trailing zero, so the value is 2^(digits+1) at least and its
+// text is scientific with a positive exponent. The server then writes the shortest decimal
+// strictly between the two halfway points, the nearest to the value: that is the value rounded to
+// one digit more at a time, until the result is no longer the halfway point itself. (A length
+// that has a decimal strictly inside rounds the value to it; max_digits10 digits always have one.)
 template <typename Float>
 std::string_view
 pg_float_text(Float value, char (&buf)[64]) {
@@ -227,13 +263,48 @@ pg_float_text(Float value, char (&buf)[64]) {
     if (std::isinf(value))
         return value < 0 ? "-Infinity" : "Infinity";
 
-    constexpr Float limit     = std::is_same_v<Float, float> ? 1e6 : 1e15;
+    constexpr Float limit     = static_cast<Float>(std::is_same_v<Float, float> ? 1e6 : 1e15);
     const auto      magnitude = std::abs(value);
     const bool      plain     = magnitude == 0 || (magnitude >= static_cast<Float>(1e-4) && magnitude < limit);
     const auto [end, ec]      = std::to_chars(buf, buf + sizeof(buf), value, plain ? std::chars_format::fixed : std::chars_format::scientific);
     if (ec != std::errc{})
         throw error::client_error("failed to format floating-point value as text");
-    return {buf, static_cast<std::size_t>(end - buf)};
+    // From here on every value is an integer two apart at least; a plain text never gets this far.
+    constexpr Float halfway_from = static_cast<Float>(std::uint64_t{1} << (std::numeric_limits<Float>::digits + 1));
+    static_assert(limit < halfway_from);
+    if (magnitude < halfway_from)
+        return {buf, static_cast<std::size_t>(end - buf)};
+
+    // The digits and the decimal exponent of the scientific text of such a value, [-]d[.ddd]e+XX.
+    struct decimal {
+        std::uint64_t digits   = 0;
+        int           count    = 0;
+        int           exponent = 0;
+    };
+    const auto read = [&buf, negative = std::signbit(value)](const char *last) {
+        decimal     text;
+        const char *p = buf + negative;
+        for (; *p != 'e'; ++p) {
+            if (*p != '.') {
+                text.digits = text.digits * 10 + static_cast<std::uint64_t>(*p - '0');
+                ++text.count;
+            }
+        }
+        std::from_chars(p + 2, last, text.exponent);
+        return text;
+    };
+    const decimal shortest = read(end);
+    const char   *last     = end;
+    if (pg_float_text_is_halfway(magnitude, shortest.digits, shortest.exponent - (shortest.count - 1))) {
+        std::uint64_t halfway = shortest.digits;
+        for (int count = shortest.count + 1; count <= std::numeric_limits<Float>::max_digits10; ++count) {
+            halfway *= 10; // the halfway point, written with `count` digits
+            last = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, count - 1).ptr;
+            if (read(last).digits != halfway)
+                break;
+        }
+    }
+    return {buf, static_cast<std::size_t>(last - buf)};
 }
 
 /**
