@@ -11,10 +11,11 @@
  *
  * A statement calls back when its answer comes, after the call that queued it has returned -- in an actor, after the
  * handler that queued it has returned. So it owns what it calls: a temporary is moved in, a callable given by name is
- * copied, `std::ref` shares the caller's object, and a name whose type cannot be copied is kept by reference, as
- * through 3.3.0, which kept a reference to every name. Every function of the callback API is a case here, once for
- * each callable it takes: queued on a root that has no server, its caller's object destroyed -- it lives on the heap,
- * so that AddressSanitizer reports a call made through a reference to it --, then answered by hand.
+ * copied, `std::ref` shares the caller's object, and two names are kept by reference, as through 3.3.0, which kept a
+ * reference to every name: one whose type cannot be copied, and one whose class is polymorphic and not final, for a
+ * copy of it could be a slice. Every function of the callback API is a case here, once for each callable it takes:
+ * queued on a root that has no server, its caller's object destroyed -- it lives on the heap, so that AddressSanitizer
+ * reports a call made through a reference to it --, then answered by hand.
  */
 
 #include <filesystem>
@@ -157,6 +158,137 @@ struct Pinned {
     }
 };
 
+/// A callable that copies and cannot be moved.
+template <typename... Args>
+class CopiedOnly {
+    Counts *_counts;
+
+public:
+    explicit CopiedOnly(Counts &counts)
+        : _counts(&counts) {
+        ++_counts->alive;
+    }
+    CopiedOnly(CopiedOnly const &other)
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->copies;
+    }
+    CopiedOnly(CopiedOnly &&)                 = delete;
+    CopiedOnly &operator=(CopiedOnly const &) = delete;
+    ~CopiedOnly() {
+        --_counts->alive;
+    }
+
+    void
+    operator()(Args...) {
+        ++_counts->calls;
+    }
+};
+
+/// A callable whose call is const: what a constant name has to be -- a function reads the shape of the name it is given.
+template <typename... Args>
+class Steady {
+    Counts *_counts;
+
+public:
+    explicit Steady(Counts &counts)
+        : _counts(&counts) {
+        ++_counts->alive;
+    }
+    Steady(Steady const &other)
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->copies;
+    }
+    Steady(Steady &&other) noexcept
+        : _counts(other._counts) {
+        ++_counts->alive;
+        ++_counts->moves;
+    }
+    Steady &operator=(Steady const &) = delete;
+    Steady &operator=(Steady &&)      = delete;
+    ~Steady() {
+        --_counts->alive;
+    }
+
+    void
+    operator()(Args...) const {
+        ++_counts->calls;
+    }
+};
+
+/// Who answered a call made through a base class, and the copies made of it.
+struct Answers {
+    int base    = 0;
+    int derived = 0;
+    int copies  = 0;
+};
+
+/// A callable that is a polymorphic class: a copy of it made through a reference to it may be a slice.
+template <typename... Args>
+class Base {
+protected:
+    Answers *_answers;
+
+public:
+    explicit Base(Answers &answers)
+        : _answers(&answers) {}
+    Base(Base const &other)
+        : _answers(other._answers) {
+        ++_answers->copies;
+    }
+    Base(Base &&other) noexcept
+        : _answers(other._answers) {}
+    Base &operator=(Base const &) = delete;
+    virtual ~Base()               = default;
+
+    virtual void
+    operator()(Args...) {
+        ++_answers->base;
+    }
+};
+
+/// The class a base reference really names.
+template <typename... Args>
+class Derived : public Base<Args...> {
+public:
+    using Base<Args...>::Base;
+
+    void
+    operator()(Args...) override {
+        ++this->_answers->derived;
+    }
+};
+
+/// A polymorphic class that is final: no reference to it names anything else, a copy of it is whole.
+template <typename... Args>
+class Sealed final : public Base<Args...> {
+public:
+    using Base<Args...>::Base;
+
+    void
+    operator()(Args...) override {
+        ++this->_answers->derived;
+    }
+};
+
+/// An abstract class: no copy of it can be made.
+template <typename... Args>
+struct Abstract {
+    virtual ~Abstract()              = default;
+    virtual void operator()(Args...) = 0;
+};
+
+/// A callable that copies from a name that is not const, and from no other.
+template <typename... Args>
+struct FromMutable {
+    FromMutable() = default;
+    FromMutable(FromMutable &) {}
+
+    void
+    operator()(Args...) {}
+};
+
 /// A callable whose copy throws.
 template <typename... Args>
 struct Fragile {
@@ -183,10 +315,20 @@ using on_error = Kind<qb::pg::error::db_error const &>;
 // What a function keeps, as a type: the rule itself.
 static_assert(std::is_same_v<kept_callable_t<on_done<Counted>>, on_done<Counted>>, "a temporary: itself, moved in");
 static_assert(std::is_same_v<kept_callable_t<on_done<Counted> &>, on_done<Counted>>, "a name: a copy");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted>>, "a constant name: a copy");
+static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted>>, "a constant name: a copy, a plain object");
 static_assert(std::is_same_v<kept_callable_t<on_done<Movable>>, on_done<Movable>>, "a temporary that cannot be copied: itself");
 static_assert(std::is_same_v<kept_callable_t<on_done<Movable> &>, on_done<Movable> &>, "a name that cannot be copied: the reference");
 static_assert(std::is_same_v<kept_callable_t<on_done<Pinned> &>, on_done<Pinned> &>, "a name that cannot be copied: the reference");
+static_assert(std::is_same_v<kept_callable_t<on_done<CopiedOnly> &>, on_done<CopiedOnly>>, "a name that copies and does not move: a copy");
+static_assert(std::is_same_v<kept_callable_t<on_done<FromMutable> &>, on_done<FromMutable>>, "a name its type can be built from: a copy");
+static_assert(std::is_same_v<kept_callable_t<on_done<FromMutable> const &>, on_done<FromMutable> const &>,
+              "a constant name its type cannot be built from: the reference");
+static_assert(std::is_same_v<kept_callable_t<on_done<Base> &>, on_done<Base> &>,
+              "a polymorphic class that is not final, by name: the reference -- a copy could be a slice");
+static_assert(std::is_same_v<kept_callable_t<on_done<Derived> const &>, on_done<Derived> const &>, "the same by a constant name");
+static_assert(std::is_same_v<kept_callable_t<on_done<Base>>, on_done<Base>>, "a polymorphic temporary: itself, moved in");
+static_assert(std::is_same_v<kept_callable_t<on_done<Sealed> &>, on_done<Sealed>>, "a final polymorphic class by name: a copy, whole");
+static_assert(std::is_same_v<kept_callable_t<on_done<Abstract> &>, on_done<Abstract> &>, "an abstract class by name: the reference");
 static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>>>, std::reference_wrapper<on_done<Pinned>>>,
               "std::ref: the wrapper, which shares the caller's object");
 static_assert(std::is_same_v<kept_callable_t<void (&)(Transaction &)>, void (*)(Transaction &)>, "a function: its address");
@@ -536,9 +678,11 @@ struct DoorNames {
 template <typename Door>
 class CallbackStatement : public ::testing::Test {};
 template <typename Door>
-class CallbackStatementByReference : public ::testing::Test {};
+class CallbackStatementHeldByItsNode : public ::testing::Test {};
 
-using every_door_that_keeps_a_reference =
+// The functions whose node is the callable's only holder, built once from what the caller gave. The three success
+// callables of the subscriptions go through a closure first, which is then moved into its node.
+using every_door_held_by_its_node =
     ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
                      prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
                      execute_file_error, execute_file_alone, prepare_file_ok, prepare_file_error, prepare_file_alone, notify_ok, notify_error,
@@ -551,7 +695,7 @@ using every_door =
                      notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
                      then, success, error, listen_error, unlisten_error, unlisten_all_error, listen_ok, unlisten_ok, unlisten_all_ok>;
 TYPED_TEST_SUITE(CallbackStatement, every_door, DoorNames);
-TYPED_TEST_SUITE(CallbackStatementByReference, every_door_that_keeps_a_reference, DoorNames);
+TYPED_TEST_SUITE(CallbackStatementHeldByItsNode, every_door_held_by_its_node, DoorNames);
 
 // The defect of 3.3.0, on every function: the scope that queued the statement has ended when its answer comes.
 TYPED_TEST(CallbackStatement, GivenByNameIsCopiedAndCalledAfterTheCallersObjectIsGone) {
@@ -622,7 +766,7 @@ TYPED_TEST(CallbackStatement, GivenThroughStdRefSharesTheCallersObject) {
 }
 
 // What compiled against 3.3.0 compiles, and keeps the reference it kept.
-TYPED_TEST(CallbackStatementByReference, ANameThatCannotBeCopiedIsKeptByReference) {
+TYPED_TEST(CallbackStatement, ANameThatCannotBeCopiedIsKeptByReference) {
     typename TypeParam::template callable<Pinned> pinned;
     {
         Prepared prepared;
@@ -643,6 +787,75 @@ TYPED_TEST(CallbackStatementByReference, ANameThatCannotBeCopiedIsKeptByReferenc
         answer_head(root, TypeParam::ok);
     }
     EXPECT_EQ(named.own_calls(), 1);
+}
+
+// A reference to a base class names an object of another: a copy made through it would be the base alone, and the
+// base's operator would answer, silently. It is kept by reference, as through 3.3.0.
+TYPED_TEST(CallbackStatement, ABaseClassGivenByNameIsAnsweredByTheDerivedClass) {
+    using Given  = typename TypeParam::template callable<Derived>;
+    using AsBase = typename TypeParam::template callable<Base>;
+    Answers answers;
+    Given   derived(answers);
+    AsBase &base = derived;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        TypeParam::submit(root, base);
+        EXPECT_EQ(answers.copies, 0) << "a copy made through the base class is a slice";
+        answer_head(root, TypeParam::ok);
+    }
+    EXPECT_EQ(answers.derived, 1);
+    EXPECT_EQ(answers.base, 0) << "the base class answered for the derived one";
+}
+
+// A final class is the whole object whatever names it: copied, as any name.
+TYPED_TEST(CallbackStatement, AFinalPolymorphicClassGivenByNameIsCopied) {
+    using Given = typename TypeParam::template callable<Sealed>;
+    Answers  answers;
+    Prepared prepared;
+    Root     root(prepared.storage);
+    auto     named = std::make_unique<Given>(answers);
+    TypeParam::submit(root, *named);
+    EXPECT_EQ(answers.copies, 1);
+    named.reset();
+    answer_head(root, TypeParam::ok);
+    EXPECT_EQ(answers.derived, 1);
+}
+
+// A constant name is copied as a plain object, once: no holder copies again what it could move.
+TYPED_TEST(CallbackStatement, AConstantNameCostsOneCopy) {
+    using Given = typename TypeParam::template callable<Steady>;
+    Counts counts;
+    {
+        Prepared    prepared;
+        Root        root(prepared.storage);
+        const Given named(counts);
+        TypeParam::submit(root, named);
+        EXPECT_EQ(counts.copies, 1);
+        EXPECT_EQ(counts.moves, TypeParam::moves - 1);
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(counts.calls, 1);
+        EXPECT_EQ(counts.copies, 1) << "copied again on its way to its call";
+    }
+    EXPECT_EQ(counts.alive, 0);
+}
+
+// A type that copies and does not move is copied all the same: the node is built once, from the name, and never moves.
+TYPED_TEST(CallbackStatementHeldByItsNode, ANameThatCopiesAndCannotMoveIsCopied) {
+    using Given = typename TypeParam::template callable<CopiedOnly>;
+    Counts counts;
+    {
+        Prepared prepared;
+        Root     root(prepared.storage);
+        auto     named = std::make_unique<Given>(counts);
+        TypeParam::submit(root, *named);
+        EXPECT_EQ(counts.copies, 1) << "the statement keeps the caller's object, not one of its own";
+        named.reset();
+        EXPECT_EQ(counts.alive, 1) << "the statement's callable ended with the caller's";
+        answer_head(root, TypeParam::ok);
+        EXPECT_EQ(counts.calls, 1);
+    }
+    EXPECT_EQ(counts.alive, 0);
 }
 
 // It is moved in when its caller says so.
