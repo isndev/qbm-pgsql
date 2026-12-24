@@ -5734,9 +5734,9 @@ private:
     };
 
     /// The point behind an abandoned block's ROLLBACK (end_abandoned_block_()): a hold of the streams' gate, owned by the
-    /// point once it is built -- given back when every statement queued before it has had its answer, that ROLLBACK's
-    /// included, reached or drained by the session's end (SyncPoint), or when a push that throws destroys it --, and
-    /// given back here if it is not built (the session not live, an allocation failure): once (Huly QB-1283).
+    /// point once it is queued -- given back when every statement queued before it has had its answer, that ROLLBACK's
+    /// included, reached or drained by the session's end (SyncPoint) --, and given back here if it is not (the session not
+    /// live, an allocation failure): once. A stream begun then is told its block ended before it did (Huly QB-1283).
     void
     queue_stream_point_() noexcept {
         _streams->take();
@@ -5750,7 +5750,8 @@ private:
             return _streams->give_back();
         try {
             this->push_transaction(std::move(point));
-        } catch (...) { // the point the throw destroyed gave its hold back
+        } catch (...) {
+            _streams->give_back(); // the point was taken back: it ran nothing (push_threw_())
         }
     }
 
