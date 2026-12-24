@@ -23,6 +23,7 @@
 
 #include <bit>
 #include <charconv>
+#include <cstdlib>
 #include <cmath>
 #include <concepts>
 #include <cstdint>
@@ -161,6 +162,69 @@ TEST(TypeConverterScalarToText, PostgreSQLFloatText) {
         EXPECT_EQ(TypeConverter<float>::to_text(TypeConverter<float>::from_text(input)), expected) << input;
 }
 
+TEST(TypeConverterScalarToText, PostgreSQLFloatTextBetweenNeighbours) {
+    // PostgreSQL does not write the decimal exactly halfway between a value and a neighbour, which
+    // the standard shortest form takes when the value's last bit is even. Input literals and output
+    // from PostgreSQL 18.7 and 14.25 with default extra_float_digits.
+    const std::pair<const char *, const char *> float8[] = {
+        {"1e23", "9.999999999999999e+22"}, // the lower neighbour takes the tie
+        {"1.0000000000000001e23", "1.0000000000000001e+23"},
+        {"5e22", "4.9999999999999996e+22"},
+        {"7e22", "7.0000000000000004e+22"},
+        {"30408850256762830", "3.0408850256762832e+16"},
+        {"30408850256762828", "3.0408850256762828e+16"},
+        {"18014398509481990", "1.8014398509481992e+16"},
+        {"18014398509481986", "1.8014398509481984e+16"},
+        {"3.4994516702835768e+16", "3.4994516702835768e+16"},
+        {"6.1376200516479456e+16", "6.1376200516479456e+16"},
+        {"-3.0408850256762832e+16", "-3.0408850256762832e+16"},
+        {"9007199254740993", "9.007199254740992e+15"}, // below 2^54 the halfway point is no shorter than the value
+        {"1e22", "1e+22"},                             // exact, and so no halfway point
+        {"2e22", "2e+22"},
+        {"1e24", "1e+24"}, // not exact, and not halfway either
+    };
+    for (auto [input, expected] : float8)
+        EXPECT_EQ(TypeConverter<double>::to_text(TypeConverter<double>::from_text(input)), expected) << input;
+
+    const std::pair<const char *, const char *> float4[] = {
+        {"3e10", "3.0000001e+10"},
+        {"35892190", "3.5892192e+07"},
+        {"35892188", "3.5892188e+07"},
+        {"3.7068072e+07", "3.7068072e+07"},
+        {"4.6451528e+07", "4.6451528e+07"},
+        {"1.02329296e+08", "1.02329296e+08"},
+        {"1.4825181e+08", "1.4825181e+08"},
+        {"2.1827299e+08", "2.1827299e+08"},
+        {"9.9311603e+08", "9.9311603e+08"},
+        {"9.5060476e+10", "9.5060476e+10"},
+        {"-9.5060476e+10", "-9.5060476e+10"},
+        {"1e10", "1e+10"},
+        {"2e10", "2e+10"},
+    };
+    for (auto [input, expected] : float4)
+        EXPECT_EQ(TypeConverter<float>::to_text(TypeConverter<float>::from_text(input)), expected) << input;
+
+    // The question itself. 1e23 lies halfway between its two neighbours; 1e22 is a float8.
+    using qb::pg::detail::pg_float_text_is_halfway;
+    EXPECT_TRUE(pg_float_text_is_halfway(9.999999999999999e22, 1, 23));
+    EXPECT_TRUE(pg_float_text_is_halfway(1.0000000000000001e23, 1, 23));
+    EXPECT_FALSE(pg_float_text_is_halfway(1.0000000000000003e23, 1, 23));
+    EXPECT_FALSE(pg_float_text_is_halfway(1e22, 1, 22));
+    EXPECT_TRUE(pg_float_text_is_halfway(30408850256762832.0, 3040885025676283, 1));
+    EXPECT_TRUE(pg_float_text_is_halfway(30408850256762828.0, 3040885025676283, 1));
+    EXPECT_FALSE(pg_float_text_is_halfway(30408850256762836.0, 3040885025676283, 1));
+    EXPECT_TRUE(pg_float_text_is_halfway(35892192.0f, 3589219, 1));
+    EXPECT_TRUE(pg_float_text_is_halfway(35892188.0f, 3589219, 1));
+    EXPECT_FALSE(pg_float_text_is_halfway(35892196.0f, 3589219, 1));
+    // 33554430 is the float4 just below 2^25, where the values stand two apart: halfway between no two.
+    EXPECT_FALSE(pg_float_text_is_halfway(33554432.0f, 3355443, 1));
+    EXPECT_FALSE(pg_float_text_is_halfway(33554428.0f, 3355443, 1));
+
+    // The same text as an array element, which is the door results.json() and array parameters take.
+    EXPECT_EQ(TypeConverter<std::vector<double>>::to_text({1e23, 5e22, 1e22}), "{9.999999999999999e+22,4.9999999999999996e+22,1e+22}");
+    EXPECT_EQ(TypeConverter<std::vector<float>>::to_text({3e10f, 1e10f}), "{3.0000001e+10,1e+10}");
+}
+
 TEST(TypeConverterScalarToText, FloatArrayParameters) {
     EXPECT_EQ(TypeConverter<std::vector<float>>::to_text({100000.0f, 0.0001f, 1234567.0f}), "{100000,0.0001,1.234567e+06}");
     EXPECT_EQ(TypeConverter<std::vector<double>>::to_text({-0.0, 0.0001, 1e15, 0.30000000000000004}), "{-0,0.0001,1e+15,0.30000000000000004}");
@@ -168,6 +232,37 @@ TEST(TypeConverterScalarToText, FloatArrayParameters) {
 
 // Read the exponent of the shortest scientific decimal. Inside the plain range,
 // place the point among its significant digits, padding either end as needed.
+// Whether a scientific decimal of a positive value reads back as that value with room on both sides:
+// strtod is given it moved up by one unit forty digits further, and down by as much. A decimal
+// exactly halfway between two neighbours fails on one side. This asks the C library what the
+// converter works out with integers.
+template <typename T>
+static bool
+reads_as_with_room(const std::string &scientific, T value) {
+    const auto  e        = scientific.find('e');
+    std::string up       = scientific.substr(0, e);
+    const auto  exponent = scientific.substr(e);
+    if (up.size() == 1)
+        up += '.';
+    std::string down = up;
+    for (auto i = down.size(); i-- > 0;) { // one unit of the last digit less, borrowing through zeros
+        if (down[i] == '.')
+            continue;
+        if (down[i] != '0') {
+            --down[i];
+            break;
+        }
+        down[i] = '9';
+    }
+    up += std::string(40, '0') + '1' + exponent;
+    down += std::string(41, '9') + exponent;
+    const auto read = [](const std::string &text) {
+        return std::is_same_v<T, float> ? static_cast<T>(std::strtof(text.c_str(), nullptr))
+                                        : static_cast<T>(std::strtod(text.c_str(), nullptr));
+    };
+    return read(up) == value && read(down) == value;
+}
+
 template <typename T>
 static std::string
 expected_float_text(T value) {
@@ -183,11 +278,17 @@ expected_float_text(T value) {
         return text;
     }
 
-    char              buf[32];
-    const auto        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
-    const std::string scientific(buf, result.ptr);
-    const auto        e        = scientific.find('e');
-    int               exponent = 0;
+    // The shortest decimal that reads back as the value even when moved a hair up or down: PostgreSQL
+    // does not write the one exactly halfway between two neighbours. One digit more at a time.
+    char        buf[32];
+    auto        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
+    std::string scientific(buf, result.ptr);
+    for (int precision = static_cast<int>(scientific.find('e')) - (scientific[1] == '.'); !reads_as_with_room(scientific, value); ++precision) {
+        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, precision);
+        scientific.assign(buf, result.ptr);
+    }
+    const auto e        = scientific.find('e');
+    int        exponent = 0;
     std::from_chars(buf + e + 2, result.ptr, exponent);
     if (scientific[e + 1] == '-')
         exponent = -exponent;
@@ -231,6 +332,14 @@ check_float_text() {
         for (T value : {std::nextafter(power, T(0)), power, std::nextafter(power, Limits::infinity())}) {
             ASSERT_NO_FATAL_FAILURE(check(value));
             ASSERT_NO_FATAL_FAILURE(check(-value));
+        }
+    }
+    // Each power of two and its two neighbours: the lower one is half as far as the upper one.
+    for (int e = Limits::min_exponent - Limits::digits; e < Limits::max_exponent; ++e) {
+        const T power = std::ldexp(T(1), e);
+        for (T value : {std::nextafter(power, T(0)), power, std::nextafter(power, Limits::infinity())}) {
+            if (value != 0)
+                ASSERT_NO_FATAL_FAILURE(check(value));
         }
     }
     std::mt19937_64 random(0xbadc0ffeeULL);
