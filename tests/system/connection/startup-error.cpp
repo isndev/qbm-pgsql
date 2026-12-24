@@ -13801,10 +13801,16 @@ a_block_ended_once(qb::pg::tcp::database &db, EndBy by, std::string sql, std::sh
         *told  = said(r);
         co_return;
     }
-    const std::string begun = said(co_await db.begin());
-    *open                   = begun == "ok" ? said(co_await db.execute(insert(4))) : begun;
+    // No co_await in an arm of `? :`: where its value is assigned, g++ 14.2 runs both arms.
+    std::string answer = said(co_await db.begin());
+    if (answer == "ok")
+        answer = said(co_await db.execute(insert(4)));
+    *open = answer;
     co_await wait();
-    *told = by == EndBy::commit ? said(co_await db.commit()) : said(co_await db.execute(sql));
+    if (by == EndBy::commit)
+        *told = said(co_await db.commit());
+    else
+        *told = said(co_await db.execute(sql));
 }
 /// A hook that accepts the session and leaves a COMMIT queued on it, awaited by a coroutine of its own.
 qb::io::async::task<void>
