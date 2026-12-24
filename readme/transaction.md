@@ -471,7 +471,7 @@ gone before the unit runs. `std::ref` shares the caller's object instead: it mus
 named callable is kept by reference when its type cannot be copied, or is a polymorphic class that is not final (a copy
 could slice it): keep it alive until its last call, or move it in. So is a body of a type that cannot be moved, a
 temporary included, as in 3.3.0: await such a unit in its own expression.
-<!-- src: src/qbm/pgsql/with_transaction.h:255-300 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:255-304 -->
 
 To abort a block from a statement failure without a noisy throw, raise `transaction_abort{reply.error()}` — the scope
 rolls back and you get a failed `Reply` instead of an attempted `COMMIT` on an aborted transaction:

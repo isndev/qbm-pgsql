@@ -22,6 +22,7 @@
  */
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -376,6 +377,28 @@ struct SealedBody final : BaseBody {
     }
 };
 
+/// What the frame allocator guarantees of the address of a frame: a cache line.
+inline constexpr std::size_t frame_alignment = async::detail::CoroutineFrameAllocator::kAlign;
+
+/// A body aligned as `Alignment` asks. Its coroutine says where the object it was called on sits: a body that is not
+/// where its type wants it answers -2.
+template <std::size_t Alignment>
+struct alignas(Alignment) AlignedBody {
+    int calls = 0;
+
+    async::task<int>
+    operator()(Transaction &tr) {
+        ++calls;
+        const bool in_its_place = reinterpret_cast<std::uintptr_t>(this) % Alignment == 0;
+        const auto reply        = co_await tr.execute("SELECT 1");
+        co_return !reply.ok() ? -1 : in_its_place ? 29 : -2;
+    }
+};
+/// Aligned past what a frame can give: kept by reference.
+using WideBody = AlignedBody<2 * frame_alignment>;
+/// Aligned to exactly what a frame gives: owned.
+using LineBody = AlignedBody<frame_alignment>;
+
 // The temporaries no frame can own, each made by a name: what `Maker::make()` returns is the temporary given.
 struct a_pinned_body {
     [[nodiscard]] static PinnedBody
@@ -420,6 +443,10 @@ static_assert(std::is_same_v<kept_body_t<BaseBody>, BaseBody &&>,
               "a polymorphic class that is not final, moved: the reference -- it may be std::move of a reference to a base");
 static_assert(std::is_same_v<kept_body_t<SealedBody>, SealedBody>, "a final polymorphic class, moved: itself, whole");
 static_assert(std::is_same_v<kept_body_t<SealedBody &>, SealedBody>, "a final polymorphic class by name: a copy, whole");
+static_assert(std::is_same_v<kept_body_t<WideBody &>, WideBody &>, "a name aligned past what a frame can give: the reference");
+static_assert(std::is_same_v<kept_body_t<WideBody>, WideBody &&>, "the same as a temporary: the reference");
+static_assert(std::is_same_v<kept_body_t<LineBody &>, LineBody>, "a name aligned to what a frame gives: a copy");
+static_assert(std::is_same_v<kept_body_t<LineBody>, LineBody>, "the same as a temporary: itself, moved in");
 // The test is the two initialisations a frame performs: its parameter copy-initialised from what is given, its own
 // copy built from that parameter.
 static_assert(std::is_same_v<kept_body_t<ExplicitCopyBody &>, ExplicitCopyBody &>, "a name whose copy is explicit: the reference");
@@ -567,6 +594,23 @@ TEST_P(UnitBody, AFinalPolymorphicBodyIsOwned) {
     auto unit = unit_of(root, GetParam(), SealedBody{});
     await_and_run(std::move(unit));
     EXPECT_EQ(seen.value, 3);
+}
+
+// A frame is laid out from the address its allocator returns, aligned to a cache line and no further: a body aligned
+// past it stays where its caller put it, as through 3.3.0.
+TEST_P(UnitBody, ABodyAlignedPastWhatAFrameGivesIsKeptByReference) {
+    WideBody named;
+    await_and_run(unit_of(root, GetParam(), named));
+    EXPECT_EQ(seen.value, 29) << "-2: the body was called where its type forbids it to sit";
+    EXPECT_EQ(named.calls, 1) << "the caller's own object was not the one called";
+}
+
+// The control: a body aligned to what the allocator guarantees is owned, and sits in its place inside the frame.
+TEST_P(UnitBody, ABodyAlignedToWhatAFrameGivesIsOwnedInItsPlace) {
+    LineBody named;
+    await_and_run(unit_of(root, GetParam(), named));
+    EXPECT_EQ(seen.value, 29) << "-2: the frame put its body where its type forbids it to sit";
+    EXPECT_EQ(named.calls, 0) << "the caller's object was called, not the unit's copy";
 }
 
 // What compiled against 3.3.0 compiles: a body no frame can move into itself stays the reference it was.

@@ -262,13 +262,17 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
  *          all the same (with_transaction_owned). And one thing no initialisation tells: an rvalue of a polymorphic
  *          class that is not final may be `std::move` of a reference to a base -- built by the type it is named with,
  *          it would be the base alone, and the base's body would run. A callback statement takes such an rvalue by
- *          that type, as through 3.3.0; a unit kept the reference through 3.3.0, and keeps it.
+ *          that type, as through 3.3.0; a unit kept the reference through 3.3.0, and keeps it. And one thing a frame
+ *          cannot give: a place aligned past what its allocator guarantees (CoroutineFrameAllocator::kAlign, a cache
+ *          line) -- the frame of a `task` is laid out from the address the pool returns, and an object aligned past
+ *          it would sit where its type forbids.
  */
 template <typename F, bool = std::is_reference_v<kept_callable_t<F>>>
 inline constexpr bool frame_can_own_v = false; // what a callback statement keeps by reference, a frame keeps by reference
 template <typename F>
 inline constexpr bool frame_can_own_v<F, false> =
     !(std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>)
+    && alignof(std::remove_cvref_t<F>) <= ::qb::io::async::detail::CoroutineFrameAllocator::kAlign
     && std::is_convertible_v<F, std::remove_cv_t<kept_callable_t<F>>>
     && std::is_constructible_v<std::remove_cv_t<kept_callable_t<F>>, std::remove_cv_t<kept_callable_t<F>>>;
 
