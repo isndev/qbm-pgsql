@@ -14132,7 +14132,7 @@ a_block_ended_once(qb::pg::tcp::database &db, EndBy by, std::string sql, std::sh
 /// A hook that accepts the session and leaves a COMMIT queued on it, awaited by a coroutine of its own.
 qb::io::async::task<void>
 a_commit_of_the_hook(qb::pg::handshake_session hs, std::shared_ptr<std::string> told) {
-    *told = said(co_await hs.execute("COMMIT"));
+    *told = said(co_await hs.execute("INSERT INTO t VALUES (5); COMMIT")); // a COMMIT with something to end
 }
 qb::io::async::task<bool>
 a_hook_leaving_a_commit(qb::pg::handshake_session &hs, std::shared_ptr<std::string> told) {
@@ -14511,6 +14511,22 @@ TEST(PgsqlStartupError, AUnitWhoseBodysStringAFatalAnsweredIsToldWhatThatStringL
               "query rejected", false, true},
           Row{"its success, a ROLLBACK behind its COMMIT, disconnect()", "INSERT INTO t VALUES (5); COMMIT; ROLLBACK",
               together({inserted, committed, rolled, backend_msg('Z', {'I'})}), in_doubt, true, true},
+          // And a BEGIN behind that end, the statement after it refused: the unit's own block is not forgotten for the other.
+          Row{"an ERROR after the tags of a COMMIT and a BEGIN, disconnect()", "COMMIT; BEGIN; SELECT 1/0",
+              together({committed, begun, zero, backend_msg('Z', {'E'})}), in_doubt, true, true, in_doubt},
+          Row{"an ERROR after the tags of a COMMIT, a BEGIN and a ROLLBACK, disconnect()", "COMMIT; BEGIN; ROLLBACK; SELECT 1/0",
+              together({committed, begun, rolled, zero, backend_msg('Z', {'I'})}), in_doubt, true, true, in_doubt},
+          Row{"an ERROR after the tags of a PREPARE TRANSACTION and a BEGIN, disconnect()", "PREPARE TRANSACTION 'g'; BEGIN; SELECT 1/0",
+              together({gid, begun, zero, backend_msg('Z', {'E'})}), prepared, true, true, prepared},
+          Row{"the same, a PREPARE TRANSACTION of the second block", "COMMIT; BEGIN; PREPARE TRANSACTION 'g'; SELECT 1/0",
+              together({committed, begun, gid, zero, backend_msg('Z', {'I'})}), prepared, true, true, prepared},
+          Row{"an ERROR after the tags of a ROLLBACK, a BEGIN and a COMMIT, disconnect()", "ROLLBACK; BEGIN; SELECT f(); COMMIT; SELECT 1/0",
+              together({rolled, begun, command_complete("SELECT 1"), committed, zero, backend_msg('Z', {'I'})}), in_doubt, true, true,
+              in_doubt},
+          Row{"an ERROR after the tags of a ROLLBACK and a BEGIN, disconnect()", "ROLLBACK; BEGIN; SELECT 1/0",
+              together({rolled, begun, zero, backend_msg('Z', {'E'})}), "query rejected", false, true, lost},
+          Row{"its success, a BEGIN behind its COMMIT, disconnect()", "COMMIT; BEGIN; INSERT INTO t VALUES (5)",
+              together({committed, begun, inserted, backend_msg('Z', {'T'})}), "query rejected", false, true, lost},
           // A BEGIN behind the unit's end opens a block of nobody's.
           Row{"a FATAL after a COMMIT and a BEGIN", "COMMIT; BEGIN; SELECT 1", together({committed, begun, end}), in_doubt, true, false,
               in_doubt},
@@ -15057,7 +15073,9 @@ a_string_in_flight_then_commits(qb::pg::tcp::database &db, bool in_block, std::s
         (void) co_await db.execute(insert(4));
     }
     *sent             = true;
-    std::string out   = held == "begin()" ? said(co_await db.begin()) : said(co_await db.execute(held));
+    std::string out   = held == "begin()"    ? said(co_await db.begin())
+                        : held == "commit()" ? said(co_await db.commit())
+                                             : said(co_await db.execute(held));
     const bool  again = co_await db.connect(second);
     out += std::string{" | "} + (again ? "connected" : "not connected");
     out += " | " + said(co_await db.execute("COMMIT"));
@@ -15097,7 +15115,8 @@ TEST(PgsqlStartupError, TheBlockOpenAtTheSessionsEndIsReadToTheLastStatementInFl
           Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT; SELECT 1", "doubt", "doubt"},
           Row{false, "BEGIN; INSERT INTO t VALUES (8); COMMIT; BEGIN; ROLLBACK", "doubt", "doubt"},
           // Nothing for a COMMIT to end: PostgreSQL answers it with a warning, and refuses its AND CHAIN.
-          Row{false, "COMMIT", "loss", "ok"}, Row{false, "BEGIN; COMMIT", "loss", "ok"}, Row{false, "COMMIT; COMMIT", "loss", "ok"},
+          Row{false, "COMMIT", "loss", "ok"}, Row{false, "commit()", "loss", "ok"}, Row{true, "commit()", "doubt", "doubt"},
+          Row{false, "BEGIN; COMMIT", "loss", "ok"}, Row{false, "COMMIT; COMMIT", "loss", "ok"},
           // An end after the block's COMMIT, or after its PREPARE TRANSACTION, takes nothing back from it.
           Row{true, "INSERT INTO t VALUES (7); COMMIT; ROLLBACK", "doubt", "doubt"}, Row{true, "COMMIT; ROLLBACK", "doubt", "doubt"},
           Row{true, "COMMIT; BEGIN; INSERT INTO t VALUES (7); ROLLBACK", "doubt", "doubt"},
