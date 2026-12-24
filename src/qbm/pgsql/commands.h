@@ -2655,8 +2655,8 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
 /// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
 /// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN where a block is
 /// open (PostgreSQL refuses it elsewhere), the library's BEGIN --, the block open at the end, whose own end never left.
-/// `begun`: a BEGIN of the string began that block where none was open, or one chained since: not the block the string was
-/// sent in. A prepared statement is one statement: its first.
+/// `begun`, read with it: a BEGIN of the string began that block where none was open, or one it was chained from: not the
+/// block the string was sent in. A prepared statement is one statement: its first.
 struct block_at_end {
     bool      opens = false, begun = false;
     plain_end how = plain_end::none;
@@ -2688,7 +2688,6 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_
                 left.how = plain_end::commit_in_doubt;
             work       = false;
             left.opens = in_block = in_block && (v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain);
-            left.begun            = left.begun && left.opens;
         }
         if (one)
             break;
@@ -2824,7 +2823,7 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second, 
     const block_words words{info.sql, any_second};
     // No reading tells less than this: the end the words allow, the block they leave open.
     const plain_end  end = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
-    const ends_found least{end, (words.opens || rolled_back) && !plain ? plain_end::open_in_doubt : left({false, false, end}).open};
+    const ends_found least{end, words.opens && !plain ? plain_end::open_in_doubt : left({false, false, end}).open};
     const bool       one    = info.kind == query_kind::execute;
     bool             walked = false;
     const auto       read   = [&](bool on, scan_encoding encoding) {
