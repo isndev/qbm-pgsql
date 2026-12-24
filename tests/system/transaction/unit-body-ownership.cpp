@@ -399,6 +399,32 @@ using WideBody = AlignedBody<2 * frame_alignment>;
 /// Aligned to exactly what a frame gives: owned.
 using LineBody = AlignedBody<frame_alignment>;
 
+/// A body that is a function.
+async::task<int>
+free_body(Transaction &tr) {
+    const auto reply = co_await tr.execute("SELECT 1");
+    co_return reply.ok() ? 31 : -1;
+}
+
+/// A body whose three calls answer differently: of a plain object, of a const object, of an rvalue.
+struct QualifiedBody {
+    async::task<int>
+    operator()(Transaction &tr) & {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 3 : -1;
+    }
+    async::task<int>
+    operator()(Transaction &tr) const & {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 4 : -1;
+    }
+    async::task<int>
+    operator()(Transaction &tr) && {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 5 : -1;
+    }
+};
+
 // The temporaries no frame can own, each made by a name: what `Maker::make()` returns is the temporary given.
 struct a_pinned_body {
     [[nodiscard]] static PinnedBody
@@ -447,6 +473,10 @@ static_assert(std::is_same_v<kept_body_t<WideBody &>, WideBody &>, "a name align
 static_assert(std::is_same_v<kept_body_t<WideBody>, WideBody &&>, "the same as a temporary: the reference");
 static_assert(std::is_same_v<kept_body_t<LineBody &>, LineBody>, "a name aligned to what a frame gives: a copy");
 static_assert(std::is_same_v<kept_body_t<LineBody>, LineBody>, "the same as a temporary: itself, moved in");
+static_assert(std::is_same_v<kept_body_t<async::task<int> (&)(Transaction &)>, async::task<int> (&)(Transaction &)>,
+              "a function: the reference to it, as through 3.3.0");
+static_assert(std::is_same_v<kept_body_t<async::task<int> (*)(Transaction &)>, async::task<int> (*)(Transaction &)>,
+              "the address of a function: itself");
 // The test is the two initialisations a frame performs: its parameter copy-initialised from what is given, its own
 // copy built from that parameter.
 static_assert(std::is_same_v<kept_body_t<ExplicitCopyBody &>, ExplicitCopyBody &>, "a name whose copy is explicit: the reference");
@@ -474,6 +504,13 @@ protected:
     void
     TearDown() override {
         async::coro_scheduler().recycle();
+    }
+    /// What a unit answers, run to its end on its own.
+    [[nodiscard]] int
+    value_of(async::task<qb::pg::Reply<int>> unit) {
+        seen = Seen{};
+        await_and_run(std::move(unit));
+        return seen.ok ? seen.value : -1;
     }
     /// The unit awaited now, by a caller of its own, and run to its end; then the caller's frame -- completed, it holds
     /// the unit -- is destroyed, with every other coroutine the thread owns: none.
@@ -594,6 +631,25 @@ TEST_P(UnitBody, AFinalPolymorphicBodyIsOwned) {
     auto unit = unit_of(root, GetParam(), SealedBody{});
     await_and_run(std::move(unit));
     EXPECT_EQ(seen.value, 3);
+}
+
+// A function is a body, given by its name: through 3.3.0 the unit kept the reference to it, and it does.
+TEST_P(UnitBody, ABodyThatIsAFunctionIsGivenByItsName) {
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), free_body)), 31);
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), &free_body)), 31);
+    async::task<int> (*named)(Transaction &) = free_body;
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), named)), 31);
+}
+
+// The body is called as it was given, as through 3.3.0: a name as a plain object, a const name as a const object, a
+// temporary as an rvalue; a const object given by `std::move` is a const rvalue, which the const call takes.
+TEST_P(UnitBody, ABodyIsCalledWithTheQualificationAndTheCategoryItWasGivenIn) {
+    QualifiedBody       name;
+    const QualifiedBody const_name;
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), name)), 3);
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), const_name)), 4);
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), QualifiedBody{})), 5);
+    EXPECT_EQ(value_of(unit_of(root, GetParam(), std::move(const_name))), 4);
 }
 
 // A frame is laid out from the address its allocator returns, aligned to a cache line and no further: a body aligned
