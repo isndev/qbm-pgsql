@@ -600,14 +600,14 @@ const FarTimestamp kFarTimestamps[] = {
 } // namespace
 
 TEST(TypeConverterTemporalRange, ATimestampIsItselfOrAnErrorThatNamesIt) {
-    for (const FarTimestamp &far : kFarTimestamps) {
-        SCOPED_TRACE(far.text);
-        const auto wire = timestamp_wire(far.pg_usecs);
-        if (clock_holds(far.pg_usecs)) {
+    for (const FarTimestamp &stamp : kFarTimestamps) {
+        SCOPED_TRACE(stamp.text);
+        const auto wire = timestamp_wire(stamp.pg_usecs);
+        if (clock_holds(stamp.pg_usecs)) {
             const auto instant = TypeConverter<qb::wall_time>::from_binary(wire);
-            EXPECT_EQ(qb::unix_micros(instant), far.pg_usecs + kEpochMicros);
-            EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(far.text), instant);
-            EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(instant), far.text);
+            EXPECT_EQ(qb::unix_micros(instant), stamp.pg_usecs + kEpochMicros);
+            EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(stamp.text), instant);
+            EXPECT_EQ(TypeConverter<qb::wall_time>::to_text(instant), stamp.text);
             std::vector<byte> written;
             TypeConverter<qb::wall_time>::to_binary(instant, written);
             EXPECT_EQ(strip_prefix(written), wire);
@@ -615,8 +615,8 @@ TEST(TypeConverterTemporalRange, ATimestampIsItselfOrAnErrorThatNamesIt) {
             for (const std::string &words :
                  {refusal([&] { (void) TypeConverter<qb::wall_time>::from_binary(wire); }),
                   refusal([&] { (void) TypeConverter<const qb::wall_time &>::from_binary(wire); }),
-                  refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(far.text); })}) {
-                EXPECT_NE(words.find("'" + std::string(far.text) + "'"), std::string::npos) << words;
+                  refusal([&] { (void) TypeConverter<qb::wall_time>::from_text(stamp.text); })}) {
+                EXPECT_NE(words.find("'" + std::string(stamp.text) + "'"), std::string::npos) << words;
                 EXPECT_NE(words.find("column::text"), std::string::npos) << words;
                 EXPECT_NE(words.find("column::date"), std::string::npos) << words;
             }
