@@ -92,6 +92,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`,
+  `success`, `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and
+  `with_transaction` copy a callable given by name, as `std::thread` does, and move in one given as a temporary or by
+  `std::move`, as 3.3.0 does. A callable with state of its own -- a hand-written functor, a `mutable` lambda given
+  twice -- no longer shares that state with the caller's object: `std::ref(cb)` shares it, and the object must then
+  live until the last call. A named callable whose type cannot be copied is kept by reference, as in 3.3.0: keep it
+  alive until its last call, or move it in.
 - **PostgreSQL reads group small fragments (Huly QB-1283).** The client decodes the length once, checks the
   connection's limit as soon as the header arrives and waits for 256 bytes or the complete frame, whichever comes
   first. It copies that prefix and appends only new bytes up to the end of the frame. A handler can retain the
@@ -173,6 +180,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   says the new behaviour (`llm/qbm-pgsql.llm.api.md`, `disconnect()`).
 
 ### Fixed
+
+- **A callable given by name is alive when its statement calls it (Huly QB-1284).** 3.3.0 keeps a reference to it:
+  `auto cb = [...] {...}; db.execute(sql, cb);` in a function that returns before the answer -- in an actor, almost
+  every call -- calls a dead object, on every callback overload. `with_transaction` keeps a reference to its body, a
+  temporary included: `auto unit = with_transaction(db, [...] {...});` awaited a statement later runs a closure that
+  has ended. The statement and the unit now own what they are given (see Changed), on every path that calls or drops
+  it: an answer, a refusal inside the call, a block rolled back, a callback that throws, the session's end.
 
 - **Floating-point text uses PostgreSQL's default notation.** Binary `results.json()` cells and text parameters,
   including array elements, use plain decimal for exponents −4 through 5 for `float4` and −4 through 14 for

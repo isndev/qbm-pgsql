@@ -246,6 +246,14 @@ db.execute("SELECT 1",
 `with_transaction` bodies. `discard_query` / `discard_error` are the no-op
 success/error sinks for fire-and-forget callback steps.
 
+Every callback overload (`begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
+`error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all`)
+owns its callbacks: a callable given as a temporary or by `std::move` is moved in; one
+given by name is copied -- the caller's object may be gone before the answer.
+`std::ref` shares the caller's object instead: it must then live until the last
+call. A named callable whose type cannot be copied is kept by reference: keep it alive
+until its last call, or move it in.
+
 ### 3.3 Prepared statements
 
 `prepare(name, sql, type_oid_sequence types = {})` then parameterized
@@ -325,6 +333,12 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   with the unit's session, it was never committed: `connection is not established`
   (its COMMIT in flight then: the outcome unknown, SQLSTATE 08007). The unit reads
   what its own session left, whatever follows, after the connection's destruction too.
+- The unit owns its body, so a unit kept and awaited later is as safe as one awaited
+  in its own expression: a callable given as a temporary or by `std::move` is moved in;
+  one given by name is copied -- the caller's object may be gone before the unit runs.
+  `std::ref` shares the caller's object instead: it must then live until the last
+  call. A named callable whose type cannot be copied is kept by reference: keep it alive
+  until its last call, or move it in.
 - Isolation/mode: `with_transaction(db, transaction_mode mode, body)`.
   `transaction_mode{ isolation_level::read_committed|repeatable_read|serializable,
   read_only, deferrable }` (defaults: read_committed, false, false).
@@ -1493,6 +1507,7 @@ namespace qb::pg {
 - `on_error` for all operations: `void(const qb::pg::error::db_error& err)`
 - `then`/`success`: `void(qb::pg::transaction& tr)`
 - `error` (error handler attachment): `void(const qb::pg::error::db_error& err)`
+- Ownership, every callback above and the body of `qb::pg::with_transaction`: a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone before the answer. `std::ref` shares the caller's object instead: it must then live until the last call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last call, or move it in.
 
 ## Connection Handling
 
