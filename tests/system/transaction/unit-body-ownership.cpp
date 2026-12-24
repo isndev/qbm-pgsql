@@ -219,6 +219,39 @@ expect_every_body_ended_once(Counts const &counts) {
         EXPECT_EQ(std::count(counts.ended.begin(), counts.ended.end(), "body " + std::to_string(serial)), 1) << "body " << serial;
 }
 
+/// A counted body whose call is const: what a const name has to be.
+struct SteadyBody {
+    Counts *counts;
+    int     value;
+
+    SteadyBody(Counts &c, int v)
+        : counts(&c)
+        , value(v) {
+        ++counts->alive;
+    }
+    SteadyBody(SteadyBody const &other)
+        : counts(other.counts)
+        , value(other.value) {
+        ++counts->alive;
+        ++counts->copies;
+    }
+    SteadyBody(SteadyBody &&other) noexcept
+        : counts(other.counts)
+        , value(other.value) {
+        ++counts->alive;
+        ++counts->moves;
+    }
+    ~SteadyBody() {
+        --counts->alive;
+    }
+
+    async::task<int>
+    operator()(Transaction &tr) const {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? value : -1;
+    }
+};
+
 /// A body that can be neither copied nor moved.
 struct PinnedBody {
     int calls = 0;
@@ -260,6 +293,55 @@ struct CopiedOnlyBody {
     }
 };
 
+/// A body whose copy is `explicit`: its name initialises no by-value parameter, the way a coroutine takes what it owns.
+struct ExplicitCopyBody {
+    int calls = 0;
+
+    ExplicitCopyBody()                                  = default;
+    explicit ExplicitCopyBody(ExplicitCopyBody const &) = default;
+    ExplicitCopyBody(ExplicitCopyBody &&)               = default;
+
+    async::task<int>
+    operator()(Transaction &tr) {
+        ++calls;
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 23 : -1;
+    }
+};
+
+/// A body that only moves, and whose move is `explicit`: no temporary of it initialises a by-value parameter.
+struct ExplicitMoveBody {
+    ExplicitMoveBody()                             = default;
+    ExplicitMoveBody(ExplicitMoveBody const &)     = delete;
+    explicit ExplicitMoveBody(ExplicitMoveBody &&) = default;
+
+    async::task<int>
+    operator()(Transaction &tr) const {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 25 : -1;
+    }
+};
+
+/// A body that only moves: a const object of it cannot be moved from.
+struct MovedOnlyBody {
+    MovedOnlyBody()                      = default;
+    MovedOnlyBody(MovedOnlyBody const &) = delete;
+    MovedOnlyBody(MovedOnlyBody &&)      = default;
+
+    async::task<int>
+    operator()(Transaction &tr) const {
+        const auto reply = co_await tr.execute("SELECT 1");
+        co_return reply.ok() ? 27 : -1;
+    }
+};
+
+/// A body whose move is `explicit` and whose copy is not: a temporary of it is owned all the same, by its copy.
+struct CopiedForItsExplicitMoveBody : CountedBody {
+    using CountedBody::CountedBody;
+    CopiedForItsExplicitMoveBody(CopiedForItsExplicitMoveBody const &)     = default;
+    explicit CopiedForItsExplicitMoveBody(CopiedForItsExplicitMoveBody &&) = default;
+};
+
 /// A body that is a polymorphic class: a copy made through a reference to it may be a slice.
 struct BaseBody {
     int copies = 0;
@@ -285,17 +367,33 @@ struct DerivedBody : BaseBody {
     }
 };
 
-/// A caller that awaits a unit in the expression that makes it, of a body that can be neither copied nor moved: the
-/// form of 3.3.0, where the body is a temporary of that expression.
+// The temporaries no frame can own, each made by a name: what `Maker::make()` returns is the temporary given.
+struct a_pinned_body {
+    [[nodiscard]] static PinnedBody
+    make() {
+        return PinnedBody(21);
+    }
+};
+struct a_body_whose_only_move_is_explicit {
+    [[nodiscard]] static ExplicitMoveBody
+    make() {
+        return ExplicitMoveBody{};
+    }
+};
+struct a_const_body_that_only_moves { // what `std::move` of a const name gives: a const rvalue
+    [[nodiscard]] static const MovedOnlyBody
+    make() {
+        return MovedOnlyBody{};
+    }
+};
+
+/// A caller that awaits a unit in the expression that makes it, of a body no frame can own: the form of 3.3.0, where
+/// the body is a temporary of that expression, alive until the unit has ended.
+template <typename Maker>
 async::task<void>
 await_in_its_expression(Transaction &root, bool with_mode, Seen *seen) {
-    // Two statements, not the two arms of one `?:`: g++ 14.2 runs both arms of a conditional that awaits in each.
-    qb::pg::Reply<int> reply = qb::pg::Reply<int>::failure(qb::pg::error::db_error{"not awaited"});
-    if (with_mode)
-        reply = co_await with_transaction(root, transaction_mode{}, PinnedBody(21));
-    else
-        reply = co_await with_transaction(root, PinnedBody(21));
-    seen->ok = reply.ok();
+    auto reply = co_await unit_of(root, with_mode, Maker::make());
+    seen->ok   = reply.ok();
     if (reply.ok())
         seen->value = reply.result();
     seen->done = true;
@@ -309,6 +407,17 @@ static_assert(std::is_same_v<kept_body_t<PinnedBody &>, PinnedBody &>, "a name t
 static_assert(std::is_same_v<kept_body_t<BaseBody &>, BaseBody &>, "a polymorphic class that is not final, by name: the reference");
 static_assert(std::is_same_v<kept_body_t<CopiedOnlyBody &>, CopiedOnlyBody &>, "a name no frame can move into itself: the reference");
 static_assert(std::is_same_v<kept_body_t<PinnedBody>, PinnedBody &&>, "a temporary no frame can move into itself: the reference");
+// The test is the two initialisations a frame performs: its parameter copy-initialised from what is given, its own
+// copy built from that parameter.
+static_assert(std::is_same_v<kept_body_t<ExplicitCopyBody &>, ExplicitCopyBody &>, "a name whose copy is explicit: the reference");
+static_assert(std::is_same_v<kept_body_t<ExplicitCopyBody>, ExplicitCopyBody>, "the same as a temporary: itself, moved in");
+static_assert(std::is_same_v<kept_body_t<ExplicitMoveBody>, ExplicitMoveBody &&>, "a temporary whose only move is explicit: the reference");
+static_assert(std::is_same_v<kept_body_t<const MovedOnlyBody>, const MovedOnlyBody &&>, "a const object that only moves: the reference");
+static_assert(std::is_same_v<kept_body_t<MovedOnlyBody>, MovedOnlyBody>, "the same, not const: itself, moved in");
+static_assert(std::is_same_v<kept_body_t<CopiedForItsExplicitMoveBody>, CopiedForItsExplicitMoveBody>,
+              "a temporary that a copy can take: owned, never a reference to a temporary a frame can own");
+static_assert(std::is_same_v<kept_body_t<const CountedBody &>, CountedBody>, "a const name: a copy; the call carries the const, not the frame");
+static_assert(std::is_same_v<kept_body_t<const CountedBody>, CountedBody>, "a const object moved: a copy");
 
 /// Each case by both overloads: `with_transaction(db, body)` and `with_transaction(db, mode, body)`.
 class UnitBody : public ::testing::TestWithParam<bool> {
@@ -441,11 +550,64 @@ TEST_P(UnitBody, ANamedBodyThatCopiesAndCannotMoveIsKeptByReference) {
 }
 
 TEST_P(UnitBody, ATemporaryBodyThatCannotMoveIsAwaitedInItsExpression) {
-    async::coro_scheduler().spawn(await_in_its_expression(root, GetParam(), &seen));
+    async::coro_scheduler().spawn(await_in_its_expression<a_pinned_body>(root, GetParam(), &seen));
     run_to_the_end(root, seen);
     async::coro_scheduler().recycle();
     EXPECT_TRUE(seen.ok);
     EXPECT_EQ(seen.value, 21);
+}
+
+// What compiled against 3.3.0 compiles: a name whose copy is `explicit` initialises no parameter, and stays the
+// reference it was.
+TEST_P(UnitBody, ANamedBodyWhoseCopyIsExplicitIsKeptByReference) {
+    ExplicitCopyBody named;
+    await_and_run(unit_of(root, GetParam(), named));
+    EXPECT_EQ(seen.value, 23);
+    EXPECT_EQ(named.calls, 1) << "the caller's own object was not the one called";
+}
+
+TEST_P(UnitBody, ATemporaryBodyWhoseOnlyMoveIsExplicitIsAwaitedInItsExpression) {
+    async::coro_scheduler().spawn(await_in_its_expression<a_body_whose_only_move_is_explicit>(root, GetParam(), &seen));
+    run_to_the_end(root, seen);
+    async::coro_scheduler().recycle();
+    EXPECT_TRUE(seen.ok);
+    EXPECT_EQ(seen.value, 25);
+}
+
+TEST_P(UnitBody, AConstBodyThatOnlyMovesIsAwaitedInItsExpression) {
+    async::coro_scheduler().spawn(await_in_its_expression<a_const_body_that_only_moves>(root, GetParam(), &seen));
+    run_to_the_end(root, seen);
+    async::coro_scheduler().recycle();
+    EXPECT_TRUE(seen.ok);
+    EXPECT_EQ(seen.value, 27);
+}
+
+// Never a reference to a temporary a frame can own: where the move is `explicit` and the copy is not, the copy takes it.
+TEST_P(UnitBody, ATemporaryBodyACopyCanTakeIsOwnedByThatCopy) {
+    Counts counts;
+    {
+        auto unit = unit_of(root, GetParam(), CopiedForItsExplicitMoveBody(counts, 19));
+        ASSERT_EQ(counts.alive, 1) << "the temporary ended with its expression, and no unit holds its body";
+        EXPECT_EQ(counts.copies, 1) << "into the coroutine's parameter: its move is explicit";
+        EXPECT_EQ(counts.moves, 1) << "into the frame, which builds its copy directly";
+        await_and_run(std::move(unit));
+    }
+    EXPECT_EQ(seen.value, 19);
+    EXPECT_EQ(counts.alive, 0);
+}
+
+// A const name is copied once and moved once, as a name that is not const: the frame's parameter carries no const.
+TEST_P(UnitBody, AConstNamedBodyCostsOneCopyAndOneMove) {
+    Counts counts;
+    {
+        const SteadyBody named(counts, 37);
+        auto             unit = unit_of(root, GetParam(), named);
+        ASSERT_EQ(counts.copies, 1);
+        ASSERT_EQ(counts.moves, 1) << "a const parameter enters its frame by a second copy";
+        await_and_run(std::move(unit));
+    }
+    EXPECT_EQ(seen.value, 37);
+    EXPECT_EQ(counts.alive, 0);
 }
 
 // A body that throws after its resumption: what it threw is built from its own state.

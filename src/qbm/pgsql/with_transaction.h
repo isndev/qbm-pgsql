@@ -253,14 +253,29 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
 }
 
 /**
- * @brief What a unit's frame keeps of its body: what a callback statement keeps (kept_callable_t), where a frame can.
- * @details A coroutine's parameter is moved into its frame. A body of a type that has no such move -- a name that
- *          copies and does not move, a temporary that neither copies nor moves -- stays the reference it was through
- *          3.3.0, so that what compiled compiles: such a unit is awaited in its own expression, or its body kept alive.
+ * @brief Whether a coroutine's frame can own a body given as `F`: the two initialisations a frame performs, no other test.
+ * @details A coroutine owns what it takes by value, in two steps: its parameter is copy-initialised from the argument,
+ *          then the frame's own copy is built from that parameter, as an rvalue. A copy or a move that is `explicit`, a
+ *          const object that only moves, a type that copies and does not move fail one of the two: no frame owns such
+ *          a body. The parameter is declared without `const` -- no part of a function's type, and a const parameter enters its
+ *          frame by a second copy under clang and g++ --: the body is called with the qualification it was given in
+ *          all the same (with_transaction_owned).
+ */
+template <typename F, bool = std::is_reference_v<kept_callable_t<F>>>
+inline constexpr bool frame_can_own_v = false; // what a callback statement keeps by reference, a frame keeps by reference
+template <typename F>
+inline constexpr bool frame_can_own_v<F, false> =
+    std::is_convertible_v<F, std::remove_cv_t<kept_callable_t<F>>>
+    && std::is_constructible_v<std::remove_cv_t<kept_callable_t<F>>, std::remove_cv_t<kept_callable_t<F>>>;
+
+/**
+ * @brief What a unit's frame keeps of its body: what a callback statement keeps (kept_callable_t), where a frame can own it.
+ * @details A body no frame can own (frame_can_own_v) stays the reference it was through 3.3.0, a temporary included, so
+ *          that what compiled compiles: such a unit is awaited in its own expression, or its body kept alive until the
+ *          unit has ended.
  */
 template <typename F>
-using kept_body_t =
-    std::conditional_t<std::is_reference_v<kept_callable_t<F>> || std::is_move_constructible_v<kept_callable_t<F>>, kept_callable_t<F>, F &&>;
+using kept_body_t = std::conditional_t<frame_can_own_v<F>, std::remove_cv_t<kept_callable_t<F>>, F &&>;
 
 /**
  * @brief The unit its caller holds: the frame that owns the body (Huly QB-1284).
