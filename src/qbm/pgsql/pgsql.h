@@ -5564,7 +5564,7 @@ private:
         }
         void
         end_session() noexcept {
-            // No hold given back here: each holder, drained or resumed by this end, gives its own back in that pass.
+            // No hold given back here: the rule's point gives its own back as it is drained, the last one out when it is resumed.
             let_go();
         }
         void
