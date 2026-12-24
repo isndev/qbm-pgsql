@@ -2168,12 +2168,17 @@ pg_block_lost_error() {
 /// A block's end that left the client and whose answer the session's end took -- a COMMIT, an END, a PREPARE
 /// TRANSACTION --: its outcome is unknown. The value answers "may it have been processed": yes, maybe -- SQLSTATE 08007
 /// transaction_resolution_unknown, as the SQL standard names it --; the text names the cause (`cause`) and what may
-/// exist: the transaction committed, or prepared and waiting for COMMIT PREPARED / ROLLBACK PREPARED (Huly QB-1283).
+/// exist: the transaction committed, or prepared and waiting for COMMIT PREPARED / ROLLBACK PREPARED; or the block itself,
+/// where the string in flight may have opened one or committed what it did (open_in_doubt: no COMMIT is named, none may
+/// have left) (Huly QB-1283).
 [[nodiscard]] inline error::db_error
 pg_end_in_doubt_error(std::string_view cause, plain_end how) {
     return error::db_error{
         std::string{cause}
-            + (how == plain_end::prepare_in_doubt
+            + (how == plain_end::open_in_doubt
+                   ? ": the statements in flight when the session ended may have opened a transaction block, lost with it, or may "
+                     "have been committed (their outcome is unknown)"
+               : how == plain_end::prepare_in_doubt
                    ? ": the block's PREPARE TRANSACTION left the client and its answer was lost with the session -- the "
                      "prepared transaction may exist on the server (its outcome is unknown)"
                    : ": the block's COMMIT left the client and its answer was lost with the session -- the transaction may "
@@ -2768,16 +2773,17 @@ enum class block_before : std::uint8_t { none, plain, watched };
 /// END or a PREPARE TRANSACTION, string_block_at_end()'s `how` --, and the plain block open once it ran: the one a BEGIN of
 /// it opened, lost; else the one open before it, lost, or in doubt with that end.
 ///
-/// Every reading a server may have made of it counts, and where they differ the answer is the one that tells less -- in
-/// doubt before lost, lost before none. The session's reported settings are not the ones the server read the string with:
-/// a string that sets one is read whole with the value before, and a configuration reload changes one under the session,
-/// unreported until the end of the next string, which the server reads with the new value. So a simple query is read with
-/// backslash escapes off and on where its text holds a backslash, and by each rule of scan_encoding that cuts it otherwise
-/// than byte by byte (cuts_otherwise()); once when it holds neither, as is any other query (a prepared statement is its
-/// first statement, which no setting changes). One walk gives both answers; none is made where no statement of the text can
-/// end or open a block (block_words), nor once the answers tell as little as any could.
+/// Whether a backslash escapes in '' is the session's own word: `scs`, standard_conforming_strings as the server had reported
+/// it when the string was sent -- a server reads a string whole, with the value before what it sets. Where it never reported
+/// it, a text that holds a backslash is read with both values; and by each rule of scan_encoding that cuts it otherwise than
+/// byte by byte (cuts_otherwise()). Once in any other case: a prepared statement is its first statement, which no setting
+/// changes. Where two readings differ the answer is the one that tells less: in doubt before lost, and in doubt too where
+/// one finds a block open at the end and another none (open_in_doubt) -- never a word that may be false. Not known here, nor to
+/// any client: a value a configuration reload changed under the session, unreported until the end of the next string, which
+/// the server reads with the new value. One walk gives both answers; none is made where no statement of the text can end or
+/// open a block (block_words), nor once the answers tell as little as any could.
 [[nodiscard]] inline ends_found
-string_ends_found(ISqlQuery const &query, block_before before, bool any_second) {
+string_ends_found(ISqlQuery const &query, block_before before, bool any_second, std::optional<bool> scs) {
     const auto left = [before](block_at_end last) {
         const plain_end open = before == block_before::watched ? plain_end::none
                                : last.opens                    ? plain_end::lost
@@ -2796,21 +2802,26 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second) 
         return found;
     const block_words words{info.sql, any_second};
     // No reading tells less than this: the end the words allow, the block they leave open.
-    const plain_end  end = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
-    const ends_found least{end, std::max(left({words.opens, end}).open, left({false, end}).open)};
-    const bool       one  = info.kind == query_kind::execute;
-    const auto       read = [&](bool scs, scan_encoding encoding) { // true: nothing more to learn
-        const ends_found here = left(string_block_at_end(info.sql, {scs, encoding}, one, before != block_before::none, words.last));
-        found                 = {std::max(found.in_flight, here.in_flight), std::max(found.open, here.open)};
+    const plain_end  end   = words.prepares ? plain_end::prepare_in_doubt : words.commits ? plain_end::commit_in_doubt : plain_end::none;
+    const bool       plain = before == block_before::plain; // one was open: one is, or its end is in flight, by every reading
+    const ends_found least{end, words.opens && !plain ? plain_end::open_in_doubt : left({false, end}).open};
+    const bool       one    = info.kind == query_kind::execute;
+    bool             walked = false;
+    const auto       read   = [&](bool on, scan_encoding encoding) { // true: nothing more to learn
+        const ends_found here = left(string_block_at_end(info.sql, {on, encoding}, one, before != block_before::none, words.last));
+        const bool       both = !std::exchange(walked, true) || (found.open == plain_end::none) == (here.open == plain_end::none);
+        found.in_flight       = std::max(found.in_flight, here.in_flight);
+        found.open            = std::max({found.open, here.open, both ? plain_end::none : plain_end::open_in_doubt});
         return found == least;
     };
-    if (found == least || read(true, scan_encoding::ascii_safe) || one)
+    if (found == least)
         return found;
-    const bool slash = info.sql.find('\\') != std::string_view::npos;
-    if (slash && read(false, scan_encoding::ascii_safe))
+    const bool slash = info.sql.find('\\') != std::string_view::npos, unsaid = slash && !scs; // unsaid: both values are read
+    const bool on = !slash || scs.value_or(true);
+    if (read(on, scan_encoding::ascii_safe) || one || (unsaid && read(!on, scan_encoding::ascii_safe)))
         return found;
     for (const auto rule : {scan_encoding::sjis, scan_encoding::two, scan_encoding::gb18030})
-        if (cuts_otherwise(info.sql, rule, any_second) && (read(true, rule) || (slash && read(false, rule))))
+        if (cuts_otherwise(info.sql, rule, any_second) && (read(on, rule) || (unsaid && read(!on, rule))))
             break;
     return found;
 }

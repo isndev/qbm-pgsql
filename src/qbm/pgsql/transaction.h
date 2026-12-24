@@ -1262,8 +1262,10 @@ protected:
 
 /// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent
 /// Begin, `COMMIT; BEGIN` in a body) --: its end never left the client (lost: nothing of it was committed), or its COMMIT
-/// or PREPARE TRANSACTION left and was never answered (its outcome unknown) (Huly QB-1283).
-enum class plain_end : std::uint8_t { none, lost, commit_in_doubt, prepare_in_doubt };
+/// or PREPARE TRANSACTION left and was never answered (its outcome unknown). open_in_doubt: whether one was open is not
+/// known -- the string in flight opens it by one reading and not by another (string_ends_found()). Each tells less than
+/// the one before it (Huly QB-1283).
+enum class plain_end : std::uint8_t { none, lost, open_in_doubt, commit_in_doubt, prepare_in_doubt };
 
 /**
  * @brief A connection's liveness, held by value by what may outlive the connection: alive() until the connection is

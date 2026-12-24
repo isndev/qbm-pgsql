@@ -372,11 +372,15 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   answered -- or its string answered by the FATAL that ended the session: that string
   is told the FATAL) may have been committed (or prepared): the statement, the unit,
   the last stream out and -- that end one that had something to end under a reading
-  the server may have made of the string (backslash escapes on or off, each client
-  encoding whose characters hold bytes under 0x80, where PostgreSQL takes the string's
-  bytes) -- that later refusal are told so -- `error().sqlstate ==
+  the server may have made of the string (a backslash before a quote as the session had
+  reported standard_conforming_strings when the string was sent, both ways if it never
+  did; each client encoding whose characters hold bytes under 0x80, where PostgreSQL
+  takes the string's bytes) -- that later refusal are told so -- `error().sqlstate ==
   sqlstate::transaction_resolution_unknown` (08007), "the transaction may have been
-  committed (its outcome is unknown)"; a `rollback()` is refused too. Never retry
+  committed (its outcome is unknown)"; a `rollback()` is refused too. Where those
+  readings differ on whether a block was open at all, the refusal carries 08007 too:
+  "... may have opened a transaction block, lost with it, or may have been committed
+  (their outcome is unknown)". Never retry
   such a block blindly: read the data, or COMMIT/ROLLBACK PREPARED it.
 
 **Callback** — `begin(on_success, on_error, mode = {})`; chain on the inner
@@ -678,7 +682,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2663-2702,2710-2727,3932-3948,5044-5053)_
+_(src/qbm/pgsql/pgsql.h:2668-2707,2715-2732,3953-3969,5065-5074)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -751,7 +755,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5461-5472`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5482-5493`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

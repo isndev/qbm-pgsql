@@ -437,10 +437,11 @@ opens one: `COMMIT; BEGIN; ...` leaves the block its `BEGIN` opened -- the strin
 unknown, that block's end never left --, and a block a string in flight opened on an idle session (a `BEGIN` in it,
 `begin()` itself) is recorded too. A `COMMIT` or a `PREPARE TRANSACTION` of the string that had something to end stays
 in doubt whatever follows it (`INSERT ...; COMMIT; ROLLBACK` committed); a `COMMIT` right behind a `ROLLBACK` commits
-nothing. A string in flight is read under every setting the server may have read it with -- backslash escapes on and
-off where it holds a backslash, each of those client encodings' rules where it cuts the text otherwise and PostgreSQL
-takes the bytes --: where a reading finds a `COMMIT`, the outcome is unknown; where every reading agrees, the answer is
-exact.
+nothing. A string in flight is read under every setting the server may have read it with: a backslash before a quote as
+the session had reported `standard_conforming_strings` when the string was sent, with both values if it never reported
+it, and each of those client encodings' rules where it cuts the text otherwise and PostgreSQL takes the bytes. Where a
+reading finds a `COMMIT`, the outcome is unknown; where one finds a block open at the end and another none, whether there
+was one is unknown; where every reading agrees, the answer is exact.
 
 
 - its end never left the client -- the session ended before its `commit()` --: nothing of it was committed, `transaction
@@ -452,7 +453,10 @@ exact.
   told so, SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`) -- or told the server's FATAL, where that ended the
   session and answered it --, and the refusal says the same, a `rollback()` refused as well: it would be told ok for a
   block it ends nothing of. The client does not guess: a program that must know reads its data, or ends the transaction
-  it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`.
+  it prepared with `COMMIT PREPARED` / `ROLLBACK PREPARED`;
+- whether a block was open is unknown -- the readings of the string in flight differ on it --: the same SQLSTATE, `query
+  rejected: the statements in flight when the session ended may have opened a transaction block, lost with it, or may have
+  been committed (their outcome is unknown)`, a `rollback()` refused too.
 
 A `BEGIN` answered first ends the record. 3.3.0 sent that `COMMIT`: PostgreSQL ended nothing, warned `25P01` and
 answered `COMMIT`, and the program was told ok. The refused statement's failure is recorded before its callback runs:
@@ -675,7 +679,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4602-4607,6090-6379 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:883-947; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:382-399,4623-4628,6111-6400 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -770,7 +774,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5830`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:5851`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

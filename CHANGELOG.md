@@ -374,15 +374,20 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   those queued behind it, once, and nothing of it stays on the connection
   (`AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainAndNothingStaysInFlight`); a later session's refusal throws from
   the call, and the next call goes on (`ARefusalWhoseTextCannotBeBuiltLeavesTheSessionGoing`).
-  A string in flight is read under every setting the server may have read it with: the session's reported settings are
-  not the ones in force when the server parsed it -- a string that sets one is read whole with the value before, and a
-  configuration reload changes one unreported until the end of the next string (PostgreSQL 18.7) --, so it is read with
-  backslash escapes on and off where it holds a backslash, and by the rule of each client encoding whose characters
+  A string in flight is read under every setting the server may have read it with. A backslash before a quote is read
+  as the session had reported `standard_conforming_strings` when the string was sent -- a server reads a string whole,
+  with the value before what it sets --, and with both values where the session never reported it (a pooler). Beside
+  that, the string is read by the rule of each client encoding whose characters
   hold bytes under 0x80 (SJIS, SHIFT_JIS_2004, BIG5, GBK, UHC, GB18030) where that rule cuts it otherwise -- unless the
   server refuses the string for its bytes in that encoding, and runs nothing of it: no character of one holds a quote,
-  a blank or a `;`, but in BIG5 on a server in EUC_TW or MULE_INTERNAL; where a reading finds a COMMIT the outcome is
-  unknown, and where every reading agrees the answer is exact. A prepared statement is the one statement the
-  server parsed. The client does not guess: a program that must know reads its data, or ends the transaction it prepared
+  a blank or a `;`, but in BIG5 on a server in EUC_TW or MULE_INTERNAL. Where a reading finds a COMMIT the outcome is
+  unknown; where one finds a block open at the end and another none -- `INSERT ...; SELECT 'C:\', 'a; begin b'` on an
+  idle session that never reported the setting -- the next session's `commit()` is told so in words of its own (`query
+  rejected: the statements in flight when the session ended may have opened a transaction block, lost with it, or may
+  have been committed (their outcome is unknown)`, SQLSTATE 08007); where every reading agrees the answer is exact. No
+  client knows a value a configuration reload changed and the server has not reported yet (PostgreSQL 18.7 reports it at
+  the end of the next string): that one string is read with the reported value. A prepared statement is the one
+  statement the server parsed. The client does not guess: a program that must know reads its data, or ends the transaction it prepared
   with COMMIT PREPARED or ROLLBACK PREPARED. Cases (`tests/system/connection/startup-error.cpp`):
   `ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUnknown` (COMMIT ended by `disconnect()`, by the server's
   close; END; PREPARE TRANSACTION; a COMMIT later in its string; one after an `E''` literal continued past a newline;
@@ -390,8 +395,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   in a block or on an idle session; `COMMIT; BEGIN; ...`, `COMMIT AND CHAIN`, `BEGIN; ...` and `begin()` on an idle
   session red before; an end behind a COMMIT or a PREPARE TRANSACTION, a COMMIT behind a ROLLBACK, a COMMIT behind a
   routine's body that labels a column `case`), `AStringInFlightIsReadUnderEverySettingTheServerMayHaveReadItWith`
-  (eighteen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
+  (seventeen strings: a COMMIT behind a literal that ends in an SJIS or BIG5 character whose second byte is 0x5C, a
   setting the string changes, the bytes of a session a reload changed, strings every reading agrees on),
+  `ABackslashBeforeAQuoteInFlightIsReadAsTheSessionReportedWhenTheStringWasSent` (31 strings, in a block and on an idle
+  session: the setting reported on, off, never, changed by an earlier statement, changed by the string itself),
   `APreparedStatementInFlightIsReadAsTheOneStatementItIs`,
   `AUnitsOrAStreamsBeginInFlightWhenTheSessionEndsLeavesNoBlockOfTheProgram`,
   `AStringTheServerAnsweredBeforeTheSessionsEndLeavesItsBlocksOutcomeUnknown` (fifteen answers: a FATAL with the
@@ -408,7 +415,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AStringInFlightIsReadAsTheServerReadsItToItsLastStatementThatEndsOrOpensABlock` (a COMMIT after a continued `E''`
   literal: the server committed the row, told the outcome unknown, where the string's reading missed it; `COMMIT; BEGIN;
   INSERT 7`: the next `commit()` refused, row 7 absent; both red before; `INSERT 7; COMMIT; ROLLBACK`: both rows
-  committed, the outcome unknown; a COMMIT behind a body that labels a column `case`: the outcome unknown).
+  committed, the outcome unknown; a COMMIT behind a body that labels a column `case`: the outcome unknown) and
+  `ABackslashInFlightOnAnIdleSessionIsReadAsTheSessionReportedIt` (a BEGIN inside or behind a literal that ends in a
+  backslash, the setting on and off: what the next `commit()` is told is what the server did, by its rows).
 - **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** A block opened by `begin()`
   or by plain SQL -- no unit's, no stream's -- whose session ended (the link lost, or `disconnect()` then `connect()`)
   holds nothing on the next session. 3.3.0 sent the program's `commit()` there: PostgreSQL ended nothing, warned 25P01
