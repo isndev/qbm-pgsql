@@ -832,8 +832,9 @@ public:
         const bool holds = block_ends_now() == _block->ends_at_turn && _block->state != block_watch::state_type::ended;
         if (next_query() == nullptr || (_abandoned_end ? _block->live() : holds && (_block->live() || !_block->abandoned)))
             return;
+        auto refusal = Reply<resultset>::failure(error::db_error{std::string{}, "ERROR", "34000", {}}); // may throw: made first
         (void) pop_query();
-        _complete(Reply<resultset>::failure(error::db_error{std::string{}, "ERROR", "34000", {}}));
+        _complete(std::move(refusal));
     }
 
     void
@@ -2612,7 +2613,7 @@ first_statement_end(std::string_view sql) noexcept {
 
 /// How `query` ends a block before it opens one -- every statement of a simple query, a prepared statement's text, the
 /// library's COMMIT and ROLLBACK --: none when it ends none, or opens one first (a BEGIN, a START TRANSACTION). What a
-/// statement sent while the record of a block lost with its session is armed would end (refuse_lost_block_end_()). No
+/// statement sent while the record of a block lost with its session is armed would end (end_lost_block_()). No
 /// answer here is the safe one -- a string that ends nothing refused, or an end sent --: it is the server's reading of the
 /// string with `read`, the settings the session reported when the string leaves. A prepared statement is one statement,
 /// parsed when it was prepared: its leading keywords decide, which no setting changes. Not known here, nor to any

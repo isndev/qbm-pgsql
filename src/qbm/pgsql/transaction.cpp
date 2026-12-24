@@ -185,17 +185,55 @@ Transaction::parent() const {
     return _parent;
 }
 
+namespace {
+
+/// A std::queue takes nothing back from its end: its container does.
+struct container_of : std::queue<std::unique_ptr<Transaction>> {
+    static container_type &
+    get(std::queue<std::unique_ptr<Transaction>> &queue) noexcept {
+        return queue.*(&container_of::c);
+    }
+};
+
+} // namespace
+
 void
 Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
-    if (!is_connection_usable()) {
-        // Every callback API queues through this method. Match the coroutine
-        // overloads' closed-handle contract before a command can enter the
-        // queue or leave bytes in an output buffer that reconnect will clear.
-        refuse_push_(*cmd, pg_not_connected_error()); // the one writer of that refusal
-        return;
+    Transaction *const first = cmd.get();
+    try {
+        if (!is_connection_usable()) {
+            // Every callback API queues through this method. Match the coroutine
+            // overloads' closed-handle contract before a command can enter the
+            // queue or leave bytes in an output buffer that reconnect will clear.
+            refuse_push_(*cmd, pg_not_connected_error()); // the one writer of that refusal
+            return;
+        }
+        _sub_commands.push(std::move(cmd));
+        on_new_command();
+    } catch (...) {
+        if (!push_threw_(first, cmd, nullptr))
+            throw;
     }
-    _sub_commands.push(std::move(cmd));
-    on_new_command();
+}
+
+QB_NOINLINE QB_COLD bool
+Transaction::push_threw_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> *closing) noexcept {
+    const bool dispatched = opening == nullptr; // else the queue could not grow, or the handle was closed
+    if (dispatched) {
+        // Behind it, what an error callback queued in that dispatch; none, if that callback ended the session.
+        auto      &queued = container_of::get(_sub_commands);
+        auto const at     = std::find_if(queued.begin(), queued.end(), [first](auto const &node) { return node.get() == first; });
+        if (at != queued.end() && hook_take_back(first, hook_key{})) {
+            opening = std::move(at[0]);
+            if (closing != nullptr)
+                *closing = std::move(at[1]);
+            queued.erase(at, at + (closing != nullptr ? 2 : 1));
+        }
+    }
+    const bool taken_back = opening != nullptr;
+    if (taken_back)
+        opening->discard_();
+    return dispatched && hook_go_on(hook_key{}) && !taken_back;
 }
 
 void
@@ -212,40 +250,27 @@ Transaction::refuse_push_(Transaction &node, error::connection_error const &err)
 
 void
 Transaction::push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing) {
-    if (!is_connection_usable()) {
-        const error::connection_error err = pg_not_connected_error();
-        refuse_push_(*opening, err);
-        refuse_push_(*closing, err);
-        return;
-    }
-    // A std::queue takes nothing back from its end: its container does.
-    struct container_of : std::queue<std::unique_ptr<Transaction>> {
-        static container_type &
-        get(std::queue<std::unique_ptr<Transaction>> &queue) noexcept {
-            return queue.*(&container_of::c);
+    Transaction *const first = opening.get();
+    try {
+        if (!is_connection_usable()) {
+            const error::connection_error err = pg_not_connected_error();
+            refuse_push_(*opening, err);
+            refuse_push_(*closing, err);
+            return;
         }
-    };
-    auto                    &queued = container_of::get(_sub_commands);
-    Transaction const *const first  = opening.get();
-    queued.push_back(std::move(opening));
-    try {
-        queued.push_back(std::move(closing));
-    } catch (...) {
-        opening = std::move(queued.back());
-        queued.pop_back();
-        throw;
-    }
-    try {
+        auto &queued = container_of::get(_sub_commands);
+        queued.push_back(std::move(opening));
+        try {
+            queued.push_back(std::move(closing));
+        } catch (...) {
+            opening = std::move(queued.back());
+            queued.pop_back();
+            throw;
+        }
         on_new_command();
     } catch (...) {
-        // Behind it, what an earlier statement's callback queued in that dispatch; none, if that callback ended the session.
-        auto const at = std::find_if(queued.begin(), queued.end(), [first](auto const &node) { return node.get() == first; });
-        if (at != queued.end() && hook_take_back(first, hook_key{})) {
-            opening = std::move(at[0]);
-            closing = std::move(at[1]);
-            queued.erase(at, at + 2);
-        }
-        throw;
+        if (!push_threw_(first, opening, &closing))
+            throw;
     }
 }
 
