@@ -17316,9 +17316,10 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
             return db.prepare("startup_error_another_statement", "SELECT 8", {});
         };
     });
+    static constexpr int seven = 7; // the task query() returns starts once awaited and refers to its parameters until then
     each("query() with its parameters", [](Db &db) {
         return [&db] {
-            return db.query("SELECT $1", 7);
+            return db.query("SELECT $1", seven);
         };
     });
     each("begin()", [](Db &db) {
