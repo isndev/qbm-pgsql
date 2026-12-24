@@ -129,6 +129,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -9650,6 +9652,272 @@ TEST(PgsqlStartupError, EqualOptionsCompareRequireAuthAsTheListItParsesTo) {
     db.disconnect();
     (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
     backend.join();
+}
+
+namespace startup_error_test {
+
+/// Every connect form given `options` -- and `dsn`, when there is one --, awaited in one coroutine on a ready connection:
+/// the forms that answered false, or "".
+qb::io::async::task<std::string>
+refusing_forms(qb::pg::tcp::database &db, qb::pg::connection_options options, std::string dsn) {
+    std::string refused;
+    const auto  told = [&refused](char const *form, bool up) {
+        refused += up ? "" : std::string(form) + "; ";
+    };
+    bool up = co_await db.connect(options);
+    told("connect(options)", up);
+    up = co_await db.connect_with_retry(options, qb::pg::RetryPolicy{});
+    told("connect_with_retry(options)", up);
+    if (!dsn.empty()) {
+        up = co_await db.connect(dsn);
+        told("connect(dsn)", up);
+        up = co_await db.connect_with_retry(dsn, qb::pg::RetryPolicy{});
+        told("connect_with_retry(dsn)", up);
+    }
+    up = co_await db.connect();
+    told("connect()", up);
+    co_return refused;
+}
+
+/// Whether the connection's link has TCP keepalive on with `interval` seconds between probes -- off when 0.
+testing::AssertionResult
+link_keepalive_is(qb::pg::tcp::database &db, int interval) {
+    const auto link = db.transport().native_handle();
+    int        on = 0, seconds = interval;
+    if (qb::io::socket::get_optval(link, SOL_SOCKET, SO_KEEPALIVE, on) != 0)
+        return testing::AssertionFailure() << "SO_KEEPALIVE could not be read";
+#ifdef TCP_KEEPINTVL
+    if (interval != 0 && qb::io::socket::get_optval(link, IPPROTO_TCP, TCP_KEEPINTVL, seconds) != 0)
+        return testing::AssertionFailure() << "TCP_KEEPINTVL could not be read";
+#endif
+    if ((on != 0) == (interval != 0) && seconds == interval)
+        return testing::AssertionSuccess();
+    return testing::AssertionFailure() << "keepalive " << (on != 0 ? "on" : "off") << ", interval " << seconds << ", expected " << interval;
+}
+
+/// connection_options' fields, every one, in their order: a field added to the struct does not compile here until it is
+/// named, and EveryFieldOfTheOptionsButTheAliasCounts then fails until connect() on a ready connection compares it.
+auto
+fields_of(qb::pg::connection_options &options) {
+    auto &[alias, schema, uri, database, user, password, connect_timeout, ssl_verify, ssl_root_cert, ssl_cert, ssl_key, keepalive_interval,
+           keepalive_probes, keepalive_idle, channel_binding, require_auth] = options;
+    return std::tie(alias, schema, uri, database, user, password, connect_timeout, ssl_verify, ssl_root_cert, ssl_cert, ssl_key,
+                    keepalive_interval, keepalive_probes, keepalive_idle, channel_binding, require_auth);
+}
+
+/// Another value of a field.
+template <typename Field>
+void
+change(Field &field) {
+    if constexpr (std::is_base_of_v<std::string, Field>)
+        field += "x";
+    else if constexpr (std::is_same_v<Field, qb::duration>)
+        field += 1s;
+    else if constexpr (std::is_same_v<Field, qb::pg::ssl_verify_mode>)
+        field = qb::pg::ssl_verify_mode::full;
+    else if constexpr (std::is_same_v<Field, qb::pg::channel_binding_mode>)
+        field = qb::pg::channel_binding_mode::disable;
+    else
+        ++field;
+}
+
+} // namespace startup_error_test
+
+// A program that calls connect() on a ready connection with the options of its last connect is answered true, as in
+// 3.3.0, whatever enable_keepalive() set, or cleared, and whatever reconnection ran in between: the options compared are
+// those that connect was given, whichever form gave them. The control: another password is still refused (Huly QB-1283).
+TEST(PgsqlStartupError, TheLastConnectsOptionsStayEqualWhateverKeepaliveIsSetSince) {
+    enum class Made { constructor, dsn, options, run_dsn, run_options, adopted_dsn, adopted_options };
+    struct Row {
+        char const *name;
+        Made        made;
+        bool        own; ///< its options carry a keepalive of their own
+    };
+    for (const Row row :
+         {Row{"the constructor's string, connect()", Made::constructor, false}, Row{"connect(dsn)", Made::dsn, false},
+          Row{"connect(options)", Made::options, true}, Row{"connect_with_retry(dsn)", Made::run_dsn, false},
+          Row{"connect_with_retry(options)", Made::run_options, true}, Row{"connect(dsn, raw_io)", Made::adopted_dsn, false},
+          Row{"connect(options, raw_io)", Made::adopted_options, true}}) {
+        SCOPED_TRACE(row.name);
+        Backend backend({{say(authentication_ok()), say(ready_for_query()), until_released()}, kHeldSession});
+        ASSERT_TRUE(backend.listening());
+        auto options = qb::pg::connection_options::parse(backend.dsn());
+        if (row.own) {
+            options.keepalive_interval = 7;
+            options.keepalive_idle     = 30;
+            options.keepalive_probes   = 5;
+        }
+        const std::string   dsn = row.own ? std::string{} : backend.dsn(); // a string carries no keepalive
+        qb::io::tcp::socket raw;
+        if (row.made == Made::adopted_dsn || row.made == Made::adopted_options) {
+            ASSERT_EQ(raw.connect_v4("127.0.0.1", backend.port()), 0);
+        }
+        const auto db =
+            row.made == Made::constructor ? std::make_unique<qb::pg::tcp::database>(dsn) : std::make_unique<qb::pg::tcp::database>();
+        const auto once = qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false);
+        db->enable_auto_reconnect(once);
+        bool up = false;
+        switch (row.made) {
+            case Made::constructor:
+                up = qb::io::async::run_sync(db->connect());
+                break;
+            case Made::dsn:
+                up = qb::io::async::run_sync(db->connect(dsn));
+                break;
+            case Made::options:
+                up = qb::io::async::run_sync(db->connect(options));
+                break;
+            case Made::run_dsn:
+                up = qb::io::async::run_sync(db->connect_with_retry(dsn, once));
+                break;
+            case Made::run_options:
+                up = qb::io::async::run_sync(db->connect_with_retry(options, once));
+                break;
+            case Made::adopted_dsn:
+                up = qb::io::async::run_sync(db->connect(dsn, std::move(raw)));
+                break;
+            case Made::adopted_options:
+                up = qb::io::async::run_sync(db->connect(options, std::move(raw)));
+                break;
+        }
+        ASSERT_TRUE(up) << db->error().what();
+        const auto refusing = [&] {
+            return qb::io::async::run_sync(refusing_forms(*db, options, dsn));
+        };
+        EXPECT_EQ(refusing(), "") << "as connected";
+        EXPECT_TRUE(link_keepalive_is(*db, row.own ? 7 : 0));
+        db->enable_keepalive(10, 20, 4);
+        EXPECT_EQ(refusing(), "") << "after enable_keepalive(10, 20, 4)";
+        EXPECT_TRUE(link_keepalive_is(*db, 10));
+        db->enable_keepalive(0);
+        EXPECT_EQ(refusing(), "") << "after enable_keepalive(0)";
+        db->enable_keepalive(10, 20, 4);
+        backend.release(); // the link goes; the run makes another
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return backend.startups() == 2 && db->is_connected(); }, kAnswerWait)) << "no reconnection";
+        EXPECT_EQ(refusing(), "") << "after enable_keepalive(10, 20, 4) and a reconnection";
+        EXPECT_TRUE(link_keepalive_is(*db, 10)) << "the keepalive asked for did not reach the next link";
+        auto other = options;
+        other.password += "x";
+        EXPECT_FALSE(qb::io::async::run_sync(db->connect(other))) << "options that differ were taken for the last connect's";
+        EXPECT_TRUE(db->is_connected());
+        db->disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait));
+        backend.join();
+        EXPECT_TRUE(backend.scripted());
+        EXPECT_EQ(backend.startups(), 2) << "a call on the ready connection dialled";
+    }
+}
+
+// Every field of the options but the alias, a label, makes connect() on a ready connection answer false when it alone
+// differs from the last connect's, before and after enable_keepalive(): a field added to connection_options is not
+// forgotten there (fields_of()) (Huly QB-1283).
+TEST(PgsqlStartupError, EveryFieldOfTheOptionsButTheAliasCounts) {
+    TxSession s;
+    auto      options = qb::pg::connection_options::parse(s.backend.dsn());
+    for (const bool enabled : {false, true}) {
+        if (enabled)
+            s.db.enable_keepalive(10, 20, 4);
+        const auto counts = [&](auto &field, std::size_t place) {
+            SCOPED_TRACE("field " + std::to_string(place) + " of connection_options" + (enabled ? ", after enable_keepalive()" : ""));
+            const auto kept = field;
+            change(field);
+            EXPECT_EQ(qb::io::async::run_sync(s.db.connect(options)), place == 0) << "connect(options)";
+            EXPECT_EQ(qb::io::async::run_sync(s.db.connect_with_retry(options, qb::pg::RetryPolicy{})), place == 0)
+                << "connect_with_retry(options)";
+            field = kept;
+        };
+        std::apply(
+            [&counts](auto &...field) {
+                std::size_t place = 0; // the alias first
+                (counts(field, place++), ...);
+            },
+            fields_of(options));
+        EXPECT_TRUE(qb::io::async::run_sync(s.db.connect(options))) << "the options as they were given";
+    }
+    EXPECT_EQ(s.db.state(), qb::io::connection_state::ready);
+}
+
+// Options that carry the keepalive enable_keepalive() set are the connection's as it runs: true, as in 3.3.0. Carried in
+// part, beside another difference, or once it is no longer set, they differ (Huly QB-1283).
+TEST(PgsqlStartupError, OptionsThatCarryTheKeepaliveSetSinceAreEqual) {
+    TxSession  s;
+    const auto given           = qb::pg::connection_options::parse(s.backend.dsn());
+    auto       carried         = given;
+    carried.keepalive_interval = 10;
+    carried.keepalive_idle     = 20;
+    carried.keepalive_probes   = 4;
+    const auto answered        = [&s](qb::pg::connection_options const &options) {
+        const bool up  = qb::io::async::run_sync(s.db.connect(options));
+        const bool run = qb::io::async::run_sync(s.db.connect_with_retry(options, qb::pg::RetryPolicy{}));
+        EXPECT_EQ(up, run) << "connect() and connect_with_retry() answer differently";
+        return up;
+    };
+    EXPECT_FALSE(answered(carried)) << "before enable_keepalive()";
+    s.db.enable_keepalive(10, 20, 4);
+    EXPECT_TRUE(answered(carried)) << "what enable_keepalive() set";
+    EXPECT_TRUE(answered(given)) << "what the last connect was given";
+    for (int qb::pg::connection_options::*const field :
+         {&qb::pg::connection_options::keepalive_interval, &qb::pg::connection_options::keepalive_idle,
+          &qb::pg::connection_options::keepalive_probes}) {
+        auto part = carried;
+        ++(part.*field);
+        EXPECT_FALSE(answered(part)) << "one keepalive field is neither what was set nor what was given";
+    }
+    auto other = carried;
+    other.password += "x";
+    EXPECT_FALSE(answered(other)) << "the password differs";
+    s.db.enable_keepalive(0);
+    EXPECT_FALSE(answered(carried)) << "no longer what is set";
+    EXPECT_TRUE(answered(given));
+}
+
+// The keepalive enable_keepalive() asked for is given to every later link of the connection until a connect form is given
+// options, or a string: those define the keepalive too, and it goes -- where 3.3.0 kept it and where it did not
+// (measured on 3.3.0) (Huly QB-1283).
+TEST(PgsqlStartupError, TheKeepaliveSetLastsUntilAConnectIsGivenOptions) {
+    Backend backend(std::vector<Script>(9, kHeldSession));
+    ASSERT_TRUE(backend.listening());
+    const std::string dsn      = backend.dsn();
+    auto              own      = qb::pg::connection_options::parse(dsn);
+    own.keepalive_interval     = 7;
+    const auto            once = qb::pg::RetryPolicy{}.with_max_attempts(1);
+    qb::pg::tcp::database db{dsn};
+    int                   links = 0;
+    const auto            next  = [&](char const *how, auto &&connect, int interval) {
+        SCOPED_TRACE(how);
+        db.disconnect();
+        db.enable_keepalive(10, 20, 4);
+        ASSERT_TRUE(qb::io::async::run_sync(connect())) << db.error().what();
+        EXPECT_EQ(backend.startups(), ++links);
+        EXPECT_TRUE(link_keepalive_is(db, interval));
+    };
+    next("connect()", [&] { return db.connect(); }, 10);
+    next("connect(timeout)", [&] { return db.connect(5s); }, 10);
+    next("connect_with_retry(policy)", [&] { return db.connect_with_retry(once); }, 10);
+    next("connect(dsn)", [&] { return db.connect(dsn); }, 0);
+    next("connect(options)", [&] { return db.connect(own); }, 7);
+    next("connect_with_retry(dsn)", [&] { return db.connect_with_retry(dsn, once); }, 0);
+    next("connect_with_retry(options)", [&] { return db.connect_with_retry(own, once); }, 7);
+    next(
+        "connect(dsn, raw_io)",
+        [&] {
+            qb::io::tcp::socket raw;
+            EXPECT_EQ(raw.connect_v4("127.0.0.1", backend.port()), 0);
+            return db.connect(dsn, std::move(raw));
+        },
+        0);
+    next( // the options are taken at the call, not when it is awaited: what is set in between is set after them
+        "connect(dsn), enable_keepalive(), then awaited",
+        [&] {
+            auto called = db.connect(dsn);
+            db.enable_keepalive(12);
+            return called;
+        },
+        12);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait));
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
 }
 
 // The two options are read per attempt, from the options that attempt was given: a request seen on one link does not make
