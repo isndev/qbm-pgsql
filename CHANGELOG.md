@@ -187,6 +187,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `AUnixSocketsPathIsKeptByEitherSpellingOfItsScheme`, and on the server's own socket
   `AUnixSocketIsReachedByEitherSpellingOfItsScheme`.
 
+- **A TLS handshake that fails says why (Huly QB-1283).** `error()` read `connection / TLS handshake failed` for a server
+  whose certificate the client refused (`ssl_verify=full`) as for a port nobody listens on, in 3.3.0 too. The reason that
+  TLS gave now follows those words, where it gave one: `connection / TLS handshake failed: certificate verify failed:
+  self-signed certificate`. A program that compares the whole text compares its beginning instead.
 - **The keepalive `enable_keepalive()` asks for holds over a `connect()` given a string or options (Huly QB-1283).**
   Set before `connect(dsn)`, as `readme/connection.md` shows it, or before `connect(options)`, `connect_with_retry()` or
   an adoption given either, it was lost: the options taken put their own keepalive in its place, none for a string. The
