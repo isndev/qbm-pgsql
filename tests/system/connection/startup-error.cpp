@@ -16567,3 +16567,97 @@ TEST(PgsqlStartupError, ARefusalWhoseTextCannotBeBuiltLeavesTheSessionGoing) {
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&second] { return second.ended(); }, 5s));
 }
+
+namespace startup_error_test {
+
+/// A class a program wrote for 3.3.0 on the connection: these members are its own, the library had none of these names. Each
+/// notes that it was called; two give an answer of the program's.
+class ProgramDatabase : public qb::pg::tcp::database {
+    using Tx = qb::pg::detail::Transaction;
+
+public:
+    mutable std::set<std::string> called;
+    char const                   *why    = nullptr;
+    bool                          queued = false;
+
+    // clang-format off
+    void failed_() noexcept { called.insert("failed_"); }
+    bool recovers_() const noexcept { called.insert("recovers_"); return false; }
+    bool connection_ready_() const noexcept { called.insert("connection_ready_"); return true; }
+    std::uint64_t sessions_ended_() const noexcept { called.insert("sessions_ended_"); return 0; }
+    std::uint64_t sessions_begun_() const noexcept { called.insert("sessions_begun_"); return 0; }
+    std::uint64_t block_ends_() const noexcept { called.insert("block_ends_"); return 0; }
+    bool failed_block() const noexcept { called.insert("failed_block"); return false; }
+    Tx *closer() const noexcept { called.insert("closer"); return nullptr; }
+    void keep(std::unique_ptr<Tx>) noexcept { called.insert("keep"); }
+    Tx *kept() const noexcept { called.insert("kept"); return nullptr; }
+    qb::pg::detail::drained_query_observer *refusal_observer_() noexcept { called.insert("refusal_observer_"); return nullptr; }
+    void keep_found_cause_(qb::pg::error::db_error const &) noexcept { called.insert("keep_found_cause_"); }
+    qb::pg::error::db_error const *found_cause_() const noexcept { called.insert("found_cause_"); return nullptr; }
+    void forget_found_cause_() noexcept { called.insert("forget_found_cause_"); }
+    bool failed_in_call_() const noexcept { called.insert("failed_in_call_"); return false; }
+    bool in_failed_transaction() const noexcept { called.insert("in_failed_transaction"); return false; }
+    bool last_transaction_failed() const noexcept { called.insert("last_transaction_failed"); return false; }
+    void at_its_turn_(bool) { called.insert("at_its_turn_"); }
+    void on_block_begin_() noexcept { called.insert("on_block_begin_"); }
+    void note_block_begin_(int) noexcept { called.insert("note_block_begin_"); }
+    bool block_begin_queued() const noexcept { called.insert("block_begin_queued"); return queued; }
+    bool block_owned() const noexcept { called.insert("block_owned"); return false; }
+    bool calling_back() const noexcept { called.insert("calling_back"); return false; }
+    char const *refuses_await() const noexcept { called.insert("refuses_await"); return why; }
+    // clang-format on
+};
+
+} // namespace startup_error_test
+
+// A member of the program's own class is never called in place of the library's: a class derived from the connection
+// that declares, as it could for 3.3.0, a member of the name and signature of one of the library's hooks. It overrode the
+// hook with no diagnostic: with an await(), a statement that fails, a unit of work, a savepoint and an end with work
+// queued, 16 of these 24 were called and their answers believed -- a refuses_await() of the program's refused a sound
+// statement's await() with its words, a block_begin_queued() of its own refused a unit (Huly QB-1283).
+TEST(PgsqlStartupError, AMemberOfTheProgramsClassIsNeverTheLibrarysHook) {
+    using Tx = qb::pg::detail::Transaction;
+    struct Row {
+        char const *name;
+        char const *why;
+        bool        queued;
+    };
+    for (Row const &row :
+         {Row{"neutral answers", nullptr, false}, Row{"a refuses_await() of the program's", "the program's own words", false},
+          Row{"a block_begin_queued() of the program's", nullptr, true}}) {
+        SCOPED_TRACE(row.name);
+        TxResponder     backend;
+        ProgramDatabase db;
+        db.why    = row.why;
+        db.queued = row.queued;
+        ASSERT_TRUE(backend.listening());
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+
+        auto sound = db.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error).await();
+        EXPECT_TRUE(sound) << sound.error().what();
+        EXPECT_FALSE(db.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).await());
+        const auto unit = qb::io::async::run_sync(qb::pg::with_transaction(db, [](Tx &tr) -> qb::io::async::task<void> {
+            const auto reply = co_await tr.execute(insert(2));
+            EXPECT_TRUE(reply.ok());
+        }));
+        EXPECT_TRUE(unit.ok()) << unit.error().what();
+        db.begin(
+            [](Tx &tr) {
+                tr.savepoint("s", [](Tx &inner) { inner.execute(kBad, qb::pg::discard_query, qb::pg::discard_error); }, qb::pg::discard_error);
+                tr.execute(insert(3), qb::pg::discard_query, qb::pg::discard_error);
+            },
+            qb::pg::discard_error);
+        (void) db.await();
+        EXPECT_EQ(backend.read(),
+                  "INSERT INTO T VALUES (1) | INSERT INTO T (BAD_COL) VALUES (99) | BEGIN | INSERT INTO T VALUES (2) | COMMIT | BEGIN | "
+                  "SAVEPOINT \"S\" | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK TO SAVEPOINT \"S\" | RELEASE SAVEPOINT \"S\" | "
+                  "INSERT INTO T VALUES (3) | COMMIT");
+        int told = 0;
+        db.execute(insert(4), qb::pg::discard_query, [&told](qb::pg::error::db_error const &) { ++told; });
+        db.execute(insert(5), qb::pg::discard_query, [&told](qb::pg::error::db_error const &) { ++told; });
+        db.disconnect();
+        EXPECT_EQ(told, 2);
+        EXPECT_EQ(db.called, (std::set<std::string>{})) << "the library called these of the program's";
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
+    }
+}
