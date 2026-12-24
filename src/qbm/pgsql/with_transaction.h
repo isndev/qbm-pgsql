@@ -253,18 +253,30 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
 }
 
 /**
+ * @brief What a unit's frame keeps of its body: what a callback statement keeps (kept_callable_t), where a frame can.
+ * @details A coroutine's parameter is moved into its frame. A body of a type that has no such move -- a name that
+ *          copies and does not move, a temporary that neither copies nor moves -- stays the reference it was through
+ *          3.3.0, so that what compiled compiles: such a unit is awaited in its own expression, or its body kept alive.
+ */
+template <typename F>
+using kept_body_t =
+    std::conditional_t<std::is_reference_v<kept_callable_t<F>> || std::is_move_constructible_v<kept_callable_t<F>>, kept_callable_t<F>, F &&>;
+
+/**
  * @brief The unit its caller holds: the frame that owns the body (Huly QB-1284).
  * @details A unit is lazy -- nothing of it runs before it is awaited --, and `auto unit = with_transaction(db, [..] {..});`
  *          awaited a statement later is as legal as a unit awaited in its own expression. So this frame keeps the body as
- *          every function that calls a callable later keeps it (kept_callable_t): a temporary moved in, a name copied, a
- *          name that cannot be copied by reference. Through 3.3.0 it kept a reference to all three, and a temporary ends
- *          with its expression. A body that is itself a coroutine reads its captures out of the object it was called on:
- *          that object is this frame's parameter, destroyed after the awaited unit and, inside it, the body's own frame.
- *          The body is called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for a temporary.
+ *          every function that calls a callable later keeps it (kept_body_t): a temporary moved in, a name copied, by
+ *          reference a name that cannot be copied or whose class is polymorphic and not final. Through 3.3.0 it kept a
+ *          reference to all of them, and a temporary ends with its expression. The cost against 3.3.0: the body moved
+ *          twice for a temporary -- into this parameter, then into the frame --, copied then moved for a name; no frame
+ *          more. A body that is itself a coroutine reads its captures out of the object it was called on: that object is
+ *          this frame's parameter, destroyed after the awaited unit and, inside it, the body's own frame. The body is
+ *          called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for a temporary.
  */
 template <typename T, typename F>
 qb::io::async::task<::qb::pg::Reply<T>>
-with_transaction_owned(Transaction &tr, kept_callable_t<F> body, transaction_mode mode) {
+with_transaction_owned(Transaction &tr, kept_body_t<F> body, transaction_mode mode) {
     co_return co_await with_transaction_impl<T>(tr, std::forward<F>(body), mode);
 }
 
@@ -315,8 +327,9 @@ namespace qb::pg {
  *          unit kept and awaited later is as safe as one awaited in its own expression: a callable given as a
  *          temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone
  *          before the unit runs. `std::ref` shares the caller's object instead: it must then live until the last
- *          call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last
- *          call, or move it in. A body that is a coroutine lambda reads its captures out of that owned object.
+ *          call. A named callable is kept by reference when its type cannot be copied, or is a polymorphic class that
+ *          is not final (a copy could slice it): keep it alive until its last call, or move it in. A body that is a
+ *          coroutine lambda reads its captures out of that owned object.
  */
 template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
