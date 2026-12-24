@@ -1009,6 +1009,22 @@ private:
 // P2-2: Additional PostgreSQL type specializations
 // ============================================================================
 
+/// The parameter spelling also works for spans of seconds outside the range of the wire's microseconds.
+inline std::optional<std::int64_t>
+interval_seconds(std::string_view text) noexcept {
+    if (text.ends_with(" seconds"))
+        text.remove_suffix(8);
+    text = qb::detail::ltrim_ascii_ws(text);
+    if (text.starts_with('+')) {
+        text.remove_prefix(1);
+        if (text.starts_with('-'))
+            return std::nullopt;
+    }
+    return qb::to_number<std::int64_t>(text);
+}
+
+qb::calendar_interval parse_pg_interval(const std::string &text);
+
 /**
  * @brief Type converter for std::chrono::duration as PostgreSQL INTERVAL
  *
@@ -1090,14 +1106,25 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         const int32_t days   = rd32(p + 8);
         const int32_t months = rd32(p + 12);
 
-        // std::chrono::duration is a fixed-length span; PostgreSQL days/months are
-        // calendar units. qb::calendar_interval folds them exactly as PostgreSQL's
-        // EXTRACT(EPOCH) does, so as<duration>() in seconds equals EXTRACT(EPOCH FROM
-        // the interval): a day is 24h, a whole year (12 months) is 365.25 days, and each
-        // residual month is 30 days. Its fold ends at the limits of the microseconds, as
-        // PostgreSQL's infinite intervals do: neither is a length.
-        const qb::calendar_interval interval{months, days, std::chrono::microseconds{micros}};
-        const auto                  refuse = [&interval] {
+        return from_interval({months, days, std::chrono::microseconds{micros}});
+    }
+
+    static value_type
+    from_text(const std::string &text) {
+        if (const auto seconds = interval_seconds(text))
+            return checked_duration_cast<value_type>(std::chrono::seconds(*seconds), [&text] {
+                return "PostgreSQL interval '" + text + "' is longer than the std::chrono::duration it is read as holds";
+            });
+        return from_interval(parse_pg_interval(text));
+    }
+
+private:
+    // Both formats use PostgreSQL's EXTRACT(EPOCH) convention. Each whole year counts as
+    // 365.25 days, a residual month as 30 days and a day as 24 hours. The limits of the
+    // fold also represent infinite intervals, which have no length.
+    static value_type
+    from_interval(const qb::calendar_interval &interval) {
+        const auto refuse = [&interval] {
             return "PostgreSQL interval '" + interval.to_string()
                    + "' is longer than the std::chrono::duration it is read as holds: read a qb::calendar_interval, which holds every interval";
         };
@@ -1105,22 +1132,6 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         if (total == std::chrono::microseconds::max() || total == std::chrono::microseconds::min())
             throw error::client_error(refuse());
         return checked_duration_cast<value_type>(total, refuse);
-    }
-
-    static value_type
-    from_text(const std::string &text) {
-        // What to_text writes, "N seconds". The server's own text ("1 day 02:30:00") follows the session's IntervalStyle, and
-        // its first number was read as that many seconds: refused, as qb::calendar_interval refuses it.
-        std::size_t used  = 0;
-        const auto  value = qb::to_number_prefix<long long>(text, &used);
-        const auto  rest  = std::string_view{text}.substr(value ? used : 0);
-        if (!value || (!rest.empty() && rest != " seconds"))
-            throw error::client_error("PostgreSQL interval '" + text
-                                      + "' cannot be read as a duration from its text: read the column in binary, as a query with "
-                                        "parameters or a prepared one does, or as a std::string");
-        return checked_duration_cast<value_type>(std::chrono::seconds(*value), [&text] {
-            return "PostgreSQL interval '" + text + "' is longer than the std::chrono::duration it is read as holds";
-        });
     }
 };
 

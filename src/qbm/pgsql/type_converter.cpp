@@ -1345,14 +1345,110 @@ TypeConverter<qb::calendar_interval>::to_text(const value_type &iv) {
     return iv.to_string();
 }
 
+namespace {
+
+[[noreturn]] void
+unsupported_interval_style(const char *style) {
+    throw error::client_error(std::string("PostgreSQL interval in ") + style
+                              + " style: SET IntervalStyle = postgres or use a prepared statement");
+}
+
+// An interval clock may run past midnight. Take the sign from the text even for -00 hours.
+// Add or subtract the remainder directly so INT64_MIN never needs to be negated.
+std::optional<std::int64_t>
+interval_clock(std::int64_t hours, bool negative, std::string_view tail) {
+    constexpr std::int64_t per_hour = 3600000000;
+    constexpr auto         max_hour = INT64_MAX / per_hour;
+    if (hours < -max_hour || hours > max_hour || tail.size() < 6 || tail[3] != ':')
+        return std::nullopt;
+    const auto minutes = two_digits(tail.data() + 1);
+    const auto seconds = two_digits(tail.data() + 4);
+    if (minutes > 59 || seconds > 59 || (tail.size() != 6 && (tail.size() < 8 || tail.size() > 13 || tail[6] != '.')))
+        return std::nullopt;
+    std::size_t pos      = 6;
+    const auto  fraction = scan_fraction(tail, pos);
+    if (!fraction || pos != tail.size())
+        return std::nullopt;
+    const auto whole = hours * per_hour;
+    const auto part  = (minutes * 60LL + seconds) * 1000000 + *fraction;
+    if (negative ? whole < INT64_MIN + part : whole > INT64_MAX - part)
+        return std::nullopt;
+    return negative ? whole - part : whole + part;
+}
+
+} // namespace
+
+qb::calendar_interval
+parse_pg_interval(const std::string &text) {
+    using micros = std::chrono::microseconds;
+    if (text == "infinity")
+        return {INT32_MAX, INT32_MAX, micros::max()};
+    if (text == "-infinity")
+        return {INT32_MIN, INT32_MIN, micros::min()};
+    std::string_view rest = text;
+    if (rest.starts_with('@')) {
+        if (text == "@ 0")
+            return {};
+        unsupported_interval_style("postgres_verbose");
+    }
+    if (rest.starts_with('P')) {
+        if (text == "PT0S")
+            return {};
+        unsupported_interval_style("iso_8601");
+    }
+
+    // Each unit occurs at most once, in descending order. PostgreSQL signs the
+    // fields independently and can write an explicit plus after a negative field.
+    enum Unit { none, year, month, day };
+    Unit                  previous = none;
+    qb::calendar_interval result;
+    while (!rest.empty()) {
+        rest                 = qb::detail::ltrim_ascii_ws(rest);
+        const bool  negative = rest.starts_with('-');
+        std::size_t used     = 0;
+        const auto  number   = qb::to_number_prefix<std::int64_t>(rest, &used);
+        if (!number)
+            break;
+        rest.remove_prefix(used);
+        if (rest.starts_with(':')) {
+            const auto time = interval_clock(*number, negative, rest);
+            if (!time)
+                break;
+            result.micros = micros{*time};
+            return result;
+        }
+        if (previous == none && (rest.starts_with('-') || (rest.size() > 1 && rest[0] == ' ' && rest[1] >= '0' && rest[1] <= '9')))
+            unsupported_interval_style("sql_standard");
+        if (!rest.starts_with(' ') || !std::in_range<std::int32_t>(*number))
+            break;
+        rest.remove_prefix(1);
+        const auto word = rest.substr(0, rest.find(' '));
+        if (previous < year && (word == "year" || word == "years") && std::in_range<std::int32_t>(*number * 12)) {
+            result.months = static_cast<std::int32_t>(*number * 12);
+            previous      = year;
+        } else if (previous < month && (word == "mon" || word == "mons") && std::in_range<std::int32_t>(result.months + *number)) {
+            result.months = static_cast<std::int32_t>(result.months + *number);
+            previous      = month;
+        } else if (previous < day && (word == "day" || word == "days")) {
+            result.days = static_cast<std::int32_t>(*number);
+            previous    = day;
+        } else {
+            break;
+        }
+        if (word.size() == rest.size())
+            return result;
+        rest.remove_prefix(word.size() + 1);
+    }
+    throw_unreadable("interval", text);
+}
+
 TypeConverter<qb::calendar_interval>::value_type
-TypeConverter<qb::calendar_interval>::from_text(const std::string &) {
-    // PostgreSQL INTERVAL text (e.g. "1 year 2 mons 3 days 04:05:06.789") is
-    // IntervalStyle-dependent and lossy to parse field-by-field. The binary
-    // codec is the supported decode (INTERVAL routes binary by default). Fail
-    // loudly rather than silently returning a zero interval.
-    throw error::client_error("qb::calendar_interval: text-format INTERVAL decode is not supported; read this column "
-                              "in binary (the default for interval) or as std::string");
+TypeConverter<qb::calendar_interval>::from_text(const std::string &text) {
+    if (const auto seconds = interval_seconds(text))
+        return {0, 0, checked_duration_cast<std::chrono::microseconds>(std::chrono::seconds(*seconds), [&] {
+                    return "PostgreSQL interval '" + text + "' exceeds the range of microseconds";
+                })};
+    return parse_pg_interval(text);
 }
 
 // ============================================================================
