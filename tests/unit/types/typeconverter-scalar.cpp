@@ -33,6 +33,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -271,6 +272,51 @@ reads_as_with_room(const std::string &scientific, T value) {
 
 template <typename T>
 static std::string
+interior_float_text(T value) {
+    // A winning halfway point requires an integer value. Halve large integers exactly until
+    // they fit, then undo the halvings in decimal so even the low digits of 1e23 survive.
+    T   integer = value;
+    int shifts  = 0;
+    while (integer >= 0x1p63) {
+        integer /= 2;
+        ++shifts;
+    }
+    auto digits = std::to_string(static_cast<std::uint64_t>(integer));
+    for (int i = 0; i < shifts; ++i) {
+        int carry = 0;
+        for (auto j = digits.size(); j-- > 0;) {
+            const int twice = 2 * (digits[j] - '0') + carry;
+            digits[j]       = static_cast<char>('0' + twice % 10);
+            carry           = twice / 10;
+        }
+        if (carry)
+            digits.insert(0, 1, '1');
+    }
+
+    // At each length the discarded digits choose the closer of the two adjacent decimals.
+    // On an exact tie take the even one. The C reader still decides whether it fits.
+    std::uint64_t prefix = 0;
+    for (std::size_t n = 1; n <= digits.size() && n <= std::numeric_limits<T>::max_digits10; ++n) {
+        prefix  = prefix * 10 + static_cast<unsigned>(digits[n - 1] - '0');
+        bool up = false;
+        if (n < digits.size()) {
+            const bool more = digits.find_first_not_of('0', n + 1) != std::string::npos;
+            up              = digits[n] > '5' || (digits[n] == '5' && (more || prefix % 2));
+        }
+        auto       text = std::to_string(prefix + up);
+        const auto exp  = digits.size() - n + text.size() - 1;
+        if (text.size() > 1)
+            text.insert(1, 1, '.');
+        text += exp < 10 ? "e+0" : "e+";
+        text += std::to_string(exp);
+        if (reads_as_with_room(text, value))
+            return text;
+    }
+    throw std::logic_error("no interior decimal for " + digits);
+}
+
+template <typename T>
+static std::string
 expected_float_text(T value) {
     if (std::isnan(value))
         return "NaN";
@@ -284,15 +330,11 @@ expected_float_text(T value) {
         return text;
     }
 
-    // The shortest decimal that reads back as the value even when moved a hair up or down: PostgreSQL
-    // does not write the one exactly halfway between two neighbours. One digit more at a time.
-    char        buf[32];
-    auto        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
-    std::string scientific(buf, result.ptr);
-    for (int precision = static_cast<int>(scientific.find('e')) - (scientific[1] == '.'); !reads_as_with_room(scientific, value); ++precision) {
-        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific, precision);
-        scientific.assign(buf, result.ptr);
-    }
+    char              buf[32];
+    const auto        result = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::scientific);
+    const std::string scientific(buf, result.ptr);
+    if (!reads_as_with_room(scientific, value))
+        return interior_float_text(value);
     const auto e        = scientific.find('e');
     int        exponent = 0;
     std::from_chars(buf + e + 2, result.ptr, exponent);
