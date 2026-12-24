@@ -26,7 +26,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <gtest/gtest.h>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -83,6 +85,13 @@ scalar(qb::pg::tcp::database &db, std::string const &sql) {
             co_return std::nullopt;
         co_return r.result()[0][0].as<std::string>();
     }());
+}
+
+/// A long query on `db`, its SQLSTATE left in `ended` once it ended ("ok" if it ran out).
+qb::io::async::task<void>
+sleep_until_cancelled(qb::pg::tcp::database &db, std::shared_ptr<std::string> ended) {
+    auto r = co_await db.execute("SELECT pg_sleep(10)");
+    *ended = r.ok() ? std::string{"ok"} : std::string{r.error().code};
 }
 
 /// Observer fixture: `observer_` is a second connection that terminates backends and reads server state.
@@ -267,6 +276,67 @@ TEST_F(ReconnectContract, APeerLossWithAPolicyReconnectsThroughTheHandshake) {
     EXPECT_EQ(db.stats().reconnects, 1u);
     EXPECT_EQ(scalar(db, "SHOW application_name"), std::optional<std::string>{"qb_reconnect_run"});
     db.disconnect();
+}
+
+// The server's own Unix socket, by either spelling of its scheme: connected, a query cancelled by cancel() and by
+// cancel_async(), and the link an administrator ended made again, each on the socket (the server knows no client address
+// there). `unix` is the spelling 3.3.0 connected by, `socket` the one its documents gave. Skipped, saying why, where no
+// socket of the suite's port is on this machine, where nothing accepts on it, where the suite's user is not admitted on
+// it or where it is another server's (Huly QB-1283).
+TEST_F(ReconnectContract, AUnixSocketIsReachedByEitherSpellingOfItsScheme) {
+    const auto  tcp   = connection_options::parse(dsn_tcp_string());
+    const auto  colon = tcp.uri.rfind(':');
+    const auto  name  = "/.s.PGSQL." + (colon == std::string::npos ? std::string{"5432"} : tcp.uri.substr(colon + 1));
+    std::string path;
+    for (char const *directory : {"/tmp", "/var/run/postgresql", "/run/postgresql"}) {
+        std::error_code ignored;
+        if (path.empty() && std::filesystem::exists(directory + name, ignored))
+            path = directory + name;
+    }
+    if (path.empty())
+        GTEST_SKIP() << "no Unix socket of this server on this machine: no " << name.substr(1)
+                     << " in /tmp, /var/run/postgresql or /run/postgresql";
+    if (qb::io::tcp::socket probe; probe.connect(qb::io::uri{"unix://" + path}) != 0)
+        GTEST_SKIP() << "nothing accepts a connection on " << path;
+    const auto started = "SELECT pg_postmaster_start_time()::text";
+    for (std::string const scheme : {"unix", "socket"}) {
+        SCOPED_TRACE(scheme + "://" + path);
+        auto options   = tcp;
+        options.schema = scheme;
+        options.uri    = path;
+        qb::pg::tcp::database db;
+        int                   connected = 0;
+        db.on_connected([&connected] { ++connected; });
+        db.enable_auto_reconnect(quick_policy());
+        const bool up = qb::io::async::run_sync(db.connect(options));
+        if (!up && scheme == "unix" && db.error().server_fields() != nullptr
+            && (db.error().code.rfind("28", 0) == 0 || db.error().code == "3D000"))
+            GTEST_SKIP() << "the server on " << path << " does not admit the suite's user there: " << qb::pg::test::pg_connect_error(db);
+        ASSERT_TRUE(up) << qb::pg::test::pg_connect_error(db);
+        if (scheme == "unix" && scalar(db, started) != scalar(*observer_, started))
+            GTEST_SKIP() << path << " is another server's than " << tcp.uri;
+        const auto on_the_socket = [&db] {
+            return scalar(db, "SELECT (inet_client_addr() IS NULL)::text");
+        };
+        EXPECT_EQ(on_the_socket(), std::optional<std::string>{"true"});
+        for (const bool async : {false, true}) {
+            auto ended = std::make_shared<std::string>();
+            qb::io::async::coro_scheduler().spawn(sleep_until_cancelled(db, ended));
+            const auto asleep = "SELECT count(*)::text FROM pg_stat_activity WHERE pid = " + std::to_string(db.backend_pid())
+                                + " AND query LIKE 'SELECT pg_sleep%' AND state = 'active'";
+            ASSERT_TRUE(pump_until([&] { return scalar(*observer_, asleep) == std::optional<std::string>{"1"}; }, kDeadline));
+            if (async)
+                EXPECT_TRUE(qb::io::async::run_sync(db.cancel_async()));
+            else
+                EXPECT_TRUE(db.cancel());
+            ASSERT_TRUE(pump_until([&ended] { return !ended->empty(); }, kDeadline)) << "the query was not cancelled";
+            EXPECT_EQ(*ended, "57014") << (async ? "cancel_async()" : "cancel()");
+        }
+        terminate(db.backend_pid());
+        ASSERT_TRUE(pump_until([&connected] { return connected == 2; }, kDeadline)) << "the run never reconnected";
+        EXPECT_EQ(on_the_socket(), std::optional<std::string>{"true"}) << "the run left the socket";
+        db.disconnect();
+    }
 }
 
 // An explicit disconnect() is terminal whatever the policy: down(user), no run, the hooks once each.

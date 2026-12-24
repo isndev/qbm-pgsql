@@ -109,7 +109,7 @@ pg_connect_error(Db const &db) {
 pg_network_refused(std::string const &dsn) {
     try {
         const auto opts = qb::pg::connection_options::parse(dsn);
-        if (opts.schema == "socket")
+        if (opts.schema == "socket" || opts.schema == "unix")
             return !std::filesystem::exists(opts.uri);
         qb::io::tcp::socket probe;
         return probe.connect(qb::io::uri{"tcp://" + opts.uri}, std::chrono::seconds(2)) != 0;
