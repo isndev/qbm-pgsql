@@ -1932,6 +1932,22 @@ private:
         return std::nullopt;
     }
 
+    /// An attempt whose transport failed: 3.3.0's words, then the reason TLS gave for a handshake that did not complete --
+    /// "certificate verify failed: self-signed certificate" --, which the never-open socket carries. None where TLS did not
+    /// speak -- a refused port, the deadline, a server that declined it --, nor in a transport that keeps no such record.
+    template <typename Socket>
+    [[nodiscard]] static QB_NOINLINE QB_COLD auto
+    transport_failure_(Socket const &sock) -> error::connection_error {
+        std::string told = "connection / TLS handshake failed";
+        if constexpr (requires {
+                          { sock.tls_failure_message() } -> std::convertible_to<std::string>;
+                      }) {
+            if (const std::string reason = sock.tls_failure_message(); !reason.empty())
+                told.append(": ").append(reason);
+        }
+        return error::connection_error{told};
+    }
+
     qb::io::async::task<attempt_outcome>
     attempt_(qb::duration limit, liveness alive, std::uint64_t epoch) {
         if (auto refusal = auth_options_refusal_()) [[unlikely]] {
@@ -1945,7 +1961,7 @@ private:
             co_return attempt_outcome::cancelled; // the socket closes with this frame
         if (!sock.is_open()) {
             if (!connecting.failed_now)
-                own_error_(error::connection_error{"connection / TLS handshake failed"});
+                own_error_(transport_failure_(sock));
             _loss_cause = qb::io::down_reason::peer;
             co_return attempt_outcome::transport_failed;
         }
