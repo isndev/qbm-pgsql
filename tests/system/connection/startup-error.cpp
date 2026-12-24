@@ -9871,50 +9871,62 @@ TEST(PgsqlStartupError, OptionsThatCarryTheKeepaliveSetSinceAreEqual) {
     EXPECT_TRUE(answered(given));
 }
 
-// The keepalive enable_keepalive() asked for is given to every later link of the connection until a connect form is given
-// options, or a string: those define the keepalive too, and it goes -- where 3.3.0 kept it and where it did not
-// (measured on 3.3.0) (Huly QB-1283).
-TEST(PgsqlStartupError, TheKeepaliveSetLastsUntilAConnectIsGivenOptions) {
-    Backend backend(std::vector<Script>(9, kHeldSession));
+// The keepalive a program asked for last is every later link's, whichever form connects: enable_keepalive() holds over a
+// connect given a string, which carries none, or options that carry none, as it does over connect(); options that carry
+// one (an interval past 0) take its place, and theirs goes with them. 3.3.0 lost enable_keepalive()'s at every connect
+// given a string or options (measured); the other rows are 3.3.0's (Huly QB-1283).
+TEST(PgsqlStartupError, TheKeepaliveAskedForLastIsEveryLaterLinks) {
+    Backend backend(std::vector<Script>(18, kHeldSession));
     ASSERT_TRUE(backend.listening());
-    const std::string dsn      = backend.dsn();
-    auto              own      = qb::pg::connection_options::parse(dsn);
-    own.keepalive_interval     = 7;
+    const std::string     dsn  = backend.dsn();
+    const auto            none = qb::pg::connection_options::parse(dsn);
     const auto            once = qb::pg::RetryPolicy{}.with_max_attempts(1);
     qb::pg::tcp::database db{dsn};
-    int                   links = 0;
-    const auto            next  = [&](char const *how, auto &&connect, int interval) {
+    auto                  own = none;
+    own.keepalive_interval    = 7;
+    const auto raw            = [&backend] {
+        qb::io::tcp::socket transport;
+        EXPECT_EQ(transport.connect_v4("127.0.0.1", backend.port()), 0);
+        return transport;
+    };
+    int        links = 0;
+    const auto link  = [&](char const *how, auto &&connect, int interval) {
         SCOPED_TRACE(how);
-        db.disconnect();
-        db.enable_keepalive(10, 20, 4);
         ASSERT_TRUE(qb::io::async::run_sync(connect())) << db.error().what();
         EXPECT_EQ(backend.startups(), ++links);
         EXPECT_TRUE(link_keepalive_is(db, interval));
+        db.disconnect();
     };
-    next("connect()", [&] { return db.connect(); }, 10);
-    next("connect(timeout)", [&] { return db.connect(5s); }, 10);
-    next("connect_with_retry(policy)", [&] { return db.connect_with_retry(once); }, 10);
-    next("connect(dsn)", [&] { return db.connect(dsn); }, 0);
-    next("connect(options)", [&] { return db.connect(own); }, 7);
-    next("connect_with_retry(dsn)", [&] { return db.connect_with_retry(dsn, once); }, 0);
-    next("connect_with_retry(options)", [&] { return db.connect_with_retry(own, once); }, 7);
-    next(
-        "connect(dsn, raw_io)",
+    const auto enabled = [&](char const *how, auto &&connect, int interval) {
+        db.enable_keepalive(10, 20, 4);
+        link(how, connect, interval);
+    };
+    enabled("connect()", [&] { return db.connect(); }, 10);
+    enabled("connect(timeout)", [&] { return db.connect(5s); }, 10);
+    enabled("connect_with_retry(policy)", [&] { return db.connect_with_retry(once); }, 10);
+    enabled("connect(dsn)", [&] { return db.connect(dsn); }, 10);
+    enabled("connect(options)", [&] { return db.connect(none); }, 10);
+    enabled("connect_with_retry(dsn)", [&] { return db.connect_with_retry(dsn, once); }, 10);
+    enabled("connect_with_retry(options)", [&] { return db.connect_with_retry(none, once); }, 10);
+    enabled("connect(dsn, raw_io)", [&] { return db.connect(dsn, raw()); }, 10);
+    enabled("connect(options, raw_io)", [&] { return db.connect(none, raw()); }, 10);
+    link("connect(dsn) once more", [&] { return db.connect(dsn); }, 10);
+    link("connect(options with a keepalive)", [&] { return db.connect(own); }, 7);
+    link("connect() after them", [&] { return db.connect(); }, 7);
+    link("connect(dsn) after them", [&] { return db.connect(dsn); }, 0);
+    enabled("connect_with_retry(options with a keepalive)", [&] { return db.connect_with_retry(own, once); }, 7);
+    enabled("connect(options with a keepalive, raw_io)", [&] { return db.connect(own, raw()); }, 7);
+    db.enable_keepalive(0);
+    link("enable_keepalive(0), connect(dsn)", [&] { return db.connect(dsn); }, 0);
+    link("connect(options with a keepalive) after enable_keepalive(0)", [&] { return db.connect(own); }, 7);
+    link(
+        "connect(options with a keepalive), enable_keepalive(), then awaited",
         [&] {
-            qb::io::tcp::socket raw;
-            EXPECT_EQ(raw.connect_v4("127.0.0.1", backend.port()), 0);
-            return db.connect(dsn, std::move(raw));
-        },
-        0);
-    next( // the options are taken at the call, not when it is awaited: what is set in between is set after them
-        "connect(dsn), enable_keepalive(), then awaited",
-        [&] {
-            auto called = db.connect(dsn);
+            auto called = db.connect(own); // the options are taken at the call: what is set after it is asked for last
             db.enable_keepalive(12);
             return called;
         },
         12);
-    db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait));
     backend.join();
     EXPECT_TRUE(backend.scripted());
