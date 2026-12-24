@@ -166,14 +166,14 @@ pg_timestamp_from_binary(std::span<const byte> buffer) {
 }
 
 /**
- * @brief Append the text `results::json()` gives a binary TIMESTAMPTZ value: "YYYY-MM-DD HH:MM:SS[.ffffff]+00".
+ * @brief Append the text `results::json()` gives a binary TIMESTAMP or TIMESTAMPTZ value: PostgreSQL's own, for a session in UTC.
  *
- * Written from the value itself, not through `qb::wall_time`, so that every row has its text on every platform: a year past 9999
- * with all its digits, one before the year 1 as `qb::date` counts it (`-043` is 44 BC), `infinity` and `-infinity` as such.
+ * "YYYY-MM-DD HH:MM:SS[.ffffff]", then "+00" when @p with_zone (a TIMESTAMPTZ), then " BC" before the year 1; `infinity` and
+ * `-infinity` as such. Written from the value itself, not through `qb::wall_time`, so that every row has its text on every platform.
  */
-void append_pg_timestamp(std::string &out, std::span<const byte> buffer);
+void append_pg_timestamp(std::string &out, std::span<const byte> buffer, bool with_zone);
 
-/// Append the text `results::json()` gives a binary DATE value: "YYYY-MM-DD", or `infinity` and `-infinity`.
+/// Append the text `results::json()` gives a binary DATE value, PostgreSQL's own: "YYYY-MM-DD[ BC]", or `infinity` and `-infinity`.
 void append_pg_date(std::string &out, std::span<const byte> buffer);
 
 /**

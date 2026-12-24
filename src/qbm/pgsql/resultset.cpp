@@ -499,7 +499,7 @@ binary_timestamp_array_text(const resultset::row::value_type &field) {
     return render_binary_array(field, [](std::string &out, std::string_view element) {
         const std::size_t start = out.size();
         out += '"';
-        detail::append_pg_timestamp(out, std::span<const byte>(element.data(), element.size()));
+        detail::append_pg_timestamp(out, std::span<const byte>(element.data(), element.size()), true);
         if (out.find(' ', start) == std::string::npos)
             out.erase(start, 1);
         else
@@ -562,15 +562,13 @@ json_field_text(const resultset::row::value_type &field) {
             return binary_field_text<qb::time_of_day>(field);
         case oid::timetz:
             return binary_field_text<qb::time_of_day_tz>(field);
-        case oid::timestamp: {
-            // The canonical text of an instant includes UTC's +00; timestamp has no zone, and an infinity has none.
-            std::string text = binary_date_text(field, detail::append_pg_timestamp);
-            if (text.ends_with("+00"))
-                text.resize(text.size() - 3);
-            return text;
+        case oid::timestamp:
+        case oid::timestamptz: {
+            // An instant is written in UTC, with its zone; a timestamp has none.
+            const bool with_zone = field.description().type_oid == oid::timestamptz;
+            return binary_date_text(
+                field, [with_zone](std::string &out, std::span<const byte> value) { detail::append_pg_timestamp(out, value, with_zone); });
         }
-        case oid::timestamptz:
-            return binary_date_text(field, detail::append_pg_timestamp);
         case oid::interval:
             return binary_field_text<qb::calendar_interval>(field);
         // Nullable element vectors preserve SQL NULL elements when rendering the

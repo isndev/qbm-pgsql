@@ -625,22 +625,22 @@ TEST_F(DataTypesRoundTrip, Date_InfinitySentinels_RenderAsText) {
 TEST_F(DataTypesRoundTrip, DatesAndTimestamps_ReadTheSameFromBothFormats) {
     const struct {
         const char *text;
-        bool        day;  ///< whether the date is one
-        const char *json; ///< what results::json() writes for the timestamptz, or nullptr for the server's own text
+        bool        day; ///< whether the date is one
     } rows[] = {
-        {"4714-11-24 00:00:00+00 BC", true, "-4713-11-24 00:00:00+00"},
-        {"0044-03-15 12:00:00+00 BC", true, "-043-03-15 12:00:00+00"},
-        {"0001-01-01 00:00:00+00", true, nullptr},
-        {"1677-09-21 00:12:43.145224+00", true, nullptr}, // around the ends of a clock of nanoseconds
-        {"1677-09-21 00:12:43.145225+00", true, nullptr},
-        {"1999-12-31 23:59:59.999999+00", true, nullptr},
-        {"2024-03-15 14:30:45.5+00", true, "2024-03-15 14:30:45.500000+00"},
-        {"2262-04-11 23:47:16.854775+00", true, nullptr},
-        {"2262-04-11 23:47:16.854776+00", true, nullptr},
-        {"9999-12-31 23:59:59.999999+00", true, nullptr},
-        {"294276-12-31 23:59:59.999999+00", true, nullptr},
-        {"infinity", false, nullptr},
-        {"-infinity", false, nullptr},
+        {"4714-11-24 00:00:00+00 BC", true},
+        {"0044-03-15 12:00:00.5+00 BC", true},
+        {"0001-12-31 23:59:59.999999+00 BC", true},
+        {"0001-01-01 00:00:00+00", true},
+        {"1677-09-21 00:12:43.145224+00", true}, // around the ends of a clock of nanoseconds
+        {"1677-09-21 00:12:43.145225+00", true},
+        {"1999-12-31 23:59:59.999999+00", true},
+        {"2024-03-15 14:30:45.5+00", true},
+        {"2262-04-11 23:47:16.854775+00", true},
+        {"2262-04-11 23:47:16.854776+00", true},
+        {"9999-12-31 23:59:59.999999+00", true},
+        {"294276-12-31 23:59:59.999999+00", true},
+        {"infinity", false},
+        {"-infinity", false},
     };
     // What a field reads as: its value, or the words of its error.
     const auto read = []<typename T>(const auto &field, T) -> std::string {
@@ -649,6 +649,15 @@ TEST_F(DataTypesRoundTrip, DatesAndTimestamps_ReadTheSameFromBothFormats) {
         } catch (const error::client_error &e) {
             return std::string("refused: ") + e.what();
         }
+    };
+    // json() writes the six digits of a fraction, the server none of its last zeros.
+    const auto without_zeros = [](std::string text) {
+        if (const auto point = text.find('.'); point != std::string::npos) {
+            const auto end  = text.find_first_not_of("0123456789", point + 1);
+            const auto last = text.find_last_not_of('0', (end == std::string::npos ? text.size() : end) - 1);
+            text.erase(last + 1, (end == std::string::npos ? text.size() : end) - last - 1);
+        }
+        return text;
     };
     bool ok = false;
     qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
@@ -659,12 +668,13 @@ TEST_F(DataTypesRoundTrip, DatesAndTimestamps_ReadTheSameFromBothFormats) {
             const std::string value = std::string("'") + rows[i].text + "'";
             const std::string sql   = "SELECT " + value + "::timestamptz AS tz, " + value + "::timestamp AS ts, " + value + "::date AS d, "
                                       + value + "::timestamptz::text AS tz_text, " + value + "::date::text AS d_text, ARRAY[" + value
-                                      + "::timestamptz] AS a";
+                                      + "::timestamptz] AS tz_array, ARRAY[" + value + "::timestamp] AS ts_array, ARRAY[" + value
+                                      + "::date] AS d_array";
             const std::string name  = "both_formats_" + std::to_string(i);
-            const auto        text  = co_await db_->query(sql);
+            auto              text  = co_await db_->query(sql);
             const auto        plan  = co_await db_->prepare(name, sql);
             EXPECT_TRUE(text.ok() && plan.ok());
-            const auto binary = co_await db_->execute(name, params{});
+            auto binary = co_await db_->execute(name, params{});
             if (!text.ok() || !binary.ok())
                 co_return;
             const auto t = text.result()[0], b = binary.result()[0];
@@ -690,9 +700,13 @@ TEST_F(DataTypesRoundTrip, DatesAndTimestamps_ReadTheSameFromBothFormats) {
                 EXPECT_THROW((void) b[5].template as<std::vector<qb::wall_time>>(), error::client_error);
                 EXPECT_THROW((void) t[5].template as<std::vector<qb::wall_time>>(), error::client_error);
             }
-            // The way out, and the export, write what the server does.
-            EXPECT_EQ(b[3].template as<std::string>(), t[3].template as<std::string>());
-            EXPECT_EQ(binary.result().json()[0]["tz"], rows[i].json ? rows[i].json : rows[i].text);
+            // The way out writes what the server does, and so does the export, for a binary column as for a text one.
+            EXPECT_EQ(b[3].template as<std::string>(), rows[i].text);
+            const qb::json from_text = text.result().json()[0], from_binary = binary.result().json()[0];
+            EXPECT_EQ(from_text["tz"], rows[i].text);
+            for (const char *column : {"tz", "ts", "d", "tz_array", "ts_array", "d_array"})
+                EXPECT_EQ(without_zeros(from_binary[column].template get<std::string>()), from_text[column].template get<std::string>())
+                    << column;
         }
         ok = true;
     }());
@@ -724,19 +738,19 @@ TEST_F(DataTypesRoundTrip, DatesAndTimestamps_WrittenThenReadAreThemselves) {
             const std::int64_t s = std::chrono::floor<std::chrono::seconds>(instant.time_since_epoch()).count();
             if (s < -210866803200 || s > 9224318015999)
                 continue;
-            const auto reply = co_await db_->execute("write_tz", params{instant});
+            auto reply = co_await db_->execute("write_tz", params{instant});
             EXPECT_TRUE(reply.ok());
             if (reply.ok() && reply.result()[0][0].template as<qb::wall_time>() == instant)
                 ++same;
         }
         for (const auto day : days) {
-            const auto reply = co_await db_->execute("write_date", params{day});
+            auto reply = co_await db_->execute("write_date", params{day});
             EXPECT_TRUE(reply.ok());
             if (reply.ok() && reply.result()[0][0].template as<qb::date>() == day)
                 ++same;
         }
         // "No end", bound as its text.
-        const auto end = co_await db_->execute("write_end", params{std::string("infinity")});
+        auto end = co_await db_->execute("write_end", params{std::string("infinity")});
         EXPECT_TRUE(end.ok() && end.result()[0][0].template as<bool>());
     }());
     const auto held = std::count_if(instants.begin(), instants.end(), [](qb::wall_time t) {

@@ -616,7 +616,8 @@ TEST(ResultsetPopulated, JsonSerializationBinaryColumns) {
 }
 
 // A date in json() is written from its value, not through qb::wall_time, which holds neither every date PostgreSQL does nor its
-// infinities: each row has its text, the same on every platform (Huly QB-1284). '9999-12-31' was the year 1816 on Linux.
+// infinities: each row has its text, the same on every platform (Huly QB-1284). '9999-12-31' was the year 1816 on Linux. The text is
+// PostgreSQL's own in a session in UTC, that of the column read in text: a day before the year 1 is "BC", not a year below 0.
 TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
     using qb::pg::test::hex_to_bytes;
     struct Cell {
@@ -629,7 +630,11 @@ TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
         {oid::timestamptz, "0380e6f773642000", "9999-12-31 00:00:00+00"},
         {oid::timestamptz, "0380e70b913b7fff", "9999-12-31 23:59:59.999999+00"},
         {oid::timestamptz, "7fffff5bb3b29fff", "294276-12-31 23:59:59.999999+00"},
-        {oid::timestamptz, "fd0f7cc1411fa000", "-4713-11-24 00:00:00+00"}, // 4714 BC
+        {oid::timestamptz, "fd0f7cc1411fa000", "4714-11-24 00:00:00+00 BC"},
+        {oid::timestamp, "fd0f7cc1411fa000", "4714-11-24 00:00:00 BC"},
+        {oid::timestamptz, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.500000+00 BC"},
+        {oid::timestamp, "ff1af9e8fb4e7120", "0044-03-15 12:00:00.500000 BC"},
+        {oid::timestamptz, "ff1fe2ffc59c5fff", "0001-12-31 23:59:59.999999+00 BC"},
         {oid::timestamp, "ff1fe2ffc59c6000", "0001-01-01 00:00:00"},
         {oid::timestamp, "7fffffffffffffff", "infinity"},
         {oid::timestamp, "8000000000000000", "-infinity"},
@@ -637,7 +642,8 @@ TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
         {oid::timestamptz, "8000000000000000", "-infinity"},
         {oid::date, "002c95d3", "9999-12-31"},
         {oid::date, "7fda970c", "5874897-12-31"},
-        {oid::date, "fff49d7b", "-043-03-15"}, // 44 BC
+        {oid::date, "fff49d7b", "0044-03-15 BC"},
+        {oid::date, "ffda97a7", "4714-11-24 BC"},
         {oid::date, "7fffffff", "infinity"},
         {oid::date, "80000000", "-infinity"},
         {oid::interval, "7fffffffffffffff7fffffff7fffffff", "infinity"},
@@ -646,6 +652,7 @@ TEST(ResultsetPopulated, JsonSerializationWritesEveryDatePostgresHolds) {
          "0000000100000001000004a00000000500000001000000080380e6f773642000000000087fffffffffffffff000000088000000000000000ffffffff"
          "000000080000000000000000",
          "{\"9999-12-31 00:00:00+00\",infinity,-infinity,NULL,\"2000-01-01 00:00:00+00\"}"},
+        {oid::timestamptz_array, "0000000100000000000004a0000000010000000100000008fd0f7cc1411fa000", "{\"4714-11-24 00:00:00+00 BC\"}"},
     };
 
     std::vector<std::string> names;

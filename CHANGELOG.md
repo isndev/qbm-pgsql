@@ -186,9 +186,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   gives the binary form's value or throws `error::client_error`; an `interval`'s text always does. So do a `date`,
   `time`, `timetz`, `interval` or `numeric` binary value of another width, and a `bool`, `uuid` or `bytea` text that is
   none.
-- **`results.json()` writes every date PostgreSQL holds (Huly QB-1284).** It went through `qb::wall_time`: on Linux
-  `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as before for a date the
-  clock holds, the real year past it, and `infinity` and `-infinity` as the server's `to_json` writes them.
+- **`results.json()` writes every date PostgreSQL holds, as PostgreSQL does (Huly QB-1284).** It went through
+  `qb::wall_time`: on Linux `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as
+  before for a date the clock holds from the year 1 on, the real year past it, `infinity` and `-infinity`, and before the
+  year 1 the text of a text column (`0044-03-15 BC`, which was `-043-03-15` from a prepared statement alone).
 - **`long` and `long long` both bind and read, on every platform (Huly QB-1284).** Only the one that is `int64_t` was mapped:
   a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the reverse. Each
   is now the integer of its size, `bigint`, or `integer` for the four octets of a `long` on Windows; so are their optionals

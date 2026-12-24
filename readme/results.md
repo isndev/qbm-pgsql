@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:610-623`).
+(`resultset.cpp:608-621`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,7 +330,7 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:610-623 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:608-621 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
@@ -350,13 +350,14 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:435-525,610-623 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:435-525,608-621 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
-A date is written from its own value, not through `qb::wall_time`: every one PostgreSQL holds has its text, its year with
-as many digits as it has (`9999-12-31`, `10000-01-01`), counted through 0 before the year 1 (`-043-03-15` is 44 BC), and
-`infinity` and `-infinity` are written so, as the server's `to_json` does. <!-- src: src/qbm/pgsql/type_converter.cpp:310-322,374-376,1125-1133,1188-1190 -->
+A date is written from its own value, not through `qb::wall_time`, and every one PostgreSQL holds has the text a text-format
+column gives it in a session in UTC: its year with as many digits as it has (`9999-12-31`, `10000-01-01`), ` BC` at the end
+before the year 1 (`0044-03-15 BC`), `infinity` and `-infinity`. The fraction of a second alone differs, which keeps its six
+digits here (`00:00:00.500000`, where the server writes `.5`). <!-- src: src/qbm/pgsql/type_converter.cpp:312-324,376-378,1127-1135,1190-1192 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---
