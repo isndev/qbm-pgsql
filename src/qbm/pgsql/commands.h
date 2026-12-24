@@ -2573,15 +2573,17 @@ string_ends_first(ISqlQuery const &query, scan_settings read) {
 /// none when no statement of it committed anything: no such end, or each one right behind a ROLLBACK or another end. A
 /// later ROLLBACK takes nothing back from it: `INSERT; COMMIT; ROLLBACK` committed. The answer is in doubt, never "the
 /// server committed": the module does not know which statement the server reached, nor whether one failed before the end.
-/// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN, the library's
-/// BEGIN --, the block open at the end, whose own end never left. A prepared statement is one statement: its first.
+/// `opens`: the last statement that ends or opens a block opens one -- BEGIN, START TRANSACTION, AND CHAIN where a block is
+/// open (PostgreSQL refuses it elsewhere), the library's BEGIN --, the block open at the end, whose own end never left. A
+/// prepared statement is one statement: its first.
 struct block_at_end {
     bool      opens = false;
     plain_end how   = plain_end::none;
 };
-/// `last`: where in the text the last statement begins that can end or open a block (block_words); what follows it is not read.
+/// `in_block`: a block was open before the string. `last`: where in the text the last statement begins that can end or open
+/// a block (block_words); what follows it is not read.
 [[nodiscard]] inline block_at_end
-string_block_at_end(std::string_view sql, scan_settings read, bool one, std::size_t last) noexcept {
+string_block_at_end(std::string_view sql, scan_settings read, bool one, bool in_block, std::size_t last) noexcept {
     sql_scan     scan{sql, read.scs, read.encoding};
     block_at_end left;
     bool         work = true; // what a COMMIT would end: the block open before the string, then the statements since an end
@@ -2590,7 +2592,7 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, std::siz
         if (v.empty)
             break;
         if (v.begins) {
-            left.opens = true;
+            left.opens = in_block = true;
         } else if (v.end == txn_end::none) {
             work = true;
         } else {
@@ -2599,7 +2601,7 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, std::siz
             else if (work && left.how == plain_end::none && (v.end == txn_end::commit || v.end == txn_end::commit_chain))
                 left.how = plain_end::commit_in_doubt;
             work       = false;
-            left.opens = v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain;
+            left.opens = in_block = in_block && (v.end == txn_end::commit_chain || v.end == txn_end::rollback_chain);
         }
         if (one)
             break;
@@ -2616,7 +2618,7 @@ string_block_at_end(std::string_view sql, scan_settings read, bool one, std::siz
 struct block_words {
     bool        commits  = false; ///< COMMIT, END
     bool        prepares = false; ///< PREPARE
-    bool        opens    = false; ///< BEGIN, START, and an end with more behind it (AND CHAIN)
+    bool        opens    = false; ///< BEGIN, START; an AND CHAIN opens a block in a block alone, lost as the one before it
     std::size_t last     = 0;     ///< where the last of them, or of ROLLBACK and ABORT, begins
 
     block_words(std::string_view sql, bool any_second) noexcept {
@@ -2654,10 +2656,7 @@ private:
         } else if (sql_scan::is(word, "PREPARE")) {
             prepares = true;
         } else if (ends || sql_scan::is(word, "ROLLBACK") || sql_scan::is(word, "ABORT")) {
-            while (n < sql.size() && sql_scan::blank(sql[n]))
-                ++n;
             commits = commits || ends;
-            opens   = opens || (n < sql.size() && sql[n] != ';');
         } else {
             return;
         }
@@ -2734,7 +2733,7 @@ string_ends_found(ISqlQuery const &query, block_before before, bool any_second) 
     const ends_found least{end, std::max(left({words.opens, end}).open, left({false, end}).open)};
     const bool       one  = info.kind == query_kind::execute;
     const auto       read = [&](bool scs, scan_encoding encoding) { // true: nothing more to learn
-        const ends_found here = left(string_block_at_end(info.sql, {scs, encoding}, one, words.last));
+        const ends_found here = left(string_block_at_end(info.sql, {scs, encoding}, one, before != block_before::none, words.last));
         found                 = {std::max(found.in_flight, here.in_flight), std::max(found.open, here.open)};
         return found == least;
     };
