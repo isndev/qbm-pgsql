@@ -2225,6 +2225,17 @@ private:
      *        this connection, makes an earlier failure of its own call an earlier operation's (hook_failed_in_call()) (QB-1283)
      */
     void on_new_command() final;
+    /// Nothing in flight: whatever threw, nothing of the block was sent, and the session waits for nothing (Huly QB-1283).
+    [[nodiscard]] bool
+    hook_take_back(Transaction const *opening, hook_key) noexcept override {
+        if (_query_sent)
+            return _current_command != opening;
+        _current_command       = root_transaction();
+        _current_query         = nullptr;
+        _active_copy_operation = nullptr;
+        _ready_for_query       = _session_live;
+        return true;
+    }
 
     /**
      * @brief Handles sub-command status updates

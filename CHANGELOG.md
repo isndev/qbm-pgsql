@@ -795,6 +795,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   for it: that allocation refused, that coroutine alone is not told, as in 3.3.0. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
+- **A `begin()` or a `savepoint()` that throws leaves nothing of its block (Huly QB-1283).** The two commands of a block,
+  the one that opens it and the one that ends it, were queued one after the other. An allocation refused in the call left
+  the closing command to nobody, or the opening one queued and naming a closing one already destroyed; one refused as the
+  BEGIN's message was made left that BEGIN queued with no end, and the session waiting for an answer nobody owed it; one
+  refused as a command was built, any call's, ended the process, its constructor `noexcept`. 3.3.0 reads the same (not run
+  there). The two are queued as one before anything is sent: the call that throws leaves the queue as it was and none of
+  its callbacks alive, and the session takes the next call; and what the callback of an earlier statement, refused in that
+  call, queues goes behind the block, no longer into it. An exception that callback lets out once the BEGIN has left
+  reaches the caller, as from `execute()`, and the block goes on. The connection's output buffer is qb-io's: where it has
+  to grow and cannot, the process ends, as before. Three cases of `tests/system/connection/startup-error.cpp` hold it,
+  two of which refuse each allocation in turn.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
   connection, an actor's answer -- outlived the attempt's deadline (which drops the link), a `disconnect()` and the
