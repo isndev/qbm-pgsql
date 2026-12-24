@@ -16661,3 +16661,277 @@ TEST(PgsqlStartupError, AMemberOfTheProgramsClassIsNeverTheLibrarysHook) {
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
     }
 }
+
+namespace startup_error_test {
+
+/// A callback that counts how many of it are alive.
+template <typename F>
+struct Counted {
+    F    call;
+    int *alive;
+
+    Counted(F f, int &count)
+        : call(std::move(f))
+        , alive(&count) {
+        ++*alive;
+    }
+    Counted(Counted const &other)
+        : call(other.call)
+        , alive(other.alive) {
+        ++*alive;
+    }
+    Counted(Counted &&other) noexcept
+        : call(std::move(other.call))
+        , alive(other.alive) {
+        ++*alive;
+    }
+    Counted &operator=(Counted const &) = delete;
+    Counted &operator=(Counted &&)      = delete;
+    ~Counted() {
+        --*alive;
+    }
+    template <typename... Args>
+    void
+    operator()(Args &&...args) {
+        call(std::forward<Args>(args)...);
+    }
+};
+
+/// How many nodes wait on `node`.
+struct Waiting : qb::pg::detail::Transaction {
+    static std::size_t
+    on(qb::pg::detail::Transaction &node) {
+        return (node.*(&Waiting::_sub_commands)).size();
+    }
+};
+
+/// `call` with its allocation number `nth` (from 0) refused: whether it was asked for, and std::bad_alloc left the call.
+template <typename F>
+bool
+refused_at(int nth, F &&call) {
+    asked       = {};
+    asked.below = ~std::size_t{0};
+    spare       = nth;
+    refuse      = 1;
+    bool threw  = false;
+    counting    = true;
+    try {
+        call();
+    } catch (std::bad_alloc const &) {
+        threw = true;
+    }
+    counting         = false;
+    const bool never = refuse != 0;
+    spare            = 0;
+    refuse           = 0;
+    EXPECT_EQ(threw, !never) << "allocation " << nth << " was refused in the call and nobody was told";
+    return !never;
+}
+
+} // namespace startup_error_test
+
+// A block is two nodes of the queue, its opening and its closing one: a begin() or a savepoint() that throws leaves
+// neither, and none of their callbacks alive. The first push of the two that threw left the closing node to nobody; the
+// second destroyed it under the opening one, which was queued and told its end through it. Every allocation of each call
+// refused in turn, over more blocks than one buffer of the queue holds and at both parities, so that it grows for the
+// opening node and for the closing one; then on a handle with no connection, where nothing is queued. A session's end
+// then tells each block that was queued, once (Huly QB-1283).
+TEST(PgsqlStartupError, ABlockThatCannotBeQueuedLeavesTheQueueAsItWas) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    using Tx             = qb::pg::detail::Transaction;
+    constexpr int blocks = 1100; // libc++ keeps 512 pointers a buffer, libstdc++ 64
+    for (bool const savepoint : {false, true}) {
+        SCOPED_TRACE(savepoint ? "savepoint()" : "begin()");
+        TxResponder backend([savepoint](std::string const &text, int) {
+            Wish w;
+            w.hold = text.rfind(savepoint ? "SAVEPOINT" : "SELECT", 0) == 0;
+            return w;
+        });
+        ASSERT_TRUE(backend.listening());
+        int                   alive = 0, opened = 0, told = 0, refused = 0, left = 0, queued = 0;
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+
+        const auto ok = [&opened](Tx &) {
+            ++opened;
+        };
+        const auto fail = [&told](qb::pg::error::db_error const &) {
+            ++told;
+        };
+        const auto one = [&](Tx &node) {
+            if (savepoint)
+                node.savepoint("s", Counted{ok, alive}, Counted{fail, alive});
+            else
+                node.begin(Counted{ok, alive}, Counted{fail, alive});
+        };
+        const auto fill = [&](Tx &node) {
+            for (int i = 0; i < blocks; ++i) {
+                if (i == blocks / 2) // the other parity
+                    node.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error);
+                for (int nth = 0;; ++nth) {
+                    const auto waiting = Waiting::on(node);
+                    const int  living  = alive;
+                    if (!refused_at(nth, [&] { one(node); }))
+                        break;
+                    ++refused;
+                    left += alive - living;
+                    queued += static_cast<int>(Waiting::on(node) - waiting);
+                }
+            }
+        };
+        if (savepoint) {
+            db.begin(fill, qb::pg::discard_error);
+        } else {
+            db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error);
+            fill(db);
+        }
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.saw(savepoint ? "SAVEPOINT" : "SELECT 1"); }, 5s));
+        EXPECT_GT(refused, blocks) << "the premise: each call asks for something";
+        EXPECT_EQ(left, 0) << "callbacks of a call that threw are alive";
+        EXPECT_EQ(queued, 0) << "nodes of a call that threw are queued";
+        EXPECT_EQ(alive, 2 * blocks);
+        db.disconnect();
+        backend.release();
+        EXPECT_EQ(told, blocks) << "each block queued is told the session's end, once";
+        EXPECT_EQ(opened, 0);
+        EXPECT_EQ(alive, 0);
+
+        // No connection: refused, nothing queued, at whatever allocation.
+        Tx &closed = db;
+        for (int nth = 0;; ++nth) {
+            const int  before    = told;
+            const bool asked_for = refused_at(nth, [&] { one(closed); });
+            EXPECT_EQ(alive, 0);
+            EXPECT_EQ(Waiting::on(closed), 0u);
+            EXPECT_LE(told - before, 1);
+            if (!asked_for) {
+                EXPECT_EQ(told - before, 1);
+                break;
+            }
+        }
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
+    }
+}
+
+// begin() on a session that waits for nothing sends its BEGIN from the call: an allocation refused there, that of the
+// message included, leaves nothing of the block, and the session takes the next call. The BEGIN stayed queued with no
+// answer to come, its COMMIT was never queued, and no statement after it was sent (Huly QB-1283).
+TEST(PgsqlStartupError, ABlockWhoseBeginCannotBeSentLeavesTheSessionGoing) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    using Tx = qb::pg::detail::Transaction;
+    TxSession  s;
+    auto      &db    = s.db;
+    int        alive = 0, opened = 0, told = 0, nth = 0;
+    const auto attempt = [&] {
+        db.begin(
+            Counted{
+                [&opened](Tx &tr) {
+                    ++opened;
+                    tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                },
+                alive
+            },
+            Counted{[&told](qb::pg::error::db_error const &) { ++told; }, alive});
+    };
+    std::string expected;
+    for (;; ++nth) {
+        if (!refused_at(nth, attempt))
+            break;
+        ASSERT_EQ(alive, 0) << "allocation " << nth;
+        ASSERT_EQ(Waiting::on(db), 0u) << "allocation " << nth;
+        bool answered = false;
+        db.execute("SELECT 1", [&answered](auto &&...) { answered = true; }, qb::pg::discard_error);
+        ASSERT_TRUE(qb::pg::test::pump_until([&answered] { return answered; }, 5s)) << "allocation " << nth << ": the session is stuck";
+        expected += "SELECT 1 | ";
+    }
+    EXPECT_GT(nth, 4) << "the premise: the call asks for the nodes and for the message";
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return alive == 0; }, 5s));
+    EXPECT_EQ(opened, 1);
+    EXPECT_EQ(told, 0);
+    EXPECT_EQ(s.backend.read(), expected + "BEGIN | INSERT INTO T VALUES (1) | COMMIT");
+}
+
+// The call that queues a block may first give an earlier statement its refusal, whose callback runs before the BEGIN
+// leaves: the block is queued whole by then. What that callback queues goes behind the block -- it went in front of its
+// closing node, into the block, and was committed with it --; what it throws reaches the caller once the BEGIN has left,
+// and the block goes on to its COMMIT, which was never queued. With another statement sent meanwhile, the BEGIN still
+// queued behind it, nothing of the block stays: the call threw. The earlier statements are the COMMIT of a block lost with
+// the session before and one that names an unknown prepared statement, left queued by a refusal whose text could not be
+// allocated (Huly QB-1283).
+TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    using Tx = qb::pg::detail::Transaction;
+    struct Row {
+        char const *name;
+        bool        throws, between;
+        char const *wire;
+    };
+    for (Row const &row :
+         {Row{"a callback that queues", false, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT | INSERT INTO T VALUES (2)"},
+          Row{"a callback that throws", true, false, "BEGIN | INSERT INTO T VALUES (1) | COMMIT"},
+          Row{"one that throws, a statement behind it", true, true, "INSERT INTO T VALUES (3)"}}) {
+        SCOPED_TRACE(row.name);
+        TxSession   first;
+        TxResponder second;
+        ASSERT_TRUE(second.listening());
+        auto &db = first.db;
+        ASSERT_TRUE(db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
+        db.disconnect();
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn()))) << db.error().what();
+
+        const std::string lost  = qb::pg::detail::pg_block_lost_error().what();
+        const auto        queue = [&lost](auto &&call) { // `call` queues its statement, the lost block's refusal not built
+            asked       = {};
+            asked.from  = lost.size();
+            asked.below = 3 * lost.size();
+            refuse      = 1;
+            counting    = true;
+            EXPECT_THROW(call(), std::bad_alloc);
+            counting = false;
+            refuse   = 0;
+        };
+        int alive = 0, opened = 0, told = 0, refused = 0;
+        queue([&] {
+            db.execute("COMMIT", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+                ++refused;
+                if (!row.throws)
+                    db.execute(insert(2), qb::pg::discard_query, qb::pg::discard_error);
+            });
+        });
+        if (row.throws)
+            queue([&] {
+                db.execute("nosuch", qb::pg::params{}, qb::pg::discard_query, [&refused](qb::pg::error::db_error const &) {
+                    ++refused;
+                    throw std::runtime_error("the earlier statement's own");
+                });
+            });
+        if (row.between)
+            queue([&] { db.execute(insert(3), qb::pg::discard_query, qb::pg::discard_error); });
+        std::string thrown;
+        try {
+            db.begin(
+                Counted{
+                    [&opened](Tx &tr) {
+                        ++opened;
+                        tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
+                    },
+                    alive
+                },
+                Counted{[&told](qb::pg::error::db_error const &) { ++told; }, alive});
+        } catch (std::runtime_error const &e) {
+            thrown = e.what();
+        }
+        EXPECT_EQ(thrown, row.throws ? "the earlier statement's own" : "");
+        EXPECT_EQ(refused, row.throws ? 2 : 1);
+        EXPECT_EQ(alive, row.between ? 0 : 2) << "the block's two callbacks";
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return second.read() == row.wire && Waiting::on(db) == 0; }, 5s)) << second.read();
+        EXPECT_EQ(opened, row.between ? 0 : 1);
+        EXPECT_EQ(told, 0);
+        EXPECT_EQ(alive, 0);
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&second] { return second.ended(); }, 5s));
+    }
+}
