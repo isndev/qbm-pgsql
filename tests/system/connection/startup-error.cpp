@@ -1731,7 +1731,8 @@ struct Wish {
     bool        close                = false;
     bool        split                = false;
     bool        commit_says_rollback = false;
-    std::string force_error_code     = {}; ///< the first statement answers an ERROR with this code, whatever the state says
+    std::string force_error_code     = {};                   ///< the first statement answers an ERROR with this code, whatever the state says
+    std::string force_error_text     = "forced by the case"; ///< that ERROR's text
     /// That ERROR ends the block (a COMMIT that ran and failed: Z:I).
     bool error_ends_block = false;
     /// A FETCH answered with one row (a column `g`, the value 1), as a cursor's batch.
@@ -1959,7 +1960,7 @@ private:
                     };
                     if (first_statement && !w.force_error_code.empty()) {
                         code    = w.force_error_code;
-                        message = "forced by the case";
+                        message = w.force_error_text;
                     } else if (!first_statement && !w.later_error_code.empty()) {
                         code    = w.later_error_code;
                         message = "canceling statement due to user request";
@@ -15424,6 +15425,8 @@ namespace startup_error_test {
 /// (qb's qb_test_global_allocation.h), on the thread that makes it -- a backend's thread counts nothing here.
 struct Asked {
     std::size_t calls = 0, bytes = 0, largest = 0;
+    std::size_t from = 0, below = 0, between = 0; ///< how many asked for `from` bytes or more and less than `below`
+    std::size_t sizes[8] = {};                    ///< what the first of them asked for
 };
 inline thread_local bool  counting = false;
 inline thread_local Asked asked;
@@ -15460,6 +15463,8 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
         startup_error_test::asked.bytes += bytes;
         if (bytes > startup_error_test::asked.largest)
             startup_error_test::asked.largest = bytes;
+        if (bytes >= startup_error_test::asked.from && bytes < startup_error_test::asked.below)
+            startup_error_test::asked.sizes[startup_error_test::asked.between++ % std::size(startup_error_test::asked.sizes)] = bytes;
     }
     return true;
 }
@@ -15507,4 +15512,87 @@ TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
     counted("its body answers an int", [&](int n) { return qb::io::async::run_sync(units_of_work<int>(s.db, n, insert(1))); }, 1);
     counted("its body answers 32 bytes", [&](int n) { return qb::io::async::run_sync(units_of_work<FourWords>(s.db, n, insert(1))); }, 1);
     counted("its body's statement fails: rolled back", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, kBad)); }, 0);
+}
+
+// The text a statement never sent is told -- why, and the server's message -- is made where one hears it, and nowhere
+// else: a statement that fails with nothing queued behind it, alone, under another's callback, in a block, in a savepoint
+// or in a unit of work, makes no block of the text's size (3.3.0 had no such text; it cost each failed statement three
+// allocations and 950 instructions). With one queued behind it, the text is made and heard, octet for octet. The server's
+// message is 2,000 bytes long, so that no other block of the operation has the text's size (Huly QB-1283).
+TEST(PgsqlStartupError, ATextNoStatementHearsIsNotMade) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
+    using Tx                  = qb::pg::detail::Transaction;
+    const std::string message = std::string(2000, 'm');
+#ifdef QB_WITH_LOGGING // the log line of a server's error copies its message, in blocks of the same size: none is written here
+    const auto level = nanolog::is_logged(nanolog::log_level_debug) ? nanolog::log_level_debug : qb::io::log::Level::INFO;
+    qb::io::log::setLevel(qb::io::log::Level::CRIT);
+    const auto logs_again = qb::scope_guard([level] { qb::io::log::setLevel(level); });
+#endif
+    const auto sizes = [] {
+        std::string list;
+        for (std::size_t at = 0; at < std::min(asked.between, std::size(asked.sizes)); ++at)
+            list += ' ' + std::to_string(asked.sizes[at]);
+        return list;
+    };
+    TxSession s([&message](std::string const &text, int) {
+        Wish w;
+        if (text.find("BAD_COL") != std::string::npos) {
+            w.force_error_code = "42703";
+            w.force_error_text = message;
+        }
+        return w;
+    });
+    // `run` queues a failing statement on a node of its kind, and behind it one that would succeed when `behind`.
+    const auto count = [&](char const *what, bool behind, std::string const &told, auto &&run) {
+        SCOPED_TRACE(what);
+        int  failed = 0, heard = 0, other = 0;
+        auto queue = [&](Tx &node) {
+            node.execute(kBad, qb::pg::discard_query, [&](qb::pg::error::db_error const &e) { (message == e.what() ? failed : other) += 1; });
+            if (behind)
+                node.execute(
+                    insert(1), [&](Tx &) { ++other; }, [&](qb::pg::error::db_error const &e) { (told == e.what() ? heard : other) += 1; });
+        };
+        run(queue); // once uncounted: the connection's buffers have grown
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return failed == 1; }, 5s));
+        (void) s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await(); // the node has left
+        asked       = {};
+        asked.from  = message.size() + 50; // past the message's own copies, their headers and their rounding
+        asked.below = message.size() + 200;
+        counting    = true;
+        run(queue);
+        const bool ran = qb::pg::test::pump_until([&] { return failed == 2; }, 5s);
+        (void) s.db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await();
+        counting = false;
+        ASSERT_TRUE(ran);
+        EXPECT_EQ(heard, behind ? 2 : 0) << "the statement behind was not told its text";
+        EXPECT_EQ(other, 0) << "a callback heard something else";
+        if (behind)
+            EXPECT_GT(asked.between, 0u) << "the premise: the count sees the text when it is made";
+        else
+            EXPECT_EQ(asked.between, 0u) << "a text nobody heard was made: blocks of" << sizes();
+        std::cout << what << (behind ? ", one behind it: " : ": ") << asked.calls << " allocations, " << asked.between << " of the text's size"
+                  << std::endl;
+    };
+    const std::string under = "not sent: the statement it was queued under had failed -- " + message;
+    const std::string block = "not sent: the block it was queued in had failed -- " + message;
+    for (const bool behind : {false, true}) {
+        if (!behind) // on the connection a statement behind another is its own: sent
+            count("a statement alone", false, {}, [&](auto &queue) { queue(s.db); });
+        count("under a statement's callback", behind, under,
+              [&](auto &queue) { s.db.execute(insert(2), [&queue](Tx &node) { queue(node); }, qb::pg::discard_error); });
+        count("in a block", behind, block, [&](auto &queue) { s.db.begin([&queue](Tx &node) { queue(node); }, qb::pg::discard_error); });
+        count("in a savepoint", behind, block, [&](auto &queue) {
+            s.db.begin([&queue](Tx &tr) { tr.savepoint("sp", [&queue](Tx &node) { queue(node); }, qb::pg::discard_error); },
+                       qb::pg::discard_error);
+        });
+    }
+    asked        = {};
+    asked.from   = message.size() + 50;
+    asked.below  = message.size() + 200;
+    counting     = true;
+    const int ok = qb::io::async::run_sync(units_of_work<void>(s.db, 2, kBad));
+    counting     = false;
+    EXPECT_EQ(ok, 0);
+    EXPECT_EQ(asked.between, 0u) << "a unit of work whose statement failed made a text nobody heard: blocks of" << sizes();
 }
