@@ -174,6 +174,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **`results.json()` writes binary intervals in PostgreSQL's default `postgres` style.** It splits months into
+  years and months, marks sign changes and omits a zero clock after calendar fields. A day reads as `1 day`
+  where 3.3.0 writes `1 day 00:00:00`. The same rules apply to `interval[]`.
+
 - **`results.json()` keeps the full offset of a binary `timetz`**, including array elements. It writes whole
   hours as `+02` and retains seconds such as `-00:00:01`, which 3.3.0 rounds to `+00:00`.
 
