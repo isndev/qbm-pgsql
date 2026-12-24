@@ -4175,7 +4175,8 @@ public:
     }
 
     /** @brief Parse connection string then connect: the string defines this connection's options -- whatever an
-     *         earlier form set and the string does not carry is the default (a conninfo string's model). The options
+     *         earlier form set and the string does not carry is the default (a conninfo string's model), but the
+     *         keepalive `enable_keepalive()` asked for, which holds. The options
      *         change only while the connection is idle or down: a connection in progress, and the reconnection run
      *         that may follow a session, keep theirs. On a ready connection: `true` only when the session was made under
      *         equal options, else `false` at once, logged naming the field that differs (3.3.0 answered `true`). A string
@@ -4697,9 +4698,10 @@ public:
      * @brief Enable TCP keepalive for the connection (P1-1)
      *
      * Configures TCP keepalive parameters to detect dead connections: on the live link at once, and on every
-     * link made after it -- by a connect without options or a reconnection run. A connect given options or a
-     * string, made while the connection is idle or down, defines the keepalive too, in place of this one. The
-     * options themselves are not changed: on a ready connection, the last connect's still answer `true`.
+     * link made after it, whichever connect form or reconnection run makes it -- until this is called again, or
+     * a connect made while the connection is idle or down is given options that carry a keepalive of their own
+     * (an interval past 0). Called before `connect()`, it is applied to the first link. The options are not
+     * changed: on a ready connection, the last connect's still answer `true`.
      *
      * @param interval Seconds between keepalive probes (0 = none on the next links; the live one keeps its own)
      * @param idle Seconds of idle time before starting probes
@@ -5595,15 +5597,17 @@ private:
 
         bool operator==(keepalive_settings const &) const = default;
     };
-    /// What enable_keepalive() asked for since the options were taken; none: the options' own. Kept apart from them, which
-    /// stay as they were given: options_differ_() compares with them (Huly QB-1283).
+    /// What enable_keepalive() asked for, unless options taken since carry a keepalive; none: the options' own. Kept apart
+    /// from them, which stay as they were given: options_differ_() compares with them (Huly QB-1283).
     std::optional<keepalive_settings> _keepalive;
 
-    /// The options of a connect that was given some: they define the keepalive too, in place of enable_keepalive()'s.
+    /// The options of a connect that was given some. The keepalive asked for last is the links': options that carry one take
+    /// the place of enable_keepalive()'s, a string or options without one leave it.
     void
     take_options_(connection_options &&opts) {
         conn_opts_ = std::move(opts);
-        _keepalive.reset();
+        if (conn_opts_.keepalive_interval > 0)
+            _keepalive.reset();
     }
 
     /**

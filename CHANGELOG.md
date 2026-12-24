@@ -176,6 +176,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **The keepalive `enable_keepalive()` asks for holds over a `connect()` given a string or options (Huly QB-1283).**
+  Set before `connect(dsn)`, as `readme/connection.md` shows it, or before `connect(options)`, `connect_with_retry()` or
+  an adoption given either, it was lost: the options taken put their own keepalive in its place, none for a string. The
+  keepalive asked for last is now every later link's: a string, or options whose `keepalive_interval` is 0, leave what
+  `enable_keepalive()` set -- `enable_keepalive(0)` is how to have none --; options that carry a keepalive replace it, as
+  in 3.3.0. Case: `TheKeepaliveAskedForLastIsEveryLaterLinks`.
+
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
   after it (Huly QB-1283).** A statement refused at its turn as the program queued it -- inside `execute()`, before
   anything of it left: an unregistered prepared statement, the COMMIT of a block lost with its session -- whose error
