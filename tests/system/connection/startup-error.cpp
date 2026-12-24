@@ -17224,8 +17224,9 @@ TEST(PgsqlStartupError, AStatementThatCannotBeSentIsNotQueued) {
                 ASSERT_EQ(heard.alive(), 0) << "allocation " << nth;
                 ASSERT_EQ(Waiting::on(db), 0u) << "allocation " << nth << ": the call threw, and its statement is queued";
                 ASSERT_EQ(db.stats().prepared_replans, before.prepared_replans) << "allocation " << nth;
-                if (row.stale)
+                if (row.stale) {
                     ASSERT_TRUE(db.is_stale(kPrepared)) << "allocation " << nth;
+                }
                 if (ended_after) { // the program ends the connection right after the throw: nothing is in flight, nor told
                     db.disconnect();
                     ASSERT_EQ(heard.ran + heard.told, 0) << "allocation " << nth;
@@ -17296,8 +17297,9 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
             ASSERT_EQ(one.ends + one.resumed_after, 1) << "allocation " << nth << ": the call threw, and its frame was resumed";
         }
         EXPECT_GT(refused, 3) << "the premise: the call asks for something";
-        if (db.in_transaction())
+        if (db.in_transaction()) {
             EXPECT_TRUE(db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await());
+        }
     };
     each("execute()", [](Db &db) {
         return [&db] {
@@ -17654,8 +17656,9 @@ TEST(PgsqlStartupError, ACallThatThrowsUnderAHandlerLeavesTheSessionGoing) {
         EXPECT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran == 1; }, 5s)) << "the session is stuck";
         EXPECT_EQ(heard.told, 0) << heard.what;
         EXPECT_EQ(refused.told, behind ? 1 : 0);
-        if (!behind)
+        if (!behind) {
             EXPECT_GT(thrown, 7) << "the premise: the call asks for the node and for the message";
+        }
         ASSERT_EQ(db.state(), qb::io::connection_state::ready);
         db.execute("SELECT 1", heard.ok(), heard.failed());
         EXPECT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran == 2; }, 5s)) << "the session is stuck";
@@ -17809,6 +17812,93 @@ TEST(PgsqlStartupError, AUnitWhoseCommitCannotBeSentIsRolledBack) {
             ASSERT_LT(nth, 200);
         }
         EXPECT_GT(nth, 7) << "the premise: the statement's node and message are asked for";
+    }
+}
+
+namespace startup_error_test {
+/// A unit whose body sends INSERT 1, then waits for what never comes: its frame is the case's to destroy.
+qb::io::async::task<void>
+a_unit_that_never_ends(qb::pg::tcp::database &db) {
+    (void) co_await qb::pg::with_transaction(db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        (void) co_await tr.execute(insert(1));
+        co_await std::suspend_always{};
+    });
+}
+
+/// Queues empty nodes until `left` more fit in what the queue holds: the next one after them asks for memory. A push that
+/// asks for it is told by the allocations it makes beyond the others'.
+inline void
+fill_queue(qb::pg::tcp::database &db, int left) {
+    const auto asks = [&db] {
+        int nth = 0;
+        while (refused_at(nth, [&db] { db.then([](auto &&...) {}); }))
+            ++nth;
+        return nth;
+    };
+    const int  usual     = std::min(asks(), asks());
+    const auto next_grow = [&] {
+        int pushed = 1;
+        for (; asks() == usual && pushed < 2'000; ++pushed) {
+        }
+        return pushed;
+    };
+    (void) next_grow();
+    const int apart = next_grow(); // pushes from one that grows it to the next
+    ASSERT_LT(apart, 2'000) << "the premise: the queue grows";
+    for (int i = 0; i < apart - 1 - left; ++i)
+        db.then([](auto &&...) {});
+}
+} // namespace startup_error_test
+
+// The end of an abandoned block is queued by its frame's destruction, which throws nothing: refused its memory, the block
+// stays open, and what is begun next runs in it. The streams' gate, raised behind that end, falls whichever allocation is
+// refused -- the end's, the point's behind it, the queue's as it grows for either --: a stream begun then is answered, or
+// told that its block ended before it did, where the end is queued and nothing holds the stream back (Huly QB-1283).
+TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    for (int const left : {-1, 0, 1}) { // nothing in flight, the end sent at once; else what fits in the queue still
+        SCOPED_TRACE(left < 0 ? "nothing in flight" : left == 0 ? "the queue grows for the block's end" : "for the point behind it");
+        bool asked_for = true;
+        int  ended = 0, nth = 0;
+        for (; asked_for; ++nth) {
+            SCOPED_TRACE("allocation " + std::to_string(nth));
+            std::list<Ended> others;
+            auto             told = std::make_shared<std::string>("<not told>");
+            TxSession        s([left](std::string const &text, int) {
+                Wish w;
+                w.hold = left >= 0 && text == "INSERT INTO T VALUES (1)";
+                return w;
+            });
+            auto            &sched = qb::io::async::coro_scheduler();
+            auto             unit  = sched.spawn_tracked(a_unit_that_never_ends(s.db));
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("VALUES (1)") != std::string::npos; }, 5s));
+            if (left < 0) {
+                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return Waiting::on(s.db) == 0 && s.db.in_transaction(); }, 5s));
+            } else {
+                ASSERT_NO_FATAL_FAILURE(fill_queue(s.db, left));
+            }
+            bool threw = false;
+            asked_for  = refused_at(nth, [&] { sched.cancel_spawned(unit); }, &threw);
+            EXPECT_FALSE(threw);
+            s.backend.release();
+            sched.spawn(a_stream_to_cancel(s.db, told));
+            ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << "the gate never fell";
+            const bool rolled_back = s.backend.read().find("ROLLBACK") != std::string::npos;
+            if (asked_for && rolled_back) {
+                EXPECT_NE(told->find("ended before the stream did"), std::string::npos) << *told;
+            } else {
+                EXPECT_EQ(*told, "ok");
+            }
+            EXPECT_EQ(s.db.in_transaction(), !rolled_back);
+            ended += rolled_back;
+            if (rolled_back) {
+                ASSERT_TRUE(goes_on(s.db, others));
+            }
+            ASSERT_LT(nth, 100);
+        }
+        EXPECT_GT(ended, left == 1 ? 1 : 0) << "the premise: the block's end queued, the point behind it refused";
+        EXPECT_GT(nth, 3) << "the premise: the end's node and message are asked for";
     }
 }
 
