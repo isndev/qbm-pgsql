@@ -170,19 +170,17 @@ TEST(TCAdversarialFromText, FloatDoubleSubnormalAndOverflow) {
 //
 // TWO distinct bytea converters exist and they DIVERGE on bad hex:
 //   (a) the primary-template std::vector<byte> path (type_converter.h ~L551)
-//       decodes "\\x.." via std::stoi(substr,16) with NO try/catch and drops a
-//       trailing odd nibble silently;
+//       decodes "\\x.." two digits at a time;
 //   (b) the std::vector<std::byte> specialization (type_converter.cpp from_text)
 //       routes through qb::crypto::hex_to_string, which returns "" on odd-length
-//       / non-hex input (graceful empty).
+//       / non-hex input. Both refuse such a text.
 // ============================================================================
 
 TEST(TCAdversarialFromText, ByteaPrimaryTemplateHexEdges) {
     using BV = std::vector<byte>;
-    // Even-length hex decodes; trailing odd nibble is silently dropped (i+1<len guard).
-    auto odd = TypeConverter<BV>::from_text("\\xabc"); // "abc" -> 1 byte 0xab, 'c' dropped
-    ASSERT_EQ(odd.size(), 1u);
-    EXPECT_EQ(static_cast<unsigned char>(odd[0]), 0xABu);
+    // Even-length hex decodes; half a byte at the end is refused, not dropped.
+    EXPECT_EQ(TypeConverter<BV>::from_text("\\xab"), hex_to_bytes("ab"));
+    EXPECT_THROW((void) TypeConverter<BV>::from_text("\\xabc"), error::client_error);
 
     // Empty hex payload "\\x" -> empty vector (valid empty bytea).
     EXPECT_TRUE(TypeConverter<BV>::from_text("\\x").empty());
@@ -198,12 +196,12 @@ TEST(TCAdversarialFromText, ByteaPrimaryTemplateHexEdges) {
     EXPECT_EQ(std::string(raw.begin(), raw.end()), "hi");
 }
 
-TEST(TCAdversarialFromText, ByteaStdByteHexGraceful) {
+TEST(TCAdversarialFromText, ByteaStdByteHexRefusals) {
     using SB = std::vector<std::byte>;
-    // The std::byte specialization rejects malformed hex by yielding an EMPTY vector
-    // (qb::crypto::hex_to_string returns "" on odd-length / non-hex), never throwing.
-    EXPECT_TRUE(TypeConverter<SB>::from_text("\\xZZ").empty());  // non-hex
-    EXPECT_TRUE(TypeConverter<SB>::from_text("\\xabc").empty()); // odd length
+    // Malformed hex is refused, not read as an empty bytea, which "\\x" alone is.
+    EXPECT_THROW((void) TypeConverter<SB>::from_text("\\xZZ"), error::client_error);  // non-hex
+    EXPECT_THROW((void) TypeConverter<SB>::from_text("\\xabc"), error::client_error); // odd length
+    EXPECT_TRUE(TypeConverter<SB>::from_text("\\x").empty());
     // Uppercase hex with and without the "\\x" marker both decode.
     SB expect{std::byte{0xDE}, std::byte{0xAD}};
     EXPECT_EQ(TypeConverter<SB>::from_text("\\xDEAD"), expect);
@@ -296,14 +294,14 @@ TEST(TCAdversarialNumeric, DecodeWeightAndScaleBoundaries) {
 }
 
 // decode_pg_numeric truncated-digit-stream guard: header says ndigits=3 but the limbs
-// are missing -> "0" (the size < 8 + ndigits*2 guard), never an out-of-bounds read.
+// are missing -> refused (the size < 8 + ndigits*2 guard), never an out-of-bounds read, nor a zero.
 TEST(TCAdversarialNumeric, DecodeTruncatedDigitStreamGuard) {
     // header only (ndigits=3, weight=0, sign=0, dscale=0), no limbs.
-    EXPECT_EQ(TypeConverter<numeric>::from_binary(hex_to_bytes("0003000000000000")).str(), "0");
-    // header + 1 limb but claims 3 -> still guarded to "0".
-    EXPECT_EQ(TypeConverter<numeric>::from_binary(hex_to_bytes("00030000000000000001")).str(), "0");
+    EXPECT_THROW((void) TypeConverter<numeric>::from_binary(hex_to_bytes("0003000000000000")), error::client_error);
+    // header + 1 limb but claims 3 -> still refused.
+    EXPECT_THROW((void) TypeConverter<numeric>::from_binary(hex_to_bytes("00030000000000000001")), error::client_error);
     // nullptr / zero size.
-    EXPECT_EQ(decode_pg_numeric(nullptr, 0), "0");
+    EXPECT_THROW((void) decode_pg_numeric(nullptr, 0), error::client_error);
     // The special sign words are recognized before checking the limb stream.
     EXPECT_EQ(TypeConverter<numeric>::from_binary(hex_to_bytes("ffff0000c000ffff")).str(), "NaN");
     EXPECT_EQ(TypeConverter<numeric>::from_binary(hex_to_bytes("ffff0000d000ffff")).str(), "Infinity");
@@ -324,8 +322,8 @@ TEST(TCAdversarialNumeric, ScalePreservingRoundTrip) {
 namespace typeconverter_adversarial_test {
 
 // The string-building decoder append_pg_numeric_text replaced (Huly QB-1087), kept as the reference
-// the in-place one is held to.
-std::string
+// the in-place one is held to. None for a value shorter than its header says.
+std::optional<std::string>
 reference_decode_pg_numeric(const byte *data, std::size_t size) {
     auto rd16 = [](const byte *p) -> std::uint16_t {
         std::uint16_t be;
@@ -333,7 +331,7 @@ reference_decode_pg_numeric(const byte *data, std::size_t size) {
         return qb::endian::from_big_endian(be);
     };
     if (size < 8)
-        return "0";
+        return std::nullopt;
     const std::uint16_t ndigits = rd16(data + 0);
     const std::int16_t  weight  = static_cast<std::int16_t>(rd16(data + 2));
     const std::uint16_t sign    = rd16(data + 4);
@@ -345,7 +343,7 @@ reference_decode_pg_numeric(const byte *data, std::size_t size) {
     if (sign == 0xF000)
         return "-Infinity";
     if (size < static_cast<std::size_t>(8) + static_cast<std::size_t>(ndigits) * 2)
-        return "0";
+        return std::nullopt;
     const auto append_limb = [](std::string &dest, std::uint16_t limb, bool pad_four) {
         char       digits[5];
         const auto end   = std::to_chars(digits, digits + sizeof(digits), limb).ptr;
@@ -518,9 +516,15 @@ TEST(TCAdversarialNumeric, InPlaceDecodeMatchesTheStringBuildingDecoder) {
         std::size_t size = wire.size();
         if (rng() % 10 == 0)
             size = rng() % (size + 1); // a truncated header or digit stream
-        std::string out = "x";
+        std::string out      = "x";
+        const auto  expected = reference_decode_pg_numeric(wire.data(), size);
+        if (!expected) {
+            ASSERT_THROW(append_pg_numeric_text(out, wire.data(), size), error::client_error) << "round " << round;
+            ASSERT_EQ(out, "x");
+            continue;
+        }
         append_pg_numeric_text(out, wire.data(), size);
-        ASSERT_EQ(out, "x" + reference_decode_pg_numeric(wire.data(), size)) << "round " << round;
+        ASSERT_EQ(out, "x" + *expected) << "round " << round;
         ASSERT_EQ(decode_pg_numeric(wire.data(), size), out.substr(1)) << "round " << round;
     }
     // The longest integer part a header can claim, 32768 limbs, with a five-digit limb and a scale.

@@ -598,20 +598,26 @@ public:
                 return *v;
             throw error::client_error("Cannot parse double from text: " + text);
         } else if constexpr (std::is_same_v<value_type, bool>) {
-            return (text == "t" || text == "true" || text == "1" || text == "yes" || text == "y" || text == "on");
+            if (text == "t" || text == "true" || text == "1" || text == "yes" || text == "y" || text == "on")
+                return true;
+            if (text == "f" || text == "false" || text == "0" || text == "no" || text == "n" || text == "off")
+                return false;
+            // PostgreSQL writes "t" and "f". Anything else is another type's text, not a false.
+            throw error::client_error("Cannot parse boolean from text: " + text);
         } else if constexpr (std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
             value_type result;
 
             // Hexadecimal format (\x...)
             if (text.length() >= 2 && text.substr(0, 2) == "\\x") {
                 std::string hex = text.substr(2);
+                if (hex.length() % 2 != 0)
+                    throw error::client_error("invalid bytea hex text: '" + text + "'");
                 for (size_t i = 0; i + 1 < hex.length(); i += 2) {
                     // STRICT base-16 parse of exactly one 2-char hex pair. A non-hex
                     // pair ("ZZ") yields nullopt; surface it as error::client_error so
                     // every from_text parser reports malformed input the same way (the
                     // old std::stoi(...,16) threw std::invalid_argument here, caught and
-                    // re-wrapped). A trailing odd nibble is still dropped by the i+1<len
-                    // guard (e.g. "\\xabc" -> one byte 0xAB, 'c' ignored).
+                    // re-wrapped).
                     const auto v = qb::to_number<unsigned int>(std::string_view(hex).substr(i, 2), 16);
                     if (!v)
                         throw error::client_error("invalid bytea hex text: '" + text + "'");
@@ -624,8 +630,8 @@ public:
 
             return result;
         } else if constexpr (std::is_same_v<value_type, qb::uuid>) {
-            // Parse UUID from standard format: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-            return qb::uuid::from_string(text).value_or(qb::uuid{});
+            // A qualified qb::uuid: the converter of the plain type refuses what is none.
+            return TypeConverter<value_type>::from_text(text);
         } else if constexpr (std::is_same_v<value_type, qb::wall_time>) {
             return TypeConverter<value_type>::from_text(text);
         } else if constexpr (detail::ParamUnserializer::is_optional<value_type>::value) {
@@ -740,7 +746,7 @@ struct TypeConverter<qb::uuid> {
      *
      * @param text Text representation of a UUID
      * @return qb::uuid Converted UUID object
-     * @throws std::runtime_error If the text is not a valid UUID format
+     * @throws error::client_error If the text is not a valid UUID format
      */
     static qb::uuid from_text(const std::string &text);
 

@@ -114,7 +114,7 @@ qb::uuid
 TypeConverter<qb::uuid>::from_text(const std::string &text) {
     auto uuid_result = qb::uuid::from_string(text);
     if (!uuid_result) {
-        throw std::runtime_error("Invalid UUID format");
+        throw error::client_error("Invalid UUID format");
     }
     return uuid_result.value();
 }
@@ -833,6 +833,15 @@ TypeConverter<std::string>::from_binary(std::span<const byte> buffer) {
 // NUMERIC limb codec (free functions)
 // ============================================================================
 
+namespace {
+
+[[noreturn]] void
+throw_malformed_numeric() {
+    throw error::client_error("malformed NUMERIC binary value: it is shorter than its header says");
+}
+
+} // namespace
+
 std::string
 decode_pg_numeric(const byte *data, std::size_t size) {
     std::string out;
@@ -847,10 +856,8 @@ append_pg_numeric_text(std::string &out, const byte *data, std::size_t size) {
         std::memcpy(&be, p, sizeof(be));
         return qb::endian::from_big_endian(be);
     };
-    if (size < 8) {
-        out += '0';
-        return;
-    }
+    if (size < 8)
+        throw_malformed_numeric();
     const std::uint16_t ndigits = rd16(data + 0);
     const std::int16_t  weight  = static_cast<std::int16_t>(rd16(data + 2));
     const std::uint16_t sign    = rd16(data + 4);
@@ -868,10 +875,8 @@ append_pg_numeric_text(std::string &out, const byte *data, std::size_t size) {
         out += "-Infinity";
         return;
     }
-    if (size < static_cast<std::size_t>(8) + static_cast<std::size_t>(ndigits) * 2) {
-        out += '0'; // truncated/malformed
-        return;
-    }
+    if (size < static_cast<std::size_t>(8) + static_cast<std::size_t>(ndigits) * 2)
+        throw_malformed_numeric();
 
     // Written in place, into room for the longest text, then trimmed. rd16 yields the full uint16
     // domain, including historical non-canonical limbs above 9999: a limb is at most five digits,
@@ -1349,12 +1354,14 @@ TypeConverter<std::vector<std::byte>>::value_type
 TypeConverter<std::vector<std::byte>>::from_text(const std::string &text) {
     // PostgreSQL bytea hex output: "\xDEADBEEF". Strip the "\x" marker and decode
     // with qb::crypto::hex_to_string (the same codec pgsql uses for MD5 auth; it
-    // rejects odd-length / non-hex input by returning "").
+    // rejects odd-length / non-hex input by returning "", which is no empty bytea).
     std::string_view hex{text};
     if (hex.size() >= 2 && hex[0] == '\\' && hex[1] == 'x')
         hex.remove_prefix(2);
     const std::string decoded = qb::crypto::hex_to_string(std::string{hex});
-    value_type        out;
+    if (decoded.size() * 2 != hex.size())
+        throw error::client_error("invalid bytea hex text: '" + text + "'");
+    value_type out;
     out.reserve(decoded.size());
     for (char c : decoded)
         out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));

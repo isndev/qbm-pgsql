@@ -91,18 +91,18 @@ TEST(TypeConverterNumericBinary, LargeWeightAndScale) {
 }
 
 // decode_pg_numeric guard paths: header shorter than 8 bytes and a truncated digit
-// stream both fall back to "0" (never read out of bounds).
+// stream are both refused (never read out of bounds, never a zero).
 TEST(TypeConverterNumericBinary, ShortAndTruncatedBufferGuards) {
     // Null / zero-length.
-    EXPECT_EQ(decode_pg_numeric(nullptr, 0), "0");
+    EXPECT_THROW((void) decode_pg_numeric(nullptr, 0), error::client_error);
     // 6 bytes (< 8-byte header).
     std::vector<byte> short_buf = hex_to_bytes("000200000000");
-    EXPECT_EQ(decode_pg_numeric(short_buf.data(), short_buf.size()), "0");
-    // Header says ndigits=2 but only the header (no limbs) is present -> "0".
+    EXPECT_THROW((void) decode_pg_numeric(short_buf.data(), short_buf.size()), error::client_error);
+    // Header says ndigits=2 but only the header (no limbs) is present.
     std::vector<byte> truncated = hex_to_bytes("0002000000000004");
-    EXPECT_EQ(decode_pg_numeric(truncated.data(), truncated.size()), "0");
+    EXPECT_THROW((void) decode_pg_numeric(truncated.data(), truncated.size()), error::client_error);
     // Via the converter (value-first, < 12 so the legacy prefix branch is skipped).
-    EXPECT_EQ(TypeConverter<numeric>::from_binary(short_buf).str(), "0");
+    EXPECT_THROW((void) TypeConverter<numeric>::from_binary(short_buf), error::client_error);
 }
 
 // numeric is value-equality on its canonical text form (it is NOT an arithmetic type).
