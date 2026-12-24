@@ -154,8 +154,8 @@ exit_while_mid_handshake() {
  *       the clang 19 lane ran on to the statics and reported a heap-use-after-free in `CoroutineScheduler::
  *       schedule_resume()` from `startup_slot::settle()` in `~Database` (the handshake frame, freed); a g++ 14 Release
  *       child reached the judge with no coroutine reported and a scheduler bound after the loop (`coro_scheduler()`
- *       built one on the destroyed listener). With the wake back on `coro_scheduler()` (the lot's mutant MODN4,
- *       pgsql.h) the child stops on the named line and the last static is never destroyed.
+ *       built one on the destroyed listener). With the wake back on `coro_scheduler()` in
+ *       pgsql.h the child stops on the named line and the last static is never destroyed.
  */
 TEST(PgsqlCompletionAfterLoopDeathTest, AWakeDeliveredAfterTheThreadsLoopIsDropped) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
