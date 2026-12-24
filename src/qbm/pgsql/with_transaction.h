@@ -252,6 +252,22 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     co_return succeed();
 }
 
+/**
+ * @brief The unit its caller holds: the frame that owns the body (Huly QB-1284).
+ * @details A unit is lazy -- nothing of it runs before it is awaited --, and `auto unit = with_transaction(db, [..] {..});`
+ *          awaited a statement later is as legal as a unit awaited in its own expression. So this frame keeps the body as
+ *          every function that calls a callable later keeps it (kept_callable_t): a temporary moved in, a name copied, a
+ *          name that cannot be copied by reference. Through 3.3.0 it kept a reference to all three, and a temporary ends
+ *          with its expression. A body that is itself a coroutine reads its captures out of the object it was called on:
+ *          that object is this frame's parameter, destroyed after the awaited unit and, inside it, the body's own frame.
+ *          The body is called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for a temporary.
+ */
+template <typename T, typename F>
+qb::io::async::task<::qb::pg::Reply<T>>
+with_transaction_owned(Transaction &tr, kept_callable_t<F> body, transaction_mode mode) {
+    co_return co_await with_transaction_impl<T>(tr, std::forward<F>(body), mode);
+}
+
 } // namespace qb::pg::detail
 
 namespace qb::pg {
@@ -295,13 +311,18 @@ namespace qb::pg {
  *           answer or the session's end had handed to the scheduler before it: that one touches nothing of the
  *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
  *           is unknown; its COMMIT answered, that answer.
- * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`).
+ * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`). The unit owns it, so that a
+ *          unit kept and awaited later is as safe as one awaited in its own expression: a callable given as a
+ *          temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone
+ *          before the unit runs. `std::ref(f)` shares the caller's object instead: it must then live until the last
+ *          call. A named callable whose type cannot be copied is kept by reference: keep it alive until its last
+ *          call, or move it in. A body that is a coroutine lambda reads its captures out of that owned object.
  */
 template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, F &&f) {
     using T = detail::pg_with_transaction_value_t<F>;
-    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), transaction_mode{});
+    return detail::with_transaction_owned<T, F>(tr, std::forward<F>(f), transaction_mode{});
 }
 
 /**
@@ -312,7 +333,7 @@ template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, transaction_mode mode, F &&f) {
     using T = detail::pg_with_transaction_value_t<F>;
-    co_return co_await detail::with_transaction_impl<T>(tr, std::forward<F>(f), mode);
+    return detail::with_transaction_owned<T, F>(tr, std::forward<F>(f), mode);
 }
 
 } // namespace qb::pg
