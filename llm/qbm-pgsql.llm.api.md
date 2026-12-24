@@ -779,19 +779,20 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
-SQL NULL elements require `std::optional<T>`; JSON `null` is a present element. Timestamp
-and JSON/JSONB text elements are quoted and escaped. Empty arrays remain empty arrays,
+SQL NULL elements require `std::optional<T>`. JSON `null` is a present element. For parameters,
+`to_text` quotes and escapes timestamp and JSON/JSONB elements. Empty arrays remain empty arrays,
 and multi-dimensional arrays throw `error::field_type_mismatch`.
 `results::json()` supports these binary arrays too: JSON/JSONB elements retain their wire text
 without DOM conversion; the array literal preserves NULL elements and lower bounds. It writes bounds and
 elements into one string (Huly QB-1087). For all supported binary arrays, `render_binary_array`
 walks up to six dimensions and passes each present element directly to its writer.
-For `text[]` and `varchar[]`, that writer quotes elements as PostgreSQL does.
+For `text[]`, `varchar[]`, `json[]` and `jsonb[]`, that writer quotes elements only where PostgreSQL does.
+For example, `{1,"null",NULL}` keeps JSON `null` distinct from SQL NULL.
 The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-569; src/qbm/pgsql/type_converter.h:1714-1808,1865-1869 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:451-576; src/qbm/pgsql/type_converter.h:1785-1829,1859-1882 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw

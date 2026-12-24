@@ -186,6 +186,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   including all lower bounds when any differs from 1. For example, a binary `int4[]` can read as
   `[1:2][0:1]={{1,NULL},{3,4}}` where 3.3.0 throws `field_type_mismatch`. Typed vectors remain one-dimensional.
 
+- **`results.json()` quotes binary `json[]` and `jsonb[]` elements only where PostgreSQL does.** For example,
+  `{1,"null",NULL}` replaces 3.3.0's `{"1","null",NULL}`. JSON `null` stays quoted and SQL NULL stays bare.
+  A program that parsed the always-quoted form now reads a bare element where PostgreSQL omits the quotes.
+
 - **`results.json()` quotes binary `text[]` and `varchar[]` elements only where PostgreSQL does.** For example,
   `{apple,banana}` replaces 3.3.0's `{"apple","banana"}`. The literal keeps array dimensions, bounds and SQL NULLs.
 

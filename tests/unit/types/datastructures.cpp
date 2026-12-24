@@ -854,7 +854,7 @@ TEST(ResultsetPopulated, JsonSerializationJsonArraysKeepExactElementText) {
         "12345678901234567890.123456789", R"({"a": [[1,2], 3], "s": "a,b \"x\" \\y"})", "null", std::nullopt, R"("NULL")", "[]"
     };
     const std::string expected =
-        R"([-2:3]={"12345678901234567890.123456789","{\"a\": [[1,2], 3], \"s\": \"a,b \\\"x\\\" \\\\y\"}","null",NULL,"\"NULL\"","[]"})";
+        R"([-2:3]={12345678901234567890.123456789,"{\"a\": [[1,2], 3], \"s\": \"a,b \\\"x\\\" \\\\y\"}","null",NULL,"\"NULL\"",[]})";
     for (bool jsonb : {false, true}) {
         SCOPED_TRACE(jsonb ? "jsonb[]" : "json[]");
         auto bytes =
@@ -933,6 +933,87 @@ static std::string
 wire_bytes(std::string_view hex) {
     const auto data = qb::pg::test::hex_to_bytes(hex);
     return std::string(data.begin(), data.end());
+}
+
+TEST(ResultsetPopulated, JsonArrayElementQuoting) {
+    // PostgreSQL 18.7 array_out. Feed the text from json_send or jsonb_send:
+    // json keeps the input spelling, jsonb has already normalized it.
+    for (bool jsonb : {false, true}) {
+        SCOPED_TRACE(jsonb ? "jsonb[]" : "json[]");
+        const auto id    = static_cast<std::uint32_t>(jsonb ? oid::jsonb : oid::json);
+        const auto check = [&](std::vector<std::optional<std::string>> elements, const char *expected,
+                               std::initializer_list<std::pair<std::int32_t, std::int32_t>> dimensions = {}) {
+            if (jsonb) {
+                for (auto &element : elements)
+                    if (element)
+                        element->insert(0, 1, '\x01');
+            }
+            const auto wire = dimensions.size() || elements.empty() ? array_wire(id, dimensions, elements) : array_wire(id, 1, elements);
+            EXPECT_EQ(project(jsonb ? oid::jsonb_array : oid::json_array, wire), expected);
+        };
+
+        check({"1"}, "{1}");
+        check({"1.5", "-2", jsonb ? "1000" : "1e3"}, jsonb ? "{1.5,-2,1000}" : "{1.5,-2,1e3}");
+        check({"true", "false"}, "{true,false}");
+        check({"null"}, R"({"null"})");
+        check({std::nullopt}, "{NULL}");
+        check({"null", std::nullopt, "1"}, R"({"null",NULL,1})");
+        check({R"("a")"}, R"({"\"a\""})");
+        check({R"("")"}, R"({"\"\""})");
+        check({"[1]"}, "{[1]}");
+        check({jsonb ? "[1, 2]" : "[1,2]"}, jsonb ? R"({"[1, 2]"})" : R"({"[1,2]"})");
+        check({"[1, 2]"}, R"({"[1, 2]"})");
+        check({"{}"}, R"({"{}"})");
+        check({jsonb ? R"({"a": 1})" : R"({"a":1})"}, jsonb ? R"({"{\"a\": 1}"})" : R"({"{\"a\":1}"})");
+        check({R"({"a": 1})"}, R"({"{\"a\": 1}"})");
+        check({jsonb ? "1" : " 1 "}, jsonb ? "{1}" : R"({" 1 "})");
+        check({R"("a b")"}, R"({"\"a b\""})");
+        check({R"("NULL")"}, R"({"\"NULL\""})");
+        check({R"("null")"}, R"({"\"null\""})");
+        check({R"("a\\b")"}, R"({"\"a\\\\b\""})");
+        check({R"("a\"b")"}, R"({"\"a\\\"b\""})");
+        check({R"("é")"}, R"({"\"é\""})");
+        check({}, "{}");
+        check({"1", "true", "null", std::nullopt}, R"({{1,true},{"null",NULL}})", {{2, 1}, {2, 1}});
+        check({"1", R"("a")"}, R"([0:1]={1,"\"a\""})", {{2, 0}});
+        check({"1", R"("x")", "[1]", "null"}, R"([2:3][0:1]={{1,"\"x\""},{[1],"null"}})", {{2, 2}, {2, 0}});
+        check({"1", "2", "3", "4", "5", "6", "7", "null"}, R"({{{1,2},{3,4}},{{5,6},{7,"null"}}})", {{2, 1}, {2, 1}, {2, 1}});
+        check({"0"}, "{0}");
+        check({jsonb ? "0.0" : "-0.0"}, jsonb ? "{0.0}" : "{-0.0}");
+        check({"123456789012345678901234567890"}, "{123456789012345678901234567890}");
+        check({"[]"}, "{[]}");
+        check({jsonb ? "[[1], [2]]" : "[[1],[2]]"}, jsonb ? R"({"[[1], [2]]"})" : R"({"[[1],[2]]"})");
+        check({jsonb ? R"(["a", "b"])" : R"(["a","b"])"}, jsonb ? R"({"[\"a\", \"b\"]"})" : R"({"[\"a\",\"b\"]"})");
+
+        // Mix bare, quoted and missing elements across dimension boundaries.
+        const auto object = R"({"a": 1})";
+        check({"1", object, "[1, 2]", "null"}, R"({{1,"{\"a\": 1}"},{"[1, 2]","null"}})", {{2, 1}, {2, 1}});
+        check({"1", std::nullopt, std::nullopt, "null"}, R"({{1,NULL},{NULL,"null"}})", {{2, 1}, {2, 1}});
+        check({"1", object}, R"([0:1]={1,"{\"a\": 1}"})", {{2, 0}});
+        check({"1", object, "[1, 2]", "null"}, R"([2:3][0:1]={{1,"{\"a\": 1}"},{"[1, 2]","null"}})", {{2, 2}, {2, 0}});
+        check({"1", object, "[1, 2]", "null", "null", "[1, 2]", object, "1"},
+              R"({{{1,"{\"a\": 1}"},{"[1, 2]","null"}},{{"null","[1, 2]"},{"{\"a\": 1}",1}}})", {{2, 1}, {2, 1}, {2, 1}});
+        check({"1", std::nullopt, object}, R"({1,NULL,"{\"a\": 1}"})");
+    }
+}
+
+TEST(ResultsetPopulated, JsonArrayErrorMessages) {
+    const auto rejects = [](oid type, const std::string &wire, const char *message) {
+        try {
+            (void) project(type, wire);
+            FAIL() << "Expected " << message;
+        } catch (std::exception const &e) {
+            EXPECT_STREQ(e.what(), message);
+        }
+    };
+    for (const auto &payload : {"", "\x01", "\x02null"})
+        rejects(oid::jsonb_array, array_wire(3802, 1, {payload}), "results::json(): unsupported JSONB array element version or empty payload");
+    rejects(oid::json_array, array_wire(114, 1, {""}), "results::json(): empty JSON array element payload");
+    for (const auto type : {oid::json_array, oid::jsonb_array}) {
+        const auto id = type == oid::json_array ? 114u : 3802u;
+        rejects(type, wire_bytes("00000001"), "results::json(): invalid binary array header");
+        rejects(type, array_wire(id, {{1, 1}}, {}) + wire_bytes("0000000501"), "results::json(): invalid binary array element length");
+    }
 }
 
 TEST(ResultsetPopulated, JsonFloatText) {

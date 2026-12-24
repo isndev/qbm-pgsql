@@ -537,6 +537,14 @@ needs_array_quotes(std::string_view text) {
     return false;
 }
 
+void
+append_text_array_element(std::string &out, std::string_view element) {
+    if (needs_array_quotes(element))
+        detail::append_pg_array_quoted(out, element);
+    else
+        out += element;
+}
+
 std::string
 binary_timestamp_array_text(const resultset::row::value_type &field, bool with_zone) {
     // Each element as its column would be, quoted for the space in it as array_out quotes: an infinity has none.
@@ -553,9 +561,8 @@ binary_timestamp_array_text(const resultset::row::value_type &field, bool with_z
 
 std::string
 binary_json_array_text(const resultset::row::value_type &field, bool jsonb) {
-    // Projection exports text. A JSON DOM would round long decimal values or
-    // reject them through the typed JSONB codec, and would rewrite whitespace:
-    // each element's wire text is quoted as it is.
+    // Apply array quoting directly to the wire text. A JSON DOM could round
+    // long decimals or rewrite whitespace that affects the quoting decision.
     return render_binary_array(field, [jsonb](std::string &out, std::string_view element) {
         if (jsonb) {
             if (element.size() < 2 || element.front() != '\x01')
@@ -564,7 +571,7 @@ binary_json_array_text(const resultset::row::value_type &field, bool jsonb) {
         } else if (element.empty()) {
             throw error::client_error("results::json(): empty JSON array element payload");
         }
-        detail::append_pg_array_quoted(out, element);
+        append_text_array_element(out, element);
     });
 }
 
@@ -636,12 +643,7 @@ json_field_text(const resultset::row::value_type &field, const field_description
             return binary_array_text<double>(field);
         case oid::text_array:
         case oid::varchar_array:
-            return render_binary_array(field, [](std::string &out, std::string_view element) {
-                if (needs_array_quotes(element))
-                    detail::append_pg_array_quoted(out, element);
-                else
-                    out += element;
-            });
+            return render_binary_array(field, append_text_array_element);
         case oid::uuid_array:
             return binary_array_text<qb::uuid>(field);
         case oid::time_array:
