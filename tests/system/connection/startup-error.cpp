@@ -17779,6 +17779,149 @@ TEST(PgsqlStartupError, TheCountOfTheRowsChangedReachesTheCoroutine) {
     db.disconnect();
 }
 
+// A callback of the program that throws fails its block, or its statement, with what it threw. The texts of that failure are
+// asked for once it has thrown, where nothing else may throw. Refused, the failure is told all the same, with the text of
+// std::bad_alloc if its own could not be kept, and the connection goes on. A savepoint tells it once it is rolled back: where
+// what is refused is the memory of its ROLLBACK, the link ends, and a link lost inside a block tells the block's statements
+// alone (Huly QB-1284).
+TEST(PgsqlStartupError, WhatACallbackThrewIsToldWhateverIsRefused) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    using Db                          = qb::pg::tcp::database;
+    using Tx                          = qb::pg::detail::Transaction;
+    using Throws                      = std::function<void()>;
+    using Tells                       = std::function<void(qb::pg::error::db_error const &)>;
+    struct Row {
+        char const                                              *name;
+        std::function<void(Db &, Throws const &, Tells const &)> form;
+        bool                                                     ends_the_link;
+    };
+    const std::vector<Row> rows{
+        {"begin()", [](Db &db, Throws const &throws, Tells const &tells) { db.begin([throws](Tx &) { throws(); }, tells); }, false},
+        {"savepoint()",
+         [](Db &db, Throws const &throws, Tells const &tells) {
+             db.begin([throws, tells](Tx &tr) { tr.savepoint("a_savepoint", [throws](Tx &) { throws(); }, tells); }, qb::pg::discard_error);
+         },
+         true},
+        {"execute()",
+         [](Db &db, Throws const &throws, Tells const &tells) {
+             db.execute("SELECT 1", [throws](Tx &, qb::pg::resultset) { throws(); }, tells);
+         },
+         false},
+        {"prepare()",
+         [](Db &db, Throws const &throws, Tells const &tells) {
+             db.prepare(kPrepared, "SELECT 1", {}, [throws](Tx &, qb::pg::detail::PreparedQuery const &) { throws(); }, tells);
+         },
+         false}
+    };
+    const std::runtime_error thrown{std::string(200, 't')};
+    for (Row const &row : rows)
+        for (int nth = 0;; ++nth) {
+            SCOPED_TRACE(std::string{row.name} + ", allocation " + std::to_string(nth));
+            ASSERT_LT(nth, 60);
+            bool                     refused = false;
+            std::vector<std::string> told;
+            TxResponder              backend;
+            Db                       db;
+            const auto               close = [&refused] {
+                if (std::exchange(counting, false))
+                    refused = std::exchange(refuse, 0) == 0;
+                spare = 0;
+            };
+            ASSERT_TRUE(backend.listening());
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+            row.form(
+                db,
+                [&thrown, nth] {
+                    asked       = {};
+                    asked.below = ~std::size_t{0};
+                    spare       = nth;
+                    refuse      = 1;
+                    counting    = true;
+                    throw thrown;
+                },
+                [&](qb::pg::error::db_error const &why) {
+                    close();
+                    told.emplace_back(why.what());
+                });
+            (void) qb::pg::test::pump_until([&] { return !told.empty() || !db.is_connected(); }, 2s);
+            close();
+            const bool link_lost = refused && !db.is_connected();
+            EXPECT_TRUE(row.ends_the_link || !link_lost);
+            if (!link_lost) {
+                ASSERT_FALSE(told.empty()) << "told nothing";
+                EXPECT_TRUE(told.front() == thrown.what() || (refused && told.front() == std::bad_alloc{}.what())) << told.front();
+                std::list<Ended> others;
+                EXPECT_TRUE(goes_on(db, others));
+            }
+            db.disconnect();
+            if (!refused || HasFailure()) {
+                EXPECT_GT(nth, 0) << "the premise: the texts of a failure ask for memory";
+                break;
+            }
+        }
+}
+
+// A message of the server there is no memory for ends the link, not the program: the statement whose answer it was is told,
+// once, and the connection can be made again. Each allocation from the call's return to the outcome is refused in turn, for an
+// answer longer than what a message first makes room for (Huly QB-1284).
+TEST(PgsqlStartupError, AMessageThereIsNoMemoryForEndsTheLink) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    int                         ended = 0;
+    for (int nth = 0;; ++nth) {
+        SCOPED_TRACE("allocation " + std::to_string(nth));
+        ASSERT_LT(nth, 60);
+        bool                       refused = false;
+        int                        told    = 0;
+        TxResponder                backend{[](std::string const &text, int) {
+            Wish wish;
+            if (text.find("A_LONG_ANSWER") != std::string::npos) {
+                wish.force_error_code   = "23505";
+                wish.force_error_detail = std::string(20000, 'd');
+            }
+            return wish;
+        }};
+        std::optional<TxResponder> again; // where the link ends: a responder serves one session
+        qb::pg::tcp::database      db;
+        const auto                 close = [&refused] {
+            if (std::exchange(counting, false))
+                refused = std::exchange(refuse, 0) == 0;
+            spare = 0;
+        };
+        ASSERT_TRUE(backend.listening());
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        db.execute(
+            "SELECT a_long_answer", [](qb::pg::detail::Transaction &, qb::pg::resultset) { ADD_FAILURE() << "it was answered an error"; },
+            [&](qb::pg::error::db_error const &) {
+                close();
+                ++told;
+            });
+        asked       = {};
+        asked.below = ~std::size_t{0};
+        spare       = nth;
+        refuse      = 1;
+        counting    = true;
+        EXPECT_TRUE(qb::pg::test::pump_until([&] { return told != 0; }, 2s)) << "told nothing";
+        close();
+        EXPECT_EQ(told, 1);
+        if (refused && !db.is_connected()) {
+            ++ended;
+            again.emplace();
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(again->dsn())));
+        }
+        std::list<Ended> others;
+        EXPECT_TRUE(goes_on(db, others));
+        db.disconnect();
+        if (!refused || HasFailure()) {
+            EXPECT_GT(ended, 1) << "the premise: a long message asks for memory more than once";
+            break;
+        }
+    }
+}
+
 // What that rests on, with no server: a unit's wait takes the answer it was given without one allocation, its error moved to
 // where the unit keeps it, or left where nobody is to be told. A reply handed on and its error copied, as a statement's
 // own awaiter would have it, asks for each of the error's texts.

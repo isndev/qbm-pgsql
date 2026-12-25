@@ -896,6 +896,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   where they stand -- an `await()` made under one of those callbacks is then refused while any is left. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
+- **A message of the server there is no memory for ends the connection, not the program (Huly QB-1284).** Keeping what
+  arrived of a message asked for memory in a function that throws nothing: refused, `std::terminate`, in 3.3.0 too. The
+  link ends as on a message that is not valid, and each statement waiting is told `database disconnected`. Case
+  (`tests/system/connection/startup-error.cpp`): `AMessageThereIsNoMemoryForEndsTheLink`.
 - **A statement answered resumes the coroutine that awaits it, whatever allocation is refused (Huly QB-1284).** The answer
   was off the connection's queue, and what tells it to the coroutine asked for memory: a copy of the error's texts, an
   empty result set for a unit's BEGIN. Refused there, nobody told that coroutine, which waited for ever, the statements
