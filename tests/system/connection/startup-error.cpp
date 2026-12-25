@@ -2201,17 +2201,23 @@ insert(int n) {
 }
 inline constexpr char const *kBad = "INSERT INTO t (bad_col) VALUES (99)";
 
-/// A connection on a TxResponder, ended at the scope's end.
+/// A connection on a TxResponder, ended at the scope's end. disconnect() tells what is still queued, and what a case that
+/// failed left there was given objects of that case's scope, gone by then, whatever order they were declared in: after a
+/// failure the connection is destroyed instead, which tells nobody.
 struct TxSession {
-    TxResponder           backend;
-    qb::pg::tcp::database db;
+    TxResponder                          backend;
+    std::optional<qb::pg::tcp::database> link{std::in_place};
+    qb::pg::tcp::database               &db = *link;
     explicit TxSession(TxResponder::Rule rule = {})
         : backend(std::move(rule)) {
         EXPECT_TRUE(backend.listening());
         EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     }
     ~TxSession() {
-        db.disconnect();
+        if (::testing::Test::HasFailure() || std::uncaught_exceptions() != 0)
+            link.reset();
+        else
+            db.disconnect();
         (void) qb::pg::test::pump_until([this] { return backend.ended(); }, 5s);
         backend.join();
     }
@@ -5713,8 +5719,8 @@ TEST(PgsqlStartupError, AnAwaitInAHookLeavesTheConnectionsWord) {
 TEST(PgsqlStartupError, TwoHooksOfOneConnectionCanBeAliveAtOnce) {
     Backend backend({{say(authentication_ok()), say(ready_for_query())}, kHeldSession}); // the first link closes under its hook
     ASSERT_TRUE(backend.listening());
+    int                   alive = 0, most = 0; // the connection's end destroys a hook, which counts itself down
     qb::pg::tcp::database db;
-    int                   alive = 0, most = 0;
     db.set_handshake([&alive, &most](qb::pg::handshake_session &) { return counting_hook(&alive, &most); });
     auto said = std::make_shared<Said>();
     qb::io::async::coro_scheduler().spawn(
@@ -6769,13 +6775,13 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
         for (const bool deep : {true, false}) {
             SCOPED_TRACE(std::string{"(2) "} + (deep ? "one callback deep" : "direct")
                          + (through_savepoint ? ", the savepoint awaited" : ", the block awaited"));
+            Tx       *awaited = nullptr;
             TxSession s([through_savepoint](std::string const &, int index) {
                 Wish w;
                 w.hold = index == (through_savepoint ? 2 : 1);
                 return w;
             });
-            Tx       *awaited = nullptr;
-            auto      body    = [deep](Tx &on) {
+            auto      body = [deep](Tx &on) {
                 if (deep)
                     on.execute(insert(1), [](Tx &q) { q.execute(kBad, qb::pg::discard_query, qb::pg::discard_error); }, qb::pg::discard_error);
                 else {
@@ -6841,8 +6847,8 @@ TEST(PgsqlStartupError, TheCauseTravelsWithTheFailureToEveryNodeItFails) {
                      : where == 2 ? "(4) in a savepoint rolled back to"
                      : where == 0 ? "(4) on the connection (the twin)"
                                   : "(4) in a savepoint whose callback threw (the twin)");
-        TxSession   s;
         std::string handed = "<never ran>";
+        TxSession   s;
         auto        fluent = [&handed](qb::pg::error::db_error const &e) {
             handed = std::string{e.code} + " " + e.what();
         };
@@ -6885,6 +6891,8 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
     using Tx = qb::pg::detail::Transaction;
     for (const bool fail : {true, false}) {
         SCOPED_TRACE(fail ? "the block fails" : "the block does not fail (the twin)");
+        Tx         *block = nullptr;
+        std::string e3, e7, ok3;
         TxSession   s([](std::string const &text, int index) {
             Wish w;
             // the block's first statement: held until the coroutine has queued its own; the block's ROLLBACK: held
@@ -6892,8 +6900,6 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
             w.hold = index == 1 || text == "ROLLBACK";
             return w;
         });
-        Tx         *block = nullptr;
-        std::string e3, e7, ok3;
         auto        awaited = std::make_shared<AwaitedOnTheBlock>();
         s.db.begin(
             [&](Tx &tr) {
@@ -6936,8 +6942,8 @@ TEST(PgsqlStartupError, AStatementQueuedOnAFailedBlockGetsItsOneOutcome) {
     }
     {
         SCOPED_TRACE("no block: a top-level statement's callback queued a failing statement and another");
-        TxSession   s;
         std::string e5;
+        TxSession   s;
         s.db.execute(
             insert(1),
             [&e5](Tx &q) {
@@ -6963,13 +6969,13 @@ TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
         SCOPED_TRACE(who == 0   ? "(1) the connection, a block's statement"
                      : who == 1 ? "(1) the block"
                                 : "(1) the connection, a top-level statement");
+        Tx       *block  = nullptr;
+        bool      failed = false;
         TxSession s([](std::string const &text, int) {
             Wish w;
             w.split = text.find("BAD") != std::string::npos;
             return w;
         });
-        Tx       *block  = nullptr;
-        bool      failed = false;
         auto      on_err = [&failed](qb::pg::error::db_error const &) {
             failed = true;
         };
@@ -6990,12 +6996,12 @@ TEST(PgsqlStartupError, NoFailureIsReportedWithoutItsCause) {
     }
     {
         SCOPED_TRACE("(2) db.await() after the failed block's own await()");
+        Tx       *block = nullptr;
         TxSession s([](std::string const &, int index) {
             Wish w;
             w.hold = index == 1;
             return w;
         });
-        Tx       *block = nullptr;
         s.db.begin(
             [&](Tx &tr) {
                 block = &tr;
@@ -7146,14 +7152,14 @@ TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnectio
                                                              : "drained: "
                          }
                          + std::string{run.name} + (run.through == Through::block ? ", the block awaited" : ", the savepoint awaited"));
-            const int hold = run.through == Through::savepoint ? 3 : 1;
+            const int hold  = run.through == Through::savepoint ? 3 : 1;
+            Tx       *block = nullptr, *sp = nullptr;
+            bool      rolled_back = false;
             TxSession s([hold](std::string const &, int index) {
                 Wish w;
                 w.hold = index == hold;
                 return w;
             });
-            Tx       *block = nullptr, *sp = nullptr;
-            bool      rolled_back = false;
             s.db.begin(
                 [&](Tx &tr) {
                     block = &tr;
@@ -7195,8 +7201,8 @@ TEST(PgsqlStartupError, AFailedBlocksRollbackReportsTheBlocksCauseOnTheConnectio
 // stopped at RELEASE; 3.3.0 the same).
 TEST(PgsqlStartupError, ASavepointsErrorCallbackThatThrowsAbortsTheBlockNotTheLink) {
     using Tx = qb::pg::detail::Transaction;
-    TxSession   s;
     std::string block_heard;
+    TxSession   s;
     auto        st = s.db.begin(
                              [&](Tx &tr) {
                           tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
@@ -7222,10 +7228,10 @@ TEST(PgsqlStartupError, ASavepointsErrorCallbackThatThrowsAbortsTheBlockNotTheLi
 // block that had already failed, then rolled it back (3.3.0 the same). The statement is not sent now: it is told, with
 // the throw.
 TEST(PgsqlStartupError, ABeginCallbackThatThrowsSendsNothingItQueued) {
-    using Tx = qb::pg::detail::Transaction;
-    TxSession     s;
+    using Tx             = qb::pg::detail::Transaction;
     std::uint64_t before = 0, after = 0;
     std::string   told;
+    TxSession     s;
     auto          st = s.db.begin(
                                [&](Tx &tr) {
                           before = s.db.stats().bytes_sent;
@@ -7251,9 +7257,9 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     using Tx = qb::pg::detail::Transaction;
     {
         SCOPED_TRACE("co_await db.commit() after a failed statement");
-        TxSession   s;
         bool        bad_ok = true, commit_ok = true;
         std::string commit_code;
+        TxSession   s;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             (void) co_await s.db.begin();
             (void) co_await s.db.execute(insert(1));
@@ -7270,9 +7276,9 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     }
     {
         SCOPED_TRACE("with_transaction whose body swallows a failed Reply");
-        TxSession   s;
         bool        ok = true;
         std::string code;
+        TxSession   s;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(s.db, [](Tx &tr) -> qb::io::async::task<void> {
                 (void) co_await tr.execute(insert(1));
@@ -7292,12 +7298,12 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     }
     {
         SCOPED_TRACE("the callback block's own COMMIT answered ROLLBACK");
+        std::string heard;
         TxSession   s([](std::string const &text, int) {
             Wish w;
             w.commit_says_rollback = text == "COMMIT";
             return w;
         });
-        std::string heard;
         auto        st = s.db.begin([](Tx &tr) { tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error); },
                                     [&heard](qb::pg::error::db_error const &e) { heard = e.code; })
                              .await();
@@ -7307,12 +7313,12 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     }
     {
         SCOPED_TRACE("execute(\"COMMIT\") answered ROLLBACK");
+        std::string heard;
         TxSession   s([](std::string const &text, int) {
             Wish w;
             w.commit_says_rollback = text == "COMMIT";
             return w;
         });
-        std::string heard;
         (void) s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await();
         auto st = s.db.execute("commit", qb::pg::discard_query, [&heard](qb::pg::error::db_error const &e) { heard = e.code; }).await();
         EXPECT_FALSE(st);
@@ -7320,8 +7326,8 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailure) {
     }
     {
         SCOPED_TRACE("the twin: a COMMIT answered COMMIT");
-        TxSession s;
         bool      commit_ok = false;
+        TxSession s;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             (void) co_await s.db.begin();
             (void) co_await s.db.execute(insert(1));
@@ -7361,9 +7367,9 @@ TEST(PgsqlStartupError, AFoundCauseIsReportedOnceAndNeverForALaterFailure) {
     }
     {
         SCOPED_TRACE("a cause error() holds is reported, not the one found before it");
+        bool      failed = false;
         TxSession s;
         a_throw_failed_block_drained(s, "throw A");
-        bool failed = false;
         s.db.execute(kBad, qb::pg::discard_query, [&failed](qb::pg::error::db_error const &) { failed = true; });
         ASSERT_TRUE(qb::pg::test::pump_until([&failed] { return failed; }, 5s));
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.db.state() == qb::io::connection_state::ready && s.backend.queries() >= 3; }, 5s));
@@ -7373,13 +7379,13 @@ TEST(PgsqlStartupError, AFoundCauseIsReportedOnceAndNeverForALaterFailure) {
     }
     {
         SCOPED_TRACE("a new session forgets it");
+        bool        rolled_back = false;
         TxSession   s;
         TxResponder other;
         a_throw_failed_block_drained(s, "throw A");
         s.db.disconnect();
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.ended(); }, 5s));
         ASSERT_TRUE(qb::io::async::run_sync(s.db.connect(other.dsn())));
-        bool rolled_back = false;
         s.db.begin([](Tx &) { throw std::runtime_error("throw B"); },
                    [&rolled_back](qb::pg::error::db_error const &e) {
                        if (std::string_view{e.what()} == "rollback processed due to a query failure")
@@ -7411,8 +7417,8 @@ TEST(PgsqlStartupError, AStatementThatMustRunAfterAFailureIsQueuedOnTheConnectio
     using Tx = qb::pg::detail::Transaction;
     for (const bool in_block : {false, true}) {
         SCOPED_TRACE(in_block ? "the failed statement is a block's" : "the failed statement was queued from a top-level statement's callback");
-        TxSession   s;
         std::string on_handle, on_connection;
+        TxSession   s;
         auto        after_the_failure = [&](Tx &handle) {
             handle.execute(insert(5), qb::pg::discard_query, [&on_handle](qb::pg::error::db_error const &e) { on_handle = e.what(); });
             s.db.execute(
@@ -7452,10 +7458,10 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailureThroughAPreparedStateme
     for (char const *word : {"COMMIT", "END"}) {
         for (const bool fail : {true, false}) {
             SCOPED_TRACE(std::string{"prepared "} + word + (fail ? ", the block failed" : ", the block good (the twin)"));
-            TxSession s;
-            ASSERT_TRUE(s.db.prepare("end_it", word, qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error).await());
             bool        ok = !fail;
             std::string code;
+            TxSession   s;
+            ASSERT_TRUE(s.db.prepare("end_it", word, qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error).await());
             qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
                 (void) co_await s.db.begin();
                 (void) co_await s.db.execute(insert(1));
@@ -7478,13 +7484,13 @@ TEST(PgsqlStartupError, ACommitAnsweredRollbackIsAFailureThroughAPreparedStateme
 TEST(PgsqlStartupError, AStreamsSharedBlockCommitAnsweredRollbackIsAFailure) {
     for (const bool rolled_back : {true, false}) {
         SCOPED_TRACE(rolled_back ? "the stream's COMMIT answered ROLLBACK" : "answered COMMIT (the twin)");
+        bool        ok = !rolled_back;
+        std::string code;
         TxSession   s([rolled_back](std::string const &text, int) {
             Wish w;
             w.commit_says_rollback = rolled_back && text == "COMMIT";
             return w;
         });
-        bool        ok = !rolled_back;
-        std::string code;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             auto r = co_await s.db.query_stream("SELECT 1", 10, [](auto const &) {});
             ok     = r.ok();
@@ -7503,6 +7509,7 @@ TEST(PgsqlStartupError, AStreamsSharedBlockCommitAnsweredRollbackIsAFailure) {
 // was told "not sent: the block it was queued in had failed" when its closing node went.
 TEST(PgsqlStartupError, AStatementQueuedOnAKeptBlockIsToldTheDrainsWord) {
     using Tx = qb::pg::detail::Transaction;
+    std::string on_connection;
     TxSession   s([](std::string const &text, int index) {
         Wish w;
         w.hold  = index == 1 || text == "ROLLBACK"; // the failing statement, then the block's ROLLBACK
@@ -7510,7 +7517,6 @@ TEST(PgsqlStartupError, AStatementQueuedOnAKeptBlockIsToldTheDrainsWord) {
         return w;
     });
     auto        awaited = std::make_shared<AwaitedOnTheBlock>();
-    std::string on_connection;
     s.db.begin(
         [&](Tx &tr) {
             tr.execute(kBad, qb::pg::discard_query, qb::pg::discard_error);
@@ -7544,8 +7550,8 @@ TEST(PgsqlStartupError, ACommittedTransactionIsNeverToldFailedByALaterStatements
           Row{"END; ABORT", false, ""}, Row{"COMMIT; SELECT 1", false, ""}, Row{"COMMIT; SELECT 1", true, "25P02"},
           Row{"COMMIT; BEGIN; INSERT INTO t VALUES (71); ROLLBACK", true, "25P02"}}) {
         SCOPED_TRACE(std::string{row.sql} + (row.failed_txn ? ", a failed transaction" : ", a good transaction"));
-        TxSession   s;
         std::string code = "<not answered>";
+        TxSession   s;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             (void) co_await s.db.begin();
             (void) co_await s.db.execute(insert(1));
@@ -7568,8 +7574,8 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
     using Tx = qb::pg::detail::Transaction;
     for (const bool queued_after : {true, false}) {
         SCOPED_TRACE(queued_after ? "a block's .then() throws, a statement queued after it" : "nothing queued after (the twin)");
-        TxSession   s;
         std::string e3;
+        TxSession   s;
         s.db.begin(
             [&](Tx &tr) {
                 tr.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error).then([](Tx &) {
@@ -7589,8 +7595,8 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
     }
     {
         SCOPED_TRACE("under a top-level statement's handle");
-        TxSession   s;
         std::string e3;
+        TxSession   s;
         s.db.execute(
             insert(1),
             [&](Tx &q) {
@@ -7607,8 +7613,8 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
     }
     {
         SCOPED_TRACE("a savepoint's .then() throws, a statement queued after it in the savepoint");
-        TxSession   s;
         std::string e4, sp_heard;
+        TxSession   s;
         auto        st = s.db.begin(
                                  [&](Tx &tr) {
                               tr.savepoint(
@@ -7634,12 +7640,12 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
         SCOPED_TRACE(how == 0   ? "kept: a begin callback that threw (the twin)"
                      : how == 1 ? "kept: a block failed by a .then() that threw"
                                 : "kept: a fluent .error() that threw (the twin)");
+        Tx       *block = nullptr;
         TxSession s([](std::string const &text, int) {
             Wish w;
             w.hold = text == "ROLLBACK";
             return w;
         });
-        Tx       *block = nullptr;
         s.db.begin(
             [&block, how](Tx &tr) {
                 block = &tr;
@@ -7674,12 +7680,12 @@ TEST(PgsqlStartupError, AThenThatThrowsFailsItsNodeAtOnce) {
     }
     {
         SCOPED_TRACE("kept: a savepoint failed by a .then() that threw, its ROLLBACK TO held");
+        Tx       *sp_node = nullptr;
         TxSession s([](std::string const &text, int) {
             Wish w;
             w.hold = text.rfind("ROLLBACK TO", 0) == 0;
             return w;
         });
-        Tx       *sp_node = nullptr;
         s.db.begin(
             [&sp_node](Tx &tr) {
                 tr.savepoint(
@@ -7796,9 +7802,9 @@ TEST(PgsqlStartupError, ACommitBehindACommentOrAPrepareTransactionAnsweredRollba
     for (char const *sql : {"/* app */ COMMIT", "-- done\nCOMMIT", "; COMMIT", "\fCOMMIT", "PREPARE TRANSACTION 'gid'"}) {
         for (const bool failed_txn : {true, false}) {
             SCOPED_TRACE(std::string{sql} + (failed_txn ? ", a failed transaction" : ", a good transaction"));
-            TxSession   s;
             std::string code = "<not answered>";
             bool        open = true;
+            TxSession   s;
             qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
                 (void) co_await s.db.begin();
                 (void) co_await s.db.execute(insert(1));
@@ -7828,8 +7834,8 @@ TEST(PgsqlStartupError, AWithTransactionWhoseBodyEndedTheBlockOwnsItsOutcome) {
                      : body == Body::rolls_back_after_a_failure ? "the body rolls back after a failure"
                      : body == Body::commits_a_good_block       ? "the body commits a good block"
                                                                 : "the body swallows a failure (the twin)");
-        TxSession   s;
         std::string reported = "<not answered>";
+        TxSession   s;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
             auto r   = co_await qb::pg::with_transaction(s.db, [body](Tx &tr) -> qb::io::async::task<void> {
                 (void) co_await tr.execute(insert(1));
@@ -7860,13 +7866,13 @@ TEST(PgsqlStartupError, TheTransactionStatusIsKnownAtTheAnswerNotOneMessageLate)
     using Tx = qb::pg::detail::Transaction;
     for (const bool split : {true, false}) {
         SCOPED_TRACE(split ? "the body's last statement fails, its ERROR and ReadyForQuery in two reads" : "in one read (the twin)");
+        std::string reported = "<not answered>";
+        bool        resumed = false, done = false;
         TxSession   s([split](std::string const &text, int) {
             Wish w;
             w.split = split && text.find("BAD") != std::string::npos;
             return w;
         });
-        std::string reported = "<not answered>";
-        bool        resumed = false, done = false;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &seen, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(session.db, [&seen](Tx &tr) -> qb::io::async::task<void> {
                 (void) co_await tr.execute(insert(1));
@@ -7887,12 +7893,12 @@ TEST(PgsqlStartupError, TheTransactionStatusIsKnownAtTheAnswerNotOneMessageLate)
     }
     {
         SCOPED_TRACE("in_transaction() after a COMMIT answered ROLLBACK, its ReadyForQuery not yet read");
+        bool      open = true, answered = false;
         TxSession s([](std::string const &text, int) {
             Wish w;
             w.split = text == "COMMIT";
             return w;
         });
-        bool      open = true, answered = false;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, bool &still_open, bool &fin) -> qb::io::async::task<void> {
             (void) co_await session.db.begin();
             (void) co_await session.db.execute(kBad);
@@ -7911,8 +7917,8 @@ TEST(PgsqlStartupError, TheTransactionStatusIsKnownAtTheAnswerNotOneMessageLate)
 // (9b6b9e5: neither); the twin, at a drain, already counted the kept block's.
 TEST(PgsqlStartupError, AStatementAFailedNodeRefusesIsACompletedQuery) {
     using Tx = qb::pg::detail::Transaction;
-    TxSession   s;
     std::string hooked;
+    TxSession   s;
     s.db.on_query_complete([&hooked](qb::pg::query_info const &q) {
         hooked +=
             std::string{hooked.empty() ? "" : " | "} + (q.sql.empty() ? std::string{"<end>"} : std::string{q.sql}) + (q.ok ? ":ok" : ":failed");
@@ -7942,8 +7948,8 @@ TEST(PgsqlStartupError, ACallbackThatThrowsSendsNothingItQueuedAtAnyLevel) {
     using Tx = qb::pg::detail::Transaction;
     for (const bool in_block : {false, true}) {
         SCOPED_TRACE(in_block ? "a block's statement (the twin)" : "a top-level statement");
-        TxSession   s;
         std::string e2, e3;
+        TxSession   s;
         auto        statement = [&](Tx &on) {
             on.execute(
                 insert(1),
@@ -7975,14 +7981,14 @@ TEST(PgsqlStartupError, ACallbackThatThrowsSendsNothingItQueuedAtAnyLevel) {
 // node goes ("... has ended, rolled back") read differently: after the second, the handle is gone. A statement first
 // queued on an already-kept block is told the second (measured).
 TEST(PgsqlStartupError, ARefusalSaysWhetherItsBlockHasEnded) {
-    using Tx = qb::pg::detail::Transaction;
+    using Tx          = qb::pg::detail::Transaction;
+    Tx         *block = nullptr;
+    std::string first, later;
     TxSession   s([](std::string const &text, int) {
         Wish w;
         w.hold = text == "ROLLBACK";
         return w;
     });
-    Tx         *block = nullptr;
-    std::string first, later;
     s.db.begin(
         [&](Tx &tr) {
             block = &tr;
@@ -8002,10 +8008,10 @@ TEST(PgsqlStartupError, ARefusalSaysWhetherItsBlockHasEnded) {
 // as long as it does -- never sent (3.3.0 dropped the first retry untold); bounded here at 1500 generations, past the 1000
 // after which the module logs one warning.
 TEST(PgsqlStartupError, AnErrorCallbackThatQueuesAgainOnItsFailedBlockIsToldEachTime) {
-    using Tx = qb::pg::detail::Transaction;
-    TxSession                 s;
+    using Tx                        = qb::pg::detail::Transaction;
     Tx                       *block = nullptr;
     int                       told  = 0;
+    TxSession                 s;
     constexpr int             cap   = 1500;
     std::function<void(Tx &)> again = [&](Tx &tr) {
         tr.execute(insert(9), qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
@@ -8034,8 +8040,8 @@ TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
     using Tx = qb::pg::detail::Transaction;
     for (const int then_what : {0, 1, 2, 3, 4}) {
         SCOPED_TRACE("G" + std::to_string(then_what));
-        TxSession s;
         bool      done = false;
+        TxSession s;
         s.db.execute(
             insert(1),
             [&done](Tx &) {
@@ -8083,7 +8089,9 @@ TEST(PgsqlStartupError, AFoundCauseIsNeverReadAfterANewAttempt) {
 // fluent `.error()` is handed 23505, the block and the connection report 22012, and the statement queued after the block's
 // failing one is told the block's.
 TEST(PgsqlStartupError, ASavepointRecoversOneFailureTheBlockFailsWithAnother) {
-    using Tx = qb::pg::detail::Transaction;
+    using Tx          = qb::pg::detail::Transaction;
+    Tx         *block = nullptr;
+    std::string sp_fluent, e4;
     TxSession   s([](std::string const &text, int index) {
         Wish w;
         w.hold = index == 1;
@@ -8093,8 +8101,6 @@ TEST(PgsqlStartupError, ASavepointRecoversOneFailureTheBlockFailsWithAnother) {
             w.force_error_code = "22012";
         return w;
     });
-    Tx         *block = nullptr;
-    std::string sp_fluent, e4;
     s.db.begin(
         [&](Tx &tr) {
             block = &tr;
@@ -8156,6 +8162,8 @@ TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
     }
     {
         SCOPED_TRACE("J3: a savepoint kept, its ROLLBACK TO fails, its block kept");
+        Tx         *block = nullptr, *sp_node = nullptr;
+        std::string e2, e21, e3, e31;
         TxSession   s([](std::string const &text, int) {
             Wish w;
             if (text.rfind("ROLLBACK TO", 0) == 0) {
@@ -8166,8 +8174,6 @@ TEST(PgsqlStartupError, AKeptBlockAtTheSessionsEndAndNested) {
             }
             return w;
         });
-        Tx         *block = nullptr, *sp_node = nullptr;
-        std::string e2, e21, e3, e31;
         auto        tell = [](std::string &into) {
             return [&into](qb::pg::error::db_error const &e) {
                 into = e.what();
@@ -8220,8 +8226,9 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
                      : then == Then::read_in_the_hook_only ? "disconnect(), prepare_reconnect(), read in the new handshake only"
                      : then == Then::read_in_a_runs_hook   ? "disconnect(), prepare_reconnect(), connect_with_retry(): read in its hook"
                                                            : "disconnect() alone (the twin)");
-        TxSession s;
-        bool      done = false;
+        bool              done = false;
+        std::vector<bool> hook_await, hook_result;
+        TxSession         s;
         s.db.execute(
             insert(1),
             [&done](Tx &) {
@@ -8246,8 +8253,7 @@ TEST(PgsqlStartupError, PrepareReconnectBeginsANewAttemptWithNothingOwed) {
             auto before_connect = s.db.await();
             EXPECT_TRUE(before_connect) << "an await() after prepare_reconnect(), before connect(): " << shown(before_connect);
         }
-        TxResponder       next;
-        std::vector<bool> hook_await, hook_result;
+        TxResponder next;
         s.db.set_handshake([&](qb::pg::handshake_session &) -> qb::io::async::task<bool> {
             hook_result.push_back(s.db.result());
             hook_await.push_back(static_cast<bool>(s.db.await()));
@@ -8300,7 +8306,11 @@ TEST(PgsqlStartupError, ChannelBindingRequireWithoutTlsAndTheBuildsDefault) {
 TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpen) {
     for (const bool split : {false, true}) {
         SCOPED_TRACE(split ? "the ERROR and its ReadyForQuery in two reads" : "in one read");
-        auto        commits = std::make_shared<int>(0);
+        auto        commits   = std::make_shared<int>(0);
+        std::string reported  = "<not answered>";
+        bool        done      = false;
+        std::string next      = "<not answered>";
+        bool        next_done = false;
         TxSession   s([split, commits](std::string const &text, int) {
             Wish w;
             if (text == "COMMIT" && ++*commits == 1) { // the first COMMIT only: the next with_transaction's is answered
@@ -8309,8 +8319,6 @@ TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpe
             }
             return w;
         });
-        std::string reported = "<not answered>";
-        bool        done     = false;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(
                 session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(1)); });
@@ -8321,9 +8329,7 @@ TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpe
         qb::pg::test::pump_for(20ms);
         s.backend.release(); // the ReadyForQuery of a split answer
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
-        const bool  failed_block = s.db.in_failed_transaction();
-        std::string next         = "<not answered>";
-        bool        next_done    = false;
+        const bool failed_block = s.db.in_failed_transaction();
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(
                 session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> { (void) co_await tr.execute(insert(2)); });
@@ -8405,6 +8411,9 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
             SCOPED_TRACE(std::string{split ? "ERROR and ReadyForQuery in two reads" : "in one read"}
                          + (retries ? ", the other unit retries" : ""));
             auto        commits = std::make_shared<int>(0);
+            std::string a = "<not answered>", b = "<not answered>";
+            bool        body_ran = false, a_done = false, b_done = false;
+            int         refusals = 0;
             TxSession   s([split, commits](std::string const &text, int) {
                 Wish w;
                 if (text == "COMMIT" && ++*commits == 1) {
@@ -8414,9 +8423,6 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
                 }
                 return w;
             });
-            std::string a = "<not answered>", b = "<not answered>";
-            bool        body_ran = false, a_done = false, b_done = false;
-            int         refusals = 0;
             qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, body_ran, a_done));
             qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done, &refusals));
             if (split) {
@@ -8442,6 +8448,8 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
 TEST(PgsqlStartupError, ABodysOwnCommitThatFailedIsTheFailure) {
     for (const bool split : {false, true}) {
         SCOPED_TRACE(split ? "ERROR and ReadyForQuery in two reads" : "in one read");
+        std::string out  = "<not answered>";
+        bool        done = false;
         TxSession   s([split](std::string const &text, int) {
             Wish w;
             if (text == "COMMIT") {
@@ -8451,8 +8459,6 @@ TEST(PgsqlStartupError, ABodysOwnCommitThatFailedIsTheFailure) {
             }
             return w;
         });
-        std::string out  = "<not answered>";
-        bool        done = false;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
                 (void) co_await tr.execute(insert(1));
@@ -8478,9 +8484,9 @@ TEST(PgsqlStartupError, ABodysOwnCommitThatFailedIsTheFailure) {
 TEST(PgsqlStartupError, ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUnit) {
     for (char const *end : {"COMMIT", "ROLLBACK"}) {
         SCOPED_TRACE(end);
-        TxSession   s;
         std::string a = "<not answered>", b = "<not answered>";
         bool        body_ran = false, a_done = false, b_done = false;
+        TxSession   s;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string sql, std::string &o, bool &ran,
                                                  bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::pg::with_transaction(session.db, [&ran, sql](qb::pg::detail::Transaction &tr) -> qb::io::async::task<int> {
@@ -8507,9 +8513,9 @@ TEST(PgsqlStartupError, ABodyThatEndedItsBlockOwnsItsOutcomeAndTouchesNoOtherUni
 // statement timeout with it, ran in the first's block before it was refused --, its body never runs; the first commits
 // its own (Huly QB-1283).
 TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
-    TxSession   s;
     std::string a = "<not answered>", b = "<not answered>";
     bool        a_ran = false, b_ran = false, a_done = false, b_done = false;
+    TxSession   s;
     qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), a, a_ran, a_done));
     qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(2), b, b_ran, b_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && b_done; }, 5s));
@@ -8525,9 +8531,9 @@ TEST(PgsqlStartupError, TwoWithTransactionsBegunInOneDrainRunOneAtATime) {
 // its outcome --, and the block it then began, which plain SQL opened, is committed when the body returns, as through
 // 3.3.0: the unit never answers with a block left open (Huly QB-1283).
 TEST(PgsqlStartupError, ABodyThatEndsItsBlockAndBeginsAnotherHasThatOneCommitted) {
-    TxSession   s;
     std::string out  = "<not answered>";
     bool        done = false;
+    TxSession   s;
     qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &fin) -> qb::io::async::task<void> {
         auto r = co_await qb::pg::with_transaction(session.db, [](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
             (void) co_await tr.execute(insert(1));
@@ -8567,13 +8573,15 @@ told_of(qb::io::async::when_any_result const &r) {
 } // namespace startup_error_test
 
 TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) {
+    std::string first      = "<not answered>";
+    bool        first_done = false;
+    std::string second     = "<not answered>";
+    bool        second_ran = false, second_done = false;
     TxSession   s([](std::string const &text, int) {
         Wish w;
         w.hold = text == "INSERT INTO T VALUES (1)"; // answered once the frame is gone
         return w;
     });
-    std::string first      = "<not answered>";
-    bool        first_done = false;
     // The frame is destroyed once the server has read the held INSERT: the unit waits there, its block open.
     qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
         auto r = co_await qb::io::async::when_any(qb::pg::with_transaction(session.db,
@@ -8588,8 +8596,6 @@ TEST(PgsqlStartupError, AWithTransactionWhoseFrameIsDestroyedLeavesNoBlockOpen) 
     ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
     EXPECT_EQ(first, "destroyed where it waited");
     s.backend.release();
-    std::string second     = "<not answered>";
-    bool        second_ran = false, second_done = false;
     qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(3), insert(4), first_done, false, second, second_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&] { return second_done; }, 5s));
     (void) second_ran;
@@ -8635,13 +8641,15 @@ TEST(PgsqlStartupError, AFatalFailureEndsTheCasesUnitsBeforeItsLocalsDie) {
     EXPECT_EQ(installed, qb::pg::test::units_end_at_a_fatal_failure_listener) << "the listener is not in gtest's list";
     if (installed != nullptr)
         listeners.Append(installed);
-    TxSession s([](std::string const &text, int) {
+    bool        never = false, done = false;
+    std::string next      = "<not answered>";
+    bool        next_done = false;
+    TxSession   s([](std::string const &text, int) {
         Wish w;
         w.hold = text == "INSERT INTO T VALUES (1)";
         return w;
     });
-    auto      gone  = std::make_shared<std::atomic<bool>>(false);
-    bool      never = false, done = false;
+    auto        gone = std::make_shared<std::atomic<bool>>(false);
     qb::io::async::coro_scheduler().spawn(waiting_unit(s.db, insert(1), never, gone, done));
     ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("INSERT") != std::string::npos; }, kAnswerWait));
     qb::pg::test::units_end_at_a_fatal_failure_listener->OnTestPartResult(
@@ -8652,9 +8660,7 @@ TEST(PgsqlStartupError, AFatalFailureEndsTheCasesUnitsBeforeItsLocalsDie) {
     EXPECT_TRUE(gone->load()) << "a fatal failure left the case's unit suspended";
     EXPECT_FALSE(done) << "the unit was resumed rather than destroyed";
     s.backend.release();
-    std::string next      = "<not answered>";
-    bool        next_done = false;
-    const bool  go        = true;
+    const bool go = true;
     qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), go, false, next, next_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&next_done] { return next_done; }, kAnswerWait));
     qb::pg::test::pump_for(20ms);
@@ -9187,7 +9193,11 @@ TEST(PgsqlStartupError, WhatWasASessionsEndsWithIt) {
 TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTheRule) {
     for (const bool ran : {false, true}) {
         SCOPED_TRACE(ran ? "the COMMIT ran and failed: 'I'" : "an ERROR pre-empted the COMMIT: 'E'");
-        auto        commits = std::make_shared<int>(0);
+        auto        commits     = std::make_shared<int>(0);
+        std::string first       = "<not answered>";
+        bool        first_done  = false;
+        std::string second      = "<not answered>";
+        bool        second_done = false;
         TxSession   s([ran, commits](std::string const &text, int) {
             Wish w;
             if (text == "COMMIT" && ++*commits == 1) {
@@ -9197,8 +9207,6 @@ TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTh
             }
             return w;
         });
-        std::string first      = "<not answered>";
-        bool        first_done = false;
         // The frame is destroyed once the server has read the COMMIT, whose ReadyForQuery it holds.
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &out, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await qb::io::async::when_any(
@@ -9211,8 +9219,6 @@ TEST(PgsqlStartupError, ACallersDeadlineOverAHeldReadyForQueryLeavesTheBlockToTh
         ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, kAnswerWait));
         EXPECT_EQ(first, "destroyed where it waited") << "the wrapper ended before the held answer came";
         s.backend.release();
-        std::string second      = "<not answered>";
-        bool        second_done = false;
         qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), first_done, false, second, second_done));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return second_done; }, 5s));
         qb::pg::test::pump_for(20ms);
@@ -9229,6 +9235,8 @@ TEST(PgsqlStartupError, AStreamsOwnBlockEndsByTheServersWord) {
     for (const bool ran : {true, false}) {
         SCOPED_TRACE(ran ? "its COMMIT ran and failed: 'I'" : "an ERROR pre-empted its COMMIT: 'E'");
         auto        commits = std::make_shared<int>(0);
+        std::string a = "<not answered>", b = "<not answered>";
+        bool        streamed = false, a_done = false, b_done = false;
         TxSession   s([ran, commits](std::string const &text, int) {
             Wish w;
             if (text == "COMMIT" && ++*commits == 1) {
@@ -9237,8 +9245,6 @@ TEST(PgsqlStartupError, AStreamsOwnBlockEndsByTheServersWord) {
             }
             return w;
         });
-        std::string a = "<not answered>", b = "<not answered>";
-        bool        streamed = false, a_done = false, b_done = false;
         qb::io::async::coro_scheduler().spawn([](TxSession &session, std::string &o, bool &ran_, bool &fin) -> qb::io::async::task<void> {
             auto r = co_await session.db.query_stream("SELECT 1", 10, [](auto const &) {});
             ran_   = true;
@@ -9267,6 +9273,7 @@ TEST(PgsqlStartupError, AStreamsOwnBlockEndsByTheServersWord) {
 TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusToItsReadyForQuery) {
     for (const bool ran : {false, true}) {
         SCOPED_TRACE(ran ? "the COMMIT ran and failed: Z:I" : "the COMMIT did not run: Z:E");
+        bool      in_txn = false, last_failed = true, told = false;
         TxSession s([ran](std::string const &text, int) {
             Wish w;
             if (text.rfind("COMMIT", 0) == 0) {
@@ -9276,7 +9283,6 @@ TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusTo
             }
             return w;
         });
-        bool      in_txn = false, last_failed = true, told = false;
         ASSERT_TRUE(s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
         s.db.execute(ran ? "COMMIT" : "COMMIT garbage", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
             in_txn      = s.db.in_transaction();
@@ -9303,13 +9309,13 @@ TEST(PgsqlStartupError, AnErrorOfAStatementThatWouldEndTheBlockLeavesTheStatusTo
 // savepoint was rolled back, never that the block "has ended, rolled back": the block goes on and
 // commits what it did.
 TEST(PgsqlStartupError, AStatementQueuedOnAKeptSavepointIsToldTheSavepointWasRolledBack) {
+    qb::pg::detail::Transaction *sp = nullptr;
+    std::string                  told;
     TxSession                    s([](std::string const &text, int) {
         Wish w;
         w.hold = text.rfind("ROLLBACK TO", 0) == 0;
         return w;
     });
-    qb::pg::detail::Transaction *sp = nullptr;
-    std::string                  told;
     s.db.begin(
         [&sp](qb::pg::detail::Transaction &block) {
             block.execute(insert(1), qb::pg::discard_query, qb::pg::discard_error);
@@ -9341,6 +9347,7 @@ TEST(PgsqlStartupError, AStatementQueuedOnAKeptSavepointIsToldTheSavepointWasRol
 // C:START TRANSACTION: last_transaction_failed() is cleared by it, and an ERROR later in the same
 // string is read at that ERROR -- the block failed (Z:E) --, not one message late.
 TEST(PgsqlStartupError, StartTransactionStartsABlockForTheClientsReading) {
+    bool      failed_at_error = false, told = false;
     TxSession s;
     ASSERT_TRUE(s.db.execute("BEGIN", qb::pg::discard_query, qb::pg::discard_error).await());
     (void) s.db.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).await();
@@ -9350,7 +9357,6 @@ TEST(PgsqlStartupError, StartTransactionStartsABlockForTheClientsReading) {
     EXPECT_FALSE(s.db.last_transaction_failed()) << "START TRANSACTION did not clear the failed block's mark";
     EXPECT_TRUE(s.db.in_transaction());
     (void) s.db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await();
-    bool failed_at_error = false, told = false;
     s.db.execute(std::string{"START TRANSACTION; "} + kBad, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         failed_at_error = s.db.in_failed_transaction();
         told            = true;
@@ -11182,9 +11188,9 @@ TEST(PgsqlStartupError, NoUnitsBeginEntersABlockOpenedByAnotherDoor) {
     enum class Door { typed, fluent, string };
     for (const Door door : {Door::typed, Door::fluent, Door::string}) {
         SCOPED_TRACE(door == Door::typed ? "begin()" : door == Door::fluent ? "the fluent Begin" : "a BEGIN in a string");
-        TxSession   s;
         bool        begun = false, ran = false, done = false;
         std::string unit = "<not told>";
+        TxSession   s;
         if (door == Door::typed)
             qb::io::async::coro_scheduler().spawn(typed_begin(s.db, begun));
         else if (door == Door::fluent)
@@ -11235,9 +11241,9 @@ unit_then_disconnect(qb::pg::tcp::database &db, std::string &verdict, bool &body
 // coroutine's row, queued behind, is told it was not sent; nothing is read after the end (run under ASan) (Huly
 // QB-1283).
 TEST(PgsqlStartupError, AUnitRefusedAtItsTurnWhoseOwnerDisconnectsAtOnceLeavesNothingBehind) {
-    TxSession   s;
     bool        a_done = false, u_done = false, ran = false;
     std::string a = "<not told>", u = "<not told>";
+    TxSession   s;
     qb::io::async::coro_scheduler().spawn(typed_block_with_a_row(s.db, a, a_done));
     qb::io::async::coro_scheduler().spawn(unit_then_disconnect(s.db, u, ran, u_done));
     ASSERT_TRUE(qb::pg::test::pump_until([&] { return a_done && u_done; }, kAnswerWait));
@@ -11324,9 +11330,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     };
     {
         SCOPED_TRACE("a unit and a stream in one pass: a guest at its BEGIN's turn, told when the unit's COMMIT ends it");
-        TxSession   s(ones);
         bool        ran = false, done = false;
         std::string unit = "<not told>";
+        TxSession   s(ones);
         auto        told = std::make_shared<std::string>("<not told>");
         auto        rows = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
@@ -11342,9 +11348,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a unit and two streams in one pass: the second joined the first; both guests, both told");
-        TxSession   s(ones);
         bool        ran = false, done = false;
         std::string unit = "<not told>";
+        TxSession   s(ones);
         auto        a = std::make_shared<std::string>("<not told>"), b = std::make_shared<std::string>("<not told>");
         auto        rows_a = std::make_shared<int>(0), rows_b = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
@@ -11360,9 +11366,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a unit and a stream in one pass, then a stream: the guest held no seat, the next opens a block of its own");
-        TxSession   s(ones);
         bool        ran = false, done = false;
         std::string unit = "<not told>";
+        TxSession   s(ones);
         auto        told = std::make_shared<std::string>("<not told>"), next = std::make_shared<std::string>("<not told>");
         auto        rows = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_of_work(s.db, insert(1), unit, ran, done));
@@ -11379,9 +11385,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a unit and a stream in one pass; the unit's coroutine begins a stream at its verdict: a block of its own");
-        TxSession   s(ones);
         bool        done = false;
         std::string unit = "<not told>";
+        TxSession   s(ones);
         auto        told = std::make_shared<std::string>("<not told>"), next = std::make_shared<std::string>("<not told>");
         auto        rows = std::make_shared<int>(0);
         qb::io::async::coro_scheduler().spawn(unit_then_a_stream(s.db, unit, done, next));
@@ -11395,13 +11401,13 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a guest of a plain block whose callback queues COMMIT and BEGIN: its CLOSE is dropped, the next block untouched");
-        TxSession s(ones);
-        auto      told = std::make_shared<std::string>("<not told>");
+        std::string insert = "<not told>";
+        TxSession   s(ones);
+        auto        told = std::make_shared<std::string>("<not told>");
         s.db.execute("BEGIN", [](qb::pg::detail::Transaction &, qb::pg::results) {}, qb::pg::discard_error);
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.db.in_transaction(); }, kAnswerWait));
         qb::io::async::coro_scheduler().spawn(stream_queuing(s.db, {"COMMIT", "BEGIN"}, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>"; }, kAnswerWait));
-        std::string insert = "<not told>";
         s.db.execute(
             "INSERT INTO T VALUES (1)", [&insert](qb::pg::detail::Transaction &, qb::pg::results) { insert = "ok"; },
             [&insert](qb::pg::error::db_error const &e) { insert = e.code; });
@@ -11474,9 +11480,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a stream awaited in the unit's body: its guest, unchanged");
-        TxSession   s;
         bool        done = false;
         std::string unit = "<not told>", stream = "<not told>";
+        TxSession   s;
         qb::io::async::coro_scheduler().spawn(unit_with_a_stream(s.db, stream, unit, done));
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
         EXPECT_EQ(stream, "ok");
@@ -11485,9 +11491,9 @@ TEST(PgsqlStartupError, NoStreamsBeginEntersAUnitsBlock) {
     }
     {
         SCOPED_TRACE("a block plain SQL opened, and a stream in one pass: it joins, the block's owner ends it");
-        TxSession s;
         bool      begun = false;
-        auto      told  = std::make_shared<std::string>("<not told>");
+        TxSession s;
+        auto      told = std::make_shared<std::string>("<not told>");
         s.db.execute("BEGIN", [&begun](qb::pg::detail::Transaction &, qb::pg::results) { begun = true; }, qb::pg::discard_error);
         qb::io::async::coro_scheduler().spawn(one_stream(s.db, false, {}, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&] { return *told != "<not told>"; }, kAnswerWait));
@@ -11905,18 +11911,19 @@ TEST(PgsqlStartupError, AStreamWaitingForAnAbandonedBlocksEndIsToldTheConnection
                                               : "a FATAL under the first stream's BEGIN");
         const auto frames = qb::io::async::coro_scheduler().active_count();
         {
-            auto      held = std::make_shared<int>(0);
-            TxSession s([held, end](std::string const &text, int) {
+            auto        held   = std::make_shared<int>(0);
+            std::string queued = "<not told>";
+            TxSession   s([held, end](std::string const &text, int) {
                 Wish w;
                 w.hold  = text.rfind("BEGIN", 0) == 0 && ++*held == 1;
                 w.close = w.hold && end == End::lost;  // released, the backend ends the link without an answer
                 w.fatal = w.hold && end == End::fatal; // released, it answers a FATAL, then ends the link
                 return w;
             });
-            auto      go    = std::make_shared<bool>(false);
-            auto      first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
-            auto      rows  = std::make_shared<int>(0);
-            auto      begun = std::make_shared<bool>(false);
+            auto        go    = std::make_shared<bool>(false);
+            auto        first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+            auto        rows  = std::make_shared<int>(0);
+            auto        begun = std::make_shared<bool>(false);
             qb::io::async::coro_scheduler().spawn(one_stream_raced(s.db, go, 0, first));
             ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
             *go = true;
@@ -11930,7 +11937,6 @@ TEST(PgsqlStartupError, AStreamWaitingForAnAbandonedBlocksEndIsToldTheConnection
                 s.backend.release();
             ASSERT_TRUE(qb::pg::test::pump_until([&second] { return *second != "<not told>"; }, 5s)) << s.backend.read();
             // A statement queued at that moment: what it is told is what the stream was told.
-            std::string queued = "<not told>";
             s.db.execute("SELECT 1", qb::pg::discard_query, [&queued](qb::pg::error::db_error const &e) { queued = e.what(); });
             ASSERT_TRUE(qb::pg::test::pump_until([&queued] { return queued != "<not told>"; }, 5s));
             qb::pg::test::pump_for(20ms);
@@ -12191,9 +12197,9 @@ TEST(PgsqlStartupError, AUnitWhoseBeginStringFailedEndsTheBlockItOpenedBeforeItA
 // just before the stream ends (its COMMIT) before the stream's BEGIN is sent, and the stream's own block is read as live
 // -- told ok, its COMMIT sent (Huly QB-1283).
 TEST(PgsqlStartupError, AStreamQueuedBehindAFluentBlockRunsInItsOwn) {
-    TxSession s;
     bool      begun = false;
-    auto      told  = std::make_shared<std::string>("<not told>");
+    TxSession s;
+    auto      told = std::make_shared<std::string>("<not told>");
     s.db.begin(
         [&begun](auto &tr) {
             begun = true;
@@ -12594,8 +12600,9 @@ TEST(PgsqlStartupError, AUnitsFrameDestroyedAfterItsConnectionCallsNothing) {
 TEST(PgsqlStartupError, AUnitThatEndedOrNeverOpenedItsBlockQueuesNothingForIt) {
     for (const bool begin_failed : {true, false}) {
         SCOPED_TRACE(begin_failed ? "its BEGIN answered with an ERROR" : "its COMMIT answered");
-        auto      held = std::make_shared<int>(0);
-        TxSession s([begin_failed, held](std::string const &text, int) {
+        auto                     held = std::make_shared<int>(0);
+        std::vector<std::string> completed;
+        TxSession                s([begin_failed, held](std::string const &text, int) {
             Wish w;
             if (text.rfind(begin_failed ? "BEGIN" : "COMMIT", 0) == 0 && ++*held == 1) {
                 w.hold             = true;
@@ -12605,7 +12612,6 @@ TEST(PgsqlStartupError, AUnitThatEndedOrNeverOpenedItsBlockQueuesNothingForIt) {
             return w;
         });
 
-        std::vector<std::string> completed;
         s.db.on_query_complete([&completed](qb::pg::query_info const &info) {
             completed.push_back(std::string{info.sql.empty() ? (info.kind == qb::pg::query_kind::rollback ? "ROLLBACK" : "?") : info.sql});
         });
@@ -12635,8 +12641,9 @@ TEST(PgsqlStartupError, AUnitThatEndedOrNeverOpenedItsBlockQueuesNothingForIt) {
 // coroutine queues an INSERT: the second stream's BEGIN goes first, and the INSERT runs in its block, as everything queued
 // while a block is open does (Huly QB-1283).
 TEST(PgsqlStartupError, AStreamWhoseBeginFailedRaisesNoGate) {
-    auto      begins = std::make_shared<int>(0);
-    TxSession s([begins](std::string const &text, int) {
+    auto        begins   = std::make_shared<int>(0);
+    std::string inserted = "<not told>";
+    TxSession   s([begins](std::string const &text, int) {
         Wish w;
         if (text.rfind("BEGIN", 0) == 0 && ++*begins == 1) {
             w.hold             = true;
@@ -12645,7 +12652,7 @@ TEST(PgsqlStartupError, AStreamWhoseBeginFailedRaisesNoGate) {
         w.hold = w.hold || text == "SELECT 'SLOW'";
         return w;
     });
-    auto      first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+    auto        first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
     qb::io::async::coro_scheduler().spawn(a_stream_to_cancel(s.db, first));
     ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("BEGIN") != std::string::npos; }, 5s));
     s.db.execute("SELECT 'slow'", qb::pg::discard_query, qb::pg::discard_error);
@@ -12656,7 +12663,6 @@ TEST(PgsqlStartupError, AStreamWhoseBeginFailedRaisesNoGate) {
     qb::pg::test::pump_for(10ms);
     qb::io::async::coro_scheduler().spawn(a_stream_to_cancel(s.db, second));
     qb::pg::test::pump_for(10ms);
-    std::string inserted = "<not told>";
     s.db.execute(
         insert(5), [&inserted](qb::pg::detail::Transaction &, qb::pg::results) { inserted = "ok"; },
         [&inserted](qb::pg::error::db_error const &e) { inserted = e.what(); });
@@ -12676,17 +12682,17 @@ TEST(PgsqlStartupError, AStreamWhoseBeginFailedRaisesNoGate) {
 // answered after the destruction, INSERT 9 goes under it, ahead of the ROLLBACK. What the queue places behind it -- the
 // same coroutine's INSERT 7 -- runs outside (Huly QB-1283).
 TEST(PgsqlStartupError, WhatACallbackOfAStatementQueuedBeforeQueuesRunsAheadOfTheRollback) {
-    TxSession s([](std::string const &text, int) {
+    bool        after_the_destruction = false;
+    std::string nine                  = "<not told>";
+    TxSession   s([](std::string const &text, int) {
         Wish w;
         w.hold = text == "INSERT INTO T VALUES (1)";
         return w;
     });
-    auto      go    = std::make_shared<bool>(false);
-    auto      first = std::make_shared<std::string>("<not told>"), told = std::make_shared<std::string>("<not told>");
+    auto        go    = std::make_shared<bool>(false);
+    auto        first = std::make_shared<std::string>("<not told>"), told = std::make_shared<std::string>("<not told>");
     qb::io::async::coro_scheduler().spawn(raced_unit_then_an_insert(s.db, go, 0, first, told));
     ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("VALUES (1)") != std::string::npos; }, 5s));
-    bool        after_the_destruction = false;
-    std::string nine                  = "<not told>";
     s.db.execute(
         "SELECT 'peer'",
         [&nine, &after_the_destruction, first](qb::pg::detail::Transaction &t, qb::pg::results) {
@@ -12774,17 +12780,18 @@ a_unit_on_a_node(qb::pg::detail::Transaction &node, std::shared_ptr<bool> go, st
 // -- the block is left to the connection, reached through the record's link, and rolled back (Huly QB-1283). Run under
 // AddressSanitizer, a use after free of the node is the failure.
 TEST(PgsqlStartupError, AUnitsFrameDestroyedAfterTheNodeItWasBegunOnEndsItsBlock) {
-    TxSession s([](std::string const &text, int) {
+    using tracked =
+        decltype(qb::io::async::coro_scheduler().spawn_tracked(a_unit_on_a_node(std::declval<qb::pg::detail::Transaction &>(), {}, {})));
+    std::optional<tracked> frame;
+    TxSession              s([](std::string const &text, int) {
         Wish w;
         w.hold = text == "SELECT 'HOLD'";
         return w;
     });
 
-    auto  go      = std::make_shared<bool>(false);
-    auto  told    = std::make_shared<std::string>("<not told>");
-    auto &sched   = qb::io::async::coro_scheduler();
-    using tracked = decltype(sched.spawn_tracked(a_unit_on_a_node(s.db, go, told)));
-    std::optional<tracked> frame;
+    auto  go    = std::make_shared<bool>(false);
+    auto  told  = std::make_shared<std::string>("<not told>");
+    auto &sched = qb::io::async::coro_scheduler();
     s.db.execute(
         "SELECT 'node'",
         [&frame, &sched, go, told](qb::pg::detail::Transaction &node, qb::pg::results) {
@@ -12880,7 +12887,8 @@ TEST(PgsqlStartupError, AnAbandonedBlockItsRecordStillNamesIsEndedAndTheGateFall
         SCOPED_TRACE(row.said);
         TxResponder second;
         ASSERT_TRUE(second.listening());
-        TxSession s([refused = row.refused](std::string const &text, int) {
+        std::string five = "<not told>";
+        TxSession   s([refused = row.refused](std::string const &text, int) {
             Wish w;
             w.hold             = text == "INSERT INTO T VALUES (1)";
             w.force_error_code = refused && text == "ROLLBACK" ? "XX000" : "";
@@ -12904,7 +12912,6 @@ TEST(PgsqlStartupError, AnAbandonedBlockItsRecordStillNamesIsEndedAndTheGateFall
         auto stream = std::make_shared<std::string>("<not told>");
         sched.spawn(a_stream_to_cancel(s.db, stream));
         EXPECT_TRUE(qb::pg::test::pump_until([&stream] { return *stream != "<not told>"; }, 5s)) << "the gate never fell: " << s.backend.read();
-        std::string five = "<not told>";
         s.db.execute(
             insert(5), [&five](qb::pg::detail::Transaction &, qb::pg::results) { five = "ok"; },
             [&five](qb::pg::error::db_error const &e) { five = e.what(); });
@@ -12991,8 +12998,9 @@ TEST(PgsqlStartupError, AStreamsFrameDestroyedAfterItsConnectionTouchesNothingOf
 TEST(PgsqlStartupError, ABeginRefusedInTwoReadsLeavesNothingToEnd) {
     for (const bool stream : {false, true}) {
         SCOPED_TRACE(stream ? "a stream" : "a unit");
-        auto      begins = std::make_shared<int>(0);
-        TxSession s([begins](std::string const &text, int) {
+        auto                     begins = std::make_shared<int>(0);
+        std::vector<std::string> completed;
+        TxSession                s([begins](std::string const &text, int) {
             Wish w;
             if (text.rfind("BEGIN", 0) == 0 && ++*begins == 1) {
                 w.hold             = true;
@@ -13003,7 +13011,6 @@ TEST(PgsqlStartupError, ABeginRefusedInTwoReadsLeavesNothingToEnd) {
             return w;
         });
 
-        std::vector<std::string> completed;
         s.db.on_query_complete([&completed](qb::pg::query_info const &info) {
             completed.push_back(std::string{info.sql.empty() ? (info.kind == qb::pg::query_kind::rollback ? "ROLLBACK" : "?") : info.sql});
         });
@@ -13957,7 +13964,9 @@ TEST(PgsqlStartupError, AUnitsBlockIsEndedWhereverItsChainLedIt) {
     };
     for (auto const &row : rows) {
         SCOPED_TRACE(row.said);
-        TxSession s([held = row.body.empty() ? std::string{"INSERT INTO T VALUES (1)"} : row.body](std::string const &text, int) {
+        std::string other = "<not told>";
+        std::string five  = "<not told>";
+        TxSession   s([held = row.body.empty() ? std::string{"INSERT INTO T VALUES (1)"} : row.body](std::string const &text, int) {
             Wish w;
             w.hold = text == held;
             return w;
@@ -13968,7 +13977,6 @@ TEST(PgsqlStartupError, AUnitsBlockIsEndedWhereverItsChainLedIt) {
         auto  u     = sched.spawn_tracked(a_unit_that_sends(s.db, row.body, told));
         ASSERT_TRUE(qb::pg::test::pump_until(
             [&s, &row] { return s.backend.read().find(row.body.empty() ? "VALUES (1)" : row.body) != std::string::npos; }, 5s));
-        std::string other = "<not told>";
         if (!row.other.empty())
             s.db.execute(
                 row.other, [&other](qb::pg::detail::Transaction &, qb::pg::results) { other = "ok"; },
@@ -13978,7 +13986,6 @@ TEST(PgsqlStartupError, AUnitsBlockIsEndedWhereverItsChainLedIt) {
         s.backend.release();
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return !s.db.block_begin_queued() && s.backend.queries() > 0; }, 5s));
         qb::pg::test::pump_for(50ms);
-        std::string five = "<not told>";
         s.db.execute(
             insert(5), [&five](qb::pg::detail::Transaction &, qb::pg::results) { five = "ok"; },
             [&five](qb::pg::error::db_error const &e) { five = e.what(); });
@@ -14011,7 +14018,8 @@ TEST(PgsqlStartupError, AUnitsBlockIsEndedWhereverItsChainLedIt) {
 TEST(PgsqlStartupError, TheStreamsBlockChainedByAnotherCoroutineIsLeftToIt) {
     for (const bool destroyed : {true, false}) {
         SCOPED_TRACE(destroyed ? "the stream's frame destroyed after the chain" : "the stream not destroyed");
-        TxSession s([](std::string const &text, int) {
+        std::string chain = "<not told>", seven = "<not told>", commit = "<not told>";
+        TxSession   s([](std::string const &text, int) {
             Wish w;
             w.hold = text.rfind("FETCH", 0) == 0 || text == "INSERT INTO T VALUES (7)";
             return w;
@@ -14021,7 +14029,6 @@ TEST(PgsqlStartupError, TheStreamsBlockChainedByAnotherCoroutineIsLeftToIt) {
         auto &sched = qb::io::async::coro_scheduler();
         auto  f     = sched.spawn_tracked(a_stream_to_cancel(s.db, told));
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("FETCH") != std::string::npos; }, 5s));
-        std::string chain = "<not told>", seven = "<not told>", commit = "<not told>";
         s.db.execute(
             "COMMIT AND CHAIN", [&chain](qb::pg::detail::Transaction &, qb::pg::results) { chain = "ok"; },
             [&chain](qb::pg::error::db_error const &e) { chain = e.what(); });
@@ -16212,13 +16219,23 @@ units_of_work(qb::pg::tcp::database &db, int units, std::string statement) {
 }
 
 /// Below CRIT, no log line is written while the answer lives. A line asks for memory of its own when its text is long, and
-/// is cut when that is refused: it is not the memory of the call that writes it, and who made the call is told nothing.
+/// is cut when that is refused: it is not the memory of the call that writes it, and who made the call is told nothing
+/// (ALogLineRefusedItsMemoryFailsNoCall). Every case that counts or refuses holds one: what it reads is the call's alone,
+/// whatever the build type and the level of the log.
+#ifdef QB_WITH_LOGGING
+[[nodiscard]] inline auto
+log_level(qb::io::log::Level const wanted) {
+    auto level = static_cast<int>(nanolog::log_level_debug); // the one in force: the lowest that is logged
+    while (level < static_cast<int>(qb::io::log::Level::CRIT) && !nanolog::is_logged(static_cast<qb::io::log::Level>(level)))
+        ++level;
+    qb::io::log::setLevel(wanted);
+    return qb::scope_guard([level] { qb::io::log::setLevel(static_cast<qb::io::log::Level>(level)); });
+}
+#endif
 [[nodiscard]] inline auto
 no_log_lines() {
 #ifdef QB_WITH_LOGGING
-    const auto level = nanolog::is_logged(nanolog::log_level_debug) ? nanolog::log_level_debug : qb::io::log::Level::INFO;
-    qb::io::log::setLevel(qb::io::log::Level::CRIT);
-    return qb::scope_guard([level] { qb::io::log::setLevel(level); });
+    return log_level(qb::io::log::Level::CRIT);
 #else
     return 0;
 #endif
@@ -16229,7 +16246,9 @@ no_log_lines() {
 bool
 qb::test::global_allocation::admit(std::size_t bytes) noexcept {
 #if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
-    if (bytes == sizeof(std::_Container_proxy)) // MSVC's debug library asks for one in moves that are noexcept
+    // MSVC's debug library asks for a proxy in moves that are noexcept: granted, and any other request of its size with
+    // it -- in that library's build alone; every other build refuses each request, that host's release one included.
+    if (bytes == sizeof(std::_Container_proxy))
         return true;
 #endif
     if (startup_error_test::counting) {
@@ -16262,6 +16281,7 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
 TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
+    [[maybe_unused]] const auto quiet = no_log_lines();
     using qb::io::async::detail::CoroutineFrameAllocator;
     constexpr int         units   = 32;
     constexpr std::size_t largest = CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket;
@@ -16416,6 +16436,7 @@ TEST(PgsqlStartupError, ATextNoStatementHearsIsNotMade) {
 TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainAndNothingStaysInFlight) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
     enum class End { client, peer, after_fatal };
     struct Row {
         char const *name;
@@ -16509,6 +16530,7 @@ TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainA
 TEST(PgsqlStartupError, WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
     enum class End { client, peer, in_a_callback, after_a_fatal };
     enum class Queued { on_the_connection, in_a_block, on_a_kept_block };
     struct Row {
@@ -16775,14 +16797,13 @@ struct Waiting : qb::pg::detail::Transaction {
 /// noted in `*left` if given.
 template <typename F>
 bool
-refused_at(int nth, F &&call, bool *left = nullptr) {
-    [[maybe_unused]] const auto quiet = no_log_lines();
-    asked                             = {};
-    asked.below                       = ~std::size_t{0};
-    spare                             = nth;
-    refuse                            = 1;
-    bool threw                        = false;
-    counting                          = true;
+refused_with_its_log(int nth, F &&call, bool *left = nullptr) {
+    asked       = {};
+    asked.below = ~std::size_t{0};
+    spare       = nth;
+    refuse      = 1;
+    bool threw  = false;
+    counting    = true;
     try {
         call();
     } catch (std::bad_alloc const &) {
@@ -16797,6 +16818,14 @@ refused_at(int nth, F &&call, bool *left = nullptr) {
     else
         EXPECT_EQ(threw, !never) << "allocation " << nth << " was refused in the call and nobody was told";
     return !never;
+}
+
+/// The same of the call alone: no log line is written meanwhile.
+template <typename F>
+bool
+refused_at(int nth, F &&call, bool *left = nullptr) {
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    return refused_with_its_log(nth, std::forward<F>(call), left);
 }
 
 } // namespace startup_error_test
@@ -16893,11 +16922,12 @@ TEST(PgsqlStartupError, ABlockThatCannotBeQueuedLeavesTheQueueAsItWas) {
 TEST(PgsqlStartupError, ABlockWhoseBeginCannotBeSentLeavesTheSessionGoing) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    using Tx = qb::pg::detail::Transaction;
-    TxSession  s;
-    auto      &db    = s.db;
-    int        alive = 0, opened = 0, told = 0, nth = 0;
-    const auto attempt = [&] {
+    using Tx          = qb::pg::detail::Transaction;
+    int         alive = 0, opened = 0, told = 0, nth = 0;
+    std::string expected;
+    TxSession   s;
+    auto       &db      = s.db;
+    const auto  attempt = [&] {
         db.begin(
             Counted{
                 [&opened](Tx &tr) {
@@ -16908,7 +16938,6 @@ TEST(PgsqlStartupError, ABlockWhoseBeginCannotBeSentLeavesTheSessionGoing) {
             },
             Counted{[&told](qb::pg::error::db_error const &) { ++told; }, alive});
     };
-    std::string expected;
     for (;; ++nth) {
         if (!refused_at(nth, attempt))
             break;
@@ -16961,9 +16990,9 @@ TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns
             return w;
         });
         ASSERT_TRUE(backend.listening());
-        qb::pg::tcp::notify_cb_consumer db;
-        int                             alive = 0, opened = 0, told = 0, refused = 0, held = -1;
+        int                             alive = 0, opened = 0, told = 0, refused = 0, held = -1; // the block's callbacks count down
         std::string                     thrown, first;
+        qb::pg::tcp::notify_cb_consumer db;
         const auto                      refused_one = [&](bool queues, bool throws) { // a statement the client refuses itself
             db.execute("nosuch", qb::pg::params{}, qb::pg::discard_query, [&, queues, throws](qb::pg::error::db_error const &) {
                 ++refused;
@@ -17040,8 +17069,8 @@ struct ByCategory {
 // that moves from an error it is given -- takes the same way. It was handed a temporary: the copy that keeps the error
 // readable when the callback ends the connection, whose error() it is (Huly QB-1283).
 TEST(PgsqlStartupError, AFluentErrorCallbackIsLentTheErrorAsAConstLvalue) {
-    TxSession   s;
     std::string had;
+    TxSession   s;
     s.db.execute(kBad, qb::pg::discard_query, qb::pg::discard_error).error(ByCategory{&had});
     ASSERT_TRUE(qb::pg::test::pump_until([&had] { return !had.empty(); }, 5s));
     EXPECT_EQ(had, "a const lvalue");
@@ -17052,11 +17081,12 @@ TEST(PgsqlStartupError, AFluentErrorCallbackIsLentTheErrorAsAConstLvalue) {
 TEST(PgsqlStartupError, AFluentErrorCallbackIsToldWhateverItsCopyIsRefused) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    TxSession               s;
-    qb::pg::error::db_error why{std::string{"the statement failed"}};
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    qb::pg::error::db_error     why{std::string{"the statement failed"}};
+    std::string                 told;
+    TxSession                   s;
     why.detail = std::string(600, 'd');
     s.db.fail(why);
-    std::string told;
     asked       = {};
     asked.from  = why.detail.size();
     asked.below = asked.from + 100;
@@ -17226,6 +17256,27 @@ goes_on(qb::pg::tcp::database &db, std::list<Ended> &ended) {
     EXPECT_TRUE(copy.ok) << "the next COPY: " << (copy.ends == 0 ? "never answered" : copy.what);
     EXPECT_TRUE(unit.ok) << "the next unit: " << (unit.ends == 0 ? "never answered" : unit.what);
     return statement.ok && copy.ok && unit.ok;
+}
+
+/// One turn of the scheduler: resumed after every coroutine that was ready before it, before every one made ready after it.
+struct NextTurn {
+    [[nodiscard]] bool
+    await_ready() const noexcept {
+        return false;
+    }
+    bool
+    await_suspend(std::coroutine_handle<> h) const {
+        qb::io::async::resume_via_current(h);
+        return true;
+    }
+    void
+    await_resume() const noexcept {}
+};
+template <typename What>
+InPlace
+at_the_next_turn(What what) {
+    co_await NextTurn{};
+    what();
 }
 
 /// The unit `call()` makes, awaited to its end: its error whole in `told`, or its memory's refusal. Nothing is counted after it.
@@ -17416,27 +17467,29 @@ TEST(PgsqlStartupError, AStatementThatCannotBeSentIsNotQueued) {
 TEST(PgsqlStartupError, AUnitEndsItsBlockBeforeItCopiesTheAnswer) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    using Tx                 = qb::pg::detail::Transaction;
-    const std::string detail = std::string(3000, 'd'); // no other block of the unit has its size
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    using Tx                          = qb::pg::detail::Transaction;
+    const std::string detail          = std::string(3000, 'd'); // no other block of the unit has its size
     struct Row {
         char const *name;
         char const *fails; ///< the statement answered with the error
         bool        ends_the_block;
         int         copies; ///< of the detail, once that answer was read; -1, those of a thrown object, the implementation's
-        char const *wire;
+        char const *read;   ///< by the server, when it gave that answer
+        char const *rest;   ///< what the unit sends after it
         qb::io::async::task<void> (*body)(Tx &);
     };
     const std::array<Row, 4> rows{
-        {{"the COMMIT of its own block", "COMMIT", false, 0, "BEGIN | COMMIT | ROLLBACK", sends_nothing},
-         {"the COMMIT of a block its body opened", "COMMIT", false, 0, "BEGIN | COMMIT; BEGIN | COMMIT | ROLLBACK",
+        {{"the COMMIT of its own block", "COMMIT", false, 0, "BEGIN | COMMIT", " | ROLLBACK", sends_nothing},
+         {"the COMMIT of a block its body opened", "COMMIT", false, 0, "BEGIN | COMMIT; BEGIN | COMMIT", " | ROLLBACK",
           [](Tx &tr) -> qb::io::async::task<void> { (void) co_await tr.execute("COMMIT; BEGIN"); }},
-         {"its body's own COMMIT, a block opened after it", "COMMIT", true, 1, "BEGIN | COMMIT | BEGIN | ROLLBACK",
+         {"its body's own COMMIT, a block opened after it", "COMMIT", true, 1, "BEGIN | COMMIT", " | BEGIN | ROLLBACK",
           [](Tx &tr) -> qb::io::async::task<void> {
               (void) co_await tr.execute("COMMIT");
               (void) co_await tr.execute("BEGIN");
           }},
-         {"its body's abort, in a block it opened", kBad, false, -1, "BEGIN | COMMIT; BEGIN | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK",
-          [](Tx &tr) -> qb::io::async::task<void> {
+         {"its body's abort, in a block it opened", kBad, false, -1, "BEGIN | COMMIT; BEGIN | INSERT INTO T (BAD_COL) VALUES (99)",
+          " | ROLLBACK", [](Tx &tr) -> qb::io::async::task<void> {
               (void) co_await tr.execute("COMMIT; BEGIN");
               auto reply = co_await tr.execute(kBad);
               throw qb::pg::transaction_abort{reply.error()};
@@ -17456,30 +17509,38 @@ TEST(PgsqlStartupError, AUnitEndsItsBlockBeforeItCopiesTheAnswer) {
                     w.force_error_text   = "could not serialize access";
                     w.force_error_detail = detail;
                     w.error_ends_block   = row.ends_the_block;
-                    w.notifies           = true;
                 }
                 return w;
             });
             ASSERT_TRUE(backend.listening());
-            qb::pg::tcp::notify_cb_consumer db;
-            db.on_notify([&](qb::pg::notification &&) { // read behind that answer, before the coroutine that waits for it is resumed
-                asked       = {};
-                asked.from  = detail.size();
-                asked.below = detail.size() + 100;
-                spare       = nth;
-                refuse      = 1;
-                counting    = true;
-            });
-            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
             Ended                   ended;
             qb::pg::error::db_error told{"nothing"};
+            std::string             armed; // what the server had read when the counting began
+            qb::pg::tcp::database   db;
+            db.on_query_complete([&](qb::pg::query_info const &query) {
+                if (query.ok)
+                    return;
+                at_the_next_turn([&] { // ahead of the unit, which that answer hands to the scheduler once this hook has returned
+                    EXPECT_EQ(Waiting::on(db), 0u) << "the answer is not handed over yet";
+                    EXPECT_EQ(ended.ends, 0) << "the unit has taken it";
+                    armed += backend.read() + ";";
+                    asked       = {};
+                    asked.from  = detail.size();
+                    asked.below = detail.size() + 100;
+                    spare       = nth;
+                    refuse      = 1;
+                    counting    = true;
+                });
+            });
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
             unit_ended([&] { return qb::pg::with_transaction(db, row.body); }, ended, told);
             EXPECT_TRUE(qb::pg::test::pump_until([&ended] { return ended.ends == 1; }, 5s)) << "never answered";
+            EXPECT_EQ(armed, row.read + std::string{";"}) << "not armed between that answer and the unit's next statement";
             counting           = false;
             const bool refused = refuse == 0;
             refuse = spare = 0;
             EXPECT_TRUE(qb::pg::test::pump_until([&] { return !db.in_transaction() && Waiting::on(db) == 0; }, 2s)) << "a block is left open";
-            EXPECT_EQ(backend.read(), row.wire);
+            EXPECT_EQ(backend.read(), std::string{row.read} + row.rest);
             EXPECT_FALSE(ended.ok);
             EXPECT_EQ(ended.threw, refused);
             if (!refused) {
@@ -17497,11 +17558,61 @@ TEST(PgsqlStartupError, AUnitEndsItsBlockBeforeItCopiesTheAnswer) {
     }
 }
 
+// What that rests on, with no server: a unit's wait takes the answer it was given without one allocation, its error moved to
+// where the unit keeps it, or left where nobody is to be told. A reply handed on and its error copied, as a statement's
+// own awaiter would have it, asks for each of the error's texts.
+TEST(PgsqlStartupError, AUnitsWaitTakesItsAnswerWithoutAnAllocation) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    using Reply                       = qb::pg::Reply<qb::pg::resultset>;
+    using Statement                   = qb::pg::detail::pg_reply_awaiter<qb::pg::resultset>;
+    const std::string what(200, 'w'), detail(3000, 'd');
+    const auto        answered = [&](bool ok) { // a statement whose answer came
+        return Statement{[&what, &detail, ok](qb::pg::detail::pg_coro_complete<qb::pg::resultset> complete) {
+            qb::pg::error::db_error error{what, "ERROR", "40001", detail};
+            complete(ok ? Reply::success(qb::pg::resultset{}) : Reply::failure(std::move(error)));
+        }};
+    };
+    const auto counted = [](auto &&call) {
+        asked    = {};
+        counting = true;
+        call();
+        counting = false;
+        return asked.calls;
+    };
+    for (bool const ok : {true, false})
+        for (bool const heard : {true, false}) {
+            SCOPED_TRACE(std::string{ok ? "a success" : "a failure"} + (heard ? "" : ", nobody told"));
+            std::optional<qb::pg::error::db_error>       failure;
+            qb::pg::detail::unit_wait<qb::pg::resultset> wait{answered(ok), heard ? &failure : nullptr};
+            (void) wait.await_suspend(std::noop_coroutine());
+            bool succeeded = !ok;
+            EXPECT_EQ(counted([&] { succeeded = wait.await_resume(); }), 0u);
+            EXPECT_EQ(succeeded, ok);
+            ASSERT_EQ(failure.has_value(), !ok && heard);
+            if (failure) {
+                EXPECT_EQ(failure->what(), what);
+                EXPECT_EQ(failure->code, "40001");
+                EXPECT_EQ(failure->detail, detail);
+            }
+        }
+    auto statement = answered(false);
+    (void) statement.await_suspend(std::noop_coroutine());
+    std::optional<qb::pg::error::db_error> copied;
+    EXPECT_GT(counted([&] {
+                  auto const reply = statement.await_resume();
+                  copied.emplace(reply.error());
+              }),
+              0u)
+        << "the premise: a copy of that error is counted";
+}
+
 // The unit calls its own functions, whatever the program's namespace declares: a body whose class lives beside functions of
 // the same names was given to those (Huly QB-1284).
 TEST(PgsqlStartupError, AUnitCallsItsOwnFunctionsNotTheProgramsNamesakes) {
+    int       runs = 0;
     TxSession s;
-    int       runs       = 0;
     programs_own::called = 0;
     const auto reply     = qb::io::async::run_sync(qb::pg::with_transaction(s.db, programs_own::Body{&runs}));
     ASSERT_TRUE(reply.ok()) << reply.error().what();
@@ -17554,8 +17665,8 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
         {
             const std::string   text = "SELECT '" + std::string(20'000, 'X') + "\r\n\x1A the end'";
             const StatementFile file(text);
-            TxSession           s;
             Heard               heard;
+            TxSession           s;
             row.call(s.db, file.path, heard);
             ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
             EXPECT_EQ(heard.ran, 1) << heard.what;
@@ -17589,8 +17700,8 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
 #endif
         // A directory, which holds no statement: Windows refuses to open it, the others to read it.
         {
-            TxSession  s;
             Heard      heard;
+            TxSession  s;
             const auto directory = std::filesystem::temp_directory_path();
 #ifdef _WIN32
             const auto cannot = "Cannot open SQL file: " + directory.string();
@@ -17607,9 +17718,9 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             continue; // the sanitizer's runtime owns the global allocation functions: nothing can be refused
         // Every allocation of the call refused in turn.
         const StatementFile file(large());
-        TxSession           s;
         Heard               heard;
         int                 told_of_the_file = 0;
+        TxSession           s;
         for (int nth = 0;; ++nth) {
             heard.told         = 0;
             bool       refused = false; // the call threw the file's error
@@ -17650,11 +17761,11 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
     const auto          each = [&](char const *name, auto &&call_on) {
         SCOPED_TRACE(name);
         std::list<Ended> ended;
+        int              refused = 0;
         TxSession        s;
         auto            &db   = s.db;
         const auto       call = call_on(db);
         ASSERT_TRUE(db.prepare(kPrepared, "SELECT 9", qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error).await());
-        int refused = 0;
         for (int nth = 0;; ++nth) {
             auto &one = ended.emplace_back();
             if (!refused_in_place(nth, call, one)) {
@@ -17773,6 +17884,73 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
     });
 }
 
+// The memory of a log line is the line's: refused, the line is cut or lost, and the call that writes it goes on. At the Debug
+// level a call writes its statement's text. Each allocation of a call refused in turn: it threw, and its statement is
+// nowhere, or it passed, and its statement went, whole, once. With no line written, no refusal passes; with its lines
+// written, the call throws for the same ones and no other.
+TEST(PgsqlStartupError, ALogLineRefusedItsMemoryFailsNoCall) {
+#ifndef QB_WITH_LOGGING
+    GTEST_SKIP() << "this build writes no log line";
+#else
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    using Db = qb::pg::tcp::database;
+    struct Row {
+        char const                                             *name;
+        std::function<void(Db &, std::string const &, Heard &)> call;
+    };
+    int statements = 10; // two digits in every name
+    for (Row const &row :
+         {Row{"execute()", [](Db &db, std::string const &text, Heard &h) { db.execute(text, h.ok(), h.failed()); }},
+          Row{"prepare()", [&statements](Db &db, std::string const &text, Heard &h) {
+                  db.prepare("startup_error_logged_" + std::to_string(statements++), text, qb::pg::type_oid_sequence{}, h.ok(), h.failed());
+              }}}) {
+        SCOPED_TRACE(row.name);
+        const std::string text      = large();
+        int               threw_for = 0; // with no line written
+        for (bool const logged : {false, true}) {
+            SCOPED_TRACE(logged ? "its lines written" : "no line written");
+            const auto level = log_level(logged ? nanolog::log_level_debug : qb::io::log::Level::CRIT);
+            Heard      heard;
+            int        passed = 0, threw = 0;
+            TxSession  s;
+            row.call(s.db, text, heard); // once whole: the connection's buffers have grown
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return heard.ran + heard.told == 1; }, 5s));
+            for (int nth = 0;; ++nth) {
+                bool       left    = false;
+                const int  ran     = heard.ran;
+                const auto read    = s.backend.statements().size();
+                const bool refused = refused_with_its_log(nth, [&] { row.call(s.db, text, heard); }, &left);
+                if (left) {
+                    ++threw;
+                    ASSERT_EQ(Waiting::on(s.db), 0u) << "allocation " << nth << ": the call threw, and its statement is queued";
+                    ASSERT_EQ(heard.alive(), 0) << "allocation " << nth;
+                } else {
+                    ASSERT_TRUE(qb::pg::test::pump_until([&] { return heard.ran + heard.told > ran; }, 5s)) << "allocation " << nth;
+                    const auto all = s.backend.statements();
+                    ASSERT_EQ(all.size(), read + 1) << "allocation " << nth;
+                    ASSERT_NE(all.back().find(text), std::string::npos) << "allocation " << nth << ": the statement is not whole";
+                    ASSERT_EQ(heard.ran, ran + 1) << "allocation " << nth;
+                }
+                ASSERT_EQ(heard.told, 0) << "allocation " << nth << ": " << heard.what;
+                ASSERT_EQ(s.backend.statements().size(), read + (left ? 0u : 1u)) << "allocation " << nth;
+                if (!refused)
+                    break;
+                passed += !left;
+            }
+            if (logged) {
+                EXPECT_EQ(threw, threw_for) << "a line's memory, refused, failed the call";
+                EXPECT_GT(passed, 0) << "the premise: a line asked for memory, and was refused";
+            } else {
+                threw_for = threw;
+                EXPECT_GT(threw, 3) << "the premise: the call asks for something";
+                EXPECT_EQ(passed, 0) << "an allocation of the call was refused, and nobody was told";
+            }
+        }
+    }
+#endif
+}
+
 // The queue itself may be what cannot grow. A fluent callback, a coroutine's sync point run as their node goes: destroyed by
 // the call that threw, the node ran the callback the program was told would not be, and scheduled the frame the exception
 // had just left. Over more calls than one buffer of the queue holds, behind a statement in flight; then on a handle with
@@ -17860,12 +18038,12 @@ TEST(PgsqlStartupError, ACallTheQueueCannotGrowForRunsNothing) {
     {
         SCOPED_TRACE("a sync point");
         std::list<Ended> ended;
+        int              refused = 0;
         TxSession        s{held};
         const auto       point = [&s] {
             return qb::pg::detail::sync_point(s.db);
         };
         s.db.execute("SELECT 0", qb::pg::discard_query, qb::pg::discard_error);
-        int refused = 0;
         for (int i = 0; i < calls; ++i)
             for (int nth = 0; refused_in_place(nth, point, ended.emplace_back()); ++nth) {
                 ASSERT_TRUE(ended.back().threw) << "call " << i << ", allocation " << nth;
@@ -17944,6 +18122,7 @@ TEST(PgsqlStartupError, AnEndOfALostBlockThatThrowsLeavesItsTrace) {
 TEST(PgsqlStartupError, AStatementQueuedByARefusedOnesCallbackThatCannotBeSentIsToldSo) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
     for (bool const copy : {false, true})
         for (bool const throws : {false, true})
             for (int const refusals : {1, 1000}) {
@@ -17951,11 +18130,11 @@ TEST(PgsqlStartupError, AStatementQueuedByARefusedOnesCallbackThatCannotBeSentIs
                              + (throws ? ", the callback throws" : ""));
                 std::list<Ended>  ended;
                 Heard             refused, behind, last;
+                std::string       thrown;
                 TxSession         s;
                 auto             &db     = s.db;
                 const std::string text   = copy ? large("COPY (SELECT '") + ") TO STDOUT" : large();
                 auto             &awaits = ended.emplace_back();
-                std::string       thrown;
                 try {
                     db.execute("startup_error_a_statement_never_prepared", qb::pg::params{}, qb::pg::discard_query,
                                [&](qb::pg::error::db_error const &) {
@@ -17999,7 +18178,8 @@ TEST(PgsqlStartupError, AStatementQueuedByARefusedOnesCallbackThatCannotBeSentIs
 TEST(PgsqlStartupError, ACallThatThrowsUnderAHandlerLeavesTheSessionGoing) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    const auto answered = together({command_complete("SELECT 0"), ready_for_query()});
+    [[maybe_unused]] const auto quiet    = no_log_lines();
+    const auto                  answered = together({command_complete("SELECT 0"), ready_for_query()});
     for (bool const behind : {false, true}) {
         SCOPED_TRACE(behind ? "what a refused statement's callback queued" : "the call's own statement");
         Backend backend(
@@ -18076,11 +18256,11 @@ TEST(PgsqlStartupError, AMessageThatCannotBeSentClosesNoStatement) {
     {
         SCOPED_TRACE("prepare() on a full cache");
         Heard     heard;
+        int       nth = 0;
         TxSession s;
         auto     &db = s.db;
         db.prepared_cache_capacity(2);
         ASSERT_TRUE(prepared(db, 0) && prepared(db, 1));
-        int nth = 0;
         for (; refused_at(nth, [&] { db.prepare(names[2], "SELECT 8", type_oid_sequence{}, heard.ok(), heard.failed()); }); ++nth) {
             ASSERT_EQ(heard.ran + heard.told, 0) << "allocation " << nth;
             ASSERT_EQ(db.stats().prepared_evicted, 0u) << "allocation " << nth << ": a statement was evicted for a Parse never sent";
@@ -18098,6 +18278,7 @@ TEST(PgsqlStartupError, AMessageThatCannotBeSentClosesNoStatement) {
     {
         SCOPED_TRACE("an execution that carries the Closes a smaller cache owes");
         Heard     heard;
+        int       nth = 0;
         TxSession s;
         auto     &db = s.db;
         ASSERT_TRUE(prepared(db, 0) && prepared(db, 1) && prepared(db, 2));
@@ -18106,7 +18287,6 @@ TEST(PgsqlStartupError, AMessageThatCannotBeSentClosesNoStatement) {
             ASSERT_EQ(db.stats().prepared_evicted, 0u) << "allocation " << nth;
         }
         ASSERT_EQ(db.stats().prepared_evicted, 2u);
-        int nth = 0;
         for (; refused_at(nth, [&] { db.execute(names[2], qb::pg::params{"a value"}, heard.ok(), heard.failed()); }); ++nth) {
             ASSERT_EQ(heard.ran + heard.told, 0) << "allocation " << nth;
             ASSERT_TRUE(db.execute("SELECT 1", qb::pg::discard_query, qb::pg::discard_error).await()) << "allocation " << nth;
@@ -18164,20 +18344,21 @@ refuses_until_the_next_wait(int nth, bool &asked_for) {
 TEST(PgsqlStartupError, AUnitWhoseCommitCannotBeSentIsRolledBack) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    using Tx = qb::pg::detail::Transaction;
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    using Tx                          = qb::pg::detail::Transaction;
     for (bool const stream : {false, true}) {
         SCOPED_TRACE(stream ? "a stream's FETCH" : "a unit's COMMIT");
         std::list<Ended> ended;
-        int              fetches = 0;
+        int              fetches   = 0;
+        bool             asked_for = true;
+        int              nth       = 0;
         TxSession        s([&fetches](std::string const &text, int) {
             Wish w;
             w.one_row = text.rfind("FETCH", 0) == 0 && ++fetches % 2 == 1; // one row, then none
             return w;
         });
-        auto            &db        = s.db;
-        bool             asked_for = true;
-        int              nth       = 0;
-        const auto       body      = [&](Tx &tr) -> qb::io::async::task<void> {
+        auto            &db   = s.db;
+        const auto       body = [&](Tx &tr) -> qb::io::async::task<void> {
             (void) co_await tr.execute(insert(1));
             refuses_until_the_next_wait(nth, asked_for);
         };
@@ -18245,6 +18426,7 @@ fill_queue(qb::pg::tcp::database &db, int left) {
 TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
     for (int const left : {-1, 0, 1}) { // nothing in flight, the end sent at once; else what fits in the queue still
         SCOPED_TRACE(left < 0 ? "nothing in flight" : left == 0 ? "the queue grows for the block's end" : "for the point behind it");
         bool asked_for = true;
@@ -18252,7 +18434,8 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
         for (; asked_for; ++nth) {
             SCOPED_TRACE("allocation " + std::to_string(nth));
             std::list<Ended> others;
-            auto             told = std::make_shared<std::string>("<not told>");
+            auto             told  = std::make_shared<std::string>("<not told>");
+            bool             threw = false;
             TxSession        s([left](std::string const &text, int) {
                 Wish w;
                 w.hold = left >= 0 && text == "INSERT INTO T VALUES (1)";
@@ -18266,8 +18449,7 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
             } else {
                 ASSERT_NO_FATAL_FAILURE(fill_queue(s.db, left));
             }
-            bool threw = false;
-            asked_for  = refused_at(nth, [&] { sched.cancel_spawned(unit); }, &threw);
+            asked_for = refused_at(nth, [&] { sched.cancel_spawned(unit); }, &threw);
             EXPECT_FALSE(threw);
             s.backend.release();
             sched.spawn(a_stream_to_cancel(s.db, told));
@@ -18296,9 +18478,10 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
 TEST(PgsqlStartupError, AStreamStatementDroppedAtItsTurnIsAlwaysAnswered) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    Ended     ended;
-    bool      rolled_back = false;
-    TxSession s([](std::string const &text, int) {
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    Ended                       ended;
+    bool                        rolled_back = false;
+    TxSession                   s([](std::string const &text, int) {
         Wish w;
         w.one_row = text.rfind("FETCH", 0) == 0;
         return w;

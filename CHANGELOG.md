@@ -895,10 +895,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   for it: that allocation refused, that coroutine alone is not told, as in 3.3.0. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
-- **A coroutine whose command succeeded is always told (Huly QB-1284).** Each `Reply` made an error of its own, the text
-  `unknown error`, a success too: on Linux and macOS that is an allocation for every answer, and one refused was lost
-  between the answer and the coroutine, which waited for ever. A success makes no error: its `error()` is one object
-  every reply shares, with that text.
+- **A reply of success makes no error (Huly QB-1284).** Each `Reply` made an error of its own, the text `unknown error`,
+  a success too: on Linux and macOS that is an allocation for every answer, and one refused was lost between the answer
+  and the coroutine, which waited for ever. The `error()` of a success is one object every reply shares, with that text.
 - **A `begin()` or a `savepoint()` that throws leaves nothing of its block (Huly QB-1283).** The two commands of a block,
   the one that opens it and the one that ends it, were queued one after the other. An allocation refused in the call left
   the closing command to nobody, or the opening one queued and naming a closing one already destroyed; one refused as the
