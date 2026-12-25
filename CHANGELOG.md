@@ -1178,6 +1178,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   of the module includes it, so nothing told. `qb::pg::get<T>(field)`, `get(field, value)` and `convert_to(row, tuple)`
   convert as `field.as<T>()` does, and its second definition of `resultset::row::to()` is gone. The file is still kept
   out of the install, as since 3.0. The module's 25 other headers compile alone (clang, g++ 14).
+- **`execute_file` and `prepare_file` send a file whole or not at all (Huly QB-1284).** An allocation refused, or a read
+  that failed, while the file was copied into the statement was kept by the stream: the server ran the part that had been
+  read, or an empty statement, and the reply told a success; so was a directory, under Linux and macOS. The file is read
+  to its end, and what stops the reading before is an error, `Cannot read SQL file: <path>: <why>`: nothing is sent. Every
+  octet of the file goes out under Windows too, where a CR was dropped and a 0x1A ended the statement.
+- **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** An exception that
+  leaves an `await_suspend` returning `void` makes `cl` (14.51, `/O1` and `/O2`) destroy objects of the awaiting coroutine
+  declared after that `co_await`, which nothing had constructed: an allocation refused as a statement was queued ended in
+  an access violation. The awaiters of this module return `bool`.
 
 ### Security
 

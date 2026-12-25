@@ -1145,20 +1145,59 @@ public:
 // ---------------------------------------------------------------------------
 
 #include <cctype>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
+
+#include <qb/io/system/file.h>
 
 #include "./pg_awaiter.h"
 #include "./pg_notify_sql.h"
 #include "./transaction.h"
 
 namespace qb::pg::detail {
+
+/**
+ * @brief The text of a SQL file, every octet to its end, or an exception (Huly QB-1284).
+ *
+ * The end is the one the reading finds -- a file may grow, a pipe has no size --, and a reading that fails before it is
+ * an error. `out << stream.rdbuf()` keeps both a refused allocation and a failed read to itself, and a stream of some
+ * standard libraries takes the second for the end: half of the file, or none of it, was the statement.
+ *
+ * @throws error::query_error the file does not exist, cannot be opened, or cannot be read to its end. A refused allocation
+ *         goes on.
+ */
+[[nodiscard]] inline std::string
+read_sql_file(std::filesystem::path const &path) {
+    if (!std::filesystem::exists(path))
+        throw error::query_error("SQL file not found: " + path.string());
+#ifdef _WIN32
+    constexpr int flags = _O_RDONLY | _O_BINARY; // in text mode it drops a CR and ends at a 0x1A
+#else
+    constexpr int flags = O_RDONLY;
+#endif
+    const qb::io::sys::file file{path, flags};
+    if (!file.is_open())
+        throw error::query_error("Cannot open SQL file: " + path.string());
+    std::string text;
+    char        part[4096];
+    for (;;) {
+        const int octets = file.read(part, sizeof(part));
+        if (octets == 0)
+            return text;
+        if (octets < 0) {
+            const std::string why = std::generic_category().message(errno);
+            throw error::query_error("Cannot read SQL file: " + path.string() + ": " + why);
+        }
+        text.append(part, static_cast<std::size_t>(octets));
+    }
+}
 
 // --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
 // unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
@@ -1494,19 +1533,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
                           CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
     std::string sql_query; // read inside the try, used after it
     try {
-        // Check if file exists
-        if (!std::filesystem::exists(file_path))
-            throw error::query_error("SQL file not found: " + file_path.string());
-
-        // Open and read the file
-        std::ifstream file(file_path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
-        if (!file.is_open())
-            throw error::query_error("Cannot open SQL file: " + file_path.string());
-
-        // Read the entire file content into a string
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        sql_query = buffer.str();
+        sql_query = read_sql_file(file_path);
     } catch (const std::exception &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
@@ -1560,19 +1587,7 @@ Transaction &
 Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
     std::string sql_query; // read inside the try, used after it
     try {
-        // Check if file exists
-        if (!std::filesystem::exists(file_path))
-            throw error::query_error("SQL file not found: " + file_path.string());
-
-        // Open and read the file
-        std::ifstream file(file_path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
-        if (!file.is_open())
-            throw error::query_error("Cannot open SQL file: " + file_path.string());
-
-        // Read the entire file content into a string
-        std::stringstream buffer;
-        buffer << file.rdbuf();
-        sql_query = buffer.str();
+        sql_query = read_sql_file(file_path);
     } catch (const std::exception &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
@@ -2035,22 +2050,13 @@ inline pg_reply_awaiter<resultset>
 Transaction::execute_file(const std::filesystem::path &file_path) {
     return pg_reply_awaiter<resultset>{[this, path = file_path](pg_coro_complete<resultset> complete) mutable {
         try {
-            if (!std::filesystem::exists(path)) {
-                complete(::qb::pg::Reply<resultset>::failure(error::query_error("SQL file not found: " + path.string())));
-                return;
-            }
-            std::ifstream file(path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
-            if (!file.is_open()) {
-                complete(::qb::pg::Reply<resultset>::failure(error::query_error("Cannot open SQL file: " + path.string())));
-                return;
-            }
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            std::string sql_query = buffer.str();
+            const std::string sql_query = read_sql_file(path);
             this->execute(
                 std::string_view(sql_query),
                 [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
                 [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+        } catch (error::query_error const &e) {
+            complete(::qb::pg::Reply<resultset>::failure(e)); // the file's own, told as it is
         } catch (std::exception const &e) {
             complete(::qb::pg::Reply<resultset>::failure(error::query_error("Error reading SQL file: " + std::string(e.what()))));
         }
@@ -2062,24 +2068,15 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
     return pg_reply_awaiter<PreparedQuery>{[this, qn = std::string(query_name), path = file_path,
                                             t = std::move(types)](pg_coro_complete<PreparedQuery> complete) mutable {
         try {
-            if (!std::filesystem::exists(path)) {
-                complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("SQL file not found: " + path.string())));
-                return;
-            }
-            std::ifstream file(path, std::ios::binary); // every octet: in text mode, Windows drops a CR and ends at a 0x1A
-            if (!file.is_open()) {
-                complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("Cannot open SQL file: " + path.string())));
-                return;
-            }
-            std::stringstream buffer;
-            buffer << file.rdbuf();
-            std::string sql_query = buffer.str();
+            const std::string sql_query = read_sql_file(path);
             this->prepare(
                 std::string_view(qn), std::string_view(sql_query), std::move(t),
                 [complete](Transaction &, PreparedQuery const &pq) mutable {
                     complete(::qb::pg::Reply<PreparedQuery>::success(PreparedQuery{pq}));
                 },
                 [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<PreparedQuery>::failure(e)); });
+        } catch (error::query_error const &e) {
+            complete(::qb::pg::Reply<PreparedQuery>::failure(e)); // the file's own, told as it is
         } catch (std::exception const &e) {
             complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("Error reading SQL file: " + std::string(e.what()))));
         }

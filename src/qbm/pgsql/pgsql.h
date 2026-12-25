@@ -899,7 +899,7 @@ private:
             return _db.link_installable_();
         }
 
-        void
+        bool
         await_suspend(std::coroutine_handle<> h) {
             qb::io::async::track_suspension(h, "pgsql link wait");
             _waiting = _db._link_gate;
@@ -915,6 +915,7 @@ private:
                                                            qb::io::async::resume_via_current(_self);
                                                        }),
                                                        _until - qb::mono_now());
+            return true;
         }
 
         /// false: the deadline fell first.
@@ -960,11 +961,12 @@ private:
             return _sleep.await_ready();
         }
 
-        void
+        bool
         await_suspend(std::coroutine_handle<> h) { // awaiter-tracking: recorded last, over the record of the sleep
             _db._backoff = this;
             _sleep.await_suspend(h); // records "sleep" and resumes nothing inline: a timer armed, or the frame queued
             qb::io::async::track_suspension(h, "pgsql back-off"); // what a dump reads of a run between two attempts
+            return true;
         }
 
         void
@@ -1508,11 +1510,12 @@ private:
             return state->done;
         }
 
-        void
+        bool
         await_suspend(std::coroutine_handle<> h) {
             qb::io::async::track_suspension(h, "pgsql handshake hook");
             state->waiter = h;
             db._hook      = this;
+            return true;
         }
 
         void
@@ -5720,11 +5723,12 @@ private:
             return _gate->holds == 0;
         }
 
-        void
+        bool
         await_suspend(std::coroutine_handle<> h) {
             qb::io::async::track_suspension(h, "pgsql stream block end");
             _self = h;
             _gate->waiters.push_back(h);
+            return true;
         }
 
         void

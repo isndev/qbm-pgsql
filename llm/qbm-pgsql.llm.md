@@ -278,7 +278,7 @@ db.prepare("sel_user", "SELECT name FROM users WHERE id = $1", {oid::int4},
 
 - **NULL parameter** → bind `std::optional<T>{}` (empty) → SQL NULL.
 - `prepare_file(name, path, types)` / `execute_file(path)` load SQL from a file
-  (file read is **blocking** on the I/O thread).
+  (file read is **blocking** on the I/O thread); a file that cannot be read whole is an error, and nothing is sent.
 - The prepared-statement cache is a **bounded LRU** (default 100,
   `db.prepared_cache_capacity(n)`; `0` restores the default). Heavy churn evicts the
   least recently used statement, on the server as well: its protocol `Close` message travels
@@ -589,7 +589,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1613-1631,2090-2092`).
+`src/qbm/pgsql/commands.h:1628-1646,2087-2089`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -671,7 +671,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2735-2774,2782-2799,4074-4090,5200-5208)_
+_(src/qbm/pgsql/pgsql.h:2738-2777,2785-2802,4077-4093,5203-5211)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -744,7 +744,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5615-5626`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5618-5629`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

@@ -103,8 +103,11 @@ public:
      * The completion hook captures the shared state; when invoked it stores the
      * reply and schedules `handle` on the async coroutine scheduler, unless the
      * awaiter has already been destroyed.
+     *
+     * @return `true`: suspended. Not `void`: what the operation throws leaves here, and cl then destroys, as it unwinds
+     *         the awaiting coroutine, objects declared after its `co_await`, which nothing has constructed.
      */
-    void
+    bool
     await_suspend(std::coroutine_handle<> handle) {
         qb::io::async::track_suspension(handle, "pgsql");
         shared_->h = handle;
@@ -117,6 +120,7 @@ public:
                 qb::io::async::resume_via_current(s->h);
         };
         operation_(std::move(done));
+        return true;
     }
 
     /**

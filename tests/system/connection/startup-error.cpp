@@ -119,6 +119,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -1068,6 +1069,11 @@ public:
     handshake_completed() const noexcept {
         return _handshake_completed;
     }
+    /// The handshake ended on a reset of the link: no word of TLS was read before it.
+    [[nodiscard]] bool
+    link_reset() const noexcept {
+        return _link_reset;
+    }
     /// OpenSSL's reason (SSL_R_...) for the handshake that did not complete, and its words.
     [[nodiscard]] int
     tls_reason() const noexcept {
@@ -1083,6 +1089,7 @@ private:
     serve(qb::io::tcp::ssl::socket &session) {
         _handshake_completed = accept_postgres_tls(_listener, _tls, session);
         if (!_handshake_completed) {
+            _link_reset = qb::io::socket::get_last_errno() == ECONNRESET;
             _tls_reason = ERR_GET_REASON(static_cast<unsigned long>(static_cast<unsigned int>(session.tls_failure().value())));
             _tls_words  = session.tls_failure_message();
             return;
@@ -1117,6 +1124,7 @@ private:
     qb::io::ssl::Context     _tls;
     qb::io::tcp::listener    _listener;
     bool                     _handshake_completed = false;
+    bool                     _link_reset          = false;
     int                      _tls_reason          = 0;
     std::string              _tls_words;
     bool                     _listening        = false;
@@ -10793,7 +10801,14 @@ TEST(PgsqlStartupError, VerifyFullTellsWhyItRefusedASelfSignedServersCertificate
         backend.join();
         if (verifies) {
             EXPECT_FALSE(backend.handshake_completed()) << "the handshake of a self-signed server was completed";
-            EXPECT_EQ(backend.tls_reason(), SSL_R_TLSV1_ALERT_UNKNOWN_CA)
+            // The client closes with the rest of the server's flight unread, which resets the link. The alert was sent before:
+            // every system hands it to the backend first, but Winsock, which drops what the backend had not read yet.
+#ifdef _WIN32
+            const bool alert_dropped = backend.link_reset();
+#else
+            constexpr bool alert_dropped = false;
+#endif
+            EXPECT_TRUE(alert_dropped || backend.tls_reason() == SSL_R_TLSV1_ALERT_UNKNOWN_CA)
                 << "ended for something else than the certificate: " << backend.tls_words();
             EXPECT_EQ(told.rfind(base + ": certificate verify failed: ", 0), 0u) << told;
             EXPECT_EQ(at_hook, told) << "on_down reads the same";
@@ -17158,6 +17173,21 @@ large(char const *head = "SELECT '") {
     return head + std::string(2'000, 'X') + "'";
 }
 
+/// A file of one statement, removed at the scope's end.
+struct StatementFile {
+    std::filesystem::path path = std::filesystem::temp_directory_path() / ("startup_error_" + std::to_string(::getpid()) + "_a_statement.sql");
+
+    explicit StatementFile(std::string const &text) {
+        std::ofstream(path, std::ios::binary) << text;
+    }
+    ~StatementFile() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+    StatementFile(StatementFile const &)            = delete;
+    StatementFile &operator=(StatementFile const &) = delete;
+};
+
 } // namespace startup_error_test
 
 // A call that throws leaves the session as it was before the call: what it would have queued is not, nobody is told, and
@@ -17260,20 +17290,137 @@ TEST(PgsqlStartupError, AStatementThatCannotBeSentIsNotQueued) {
     }
 }
 
+// The statement of a file is the file, whole, or nothing is sent. What its reading threw was kept by the stream that read
+// it: an allocation refused there, a directory that Linux opens, sent half a statement or an empty one, and the answer
+// told a success -- in 3.3.0 too (Huly QB-1284).
+TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
+    using Db        = qb::pg::tcp::database;
+    using Path      = std::filesystem::path;
+    using QueryFail = qb::pg::error::query_error;
+    struct Row {
+        char const                                      *name;
+        std::function<void(Db &, Path const &, Heard &)> call;
+        std::function<std::string(Db &, Path const &)>   awaited; ///< what its reply told, empty for a success
+        bool                                             runs;    ///< the text is a query; else the statement of a Parse
+    };
+    const auto told = [](auto reply) {
+        return reply.ok() ? std::string{} : std::string{reply.error().what()};
+    };
+    const std::array<Row, 2> rows{
+        {{"execute_file()", [](Db &db, Path const &file, Heard &h) { db.execute_file(file, h.ok(), h.failed()); },
+          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.execute_file(file))); }, true},
+         {"prepare_file()",
+          [](Db &db, Path const &file, Heard &h) { db.prepare_file("of_a_file", file, qb::pg::type_oid_sequence{}, h.ok(), h.failed()); },
+          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.prepare_file("of_a_file_awaited", file, {}))); }, false}}
+    };
+    for (Row const &row : rows) {
+        SCOPED_TRACE(row.name);
+        // Whole, past what one read takes: its last octets reach the server.
+        {
+            const std::string   text = "SELECT '" + std::string(20'000, 'X') + "\r\n\x1A the end'";
+            const StatementFile file(text);
+            TxSession           s;
+            Heard               heard;
+            row.call(s.db, file.path, heard);
+            ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
+            EXPECT_EQ(heard.ran, 1) << heard.what;
+            EXPECT_EQ(row.awaited(s.db, file.path), "");
+            if (row.runs) {
+                std::string upper = text;
+                for (char &c : upper)
+                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                EXPECT_TRUE(s.backend.read() == upper + " | " + upper) << s.backend.read().size() << " octets of " << 2 * upper.size() + 3;
+            }
+        }
+        // An empty file is an empty statement.
+        {
+            const StatementFile file("");
+            TxSession           s;
+            EXPECT_EQ(row.awaited(s.db, file.path), "");
+        }
+#ifndef _WIN32
+        // A pipe, which has no size: to the end its writer gives it.
+        {
+            const std::string   text = "SELECT '" + std::string(20'000, 'X') + "'";
+            const StatementFile name("");
+            const auto          fifo = name.path.string() + ".fifo";
+            ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+            TxSession   s;
+            std::thread writer{[&fifo, &text] {
+                std::ofstream(fifo, std::ios::binary) << text.substr(0, 5'000) << std::flush << text.substr(5'000);
+            }};
+            const auto  said = row.awaited(s.db, fifo);
+            writer.join();
+            std::filesystem::remove(fifo);
+            EXPECT_EQ(said, "");
+            if (row.runs) {
+                EXPECT_TRUE(s.backend.read() == text) << s.backend.read().size() << " octets of " << text.size();
+            }
+        }
+#endif
+        // A directory, which holds no statement: Windows refuses to open it, the others to read it.
+        {
+            TxSession  s;
+            Heard      heard;
+            const auto directory = std::filesystem::temp_directory_path();
+#ifdef _WIN32
+            const auto cannot = "Cannot open SQL file: " + directory.string();
+#else
+            const auto cannot = "Cannot read SQL file: " + directory.string() + ": " + std::generic_category().message(EISDIR);
+#endif
+            EXPECT_THROW(row.call(s.db, directory, heard), QueryFail);
+            EXPECT_EQ(heard.told, 1);
+            EXPECT_EQ(heard.what, "Error reading SQL file: " + cannot);
+            EXPECT_EQ(row.awaited(s.db, directory), cannot);
+            EXPECT_EQ(s.backend.read(), "");
+        }
+        if (!qb::test::global_allocation::replaced)
+            continue; // the sanitizer's runtime owns the global allocation functions: nothing can be refused
+        // Every allocation of the call refused in turn.
+        const StatementFile file(large());
+        TxSession           s;
+        Heard               heard;
+        int                 told_of_the_file = 0;
+        for (int nth = 0;; ++nth) {
+            heard.told         = 0;
+            bool       refused = false; // the call threw the file's error
+            bool       left    = false; // or what the statement's own memory threw
+            const bool on      = refused_at(
+                nth,
+                [&] {
+                    try {
+                        row.call(s.db, file.path, heard);
+                    } catch (QueryFail const &) {
+                        refused = true;
+                    }
+                },
+                &left);
+            if (!on)
+                break;
+            ASSERT_TRUE(refused || left) << "allocation " << nth << " was refused in the call and nobody was told";
+            ASSERT_EQ(heard.told, refused ? 1 : 0) << "allocation " << nth;
+            ASSERT_EQ(heard.ran, 0) << "allocation " << nth;
+            ASSERT_EQ(Waiting::on(s.db), 0u) << "allocation " << nth << ": the call threw, and its statement is queued";
+            told_of_the_file += refused;
+        }
+        EXPECT_GT(told_of_the_file, 0) << "the premise: the reading asks for memory";
+        ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
+        EXPECT_EQ(heard.ran, 1) << heard.what;
+        if (row.runs) {
+            EXPECT_EQ(s.backend.read(), large());
+        }
+    }
+}
+
 // The same of the calls a coroutine awaits: one that throws out of its co_await has queued nothing and holds nothing of the
 // connection -- no COPY is active, no BEGIN counted --, and its frame is resumed by nobody afterwards. A copy_in() or a
 // copy_out() refused before its statement left kept the connection's one COPY for ever, in 3.3.0 too (Huly QB-1283).
 TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
-    using Db            = qb::pg::tcp::database;
-    const auto the_file = std::filesystem::temp_directory_path() / ("startup_error_" + std::to_string(::getpid()) + "_a_statement.sql");
-    std::ofstream(the_file) << "SELECT 6";
-    const auto removed = qb::scope_guard([&the_file] {
-        std::error_code ignored;
-        std::filesystem::remove(the_file, ignored);
-    });
-    const auto each    = [&](char const *name, auto &&call_on) {
+    using Db = qb::pg::tcp::database;
+    const StatementFile the_file(large()); // read in more memory than a string holds in place
+    const auto          each = [&](char const *name, auto &&call_on) {
         SCOPED_TRACE(name);
         std::list<Ended> ended;
         TxSession        s;
@@ -17364,12 +17511,12 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
     });
     each("execute_file()", [&the_file](Db &db) {
         return [&db, &the_file] {
-            return db.execute_file(the_file);
+            return db.execute_file(the_file.path);
         };
     });
     each("prepare_file()", [&the_file](Db &db) {
         return [&db, &the_file] {
-            return db.prepare_file("f", the_file, {});
+            return db.prepare_file("f", the_file.path, {});
         };
     });
     each("with_transaction()", [](Db &db) {
