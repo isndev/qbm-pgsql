@@ -1835,6 +1835,12 @@ public:
             out += (out.empty() ? "" : " | ") + t;
         return out;
     }
+    /// The Query and the Parse messages read so far, each its type then its payload, whole.
+    [[nodiscard]] std::vector<std::string>
+    statements() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _statements;
+    }
     /// Whether a statement read so far contains `needle`: read()'s question without building its string, for a fact a
     /// coroutine polls once per yield (up to 65536 times in one turn of the loop).
     [[nodiscard]] bool
@@ -1930,6 +1936,10 @@ private:
             const char type = static_cast<char>(hdr[0]);
             if (type == 'X')
                 break;
+            if (type == 'Q' || type == 'P') {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _statements.push_back(type + std::string(body.begin(), body.end()));
+            }
             std::size_t at = 0;
             if (type == 'P') {
                 const std::string name = cstring(body, at);
@@ -2171,6 +2181,7 @@ private:
     mutable std::mutex       _mutex;
     std::vector<std::string> _texts;
     std::vector<std::string> _closed;
+    std::vector<std::string> _statements;
     std::thread              _thread;
 };
 
@@ -17462,18 +17473,32 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
     struct Row {
         char const                                      *name;
         std::function<void(Db &, Path const &, Heard &)> call;
-        std::function<std::string(Db &, Path const &)>   awaited; ///< what its reply told, empty for a success
-        bool                                             runs;    ///< the text is a query; else the statement of a Parse
+        std::function<std::string(Db &, Path const &)>   awaited;                  ///< what its reply told, empty for a success
+        char const                                      *name_sent, *name_awaited; ///< of the statement prepared; null, a query
+
+        /// The message the server receives for `text`: a Query, or a Parse with no type.
+        [[nodiscard]] std::string
+        message(char const *statement, std::string const &text) const {
+            return name_sent == nullptr ? 'Q' + text + '\0' : std::string{'P'} + statement + '\0' + text + '\0' + '\0' + '\0';
+        }
     };
     const auto told = [](auto reply) {
         return reply.ok() ? std::string{} : std::string{reply.error().what()};
     };
     const std::array<Row, 2> rows{
         {{"execute_file()", [](Db &db, Path const &file, Heard &h) { db.execute_file(file, h.ok(), h.failed()); },
-          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.execute_file(file))); }, true},
+          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.execute_file(file))); }, nullptr, nullptr},
          {"prepare_file()",
           [](Db &db, Path const &file, Heard &h) { db.prepare_file("of_a_file", file, qb::pg::type_oid_sequence{}, h.ok(), h.failed()); },
-          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.prepare_file("of_a_file_awaited", file, {}))); }, false}}
+          [&told](Db &db, Path const &file) { return told(qb::io::async::run_sync(db.prepare_file("of_a_file_awaited", file, {}))); },
+          "of_a_file", "of_a_file_awaited"}}
+    };
+    // The Query and the Parse messages the server received, octet for octet, and no other.
+    const auto received = [](TxSession &s, std::vector<std::string> const &expected) {
+        const auto got = s.backend.statements();
+        ASSERT_EQ(got.size(), expected.size());
+        for (std::size_t at = 0; at < got.size(); ++at)
+            EXPECT_TRUE(got[at] == expected[at]) << "message " << at << ": " << got[at].size() << " octets of " << expected[at].size();
     };
     for (Row const &row : rows) {
         SCOPED_TRACE(row.name);
@@ -17487,18 +17512,14 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
             EXPECT_EQ(heard.ran, 1) << heard.what;
             EXPECT_EQ(row.awaited(s.db, file.path), "");
-            if (row.runs) {
-                std::string upper = text;
-                for (char &c : upper)
-                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                EXPECT_TRUE(s.backend.read() == upper + " | " + upper) << s.backend.read().size() << " octets of " << 2 * upper.size() + 3;
-            }
+            received(s, {row.message(row.name_sent, text), row.message(row.name_awaited, text)});
         }
-        // An empty file is an empty statement.
+        // An empty file is an empty statement, sent.
         {
             const StatementFile file("");
             TxSession           s;
             EXPECT_EQ(row.awaited(s.db, file.path), "");
+            received(s, {row.message(row.name_awaited, "")});
         }
 #ifndef _WIN32
         // A pipe, which has no size: to the end its writer gives it.
@@ -17515,9 +17536,7 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             writer.join();
             std::filesystem::remove(fifo);
             EXPECT_EQ(said, "");
-            if (row.runs) {
-                EXPECT_TRUE(s.backend.read() == text) << s.backend.read().size() << " octets of " << text.size();
-            }
+            received(s, {row.message(row.name_awaited, text)});
         }
 #endif
         // A directory, which holds no statement: Windows refuses to open it, the others to read it.
@@ -17534,7 +17553,7 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             EXPECT_EQ(heard.told, 1);
             EXPECT_EQ(heard.what, "Error reading SQL file: " + cannot);
             EXPECT_EQ(row.awaited(s.db, directory), cannot);
-            EXPECT_EQ(s.backend.read(), "");
+            received(s, {});
         }
         if (!qb::test::global_allocation::replaced)
             continue; // the sanitizer's runtime owns the global allocation functions: nothing can be refused
@@ -17568,9 +17587,7 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
         EXPECT_GT(told_of_the_file, 0) << "the premise: the reading asks for memory";
         ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
         EXPECT_EQ(heard.ran, 1) << heard.what;
-        if (row.runs) {
-            EXPECT_EQ(s.backend.read(), large());
-        }
+        received(s, {row.message(row.name_sent, large())});
     }
 }
 
