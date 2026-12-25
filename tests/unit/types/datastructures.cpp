@@ -1510,3 +1510,30 @@ TYPED_TEST(ReplyError, IsTakenFromAnRvalueAndReadFromAnyOther) {
     EXPECT_EQ(taken.detail, std::string(200, 'd'));
     EXPECT_EQ(taken.detail.data(), text) << "the text was copied";
 }
+
+// A reply that holds no error -- a success, or one made of nothing -- has one to give all the same, 3.3.0's text: the same
+// object for every reply, whatever its type, read in place. A copy of it given away leaves it as it was (Huly QB-1284).
+TYPED_TEST(ReplyError, OfASuccessIsOneObjectEveryReplyShares) {
+    using R           = qb::pg::Reply<TypeParam>;
+    const auto worked = [] {
+        if constexpr (std::is_void_v<TypeParam>)
+            return R::success();
+        else
+            return R::success(TypeParam{});
+    };
+    auto reply = worked();
+    ASSERT_TRUE(reply.ok());
+    auto const *shared = &reply.error();
+    EXPECT_STREQ(shared->what(), "unknown error");
+    EXPECT_TRUE(shared->code.empty() && shared->detail.empty());
+    EXPECT_EQ(&reply.error(), shared) << "reading it made one";
+    const R    nothing;
+    const auto other = qb::pg::Reply<long>::success(1);
+    EXPECT_EQ(&nothing.error(), shared);
+    EXPECT_EQ(&other.error(), shared);
+    const auto taken = std::move(reply).error();
+    EXPECT_STREQ(taken.what(), "unknown error");
+    const auto again = worked();
+    EXPECT_EQ(&again.error(), shared);
+    EXPECT_STREQ(again.error().what(), "unknown error") << "given away, the shared one was emptied";
+}

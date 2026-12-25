@@ -80,7 +80,7 @@ do not choose the format — `as<T>()` reads it and dispatches correctly.
 
 `co_await` returns a `Reply<resultset>`. Check `reply.ok()` (or `if (reply)`), then take the rows with `reply.result()`.
 The `&&` overload (`std::move(reply).result()`) moves the value out; the `&` overload returns an lvalue reference (
-`pg_reply.h:83,92`).
+`pg_reply.h:84,93`).
 
 ```cpp
 <!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:106-107, :146-147 (co_await query: ok(), then result()) -->
@@ -124,10 +124,10 @@ The `result` here is borrowing. If you need the rows after this lambda returns, 
 ### From `await()` (blocking)
 
 For a blocking drain, pass the discard sentinels and call `await()`. The returned `status` is convertible to `bool`;
-`status.results()` returns the result set for that drain (`transaction.h:1282`).
+`status.results()` returns the result set for that drain (`transaction.h:1277`).
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1281-1284,1302 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1276-1279,1297 -->
 #include <qbm/pgsql/pgsql.h>
 
 auto st = db.execute("SELECT 1 AS x", qb::pg::discard_query, qb::pg::discard_error).await();
@@ -139,7 +139,7 @@ if (st) {
 
 `status::operator bool` is truthy only when the batch drained with no failed sub-result and
 `_error.sqlstate == sqlstate::unknown_code` (the success sentinel) — always test it before calling `results()` (
-`transaction.h:1271-1274`).
+`transaction.h:1266-1269`).
 
 ---
 

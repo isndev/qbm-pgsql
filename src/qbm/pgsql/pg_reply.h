@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -33,9 +34,9 @@ namespace qb::pg {
  */
 template <typename T>
 struct Reply {
-    bool            _ok{};                 ///< True when the result holds a value.
-    T               _value{};              ///< The payload (valid only when `_ok`).
-    error::db_error _err{"unknown error"}; ///< The error (valid only when `!_ok`).
+    bool                           _ok{};    ///< True when the result holds a value.
+    T                              _value{}; ///< The payload (valid only when `_ok`).
+    std::optional<error::db_error> _err{};   ///< The error, made by `failure()` alone: a success holds none.
 
     /**
      * @brief Build a successful result holding @p value.
@@ -58,8 +59,8 @@ struct Reply {
     [[nodiscard]] static Reply
     failure(error::db_error err) {
         Reply r;
-        r._ok  = false;
-        r._err = std::move(err);
+        r._ok = false;
+        r._err.emplace(std::move(err));
         return r;
     }
 
@@ -93,19 +94,21 @@ struct Reply {
         return std::move(_value);
     }
 
-    /// @return The stored database error (meaningful only when `!ok()`).
+    /// @return The stored database error (meaningful only when `!ok()`); of a success, an error that says nothing has
+    ///         failed, one object every reply shares: a success makes none.
     [[nodiscard]] error::db_error const &
     error() const & noexcept {
-        return _err;
+        return _err ? *_err : detail::no_error();
     }
 
     /**
      * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts.
+     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts. A
+     *         success has none to give: a copy of the shared one is made for it.
      */
     [[nodiscard]] error::db_error &&
     error() && noexcept {
-        return std::move(_err);
+        return std::move(_err ? *_err : _err.emplace(detail::no_error()));
     }
 
     // --- std::expected-style ergonomics (additive; the .ok()/.result()/.error()
@@ -165,13 +168,13 @@ struct Reply {
     [[nodiscard]] auto
     and_then(F &&f) const & {
         using R = std::invoke_result_t<F, T const &>;
-        return _ok ? std::forward<F>(f)(_value) : R::failure(_err);
+        return _ok ? std::forward<F>(f)(_value) : R::failure(error());
     }
     template <typename F>
     [[nodiscard]] auto
     and_then(F &&f) && {
         using R = std::invoke_result_t<F, T &&>;
-        return _ok ? std::forward<F>(f)(std::move(_value)) : R::failure(std::move(_err));
+        return _ok ? std::forward<F>(f)(std::move(_value)) : R::failure(std::move(*this).error());
     }
 
     /// Functor map: @p f takes the value and returns a plain `U`; the result is
@@ -180,25 +183,25 @@ struct Reply {
     [[nodiscard]] auto
     transform(F &&f) const & {
         using U = std::remove_cvref_t<std::invoke_result_t<F, T const &>>;
-        return _ok ? Reply<U>::success(std::forward<F>(f)(_value)) : Reply<U>::failure(_err);
+        return _ok ? Reply<U>::success(std::forward<F>(f)(_value)) : Reply<U>::failure(error());
     }
     template <typename F>
     [[nodiscard]] auto
     transform(F &&f) && {
         using U = std::remove_cvref_t<std::invoke_result_t<F, T &&>>;
-        return _ok ? Reply<U>::success(std::forward<F>(f)(std::move(_value))) : Reply<U>::failure(std::move(_err));
+        return _ok ? Reply<U>::success(std::forward<F>(f)(std::move(_value))) : Reply<U>::failure(std::move(*this).error());
     }
 
     /// Recover from error: @p f takes the db_error and returns a `Reply<T>`.
     template <typename F>
     [[nodiscard]] Reply
     or_else(F &&f) const & {
-        return _ok ? *this : std::forward<F>(f)(_err);
+        return _ok ? *this : std::forward<F>(f)(error());
     }
     template <typename F>
     [[nodiscard]] Reply
     or_else(F &&f) && {
-        return _ok ? std::move(*this) : std::forward<F>(f)(std::move(_err));
+        return _ok ? std::move(*this) : std::forward<F>(f)(std::move(*this).error());
     }
 };
 
@@ -207,8 +210,8 @@ struct Reply {
  */
 template <>
 struct Reply<void> {
-    bool            _ok{};                 ///< True when the operation succeeded.
-    error::db_error _err{"unknown error"}; ///< The error (valid only when `!_ok`).
+    bool                           _ok{};  ///< True when the operation succeeded.
+    std::optional<error::db_error> _err{}; ///< The error, made by `failure()` alone: a success holds none.
 
     /// @return A successful payload-less result (`ok() == true`).
     [[nodiscard]] static Reply
@@ -226,8 +229,8 @@ struct Reply<void> {
     [[nodiscard]] static Reply
     failure(error::db_error err) {
         Reply r;
-        r._ok  = false;
-        r._err = std::move(err);
+        r._ok = false;
+        r._err.emplace(std::move(err));
         return r;
     }
 
@@ -243,19 +246,21 @@ struct Reply<void> {
         return _ok;
     }
 
-    /// @return The stored database error (meaningful only when `!ok()`).
+    /// @return The stored database error (meaningful only when `!ok()`); of a success, an error that says nothing has
+    ///         failed, one object every reply shares: a success makes none.
     [[nodiscard]] error::db_error const &
     error() const & noexcept {
-        return _err;
+        return _err ? *_err : detail::no_error();
     }
 
     /**
      * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts.
+     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts. A
+     *         success has none to give: a copy of the shared one is made for it.
      */
     [[nodiscard]] error::db_error &&
     error() && noexcept {
-        return std::move(_err);
+        return std::move(_err ? *_err : _err.emplace(detail::no_error()));
     }
 
     /// @return True if the operation succeeded (alias for `ok()`).
@@ -268,13 +273,13 @@ struct Reply<void> {
     [[nodiscard]] auto
     and_then(F &&f) const {
         using R = std::invoke_result_t<F>;
-        return _ok ? std::forward<F>(f)() : R::failure(_err);
+        return _ok ? std::forward<F>(f)() : R::failure(error());
     }
     /// Recover from error: @p f takes the db_error and returns a `Reply<void>`.
     template <typename F>
     [[nodiscard]] Reply
     or_else(F &&f) const {
-        return _ok ? *this : std::forward<F>(f)(_err);
+        return _ok ? *this : std::forward<F>(f)(error());
     }
 };
 

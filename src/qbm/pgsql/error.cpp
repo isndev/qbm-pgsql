@@ -177,5 +177,19 @@ value_is_null::value_is_null(std::string const &field_name)
     : db_error("Value in field " + field_name + " is null") {}
 
 } // namespace error
+
+namespace detail {
+
+error::db_error const &
+no_error() noexcept {
+    static auto const &made = *new error::db_error{no_error_yet};
+    return made;
+}
+
+namespace {
+[[maybe_unused]] auto const &made_at_load = no_error(); // no reply is the first to ask for its text
+} // namespace
+
+} // namespace detail
 } // namespace pg
 } // namespace qb

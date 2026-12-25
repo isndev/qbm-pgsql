@@ -554,5 +554,19 @@ public:
 };
 
 } // namespace error
+
+namespace detail {
+
+/// What a transaction's and a connection's error() hold when nothing has failed: the text every site that makes or
+/// resets one writes -- a Transaction made, its await() done, an error chain restored, a connection's link installed or
+/// prepared again --, one constant, so nothing that reads it can drift from the reset (Huly QB-1283).
+inline constexpr char const no_error_yet[] = "unknown error";
+
+/// The error of a `Reply` that holds none, `no_error_yet` its text: one object for the process, made as it loads and never
+/// destroyed, that a reply reads in place. Made by each reply, its text was an allocation an answer: refused, it left the
+/// coroutine that awaited a success suspended for ever, in 3.3.0 too (Huly QB-1284).
+[[nodiscard]] error::db_error const &no_error() noexcept;
+
+} // namespace detail
 } // namespace pg
 } // namespace qb

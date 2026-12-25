@@ -47,7 +47,7 @@ stateDiagram-v2
 
 ### One object, two queues
 
-<!-- src: src/qbm/pgsql/transaction.h:171-176, src/qbm/pgsql/transaction.cpp:277-308,360-383 -->
+<!-- src: src/qbm/pgsql/transaction.h:166-171, src/qbm/pgsql/transaction.cpp:277-308,360-383 -->
 
 `Transaction` holds:
 
@@ -66,7 +66,7 @@ flowchart TB
 ```
 
 A command (lifecycle unit) pushes one or more queries (wire units). `Transaction` is **non-copyable and non-movable** —
-the default, copy, and move constructors and assignment operators are all deleted (`src/qbm/pgsql/transaction.h:387-395`). Hold it
+the default, copy, and move constructors and assignment operators are all deleted (`src/qbm/pgsql/transaction.h:382-390`). Hold it
 by reference or pointer; never by value.
 
 ### The loop drives completion
@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:486-623, src/qbm/pgsql/transaction.h:1234-1290 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:486-623, src/qbm/pgsql/transaction.h:1229-1285 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -282,14 +282,15 @@ nothing queued made during a later handshake reports the earlier drain's failure
 
 ### `Reply<T>` (coroutine results)
 
-<!-- src: src/qbm/pgsql/pg_reply.h:29-109,205-209 -->
+<!-- src: src/qbm/pgsql/pg_reply.h:30-112,208-212 -->
 
 Coroutine overloads return `pg_reply_awaiter<T>`; awaiting one yields `qb::pg::Reply<T>`:
 
 - `r.ok()` / `if (r)` — success flag.
 - `r.result()` — the value (`resultset` for queries, `PreparedQuery` for `prepare`); `Reply<void>` carries no value (
   used by `notify`, `listen`, and `with_transaction` over `task<void>` bodies).
-- `r.error()` — `qb::pg::error::db_error` on failure.
+- `r.error()` — `qb::pg::error::db_error` on failure. A success makes none: its `error()` is one object every reply
+  shares, whose text is `unknown error`.
 
 Coroutine results are delivered through `resultset::deep_snapshot()`, so a `Reply<resultset>` owns a deep copy that
 stays valid after the transaction's transient buffers are reused.
@@ -360,7 +361,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1183-1211, src/qbm/pgsql/commands.h:669-701,866-900 -->
+<!-- src: src/qbm/pgsql/transaction.h:1178-1206, src/qbm/pgsql/commands.h:669-701,866-900 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -556,7 +557,7 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:272-279,289-291, src/qbm/pgsql/transaction.h:484-487 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:272-279,289-291, src/qbm/pgsql/transaction.h:479-482 -->
 
 ---
 
@@ -654,7 +655,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1156-1181, src/qbm/pgsql/commands.h:1712-1720, src/qbm/pgsql/queries.h:624-657 -->
+<!-- src: src/qbm/pgsql/transaction.h:1151-1176, src/qbm/pgsql/commands.h:1712-1720, src/qbm/pgsql/queries.h:624-657 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -689,7 +690,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:935-999; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:396-413,4751-4756,6251-6540 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:930-994; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:396-413,4751-4756,6251-6540 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 

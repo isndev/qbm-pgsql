@@ -17776,8 +17776,8 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
 // The queue itself may be what cannot grow. A fluent callback, a coroutine's sync point run as their node goes: destroyed by
 // the call that threw, the node ran the callback the program was told would not be, and scheduled the frame the exception
 // had just left. Over more calls than one buffer of the queue holds, behind a statement in flight; then on a handle with
-// no connection, where the refusal's text is what cannot be made (Huly QB-1283). A coroutine whose own answer cannot be
-// allocated is told nothing, as in 3.3.0: not held here.
+// no connection, where the refusal's text is what cannot be made (Huly QB-1283). A point's answer is a success, which asks
+// for no memory: the coroutine is told, where 3.3.0 left it suspended for ever (Huly QB-1284).
 TEST(PgsqlStartupError, ACallTheQueueCannotGrowForRunsNothing) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
@@ -17887,6 +17887,8 @@ TEST(PgsqlStartupError, ACallTheQueueCannotGrowForRunsNothing) {
         EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return e.resumed_after != 0; }), 0)
             << "a frame whose co_await threw was resumed";
         EXPECT_GT(told(), calls) << "the last point, nothing refused, on the handle with no connection";
+        EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return e.ends == 0; }), 0)
+            << "a coroutine left suspended: its answer was refused, and nobody told it";
         EXPECT_EQ(std::count_if(ended.begin(), ended.end(), [](Ended const &e) { return e.ends > 1 || (e.threw && e.ok); }), 0)
             << "a point told twice, or told and refused";
     }
