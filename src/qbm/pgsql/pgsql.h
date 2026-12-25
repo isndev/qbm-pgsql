@@ -552,10 +552,7 @@ public:
     [[nodiscard]] pg_reply_awaiter<resultset>
     execute(std::string_view sql) {
         return admitted<resultset>([sql = std::string(sql)](Transaction &root, pg_coro_complete<resultset> complete) {
-            root.execute(
-                std::string_view(sql),
-                [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-                [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+            root.execute(std::string_view(sql), answers_with_rows(complete), answers_with_error(complete));
         });
     }
 
@@ -573,12 +570,7 @@ public:
     prepare(std::string_view name, std::string_view sql, type_oid_sequence types = {}) {
         return admitted<PreparedQuery>([n = std::string(name), q = std::string(sql),
                                         t = std::move(types)](Transaction &root, pg_coro_complete<PreparedQuery> complete) mutable {
-            root.prepare(
-                std::string_view(n), std::string_view(q), std::move(t),
-                [complete](Transaction &, PreparedQuery const &pq) mutable {
-                    complete(::qb::pg::Reply<PreparedQuery>::success(PreparedQuery{pq}));
-                },
-                [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<PreparedQuery>::failure(e)); });
+            root.prepare(std::string_view(n), std::string_view(q), std::move(t), answers_with_query(complete), answers_with_error(complete));
         });
     }
 
@@ -587,10 +579,7 @@ public:
     execute(std::string_view name, QueryParams &&params) {
         return admitted<resultset>(
             [n = std::string(name), p = std::move(params)](Transaction &root, pg_coro_complete<resultset> complete) mutable {
-                root.execute(
-                    std::string_view(n), std::move(p),
-                    [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-                    [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+                root.execute(std::string_view(n), std::move(p), answers_with_rows(complete), answers_with_error(complete));
             });
     }
 
@@ -2811,7 +2800,7 @@ private:
             };
             auto failure = [this, owner, complete](error::db_error const &err) mutable {
                 finish_copy(owner);
-                complete(::qb::pg::Reply<resultset>::failure(err));
+                complete(::qb::pg::Reply<resultset>::failure(copy_error(err)));
             };
             using Command = ResultQuery<decltype(success), decltype(failure)>;
             auto command  = std::make_unique<Command>(this, std::move(sql), std::move(success), std::move(failure));

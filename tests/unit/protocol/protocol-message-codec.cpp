@@ -922,8 +922,12 @@ TEST(ProtocolNoticeMessage, DecodesEveryErrorFieldIntoTheSharedStruct) {
     const error::db_error sliced = err; // the base keeps them: they live in the shared struct
     EXPECT_EQ(sliced.server_fields(), err.server_fields());
     EXPECT_EQ(sliced.constraint_name(), "t_pkey");
+    // Its message too, which no copy asks memory for: MSVC's std::exception copies its own text, and drops it when that
+    // memory is refused.
+    EXPECT_EQ(static_cast<void const *>(sliced.what()), sliced.server_fields()->message.c_str());
 
     const error::client_error local{"local"};
+    EXPECT_STREQ(local.what(), "local");
     EXPECT_EQ(local.server_fields(), nullptr);
     EXPECT_TRUE(local.hint().empty());
     EXPECT_TRUE(local.routine().empty());

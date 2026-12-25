@@ -1770,7 +1770,7 @@ struct Wish {
     std::string force_error_detail   = {};                   ///< and its detail
     /// That ERROR ends the block (a COMMIT that ran and failed: Z:I).
     bool error_ends_block = false;
-    /// A FETCH answered with one row (a column `g`, the value 1), as a cursor's batch.
+    /// A FETCH, or a SELECT of a simple query, answered with one row (a column `g`, the value 1).
     bool one_row = false;
     /// A later statement of the string (its second) answers an ERROR with this code -- a cancel landing between two
     /// statements of one simple query.
@@ -1785,8 +1785,10 @@ class TxResponder {
 public:
     using Rule = std::function<Wish(std::string const &text, int index)>;
 
-    explicit TxResponder(Rule rule = {})
-        : _rule(std::move(rule)) {
+    /// `parsed`, when it is given, is asked at each Parse with its text as sent: of what it wishes, the forced ERROR is read.
+    explicit TxResponder(Rule rule = {}, Rule parsed = {})
+        : _rule(std::move(rule))
+        , _parsed(std::move(parsed)) {
         _listening = _listener.listen_v4(0, "127.0.0.1") == qb::io::SocketStatus::Done;
         if (!_listening)
             return;
@@ -1950,7 +1952,13 @@ private:
                     skip_to_sync = true;
                     continue;
                 }
-                statements[name] = cstring(body, at);
+                const std::string text = cstring(body, at);
+                if (const Wish w = _parsed ? _parsed(text, index) : Wish{}; !w.force_error_code.empty()) {
+                    add(error_response("ERROR", w.force_error_code, w.force_error_text, w.force_error_detail));
+                    skip_to_sync = true;
+                    continue;
+                }
+                statements[name] = text;
                 add(backend_msg('1', {}));
                 continue;
             }
@@ -2106,7 +2114,7 @@ private:
                     } else if (starts("CLOSE ")) {
                         cursors.erase(statement.substr(statement.rfind(' ') + 1));
                         tag = "CLOSE CURSOR";
-                    } else if (w.one_row && starts("FETCH")) {
+                    } else if (w.one_row && (starts("FETCH") || (type == 'Q' && starts("SELECT")))) {
                         auto put_i16 = [](std::vector<std::uint8_t> &b, std::uint16_t v) {
                             b.push_back(static_cast<std::uint8_t>(v >> 8));
                             b.push_back(static_cast<std::uint8_t>(v & 0xff));
@@ -2127,7 +2135,7 @@ private:
                         const auto d = backend_msg('T', description), r = backend_msg('D', row);
                         answers.insert(answers.end(), d.begin(), d.end());
                         answers.insert(answers.end(), r.begin(), r.end());
-                        tag = "FETCH 1";
+                        tag = starts("FETCH") ? "FETCH 1" : "SELECT 1";
                     }
                     if (!code.empty() && in_txn)
                         failed = true;
@@ -2172,7 +2180,7 @@ private:
         return qb::pg::test::fake::backend_msg('Z', {static_cast<std::uint8_t>(status)});
     }
 
-    Rule                     _rule;
+    Rule                     _rule, _parsed;
     qb::io::tcp::listener    _listener;
     bool                     _listening = false;
     std::string              _dsn;
@@ -16189,6 +16197,7 @@ struct Asked {
     std::size_t sizes[8] = {};                    ///< what the first of them asked for
     std::size_t past = 0, pasts = 0;              ///< how many asked for more than `past`, when it is given
     std::size_t past_sizes[256] = {};             ///< what each of them asked for
+    std::size_t ready           = 0;              ///< nothing is counted once this many coroutines are ready, when it is given
 };
 inline thread_local bool  counting = false;
 inline thread_local Asked asked;
@@ -16251,7 +16260,9 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
     if (bytes == sizeof(std::_Container_proxy))
         return true;
 #endif
-    if (startup_error_test::counting) {
+    if (startup_error_test::counting
+        && (startup_error_test::asked.ready == 0
+            || qb::io::async::CoroutineScheduler::current().pending_count() < startup_error_test::asked.ready)) {
         ++startup_error_test::asked.calls;
         startup_error_test::asked.bytes += bytes;
         if (bytes > startup_error_test::asked.largest)
@@ -17558,6 +17569,216 @@ TEST(PgsqlStartupError, AUnitEndsItsBlockBeforeItCopiesTheAnswer) {
     }
 }
 
+namespace startup_error_test {
+
+/// How many statements a form had answered, whether the window behind one of them was opened, what was refused there.
+struct Window {
+    int  answers = 0;
+    bool opened = false, refused = false, link_lost = false;
+};
+
+/// `form` on a connection of its own, the allocation number `nth` refused behind the answer number `at`: from that answer
+/// taken off the connection's queue to its coroutine ready in the scheduler, or to the scheduler's next turn if none is.
+/// `ends_the_link`: what is refused there may be the memory of the statement's next message, which its answer sends.
+template <typename Form>
+Window
+refused_behind(int at, int nth, Form const &form, TxResponder &backend, bool ends_the_link, Ended &ended, qb::pg::error::db_error &told) {
+    Window                window;
+    qb::pg::tcp::database db;
+    const auto            close = [&window] {
+        if (std::exchange(counting, false))
+            window.refused = std::exchange(refuse, 0) == 0;
+        spare = 0;
+    };
+    EXPECT_TRUE(backend.listening());
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    db.on_query_complete([&](qb::pg::query_info const &) {
+        if (window.answers++ != at)
+            return;
+        window.opened = true;
+        at_the_next_turn(close);
+        asked       = {};
+        asked.ready = qb::io::async::CoroutineScheduler::current().pending_count() + 1;
+        asked.below = ~std::size_t{0};
+        spare       = nth;
+        refuse      = 1;
+        counting    = true;
+    });
+    form(db, ended, told);
+    EXPECT_TRUE(qb::pg::test::pump_until([&ended] { return ended.ends == 1; }, 2s)) << "never resumed";
+    close();
+    db.on_query_complete(nullptr);
+    if (ended.ends == 1) {
+        window.link_lost = window.refused && !db.is_connected();
+        EXPECT_TRUE(ends_the_link || !window.link_lost);
+        std::list<Ended> others;
+        EXPECT_TRUE(window.link_lost || goes_on(db, others));
+        EXPECT_EQ(ended.ends, 1);
+        db.disconnect();
+    }
+    return window;
+}
+
+/// A statement about a savepoint that the block holds.
+template <typename Member>
+qb::io::async::task<void>
+past_a_savepoint(qb::pg::detail::Transaction &tr, Member statement) {
+    (void) co_await tr.savepoint("wrong_once_kept");
+    (void) co_await (tr.*statement)("wrong_once_kept");
+}
+
+} // namespace startup_error_test
+
+// Once a statement's answer is off the connection's queue, nobody but its callback tells the coroutine that awaits it: an
+// allocation refused from there on is told as the statement's failure, or was not asked for. A BEGIN's empty resultset, and
+// the copy of a failure's texts, were asked for there: refused, the unit of work, or the statement, was suspended for ever, its
+// connection's queue going on. Every form of statement, answered and failed, each allocation of that window refused in turn,
+// behind each answer of the form: one resumption, and the connection goes on -- but where it is the statement's next message
+// that is refused its memory, which ends the link, told all the same. A failure tells the server's own words, whatever was
+// refused; an answer that brings no row, no count and no name asks for nothing: a COMMIT accepted is a success (Huly QB-1284).
+TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefused) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    using Db                          = qb::pg::tcp::database;
+    using Tx                          = qb::pg::detail::Transaction;
+    using Told                        = qb::pg::error::db_error;
+    struct Row {
+        char const                                *name;
+        std::function<void(Db &, Ended &, Told &)> form;
+        bool                                       one;       ///< a single statement: its answer is the form's
+        std::set<int>                              brings;    ///< its answers that bring what is kept: rows, a count, a name
+        bool                                       prepares;  ///< the server refuses it as it is prepared
+        bool                                       two_steps; ///< its first answer sends its second message
+    };
+    const auto whole = [](auto call) {
+        return [call](Db &db, Ended &ended, Told &told) {
+            unit_ended([call, &db] { return call(db); }, ended, told);
+        };
+    };
+    const auto in_a_unit = [](auto statement) { // its body tells how the statement ended, then goes on
+        return [statement](Db &db, Ended &ended, Told &told) {
+            unit_ended(
+                [statement, &db] {
+                    return qb::pg::with_transaction(db, [statement](Tx &tr) -> qb::io::async::task<void> { (void) co_await statement(tr); });
+                },
+                ended, told);
+        };
+    };
+    static const StatementFile file("SELECT WRONG_COL FROM a_file");
+    static const std::string   value = "a value"; // the task of query() keeps a reference to it
+    const std::vector<Row>     rows{
+        {"execute(), a row", whole([](Db &db) { return db.execute("SELECT wrong_col"); }), true, {0}, false, false},
+        {"execute(), no row", whole([](Db &db) { return db.execute("INSERT INTO t (wrong_col) VALUES (99)"); }), true, {0}, false, false},
+        {"query() with a parameter", whole([](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }), false, {1}, false, true},
+        {"query() with a parameter, prepared",
+         whole([](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }),
+         false,
+         {1},
+         true,
+         true},
+        {"prepare()", whole([](Db &db) { return db.prepare(kPrepared, "SELECT wrong_col"); }), true, {0}, true, false},
+        {"execute_file()", whole([](Db &db) { return db.execute_file(file.path); }), true, {0}, false, false},
+        {"prepare_file()", whole([](Db &db) { return db.prepare_file(kPrepared, file.path); }), true, {0}, true, false},
+        {"listen()", whole([](Db &db) { return db.listen("a_wrong_channel_longer_than_a_string_holds"); }), true, {0}, false, false},
+        {"unlisten()", whole([](Db &db) { return db.unlisten("a_wrong_channel_longer_than_a_string_holds"); }), true, {}, false, false},
+        {"notify()", whole([](Db &db) { return db.notify("a_wrong_channel_longer_than_a_string_holds"); }), true, {}, false, false},
+        {"copy_out()", whole([](Db &db) { return db.copy_out("COPY wrong_col TO STDOUT", [](std::string_view) {}); }), true, {0}, false, false},
+        {"copy_in()", whole([](Db &db) { return db.copy_in("COPY wrong_col FROM STDIN", std::string("1\n")); }), true, {0}, false, false},
+        {"with_transaction()", in_a_unit([](Tx &tr) { return tr.execute("SELECT wrong_col"); }), false, {1}, false, false},
+        {"savepoint()", in_a_unit([](Tx &tr) { return tr.savepoint("wrong"); }), false, {}, false, false},
+        {"rollback_savepoint()", in_a_unit([](Tx &tr) { return past_a_savepoint(tr, &Tx::rollback_savepoint); }), false, {}, false, false},
+        {"release_savepoint()", in_a_unit([](Tx &tr) { return past_a_savepoint(tr, &Tx::release_savepoint); }), false, {}, false, false},
+        {"commit()", in_a_unit([](Tx &tr) { return tr.commit(); }), false, {}, false, false},
+        {"rollback()", in_a_unit([](Tx &tr) { return tr.rollback(); }), false, {}, false, false},
+        {"query_stream()",
+         whole([](Db &db) { return db.query_stream("SELECT wrong_col", 1, [](auto const &) {}); }),
+         false,
+         {2, 3},
+         false,
+         false}
+    };
+    const auto behind_each_answer = [](Row const &row, bool fails) {
+        SCOPED_TRACE(std::string{row.name} + (fails ? ", failed" : ", answered"));
+        const auto refused_by_the_server = [fails](Wish &w, std::string const &text) {
+            const bool is_wrong = text.find("WRONG") != std::string::npos || text.find("wrong") != std::string::npos;
+            if (fails && is_wrong && text.rfind("SAVEPOINT \"WRONG_ONCE_KEPT", 0) != 0) {
+                w.force_error_code   = "42703";
+                w.force_error_text   = "column \"wrong_col\" of a relation with a long name does not exist";
+                w.force_error_detail = std::string(300, 'd');
+            }
+        };
+        for (int at = 0;; ++at) {
+            bool opened = true;
+            for (int nth = 0;; ++nth) {
+                SCOPED_TRACE("answer " + std::to_string(at) + ", allocation " + std::to_string(nth));
+                Ended       ended;
+                Told        told{"nothing"};
+                int         fetches = 0;
+                TxResponder backend(
+                    [&](std::string const &text, int) {
+                        Wish w;
+                        w.one_row = text.rfind("SELECT", 0) == 0 || (text.rfind("FETCH", 0) == 0 && ++fetches % 2 == 1);
+                        refused_by_the_server(w, text);
+                        return w;
+                    },
+                    [&](std::string const &text, int) {
+                        Wish w;
+                        if (row.prepares)
+                            refused_by_the_server(w, text);
+                        return w;
+                    });
+                const Window window = refused_behind(at, nth, row.form, backend, row.two_steps && at == 0, ended, told);
+                opened              = window.opened;
+                ASSERT_EQ(ended.ends, 1);
+                EXPECT_FALSE(ended.threw);
+                if (window.link_lost) {
+                    EXPECT_FALSE(ended.ok);
+                } else if (row.one && fails) {
+                    EXPECT_FALSE(ended.ok);
+                    EXPECT_STREQ(told.what(), "column \"wrong_col\" of a relation with a long name does not exist");
+                    EXPECT_EQ(told.sqlstate, qb::pg::sqlstate::undefined_column);
+                    EXPECT_EQ(told.severity, "ERROR");
+                    EXPECT_EQ(told.code, "42703");
+                    ASSERT_NE(told.server_fields(), nullptr);
+                    EXPECT_EQ(told.server_fields()->detail, std::string(300, 'd'));
+                } else if (row.one && window.refused) {
+                    EXPECT_FALSE(ended.ok);
+                    EXPECT_STREQ(told.what(), std::bad_alloc{}.what());
+                } else if (!fails && !window.refused) {
+                    EXPECT_TRUE(ended.ok) << told.what();
+                }
+                if (!window.refused) {
+                    if (!fails && row.brings.count(at) == 0 && !(row.two_steps && at == 0)) {
+                        EXPECT_EQ(nth, 0) << "an answer that brings nothing asked for memory";
+                    }
+                    break;
+                }
+                ASSERT_LT(nth, 60);
+            }
+            if (!opened) {
+                EXPECT_GT(at, 0) << "the premise: the form has a statement answered";
+                break;
+            }
+        }
+    };
+    for (Row const &row : rows)
+        for (bool const fails : {false, true})
+            behind_each_answer(row, fails);
+}
+
+// The count of the rows a statement changed is what its answer brings a coroutine, with no row beside it: it reaches it.
+TEST(PgsqlStartupError, TheCountOfTheRowsChangedReachesTheCoroutine) {
+    TxResponder           backend;
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(backend.listening());
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto reply = qb::io::async::run_sync(db.execute("INSERT INTO t VALUES (1)"));
+    ASSERT_TRUE(reply.ok()) << reply.error().what();
+    EXPECT_EQ(reply.result().rows_affected(), 1);
+    db.disconnect();
+}
+
 // What that rests on, with no server: a unit's wait takes the answer it was given without one allocation, its error moved to
 // where the unit keeps it, or left where nobody is to be told. A reply handed on and its error copied, as a statement's
 // own awaiter would have it, asks for each of the error's texts.
@@ -17606,6 +17827,11 @@ TEST(PgsqlStartupError, AUnitsWaitTakesItsAnswerWithoutAnAllocation) {
               }),
               0u)
         << "the premise: a copy of that error is counted";
+    Reply failed  = Reply::failure(qb::pg::error::db_error{what, "ERROR", "40001", detail});
+    Reply success = Reply::success(qb::pg::resultset{});
+    EXPECT_EQ(counted([&] { copied.emplace(std::move(failed).error()); }), 0u) << "a failure's error, taken";
+    EXPECT_EQ(copied->detail, detail);
+    EXPECT_EQ(counted([&] { copied.emplace(std::move(success).error()); }), 0u) << "a success's";
 }
 
 // The unit calls its own functions, whatever the program's namespace declares: a body whose class lives beside functions of

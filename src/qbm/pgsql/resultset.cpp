@@ -261,21 +261,34 @@ resultset::const_field_iterator::advance(difference_type distance) {
 //----------------------------------------------------------------------------
 // resultset implementation - Core functionality for PostgreSQL result set handling
 //----------------------------------------------------------------------------
-resultset::resultset()
-    : pimpl_(std::make_shared<detail::result_impl>()) {}
+namespace {
+/// What a resultset no statement filled reads: no row, no column. One object for each image that links the module, never
+/// destroyed, that nothing writes once it is made -- the names' cache, built at the first lookup, is built here --, whatever
+/// the threads that read it.
+detail::result_impl const &
+no_rows() noexcept {
+    static auto const &made = []() -> detail::result_impl const & {
+        auto const &none = *new detail::result_impl{};
+        static_cast<void>(none.column_index_of({}));
+        return none;
+    }();
+    return made;
+}
+[[maybe_unused]] auto const &no_rows_made = no_rows(); // used here, as the image is initialized: no answer is the first to ask
+} // namespace
 
-// Borrowing constructor: wrap the caller-owned pointer with a no-op deleter so
-// this resultset observes the live result_impl without taking ownership (used
-// to pass the in-flight row buffer to a synchronous on_success callback).
-resultset::resultset(result_impl_ptr impl)
-    : pimpl_(std::shared_ptr<const detail::result_impl>(impl, [](const detail::result_impl *) {})) {}
+// Neither owns what it reads, and neither allocates: a shared_ptr of no owner that points at it.
+resultset::resultset() noexcept
+    : pimpl_(std::shared_ptr<const detail::result_impl>{}, &no_rows()) {}
+
+resultset::resultset(result_impl_ptr impl) noexcept
+    : pimpl_(std::shared_ptr<const detail::result_impl>{}, impl) {}
 
 resultset
 resultset::deep_snapshot() const {
-    if (!pimpl_)
-        return resultset();
-    resultset snap; // owns a fresh result_impl
-    snap.pimpl_ = std::make_shared<detail::result_impl>(pimpl_->clone_snapshot());
+    resultset snap; // what an answer of no column, no row and no count reads as: nothing is asked for it
+    if (pimpl_ && (!pimpl_->row_description().empty() || !pimpl_->empty() || pimpl_->rows_affected() != 0))
+        snap.pimpl_ = pimpl_->snapshot();
     return snap;
 }
 

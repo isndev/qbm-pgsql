@@ -10,9 +10,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 ### Added
 
 - **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).**
-  `std::move(reply).error()` is an `error::db_error &&`: taking it allocates nothing, where a copy copies its texts.
-  `reply.error()` is the `const &` it was. `auto const &e = (co_await db.execute(sql)).error();` dangles as before: name
-  the reply first.
+  `std::move(reply).error()` is an `error::db_error`, moved out: taking it allocates nothing, where a copy copies its
+  texts, and `auto const &e = (co_await db.execute(sql)).error();`, which named an object already destroyed, keeps it.
+  `reply.error()` is the `const &` it was. `&Reply<T>::error` names two functions now: name the type of the pointer.
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding` is an
   enumeration, `channel_binding_mode`, as `ssl_verify` is `ssl_verify_mode`: `disable` never binds (SCRAM-SHA-256, gs2
   `n,,`) -- the way to a server whose TLS certificate gives no end-point hash (an Ed25519 certificate), which 3.4's
@@ -101,6 +101,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **`Reply::_err` holds an error only where there is one (Huly QB-1284).** The member a program could read beside
+  `error()` is a `std::optional<error::db_error>`: `r._err.code` no longer compiles. `r.error().code` reads what it did.
 - **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
   `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and `with_transaction` copy a
   callable given by name, as `std::thread` and `std::bind` do, and move in one given as a temporary or by `std::move`
@@ -890,11 +892,20 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   or the loop's handler, with nobody told, and the connection's next session sent the statements queued on the one before;
   under a completion callback the process ended. 3.3.0 allocates at the same places. Now the two texts are made with the
   process's first connection, the two settings are kept as the server reports them, an error whose copy is refused keeps
-  its message and its SQLSTATE, and where the drain cannot make its queues it tells the statements where they stand -- an
-  `await()` made under one of those callbacks is then refused while any is left. A coroutine is told through a `Reply` made
-  for it: that allocation refused, that coroutine alone is not told, as in 3.3.0. Case
+  its message, its SQLSTATE and the server's fields, and where the drain cannot make its queues it tells the statements
+  where they stand -- an `await()` made under one of those callbacks is then refused while any is left. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
+- **A statement answered resumes the coroutine that awaits it, whatever allocation is refused (Huly QB-1284).** The answer
+  was off the connection's queue, and what tells it to the coroutine asked for memory: a copy of the error's texts, an
+  empty result set for a unit's BEGIN. Refused there, nobody told that coroutine, which waited for ever, the statements
+  behind it answered. 3.3.0 reads the same (not run there). A server's error handed on keeps its message, its SQLSTATE
+  and its fields whatever is refused; the rows, the count of the rows changed, the prepared query are still copied, and a
+  copy refused is the statement's failure, `std::bad_alloc` its text; an answer that brings none of these -- a BEGIN, a
+  COMMIT, a SAVEPOINT, a NOTIFY -- asks for nothing, so that a COMMIT accepted is never told as a failure. A
+  default-constructed `resultset` allocates nothing either. Case (`tests/system/connection/startup-error.cpp`):
+  `AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefused`, every form of statement, answered and failed, each
+  allocation refused in turn.
 - **An error made at namespace scope has its SQLSTATE (Huly QB-1284).** An `error::client_error`, or any `db_error` given a
   code, looked its code up in a table the module makes as it loads. Made by a program before that table was, `sqlstate`
   read `unknown_code` with libstdc++, and the process ended on an invalid read with MSVC. The table is a constant now.

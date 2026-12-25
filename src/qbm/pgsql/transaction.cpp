@@ -71,18 +71,6 @@ Transaction::result(bool value) {
         hook_forget_found_cause(hook_key{}); // the root's result made true: its found cause goes with the failure (QB-1283)
 }
 
-error::db_error
-copy_error(error::db_error const &why) noexcept {
-    try {
-        return why;
-    } catch (std::bad_alloc const &) {
-        error::db_error bare{end_words::get().lost};
-        static_cast<std::runtime_error &>(bare) = why; // shares the text: nothing asked for
-        bare.sqlstate                           = why.sqlstate;
-        return bare;
-    }
-}
-
 void
 Transaction::note_failure_() noexcept {
     note_failure_(_error);
@@ -157,7 +145,7 @@ Transaction::fail(error::db_error const &err) {
     _result = false;
     for (auto *node = this; node; node = node->_parent) {
         node->keep_error_(); // on the connection's root: the owner's word, put back at the session's end (keep_error_())
-        node->_error    = err;
+        node->_error    = copy_error(err);
         node->_reported = false; // a new word: no await() reported it
     }
     note_failure_up_(err); // every node it fails -- a block's abort mark --, before what it refuses is told

@@ -24,6 +24,7 @@
  */
 #pragma once
 
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -60,9 +61,9 @@ public:
     result_impl &operator=(result_impl &) = default;
 
     /**
-     * @brief Deep copy of description, rows, and command tag (row_data is move-only at type level).
+     * @brief Deep copy of description, rows, and command tag (row_data is move-only at type level), made where it stays.
      */
-    [[nodiscard]] result_impl clone_snapshot() const;
+    [[nodiscard]] std::shared_ptr<result_impl const> snapshot() const;
 
     /// Move assignment operator
     result_impl &operator=(result_impl &&) = default;

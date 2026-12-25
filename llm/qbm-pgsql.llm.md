@@ -462,7 +462,7 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-576; src/qbm/pgsql/type_converter.cpp:901-974,1107-1130; src/qbm/pgsql/type_converter.h:1806-1850 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:464-589; src/qbm/pgsql/type_converter.cpp:901-974,1107-1130; src/qbm/pgsql/type_converter.h:1806-1850 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -589,8 +589,8 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 8,000 or more fail locally before SQL is queued. The failure is `error::client_error`
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
-(`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:144-155`,
-`src/qbm/pgsql/commands.h:1628-1646,2087-2089`).
+(`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:145-156`,
+`src/qbm/pgsql/commands.h:1629-1647,2059-2061`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -672,7 +672,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2738-2777,2785-2802,4077-4093,5203-5211)_
+_(src/qbm/pgsql/pgsql.h:2727-2766,2774-2791,4066-4082,5192-5200)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -745,7 +745,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5618-5629`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:5607-5618`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -1087,7 +1087,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   BYTEA uses `\x` hex, SQL NULL becomes JSON null and supported binary arrays retain
   up to six dimensions and NULL elements. If any lower bound differs from 1,
   all bounds precede the literal (`[1:2][0:1]={{1,NULL},{3,4}}`). Unsupported binary OIDs throw.
-  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:673-688 -->
+  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:686-701 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

@@ -45,10 +45,7 @@ struct Reply {
      */
     [[nodiscard]] static Reply
     success(T value) {
-        Reply r;
-        r._ok    = true;
-        r._value = std::move(value);
-        return r;
+        return Reply{true, std::move(value), std::nullopt};
     }
 
     /**
@@ -102,13 +99,13 @@ struct Reply {
     }
 
     /**
-     * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts. A
-     *         success has none to give: a copy of the shared one is made for it.
+     * @brief Take the error out of an rvalue result (meaningful only when `!ok()`).
+     * @return The stored error, moved: nothing is allocated, where a copy copies its texts. Of a success, which stays
+     *         as it is, a copy of the shared one.
      */
-    [[nodiscard]] error::db_error &&
+    [[nodiscard]] error::db_error
     error() && noexcept {
-        return std::move(_err ? *_err : _err.emplace(detail::no_error()));
+        return _err ? std::move(*_err) : detail::copy_error(detail::no_error());
     }
 
     // --- std::expected-style ergonomics (additive; the .ok()/.result()/.error()
@@ -254,13 +251,13 @@ struct Reply<void> {
     }
 
     /**
-     * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts. A
-     *         success has none to give: a copy of the shared one is made for it.
+     * @brief Take the error out of an rvalue result (meaningful only when `!ok()`).
+     * @return The stored error, moved: nothing is allocated, where a copy copies its texts. Of a success, which stays
+     *         as it is, a copy of the shared one.
      */
-    [[nodiscard]] error::db_error &&
+    [[nodiscard]] error::db_error
     error() && noexcept {
-        return std::move(_err ? *_err : _err.emplace(detail::no_error()));
+        return _err ? std::move(*_err) : detail::copy_error(detail::no_error());
     }
 
     /// @return True if the operation succeeded (alias for `ok()`).
