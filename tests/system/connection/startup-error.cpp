@@ -1071,7 +1071,7 @@ public:
     handshake_completed() const noexcept {
         return _handshake_completed;
     }
-    /// The handshake ended on a reset of the link: no word of TLS was read before it.
+    /// The handshake ended on a reset of the link, and the TLS stream recorded no reason of its own.
     [[nodiscard]] bool
     link_reset() const noexcept {
         return _link_reset;
@@ -1091,7 +1091,7 @@ private:
     serve(qb::io::tcp::ssl::socket &session) {
         _handshake_completed = accept_postgres_tls(_listener, _tls, session);
         if (!_handshake_completed) {
-            _link_reset = qb::io::socket::get_last_errno() == ECONNRESET;
+            _link_reset = qb::io::socket::get_last_errno() == ECONNRESET && !session.tls_failure();
             _tls_reason = ERR_GET_REASON(static_cast<unsigned long>(static_cast<unsigned int>(session.tls_failure().value())));
             _tls_words  = session.tls_failure_message();
             return;
@@ -10817,14 +10817,15 @@ TEST(PgsqlStartupError, VerifyFullTellsWhyItRefusedASelfSignedServersCertificate
         if (verifies) {
             EXPECT_FALSE(backend.handshake_completed()) << "the handshake of a self-signed server was completed";
             // The client closes with the rest of the server's flight unread, which resets the link. The alert was sent before:
-            // every system hands it to the backend first, but Winsock, which drops what the backend had not read yet.
+            // every system hands it to the backend first, but Winsock, which drops what the backend had not read yet. There,
+            // the reset with no reason of TLS, and nothing else.
 #ifdef _WIN32
             const bool alert_dropped = backend.link_reset();
 #else
             constexpr bool alert_dropped = false;
 #endif
             EXPECT_TRUE(alert_dropped || backend.tls_reason() == SSL_R_TLSV1_ALERT_UNKNOWN_CA)
-                << "ended for something else than the certificate: " << backend.tls_words();
+                << "ended for something else than the certificate: " << (backend.link_reset() ? "the link's reset" : backend.tls_words());
             EXPECT_EQ(told.rfind(base + ": certificate verify failed: ", 0), 0u) << told;
             EXPECT_EQ(at_hook, told) << "on_down reads the same";
         } else {
