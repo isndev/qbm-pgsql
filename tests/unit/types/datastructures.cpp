@@ -1487,3 +1487,26 @@ TEST(ReplyMonadicDataStructure, TransformAndThenOrElseValueOr) {
     EXPECT_FALSE(Reply<void>::failure(db_error{"x"}).and_then([] { return Reply<int>::success(5); }).ok());
     EXPECT_TRUE(Reply<void>::failure(db_error{"x"}).or_else([](db_error const &) { return Reply<void>::success(); }).ok());
 }
+
+template <typename T>
+class ReplyError : public ::testing::Test {};
+using ReplyErrorTypes = ::testing::Types<void, int, std::string>;
+TYPED_TEST_SUITE(ReplyError, ReplyErrorTypes);
+
+// An rvalue gives its error away, as result() gives the value: its texts are taken, not copied (Huly QB-1284).
+TYPED_TEST(ReplyError, IsTakenFromAnRvalueAndReadFromAnyOther) {
+    using qb::pg::error::db_error;
+    using R = qb::pg::Reply<TypeParam>;
+    static_assert(std::is_same_v<decltype(std::declval<R &>().error()), db_error const &>);
+    static_assert(std::is_same_v<decltype(std::declval<R const &>().error()), db_error const &>);
+    static_assert(std::is_same_v<decltype(std::declval<R const &&>().error()), db_error const &>);
+    static_assert(std::is_same_v<decltype(std::declval<R &&>().error()), db_error &&>);
+    static_assert(noexcept(std::declval<R &&>().error()) && std::is_nothrow_move_constructible_v<db_error>);
+    auto        reply = R::failure(db_error{"refused", "ERROR", "23505", std::string(200, 'd')});
+    auto const *text  = reply.error().detail.data();
+    const auto  taken = std::move(reply).error();
+    EXPECT_STREQ(taken.what(), "refused");
+    EXPECT_EQ(taken.code, "23505");
+    EXPECT_EQ(taken.detail, std::string(200, 'd'));
+    EXPECT_EQ(taken.detail.data(), text) << "the text was copied";
+}

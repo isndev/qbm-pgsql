@@ -282,7 +282,7 @@ nothing queued made during a later handshake reports the earlier drain's failure
 
 ### `Reply<T>` (coroutine results)
 
-<!-- src: src/qbm/pgsql/pg_reply.h:29-100,196-200 -->
+<!-- src: src/qbm/pgsql/pg_reply.h:29-109,205-209 -->
 
 Coroutine overloads return `pg_reply_awaiter<T>`; awaiting one yields `qb::pg::Reply<T>`:
 

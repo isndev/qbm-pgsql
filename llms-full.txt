@@ -554,7 +554,8 @@ co_await db.begin();
 
 - **Coroutine:** every awaited op yields `Reply<T>`. Test with `if (reply)` /
   `reply.ok()`; read payload with `reply.result()`, failure with
-  `reply.error()` (an `error::db_error`).
+  `reply.error()` (an `error::db_error`). `std::move(reply)` gives either away:
+  `result()` a `T &&`, `error()` an `error::db_error &&`, no copy.
 - **Callback:** pass an `error::db_error`-taking lambda; or after `await()`
   inspect the returned `status` (`if (st)`, `st.results()`, `st.error()`).
 - **Exceptions** come from result decoding: `error::value_is_null` /

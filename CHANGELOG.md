@@ -9,6 +9,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Added
 
+- **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).**
+  `std::move(reply).error()` is an `error::db_error &&`: taking it allocates nothing, where a copy copies its texts.
+  `reply.error()` is the `const &` it was. `auto const &e = (co_await db.execute(sql)).error();` dangles as before: name
+  the reply first.
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding` is an
   enumeration, `channel_binding_mode`, as `ssl_verify` is `ssl_verify_mode`: `disable` never binds (SCRAM-SHA-256, gs2
   `n,,`) -- the way to a server whose TLS certificate gives no end-point hash (an Ed25519 certificate), which 3.4's

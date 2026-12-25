@@ -95,8 +95,17 @@ struct Reply {
 
     /// @return The stored database error (meaningful only when `!ok()`).
     [[nodiscard]] error::db_error const &
-    error() const noexcept {
+    error() const & noexcept {
         return _err;
+    }
+
+    /**
+     * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
+     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts.
+     */
+    [[nodiscard]] error::db_error &&
+    error() && noexcept {
+        return std::move(_err);
     }
 
     // --- std::expected-style ergonomics (additive; the .ok()/.result()/.error()
@@ -236,8 +245,17 @@ struct Reply<void> {
 
     /// @return The stored database error (meaningful only when `!ok()`).
     [[nodiscard]] error::db_error const &
-    error() const noexcept {
+    error() const & noexcept {
         return _err;
+    }
+
+    /**
+     * @brief Move the error out of an rvalue result (meaningful only when `!ok()`).
+     * @return Rvalue reference to the stored error: taking it allocates nothing, where a copy copies its texts.
+     */
+    [[nodiscard]] error::db_error &&
+    error() && noexcept {
+        return std::move(_err);
     }
 
     /// @return True if the operation succeeded (alias for `ok()`).
