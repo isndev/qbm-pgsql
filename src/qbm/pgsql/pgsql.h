@@ -259,7 +259,8 @@ public:
      * The pipe retains the entire prefix until a complete frame is consumed. Decode
      * the length once and copy only bytes received for this frame, in ranges.
      * Never reserve a body from the wire length alone. A handler can retain its
-     * message after the pipe advances.
+     * message after the pipe advances. A frame there is no memory for ends the link,
+     * as an invalid one does, and what waited is told (Huly QB-1284).
      *
      * @return The frame size including the tag, or zero if the frame is incomplete or invalid.
      */
@@ -299,13 +300,20 @@ public:
             }
         }
         const auto received = std::min(in.size(), frame_size_);
-        if (!message_) {
-            // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
-            if (received < frame_size_ && received < pg::detail::message::initial_capacity)
-                return 0;
-            message_.reset(new pg::detail::message(first, first + received));
-        } else if (auto &payload = message_->payload; payload.size() < received) {
-            payload.insert(payload.end(), first + payload.size(), first + received);
+        try {
+            if (!message_) {
+                // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
+                if (received < frame_size_ && received < pg::detail::message::initial_capacity)
+                    return 0;
+                message_.reset(new pg::detail::message(first, first + received));
+            } else if (auto &payload = message_->payload; payload.size() < received) {
+                payload.insert(payload.end(), first + payload.size(), first + received);
+            }
+        } catch (...) {
+            QB_LOG_CRIT("[pgsql] no memory for a message of " << frame_size_ << " octets; dropping connection");
+            reset();
+            this->not_ok();
+            return 0;
         }
         return received == frame_size_ ? frame_size_ : 0;
     }

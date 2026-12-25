@@ -128,7 +128,7 @@ if (!r.ok() && r.error().sqlstate == qb::pg::sqlstate::unique_violation) {
 
 The fields are shared by the error's copies and allocated only for a server error: `db_error`, and so every `Reply<T>`,
 grows by one `std::shared_ptr` (16 bytes on a 64-bit target).
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:3471-3472 (on_error_response keeps them) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:3479-3480 (on_error_response keeps them) -->
 
 ### Notices
 
@@ -137,7 +137,7 @@ nothing. `db.on_notice([](qb::pg::notice const &n) { ... })` receives each one w
 `server_error_fields`): `n.severity_nonlocalized`, `n.sqlstate`, `n.message`, `n.hint`, ... It runs on the connection's
 thread as the message is read, must not drive the connection, and an exception escaping it is contained and logged.
 Without a handler a notice is logged at INFO, as before.
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:4761-4764,3680-3689 (in that order: on_notice; on_notice_response) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:4769-4772,3688-3697 (in that order: on_notice; on_notice_response) -->
 
 ### What each path fills
 
@@ -326,7 +326,7 @@ them tells you what to expect when a connection misbehaves.
 
 ### The `noexcept` `onMessage` boundary (pre-auth DoS containment)
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:327-353 (onMessage) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:335-361 (onMessage) -->
 
 `qb::protocol::pgsql<IO_>::onMessage` is declared `noexcept final` — it is the qb-io seam that hands each decoded frame
 to the message handler. Because it is `noexcept`, any exception thrown by a handler would call `std::terminate` and kill
@@ -362,7 +362,7 @@ pending `connect()` awaiter with an error** rather than crashing. The supported 
 
 ### Malformed-frame drop via `not_ok()`
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:266-299 (getMessageSize) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:267-319 (getMessageSize) -->
 
 The input pipe keeps the prefix until the entire message is consumed. After all five header bytes arrive,
 `getMessageSize()` decodes the big-endian length once. The length includes its own four bytes and excludes the
@@ -377,7 +377,8 @@ bytes into an owned message. Each later read appends only new bytes up to that f
 pipe. A declared length alone never allocates space for a missing body. Resetting the protocol discards the partial
 message.
 
-An invalid length marks the protocol for disposal before any part of the message is copied.
+An invalid length marks the protocol for disposal before any part of the message is copied. So does a message there is no
+memory for: the link ends, and each statement waiting is told `database disconnected`.
 
 ```cpp
 const auto wire_len = qb::endian::from_big_endian(network_len);
