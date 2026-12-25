@@ -171,8 +171,8 @@ rendering reads that carrier directly without an intermediate text copy.
 
 ### Boolean
 
-`bool` sends a single `0`/`1` byte. On decode, the binary path reads one raw byte; the text path accepts `t`, `true`,
-`1`, `yes`, `y`, `on` as true. <!-- src: src/qbm/pgsql/type_converter.h:570-577, 694-700 -->
+`bool` sends a single `0`/`1` byte. On decode, the binary path reads one raw byte; <!-- src: src/qbm/pgsql/type_converter.h:570-577 -->
+the text path takes `t`, `true`, `1`, `yes`, `y`, `on` as true, `f`, `false`, `0`, `no`, `n`, `off` as false, and throws `client_error` for any other text. <!-- src: src/qbm/pgsql/type_converter.h:694-700 -->
 
 ### JSON and JSONB
 
