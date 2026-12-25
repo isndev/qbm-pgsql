@@ -721,8 +721,9 @@ TEST(TypeConverterTemporalRange, AnInstantWrittenIsReadAsItselfOrRefused) {
                 << e.what();
         }
         // The text of PostgreSQL's own dates; what is before them, it refuses as well.
-        if (qb::unix_micros(instant) >= -211813488000000000LL + kEpochMicros)
+        if (qb::unix_micros(instant) >= -211813488000000000LL + kEpochMicros) {
             EXPECT_EQ(TypeConverter<qb::wall_time>::from_text(TypeConverter<qb::wall_time>::to_text(instant)), instant);
+        }
     }
     EXPECT_GE(same, 4u); // all seven where the clock lies within what PostgreSQL holds
 }
@@ -968,8 +969,9 @@ TEST(TypeConverterTemporalText, TheLongestIntervalsAreSpans) {
     // std::chrono::hours counts in an int with Microsoft's library: these hold the count everywhere.
     using hours = std::chrono::duration<std::int64_t, std::ratio<3600>>;
     EXPECT_EQ(TypeConverter<hours>::from_binary(interval_wire(0, 0, INT64_MAX)).count(), 2562047788);
-    if constexpr (sizeof(std::chrono::hours::rep) == 4)
+    if constexpr (sizeof(std::chrono::hours::rep) == 4) {
         EXPECT_THROW((void) TypeConverter<std::chrono::hours>::from_binary(interval_wire(0, 0, INT64_MAX)), error::client_error);
+    }
     // One microsecond past them, and the infinities, are none.
     EXPECT_THROW((void) micros::from_binary(interval_wire(0, 1, INT64_MAX - 86400000000 + 1)), error::client_error);
     EXPECT_THROW((void) micros::from_binary(interval_wire(0, -1, INT64_MIN + 86400000000 - 1)), error::client_error);

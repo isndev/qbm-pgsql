@@ -396,8 +396,9 @@ check_float_text() {
     for (int e = Limits::min_exponent - Limits::digits; e < Limits::max_exponent; ++e) {
         const T power = std::ldexp(T(1), e);
         for (T value : {std::nextafter(power, T(0)), power, std::nextafter(power, Limits::infinity())}) {
-            if (value != 0)
+            if (value != 0) {
                 ASSERT_NO_FATAL_FAILURE(check(value));
+            }
         }
     }
     std::mt19937_64 random(0xbadc0ffeeULL);
