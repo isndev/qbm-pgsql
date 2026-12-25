@@ -718,10 +718,10 @@ TEST_F(DataTypesRoundTrip, DatesAndTimestamps_WrittenThenReadAreThemselves) {
     using std::chrono::microseconds;
     const std::vector<qb::wall_time> instants{
         std::chrono::ceil<microseconds>(qb::wall_time::min()),
-        qb::wall_from_unix_seconds(-62135596800), // 0001-01-01
+        std::chrono::ceil<microseconds>(qb::wall_from_unix_seconds(-62135596800)), // 0001-01-01, or the clock's first microsecond
         qb::wall_time{} - microseconds(1),
         qb::wall_time{},
-        qb::wall_from_unix_seconds(253402300799), // 9999-12-31, where the clock has it
+        std::chrono::floor<microseconds>(qb::wall_from_unix_seconds(253402300799)), // 9999-12-31, or the clock's last microsecond
         std::chrono::floor<microseconds>(qb::wall_time::max())
     };
     const std::vector<qb::date> days{
