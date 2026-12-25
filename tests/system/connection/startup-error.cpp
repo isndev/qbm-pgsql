@@ -17165,6 +17165,44 @@ goes_on(qb::pg::tcp::database &db, std::list<Ended> &ended) {
     return statement.ok && copy.ok && unit.ok;
 }
 
+/// A program's namespace whose functions have the names of the unit's own: found by their arguments, the body's class and
+/// what it answers.
+namespace programs_own {
+
+inline int called = 0;
+struct Answer {
+    int n = 0;
+};
+struct Body {
+    int *runs;
+
+    qb::io::async::task<Answer>
+    operator()(qb::pg::detail::Transaction &tr) const {
+        ++*runs;
+        (void) co_await tr.execute(insert(1));
+        co_return Answer{7};
+    }
+};
+inline qb::io::async::task<Answer>
+unit_body(Body &&, qb::pg::detail::Transaction &) {
+    ++called;
+    co_return Answer{-1};
+}
+template <typename T>
+qb::pg::Reply<T>
+unit_answer(qb::pg::detail::liveness const &, std::optional<qb::pg::error::db_error> &, std::optional<Answer> &) {
+    ++called;
+    return qb::pg::Reply<T>::success(Answer{-2});
+}
+template <typename T>
+qb::io::async::task<qb::pg::Reply<T>>
+with_transaction_impl(qb::pg::detail::Transaction &, Body &&, qb::pg::transaction_mode) {
+    ++called;
+    co_return qb::pg::Reply<T>::success(Answer{-3});
+}
+
+} // namespace programs_own
+
 inline constexpr char const *kPrepared = "startup_error_a_prepared_statement"; // longer than a string holds in place
 /// A text whose message is told by its size among what a call asks for. The output buffer holds it as it is: qb-io appends to
 /// that buffer under `noexcept`, and memory refused as it grows ends the process -- not a call that throws.
@@ -17288,6 +17326,20 @@ TEST(PgsqlStartupError, AStatementThatCannotBeSentIsNotQueued) {
         run(false);
         run(true);
     }
+}
+
+// The unit calls its own functions, whatever the program's namespace declares: a body whose class lives beside functions of
+// the same names was given to those (Huly QB-1284).
+TEST(PgsqlStartupError, AUnitCallsItsOwnFunctionsNotTheProgramsNamesakes) {
+    TxSession s;
+    int       runs       = 0;
+    programs_own::called = 0;
+    const auto reply     = qb::io::async::run_sync(qb::pg::with_transaction(s.db, programs_own::Body{&runs}));
+    ASSERT_TRUE(reply.ok()) << reply.error().what();
+    EXPECT_EQ((*reply).n, 7);
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(programs_own::called, 0) << "functions of the program's called by the unit";
+    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT");
 }
 
 // The statement of a file is the file, whole, or nothing is sent. What its reading threw was kept by the stream that read

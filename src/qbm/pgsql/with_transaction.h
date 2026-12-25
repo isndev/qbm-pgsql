@@ -266,22 +266,22 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     const bool begun = co_await unit_begin(tr, mode, owner, failure);
     if (watch.not_opened) { // its BEGIN found a block open: another unit's, begun since the test above
         unit_fails(failure, nested_transaction_error);
-        co_return unit_answer<T>(owner.alive, failure, value);
+        co_return ::qb::pg::detail::unit_answer<T>(owner.alive, failure, value);
     }
     if (!begun || owner.alive.finished()) { // its BEGIN failed, or its connection is gone: the body never runs
         if (watch.live())                   // its string opened the block, then failed (a SET LOCAL refused): ended by the rule
             co_await unit_rollback_at_sync_point(tr, owner);
         if (begun)
             unit_fails(failure, pg_not_connected_error);
-        co_return unit_answer<T>(owner.alive, failure, value);
+        co_return ::qb::pg::detail::unit_answer<T>(owner.alive, failure, value);
     }
 
     try {
         if constexpr (std::is_void_v<T>) {
-            co_await unit_body(std::forward<F>(f), tr);
+            co_await ::qb::pg::detail::unit_body(std::forward<F>(f), tr);
             value.emplace(true);
         } else {
-            value.emplace(co_await unit_body(std::forward<F>(f), tr));
+            value.emplace(co_await ::qb::pg::detail::unit_body(std::forward<F>(f), tr));
         }
     } catch (::qb::pg::transaction_abort const &ab) {
         failure = ab.err;
@@ -309,7 +309,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
         // else can have begun --: ROLLBACK. I -- the server ended the block --: nothing is sent.
         co_await unit_rollback_at_sync_point(tr, owner);
     }
-    co_return unit_answer<T>(owner.alive, failure, value);
+    co_return ::qb::pg::detail::unit_answer<T>(owner.alive, failure, value);
 }
 
 /**
@@ -361,7 +361,7 @@ using kept_body_t = std::conditional_t<frame_can_own_v<F>, std::remove_cv_t<kept
 template <typename T, typename F>
 qb::io::async::task<::qb::pg::Reply<T>>
 with_transaction_owned(Transaction &tr, kept_body_t<F> body, transaction_mode mode) {
-    co_return co_await with_transaction_impl<T>(tr, std::forward<F>(body), mode);
+    co_return co_await ::qb::pg::detail::with_transaction_impl<T>(tr, std::forward<F>(body), mode);
 }
 
 #undef QBM_PGSQL_OUT_OF_FRAME
