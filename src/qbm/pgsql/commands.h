@@ -1200,7 +1200,7 @@ read_sql_file(std::filesystem::path const &path) {
 }
 
 // --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
-// unlisten, unlisten_all. Each calls its callables after it has returned, so each owns them (kept_callable_t, Huly
+// unlisten, unlisten_all. Each owns the callables it keeps past its return, to call them later (kept_callable_t, Huly
 // QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
 // object may be gone before the answer --, with the type the name has, const included: a const name is called as a
 // const object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares

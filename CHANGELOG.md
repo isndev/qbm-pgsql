@@ -1185,15 +1185,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`execute_file` and `prepare_file` send a file whole or not at all (Huly QB-1284).** An allocation refused, or a read
   that failed, while the file was copied into the statement was kept by the stream: the server ran the part that had been
   read, or an empty statement, and the reply told a success; so was a directory, under Linux and macOS. The file is read
-  to its end, and what stops the reading before is an error, `Cannot read SQL file: <path>: <why>`: nothing is sent. Every
-  octet of the file goes out under Windows too, where a CR was dropped and a 0x1A ended the statement.
+  to its end, and what stops the reading before is an error: nothing is sent. A reading that fails is `Cannot read SQL
+  file: <path>: <why>`, after `Error reading SQL file: ` in the callback forms; a refused allocation is `Error reading SQL
+  file: <what>` in every form.
 - **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** An exception that
   leaves an `await_suspend` returning `void` makes `cl` (14.51, `/O1` and `/O2`) destroy objects of the awaiting coroutine
   declared after that `co_await`, which nothing had constructed: an allocation refused as a statement was queued ended in
-  an access violation. The awaiters of this module return `bool`.
+  an access violation. The five awaiters of this module whose `await_suspend` may throw return `bool`.
 - **A unit of work takes its frame from the frame pool under MSVC too (Huly QB-1284).** `cl` keeps in a coroutine's frame
   the temporaries of the functions it inlines there: `with_transaction`'s was 4,240 octets in 3.3.0, past the 4,096 the
-  pool keeps, so each unit paid an aligned `operator new` and its delete. It is 1,904 octets, plus the body's value.
+  pool keeps, so each unit paid an aligned `operator new` and its delete. With `cl` 14.51 it is 1,920 octets for a body
+  that answers nothing and 2,128 for one that answers 32.
 - **A unit of work ends its block before it copies anything of an answer (Huly QB-1284).** The error of its failed COMMIT
   was copied first, its texts with it: memory refused there left the unit with the exception, and a block its body had
   opened by plain SQL (`COMMIT; BEGIN`) open on the connection, every later statement inside it. That error is moved, and

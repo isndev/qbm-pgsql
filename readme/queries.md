@@ -32,10 +32,10 @@ row. Inside an actor handler it stops the `VirtualCore` — every other actor on
 see [actors.md](./actors.md#callbacks-inside-an-actor). See [transaction.md](./transaction.md) for the `status` snapshot
 `await()` gives you.
 
-**What a statement keeps of its callbacks.** Every callback overload calls its callables after it has returned, so it
-owns them (Huly QB-1284). A callable given as a temporary or by `std::move` is moved in; one given by name is copied --
-the caller's object may be gone before the answer --, with the type the name has, const included: a const name is
-called as a const object. The copy is made by the call, which throws what the copy throws and queues nothing.
+**What a statement keeps of its callbacks.** Every callback overload owns the callables it keeps past its return, to
+call them later (Huly QB-1284). A callable given as a temporary or by `std::move` is moved in; one given by name is
+copied -- the caller's object may be gone before the answer --, with the type the name has, const included: a const name
+is called as a const object. The copy is made by the call, which throws what the copy throws and queues nothing.
 `std::ref` shares the caller's object instead: it must then live until the last call. A named callable is kept by
 reference when its type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that
 is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by
@@ -142,8 +142,9 @@ leaves the session as it was before the call: nothing of it is queued, none of i
 active, no prepared statement is evicted, and the next statement goes out. What the error callback of a statement
 refused in the call queues was taken by a call that returned: where its message is refused too, that statement is tried
 again, then told `query not sent: the memory its message needs was refused`. **`execute_file`** and **`prepare_file`**
-report it as any other file error: awaited, in the **`Reply`**; with callbacks, to the error callback, then thrown
-(Huly QB-1283).
+awaited report it in the **`Reply`**, as `Error reading SQL file: <what>`. With callbacks they report so the memory the
+file's text needs, to the error callback, then thrown; what the statement itself throws propagates as it is, told to no
+callback (Huly QB-1283, QB-1284).
 
 ---
 
@@ -358,11 +359,14 @@ directory, or whose reading fails part of the way is an error, and nothing reach
 differently:
 
 - **Callback overloads** ([`commands.h`](../src/qbm/pgsql/commands.h)) invoke **`on_error`** with an
-  **`error::query_error`**, then **rethrow** it — wrap the call in `try`/`catch` if a missing or unreadable file
-  must not propagate.
+  **`error::query_error`**, then **throw** it — wrap the call in `try`/`catch` if a missing or unreadable file
+  must not propagate. Its text is the file's own after `Error reading SQL file: `.
 - **Coroutine overloads** ([`commands.h`](../src/qbm/pgsql/commands.h)) do not throw; they surface the
-  file error as a failed **`Reply`** (check **`reply.ok()`**). The coroutine **`prepare_file`** yields
+  file error as a failed **`Reply`** (check **`reply.ok()`**), its text as it is. The coroutine **`prepare_file`** yields
   **`Reply<PreparedQuery>`**, matching **`co_await prepare`**.
+
+The file's own text is `SQL file not found: <path>`, `Cannot open SQL file: <path>` or, for a reading that stops before
+the end, `Cannot read SQL file: <path>: <why>`.
 
 **Coroutine**
 
