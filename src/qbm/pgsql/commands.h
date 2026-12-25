@@ -102,7 +102,7 @@ public:
     /// (Huly QB-1283).
     void
     cause(error::db_error const &why) {
-        _error = why;
+        _error = copy_error(why);
     }
 
     /**
@@ -172,10 +172,10 @@ public:
                 } catch (std::exception const &e) {
                     _result  = false;
                     _aborted = true;
-                    _error   = error::client_error{e.what()}; // why, for the block's await() and its fluent .error()
+                    _error   = thrown_error(e.what()); // why, for the block's await() and its fluent .error()
                     if (_parent)
                         _parent->on_sub_command_failed(_error); // and for the connection's await() (QB-1283)
-                    _end->get_error_callback()((error::db_error) error::client_error{e.what()});
+                    _end->get_error_callback()(thrown_error(e.what()));
                 }
             },
             [this](auto &&err) { _end->get_error_callback()(err); })));
@@ -298,9 +298,9 @@ public:
             try {
                 _on_error(err);
             } catch (std::exception const &e) {
-                aborted_by_(error::client_error{e.what()});
+                aborted_by_(thrown_error(e.what()));
             } catch (...) {
-                aborted_by_(error::client_error{"the savepoint's error callback threw a non-standard exception"});
+                aborted_by_(thrown_error("the savepoint's error callback threw a non-standard exception"));
             }
         }
     }
@@ -308,14 +308,14 @@ public:
     void
     aborted_by_(error::db_error const &why) {
         _result = false;
-        _error  = why;
+        _error  = copy_error(why);
         if (_parent)
             _parent->on_sub_command_failed(why);
     }
 
     void
-    defer_rollback_error(error::db_error const &err) {
-        _rollback_cause = err;
+    defer_rollback_error(error::db_error err) {
+        _rollback_cause = std::move(err);
     }
 
     void
@@ -425,9 +425,9 @@ public:
                 } catch (std::exception const &e) {
                     _result  = false;
                     _aborted = true;
-                    _error   = error::client_error{e.what()}; // why, for the savepoint's await() and its fluent .error()
-                    _end->force_rollback();                   // Force rollback on exception
-                    _end->defer_rollback_error((error::db_error) error::client_error{e.what()});
+                    _error   = thrown_error(e.what()); // why, for the savepoint's await() and its fluent .error()
+                    _end->force_rollback();            // Force rollback on exception
+                    _end->defer_rollback_error(thrown_error(e.what()));
                 }
             },
             [this](auto const &err) {
@@ -515,11 +515,7 @@ public:
                 try {
                     _on_success(*this);
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -582,25 +578,15 @@ public:
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(expr),
             [this]() {
-                if (_mixed_shapes) { // reported once the server is done with the whole query string
-                    _result = false;
-                    error::db_error const why =
-                        error::client_error{"pgsql: the statements of this simple query returned rows of different shapes into one "
-                                            "result -- run them as separate queries"};
-                    _on_error(error::db_error{why});
-                    if (_parent)
-                        _parent->on_sub_command_failed(why);
-                    return;
-                }
+                if (_mixed_shapes) // reported once the server is done with the whole query string
+                    return callback_failed_("pgsql: the statements of this simple query returned rows of different shapes into one "
+                                            "result -- run them as separate queries",
+                                            _on_error);
                 try {
                     _on_success(*this, resultset(&_results));
                     _parent->results() = std::move(_results);
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -693,9 +679,9 @@ public:
         try {
             _on_success(*(parent()));
         } catch (std::exception const &e) {
-            parent()->fail(error::client_error{e.what()});
+            parent()->fail(thrown_error(e.what()));
         } catch (...) {
-            parent()->fail(error::client_error{"then callback threw a non-standard exception"});
+            parent()->fail(thrown_error("then callback threw a non-standard exception"));
         }
     }
 };
@@ -745,11 +731,11 @@ public:
         , _complete(std::move(complete)) {
         _turn_check = true;
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
-            std::move(sql), [this]() { _complete(Reply<resultset>::success(resultset{})); },
+            std::move(sql), [this]() { _complete(Reply<resultset>::success({})); },
             [this](auto const &err) {
                 _result      = false;
                 _watch->root = _watch->live() ? _watch->root : nullptr; // no block opened: nothing to end from its error on
-                _complete(Reply<resultset>::failure(err));
+                _complete(Reply<resultset>::failure(copy_error(err)));
                 if (_parent)
                     _parent->on_sub_command_failed(err);
             })));
@@ -774,7 +760,7 @@ public:
             return;
         (void) pop_query();
         _watch->not_opened = true;
-        _complete(Reply<resultset>::success(resultset{}));
+        _complete(Reply<resultset>::success({}));
     }
 
     void
@@ -810,13 +796,17 @@ public:
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(sql),
             [this]() {
-                _complete(Reply<resultset>::success(resultset(&_results).deep_snapshot()));
-                if (_parent)
-                    _parent->results() = std::move(_results);
+                try {
+                    _complete(Reply<resultset>::success(resultset(&_results).deep_snapshot()));
+                    if (_parent)
+                        _parent->results() = std::move(_results);
+                } catch (std::exception const &e) {
+                    callback_failed_(e.what(), [this](error::db_error &&why) { _complete(Reply<resultset>::failure(std::move(why))); });
+                }
             },
             [this](auto const &err) {
                 _result = false;
-                _complete(Reply<resultset>::failure(err));
+                _complete(Reply<resultset>::failure(copy_error(err)));
                 if (_parent)
                     _parent->on_sub_command_failed(err);
             })));
@@ -940,11 +930,7 @@ public:
                 try {
                     _on_success(*this, _query_storage.push(std::move(_query)));
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -1013,11 +999,7 @@ public:
                 try {
                     _on_success(*this);
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -1078,11 +1060,7 @@ public:
                     _on_success(*this, resultset(&_results));
                     _parent->results() = std::move(_results);
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -1162,6 +1140,29 @@ public:
 #include "./transaction.h"
 
 namespace qb::pg::detail {
+
+/// The callbacks of a coroutine's statement. When one of them runs, the answer is out of the connection's queue and nobody
+/// but it tells the coroutine: from there on nothing is asked for that can be refused, but the copy of the rows or of the
+/// prepared query, and what that throws is the statement's failure (Transaction::callback_failed_()) (Huly QB-1284).
+template <typename T>
+[[nodiscard]] auto
+answers_with_error(pg_coro_complete<T> complete) {
+    return [complete = std::move(complete)](error::db_error const &why) {
+        complete(::qb::pg::Reply<T>::failure(copy_error(why)));
+    };
+}
+[[nodiscard]] inline auto
+answers_with_rows(pg_coro_complete<resultset> complete) {
+    return [complete = std::move(complete)](Transaction &, resultset rows) {
+        complete(::qb::pg::Reply<resultset>::success(rows.deep_snapshot()));
+    };
+}
+[[nodiscard]] inline auto
+answers_with_query(pg_coro_complete<PreparedQuery> complete) {
+    return [complete = std::move(complete)](Transaction &, PreparedQuery const &query) {
+        complete(::qb::pg::Reply<PreparedQuery>::success(query));
+    };
+}
 
 /**
  * @brief The text of a SQL file, every octet to its end, or an exception (Huly QB-1284).
@@ -1764,7 +1765,7 @@ pg_execute_void_sql(Transaction *self, std::string sql) {
     return pg_reply_awaiter<void>{[self, sql = std::move(sql)](pg_coro_complete<void> complete) mutable {
         self->execute(
             std::string_view(sql), [complete](Transaction &, resultset) mutable { complete(::qb::pg::Reply<void>::success()); },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<void>::failure(e)); });
+            answers_with_error(complete));
     }};
 }
 
@@ -1797,7 +1798,7 @@ pg_subscription_sql(Transaction *self, Transaction::subscription_change change, 
                 t.on_subscription_changed(change, ch);
                 complete(::qb::pg::Reply<void>::success());
             },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<void>::failure(e)); });
+            answers_with_error(complete));
     }};
 }
 
@@ -1808,10 +1809,7 @@ Transaction::execute(std::string_view expr) {
     if (!is_connection_usable())
         return pg_fail<resultset>(pg_not_connected_error());
     return pg_reply_awaiter<resultset>{[this, sql = std::string(expr)](pg_coro_complete<resultset> complete) {
-        this->execute(
-            std::string_view(sql),
-            [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+        this->execute(std::string_view(sql), answers_with_rows(complete), answers_with_error(complete));
     }};
 }
 
@@ -1821,12 +1819,7 @@ Transaction::prepare(std::string_view query_name, std::string_view expr, type_oi
         return pg_fail<PreparedQuery>(pg_not_connected_error());
     return pg_reply_awaiter<PreparedQuery>{[this, qn = std::string(query_name), ex = std::string(expr),
                                             t = std::move(types)](pg_coro_complete<PreparedQuery> complete) mutable {
-        this->prepare(
-            std::string_view(qn), std::string_view(ex), std::move(t),
-            [complete](Transaction &, PreparedQuery const &pq) mutable {
-                complete(::qb::pg::Reply<PreparedQuery>::success(PreparedQuery{pq}));
-            },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<PreparedQuery>::failure(e)); });
+        this->prepare(std::string_view(qn), std::string_view(ex), std::move(t), answers_with_query(complete), answers_with_error(complete));
     }};
 }
 
@@ -1836,10 +1829,7 @@ Transaction::execute(std::string_view query_name, QueryParams &&params) {
         return pg_fail<resultset>(pg_not_connected_error());
     return pg_reply_awaiter<resultset>{[this, qn = std::string(query_name),
                                         p = std::move(params)](pg_coro_complete<resultset> complete) mutable {
-        this->execute(
-            std::string_view(qn), std::move(p),
-            [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+        this->execute(std::string_view(qn), std::move(p), answers_with_rows(complete), answers_with_error(complete));
     }};
 }
 
@@ -1887,12 +1877,7 @@ public:
                                 _on_success(*this, resultset(&_results));
                                 _parent->results() = std::move(_results);
                             } catch (std::exception const &e) {
-                                _result = false;
-                                note_failure_(
-                                    error::client_error{e.what()}); // why, on this node too: what it queued is refused with that error
-                                _on_error((error::db_error) error::client_error{e.what()});
-                                if (_parent)
-                                    _parent->on_sub_command_failed(error::client_error{e.what()});
+                                callback_failed_(e.what(), _on_error);
                             }
                         },
                         [this](auto const &err) {
@@ -1902,11 +1887,7 @@ public:
                                 _parent->on_sub_command_failed(err);
                         })));
                 } catch (std::exception const &e) {
-                    _result = false;
-                    note_failure_(error::client_error{e.what()}); // why, on this node too: what it queued is refused with it
-                    _on_error((error::db_error) error::client_error{e.what()});
-                    if (_parent)
-                        _parent->on_sub_command_failed(error::client_error{e.what()});
+                    callback_failed_(e.what(), _on_error);
                 }
             },
             [this](auto const &err) {
@@ -1938,10 +1919,8 @@ Transaction::query_inline(std::string sql, QueryParams params) {
     if (!is_connection_usable())
         return pg_fail<resultset>(pg_not_connected_error());
     return pg_reply_awaiter<resultset>{[this, sql = std::move(sql), params = std::move(params)](pg_coro_complete<resultset> complete) mutable {
-        push_transaction(std::unique_ptr<Transaction>(new InlineQuery(
-            this, std::move(sql), std::move(params),
-            [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-            [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); })));
+        push_transaction(std::unique_ptr<Transaction>(
+            new InlineQuery(this, std::move(sql), std::move(params), answers_with_rows(complete), answers_with_error(complete))));
     }};
 }
 
@@ -2051,10 +2030,7 @@ Transaction::execute_file(const std::filesystem::path &file_path) {
     return pg_reply_awaiter<resultset>{[this, path = file_path](pg_coro_complete<resultset> complete) mutable {
         try {
             const std::string sql_query = read_sql_file(path);
-            this->execute(
-                std::string_view(sql_query),
-                [complete](Transaction &, resultset rs) mutable { complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot())); },
-                [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<resultset>::failure(e)); });
+            this->execute(std::string_view(sql_query), answers_with_rows(complete), answers_with_error(complete));
         } catch (error::query_error const &e) {
             complete(::qb::pg::Reply<resultset>::failure(e)); // the file's own, told as it is
         } catch (std::exception const &e) {
@@ -2069,12 +2045,8 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
                                             t = std::move(types)](pg_coro_complete<PreparedQuery> complete) mutable {
         try {
             const std::string sql_query = read_sql_file(path);
-            this->prepare(
-                std::string_view(qn), std::string_view(sql_query), std::move(t),
-                [complete](Transaction &, PreparedQuery const &pq) mutable {
-                    complete(::qb::pg::Reply<PreparedQuery>::success(PreparedQuery{pq}));
-                },
-                [complete](error::db_error const &e) mutable { complete(::qb::pg::Reply<PreparedQuery>::failure(e)); });
+            this->prepare(std::string_view(qn), std::string_view(sql_query), std::move(t), answers_with_query(complete),
+                          answers_with_error(complete));
         } catch (error::query_error const &e) {
             complete(::qb::pg::Reply<PreparedQuery>::failure(e)); // the file's own, told as it is
         } catch (std::exception const &e) {

@@ -66,21 +66,20 @@ result_impl::empty() const {
     return rows_.empty();
 }
 
-result_impl
-result_impl::clone_snapshot() const {
-    result_impl dup;
-    dup.row_description_ = row_description_;
-    dup.command_tag_     = command_tag_;
-    dup.rows_affected_   = rows_affected_;
-    dup.rows_.reserve(rows_.size());
-    for (auto const &r : rows_) {
-        row_data nr;
-        nr.offsets  = r.offsets;
-        nr.data     = r.data;
-        nr.null_map = r.null_map;
-        dup.rows_.push_back(std::move(nr));
+std::shared_ptr<result_impl const>
+result_impl::snapshot() const {
+    auto copy              = std::make_shared<result_impl>();
+    copy->row_description_ = row_description_;
+    copy->command_tag_     = command_tag_;
+    copy->rows_affected_   = rows_affected_;
+    copy->rows_.reserve(rows_.size());
+    for (auto const &row : rows_) {
+        auto &made    = copy->rows_.emplace_back();
+        made.offsets  = row.offsets;
+        made.data     = row.data;
+        made.null_map = row.null_map;
     }
-    return dup;
+    return copy;
 }
 
 /**

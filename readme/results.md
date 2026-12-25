@@ -15,7 +15,7 @@ mismatches), [transaction.md](./transaction.md) (the `status` / `await()` path).
 
 ## Summary
 
-A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6570-6576`) for the result-set class, which
+A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:6559-6565`) for the result-set class, which
 is defined as `qb::pg::resultset` (`resultset.h:104`). The form `detail::resultset` resolves to the same type via a
 `using namespace qb::pg;` directive (`pgsql.h:417`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
 `results` is the recommended public name. You reach a result set through three paths:
@@ -36,14 +36,14 @@ You include nothing extra: `#include <qbm/pgsql/pgsql.h>` pulls `resultset.h` th
 
 ### Ownership: owning vs borrowing result sets
 
-`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:851`), so copying one is cheap and copies
+`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:850`), so copying one is cheap and copies
 are safe. There are two flavors:
 
-- An **owning** result set holds a real allocation and keeps its rows alive. The default constructor, `deep_snapshot()`,
-  and the coroutine path all produce owning result sets.
-- A **borrowing** result set wraps a caller-owned `result_impl` with a no-op deleter (`resultset.cpp:267-271`). It
-  observes the live row buffer but neither frees nor extends it. The result set handed to a synchronous success callback
-  is borrowing.
+- An **owning** result set holds a real allocation and keeps its rows alive. `deep_snapshot()` and the coroutine path
+  produce owning result sets. A snapshot of an answer with no column, no row and no count, like a default-constructed
+  result set, has nothing to own: it reads as an empty one, for as long as you keep it, and allocates nothing.
+- A **borrowing** result set points at a caller-owned `result_impl` (`resultset.cpp:284-285`). It observes the live row
+  buffer but neither frees nor extends it. The result set handed to a synchronous success callback is borrowing.
 
 This matters when you hand rows off past the synchronous callback's return: call `deep_snapshot()` to take an owning
 copy first (`resultset.h:161`).
@@ -54,8 +54,8 @@ qb::pg::results owned = borrowed.deep_snapshot();   // safe to keep after the ca
 ```
 
 The coroutine path does this for you: a successful `co_await` delivers `rs.deep_snapshot()`, so the `Reply<resultset>`
-owns a deep copy and stays valid after the transaction's transient buffers are reused (
-`src/qbm/pgsql/commands.h:1813,1841,1943`).
+owns a deep copy and stays valid after the transaction's transient buffers are reused
+(`src/qbm/pgsql/commands.h:1153-1159`).
 
 ### `operator bool` reflects rows, not DML success
 
@@ -80,7 +80,7 @@ do not choose the format — `as<T>()` reads it and dispatches correctly.
 
 `co_await` returns a `Reply<resultset>`. Check `reply.ok()` (or `if (reply)`), then take the rows with `reply.result()`.
 The `&&` overload (`std::move(reply).result()`) moves the value out; the `&` overload returns an lvalue reference (
-`pg_reply.h:84,93`).
+`pg_reply.h:81,90`).
 
 ```cpp
 <!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:106-107, :146-147 (co_await query: ok(), then result()) -->
@@ -124,10 +124,10 @@ The `result` here is borrowing. If you need the rows after this lambda returns, 
 ### From `await()` (blocking)
 
 For a blocking drain, pass the discard sentinels and call `await()`. The returned `status` is convertible to `bool`;
-`status.results()` returns the result set for that drain (`transaction.h:1277`).
+`status.results()` returns the result set for that drain (`transaction.h:1291`).
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1276-1279,1297 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1290-1293,1311 -->
 #include <qbm/pgsql/pgsql.h>
 
 auto st = db.execute("SELECT 1 AS x", qb::pg::discard_query, qb::pg::discard_error).await();
@@ -139,7 +139,7 @@ if (st) {
 
 `status::operator bool` is truthy only when the batch drained with no failed sub-result and
 `_error.sqlstate == sqlstate::unknown_code` (the success sentinel) — always test it before calling `results()` (
-`transaction.h:1266-1269`).
+`transaction.h:1280-1283`).
 
 ---
 
@@ -180,9 +180,9 @@ for (qb::pg::results::row const &row : rows) {
 qb::pg::results::row first = rows.at(0);          // checked
 ```
 
-`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:354-363`) —
+`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:367-376`) —
 useful for a presence check that does not throw. `field(name)` (metadata-by-name) instead throws `std::runtime_error`
-when the name is missing (`resultset.cpp:371-380`).
+when the name is missing (`resultset.cpp:384-393`).
 
 ---
 
@@ -221,7 +221,7 @@ row.to({"id", "name", "active"}, id, name, active);
 ```
 
 The named form requires at least as many names as targets, or it throws `error::db_error` with message
-`"Not enough names in row data extraction"` before changing any target (`resultset.h:984-994`). Each target decodes through the same path as
+`"Not enough names in row data extraction"` before changing any target (`resultset.h:983-993`). Each target decodes through the same path as
 `field::as<T>()`, so a NULL into a non-`std::optional` target throws `value_is_null` (see below).
 
 ### Typed tuples & structured bindings
@@ -312,7 +312,7 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:673-688`).
+(`resultset.cpp:686-701`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
 empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
 
@@ -330,7 +330,7 @@ See [error_handling.md](./error_handling.md).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:673-688 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:686-701 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
@@ -352,7 +352,7 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:451-576,673-688 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:464-589,686-701 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
@@ -370,10 +370,10 @@ This export is convenient for diagnostics and admin endpoints; use typed `as<T>(
   (`resultset.h:319-321`). Storing a `row` or `field` past the lifetime of the `results` that vended it is a
   use-after-free. Copy the data out, or snapshot the whole set with `deep_snapshot()` (`resultset.h:161`).
 - **The callback result set is borrowing.** It does not extend the lifetime of the live row buffer. To retain rows after
-  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:273-281`).
+  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:287-293`).
 - **`operator[]`, `front()`, `back()` assert; they do not throw.** `results::operator[]` only asserts on an out-of-range
   index (UB in a release build past the end); `front()`/`back()` assert on an empty set. Use `at()` for a checked row,
-  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:314-333`).
+  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:327-346`).
 - **`operator bool` is a row-presence test, not DML success.** A successful DML statement with no returned rows is
   falsy. Use `rows_affected()` to detect an effect (`resultset.h:268,298`).
 - **Iterators are bidirectional, not random-access.** Comparing iterators from different result sets — or, for field

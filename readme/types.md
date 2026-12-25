@@ -26,7 +26,7 @@ here so you can navigate the implementation — application code never includes 
 - **`type_oid_sequence`.** `using type_oid_sequence = std::vector<oid>` ([`src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). You pass
   one to `prepare()` to declare each parameter's type. <!-- src: src/qbm/pgsql/common.h:602-607 -->
 - **`params`.** `using params = detail::QueryParams` ([`pgsql.h`](../src/qbm/pgsql/pgsql.h)). A heterogeneous container of bind values
-  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:6584 -->
+  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:6573 -->
 - **`type_mapping<T>`.** Compile-time C++-type → OID lookup ([`src/qbm/pgsql/type_mapping.h`](../src/qbm/pgsql/type_mapping.h)). Drives
   `get_type_oid<T>()` and `fill_types<T...>()`. The primary template is **intentionally ill-formed** (a `static_assert`):
   a C++ type with no mapping is a **hard compile error**, not a silent fallback to OID `705` (unknown). Add a
@@ -224,7 +224,7 @@ the direct converter's legacy four-byte-prefixed compatibility does not extend t
 The text is exact relative to PostgreSQL's canonical `jsonb::text` output, which may already
 differ from the input in spaces, key order or
 duplicate keys. `jsonb_text_copy()` makes an owning copy. SQL NULL throws `value_is_null`; invalid
-OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:189-216,267-279 -->
+OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:189-216,284-293 -->
 
 ### UUID
 
@@ -478,7 +478,7 @@ row.to(std::tie(a, b, c));
 ```
 
 `row_to_impl` expands into one `as<T>()` per column, matched to the tuple element at the same index — so each element
-is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:891-895,903-907,1005-1019 -->
+is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:890-894,902-906,1004-1018 -->
 
 ---
 

@@ -1488,6 +1488,29 @@ TEST(ReplyMonadicDataStructure, TransformAndThenOrElseValueOr) {
     EXPECT_TRUE(Reply<void>::failure(db_error{"x"}).or_else([](db_error const &) { return Reply<void>::success(); }).ok());
 }
 
+namespace reply_payload_test {
+/// A payload that counts what is made of it without a value: a reply that is given one makes no other.
+struct Counted {
+    static inline int made = 0;
+    int               value{};
+    Counted() {
+        ++made;
+    }
+    explicit Counted(int v)
+        : value(v) {}
+};
+} // namespace reply_payload_test
+
+/// success(value) builds its payload once, from the value.
+TEST(ReplyMonadicDataStructure, ASuccessBuildsItsPayloadOnceFromTheValue) {
+    using reply_payload_test::Counted;
+    Counted::made = 0;
+    auto reply    = qb::pg::Reply<Counted>::success(Counted{7});
+    EXPECT_TRUE(reply.ok());
+    EXPECT_EQ(reply.result().value, 7);
+    EXPECT_EQ(Counted::made, 0);
+}
+
 template <typename T>
 class ReplyError : public ::testing::Test {};
 using ReplyErrorTypes = ::testing::Types<void, int, std::string>;
@@ -1500,7 +1523,7 @@ TYPED_TEST(ReplyError, IsTakenFromAnRvalueAndReadFromAnyOther) {
     static_assert(std::is_same_v<decltype(std::declval<R &>().error()), db_error const &>);
     static_assert(std::is_same_v<decltype(std::declval<R const &>().error()), db_error const &>);
     static_assert(std::is_same_v<decltype(std::declval<R const &&>().error()), db_error const &>);
-    static_assert(std::is_same_v<decltype(std::declval<R &&>().error()), db_error &&>);
+    static_assert(std::is_same_v<decltype(std::declval<R &&>().error()), db_error>);
     static_assert(noexcept(std::declval<R &&>().error()) && std::is_nothrow_move_constructible_v<db_error>);
     auto        reply = R::failure(db_error{"refused", "ERROR", "23505", std::string(200, 'd')});
     auto const *text  = reply.error().detail.data();
@@ -1533,6 +1556,7 @@ TYPED_TEST(ReplyError, OfASuccessIsOneObjectEveryReplyShares) {
     EXPECT_EQ(&other.error(), shared);
     const auto taken = std::move(reply).error();
     EXPECT_STREQ(taken.what(), "unknown error");
+    EXPECT_TRUE(reply.ok() && &reply.error() == shared) << "giving it away changed the success";
     const auto again = worked();
     EXPECT_EQ(&again.error(), shared);
     EXPECT_STREQ(again.error().what(), "unknown error") << "given away, the shared one was emptied";

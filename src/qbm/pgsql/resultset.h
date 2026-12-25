@@ -144,16 +144,16 @@ public:
 
 public:
     /**
-     * @brief Construct an empty resultset
+     * @brief Construct an empty resultset: no row, no column. Nothing is allocated for it.
      */
-    resultset();
+    resultset() noexcept;
 
     /**
      * @brief Constructs a resultset with the pointer to internal implementation
      * Used internally by the library
      * @param Shared pointer to result set
      */
-    resultset(result_impl_ptr);
+    resultset(result_impl_ptr) noexcept;
 
     /**
      * @brief Deep copy of row data and column metadata (for async hand-off, e.g. query awaiter).
@@ -840,12 +840,11 @@ private:
 
     friend class field;
 
-    // Shared ownership so copies are safe and the backing result_impl is freed
-    // exactly once. An owning resultset (default ctor / deep_snapshot) holds a
-    // real allocation; a borrowing resultset (resultset(result_impl_ptr), used
-    // to hand the live row buffer to a synchronous on_success callback) wraps
-    // the pointer with a no-op deleter so it neither frees nor extends the
-    // borrowed object. Field/row views stay valid for the lifetime of the
+    // A deep_snapshot() owns its rows, with its copies, and the last one frees
+    // them. A default resultset, and one made of a result_impl_ptr -- the live
+    // row buffer handed to a synchronous on_success callback --, own nothing: a
+    // pointer without an owner, which neither allocates, nor frees, nor extends
+    // what it points at. Field/row views stay valid for the lifetime of the
     // resultset that vends them.
     typedef const detail::result_impl         *const_result_impl_ptr;
     std::shared_ptr<const detail::result_impl> pimpl_;

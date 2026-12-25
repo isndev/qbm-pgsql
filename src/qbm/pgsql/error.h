@@ -33,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "./sqlstates.h"
 
@@ -72,6 +73,17 @@ struct server_error_fields {
  * @brief A server NoticeResponse, as `database::on_notice` hands it over: the same fields as an error
  */
 using notice = server_error_fields;
+
+namespace error {
+class db_error;
+}
+
+namespace detail {
+/// A copy of `why` that no refused allocation prevents: where the memory for its texts is refused, it keeps its SQLSTATE, the
+/// server's fields and message, which it shares, a client's message where the standard library shares it (db_error::what()),
+/// and of `severity`, `code` and `detail` those a string holds in place (Huly QB-1284).
+[[nodiscard]] error::db_error copy_error(error::db_error const &why) noexcept;
+} // namespace detail
 
 namespace error {
 
@@ -152,6 +164,18 @@ public:
     sqlstate::code sqlstate; ///< Structured SQL state code
 
     /**
+     * @brief The message
+     * @details A server's error reads it from the fields its copies share, and no copy of it loses it. The text a
+     *          std::exception holds is copied with it by some standard libraries (MSVC's), and a copy whose memory was
+     *          refused reads `Unknown exception` there: so does, then, the copy of an error the client raised.
+     *          Its exception specification is the standard library's own, which a class derived from this one had to meet.
+     */
+    [[nodiscard]] char const *
+    what() const noexcept(noexcept(std::declval<std::runtime_error const &>().what())) override {
+        return _fields ? _fields->message.c_str() : std::runtime_error::what();
+    }
+
+    /**
      * @brief Every field the server sent with this error; null for an error the client raised
      *        (a connection loss, a local refusal, a decode failure)
      */
@@ -221,6 +245,8 @@ public:
     /// @}
 
 private:
+    friend db_error detail::copy_error(db_error const &why) noexcept;
+
     [[nodiscard]] std::string_view
     field(std::string server_error_fields::*member) const noexcept {
         return _fields ? std::string_view{(*_fields).*member} : std::string_view{};
@@ -562,10 +588,15 @@ namespace detail {
 /// prepared again --, one constant, so nothing that reads it can drift from the reset (Huly QB-1283).
 inline constexpr char const no_error_yet[] = "unknown error";
 
-/// The error of a `Reply` that holds none, `no_error_yet` its text: one object for the process, made as it loads and never
-/// destroyed, that a reply reads in place. Made by each reply, its text was an allocation an answer: refused, it left the
-/// coroutine that awaited a success suspended for ever, in 3.3.0 too (Huly QB-1284).
+/// The error of a `Reply` that holds none, `no_error_yet` its text: one object for each image that links the module, made at
+/// its first use, by the image's own initialization at the latest, and never destroyed, that a reply reads in place. Made by
+/// each reply, its text was an allocation an answer: refused, it left the coroutine that awaited a success suspended for ever,
+/// in 3.3.0 too (Huly QB-1284).
 [[nodiscard]] error::db_error const &no_error() noexcept;
+
+/// `what`, the text of what a callback threw, as its statement's error, which no refused allocation prevents: where the
+/// memory for it is refused, the error says that, in the words it has for a std::bad_alloc a callback throws (Huly QB-1284).
+[[nodiscard]] error::db_error thrown_error(char const *what) noexcept;
 
 } // namespace detail
 } // namespace pg

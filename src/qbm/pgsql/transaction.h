@@ -110,8 +110,6 @@ struct end_words {
         return words;
     }
 };
-/// A copy of `why` that no allocation refused prevents: what() and the SQLSTATE alone, where its other texts' copy is.
-[[nodiscard]] error::db_error copy_error(error::db_error const &why) noexcept;
 
 class liveness;     // a connection's liveness: defined after Transaction, at the end of this file
 class liveness_key; // the key to its accessors: defined beside it
@@ -714,6 +712,22 @@ public:
      */
     void on_sub_command_failed(error::db_error const &why);
 
+protected:
+    /// This node's statement was answered, and its success callback threw `what`: that is its failure, kept on this node --
+    /// what it queued is refused with it --, told to `tell`, then to its parent. Nothing asked for here can be refused: a
+    /// coroutine that awaits the statement is told this, and nothing else (Huly QB-1284).
+    template <typename Tell>
+    void
+    callback_failed_(char const *what, Tell &&tell) {
+        _result                   = false;
+        error::db_error const why = thrown_error(what);
+        note_failure_(why);
+        tell(copy_error(why));
+        if (_parent)
+            _parent->on_sub_command_failed(why);
+    }
+
+public:
     /**
      * @brief The query in flight of this node failed with `why`: its result goes false, and `why` is recorded in the
      *        await() frames of this node and of its parent -- the node it fails -- BEFORE any callback of the user runs:

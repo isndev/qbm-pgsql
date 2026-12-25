@@ -21,6 +21,7 @@
  * @ingroup Pgsql
  */
 #include "./error.h"
+#include <new>
 #include <utility>
 
 namespace qb {
@@ -187,8 +188,45 @@ no_error() noexcept {
 }
 
 namespace {
-[[maybe_unused]] auto const &made_at_load = no_error(); // no reply is the first to ask for its text
+/// What thrown_error() says where its memory is refused: made and kept as no_error() is, its texts short enough for their
+/// strings to hold them in place, so that a copy asks for nothing either.
+error::db_error const &
+refused_memory() noexcept {
+    static auto const &made = *new error::client_error{std::bad_alloc{}.what()};
+    return made;
+}
+
+// Used here, as the image is initialized: once the program runs, nobody is the first to ask for them.
+[[maybe_unused]] auto const &no_error_made       = no_error();
+[[maybe_unused]] auto const &refused_memory_made = refused_memory();
 } // namespace
+
+error::db_error
+copy_error(error::db_error const &why) noexcept {
+    try {
+        return why;
+    } catch (std::bad_alloc const &) {
+        error::db_error copy{no_error()};
+        static_cast<std::runtime_error &>(copy) = why; // what() of a client's error: nothing is thrown
+        copy.sqlstate                           = why.sqlstate;
+        copy._fields                            = why._fields;
+        for (auto const text : {&error::db_error::severity, &error::db_error::code, &error::db_error::detail})
+            try {
+                copy.*text = why.*text;
+            } catch (std::bad_alloc const &) { // too long for the string to hold it in place: left empty
+            }
+        return copy;
+    }
+}
+
+error::db_error
+thrown_error(char const *what) noexcept {
+    try {
+        return error::client_error{what};
+    } catch (std::bad_alloc const &) {
+        return copy_error(refused_memory());
+    }
+}
 
 } // namespace detail
 } // namespace pg
