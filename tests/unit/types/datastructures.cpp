@@ -30,7 +30,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#include "../../shared/interval_texts.hpp"
+#include "../../shared/interval_texts.h"
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 #include <qbm/pgsql/util/streambuf.h>

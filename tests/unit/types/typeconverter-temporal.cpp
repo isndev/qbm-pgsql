@@ -30,7 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
-#include "../../shared/interval_texts.hpp"
+#include "../../shared/interval_texts.h"
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 
