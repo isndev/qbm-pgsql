@@ -475,7 +475,7 @@ stream out is told its loss itself (Huly QB-1283).
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:177-253, tests/integration/api/coro-api.cpp:315-352 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:247-313, tests/integration/api/coro-api.cpp:315-352 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown
@@ -492,7 +492,7 @@ moves, a type that copies and does not move), one whose class is polymorphic and
 aligned past a cache line, and a function. A body kept by reference, and whatever it reads, lives until the unit has
 ended -- completed or destroyed --, not until its last call: await such a unit in its own expression, or keep its body
 alive. An owned body runs as the unit's own copy: a view it returns into itself ends with the unit.
-<!-- src: src/qbm/pgsql/with_transaction.h:255-305,363-379 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:315-365,425-441 -->
 
 To abort a block from a statement failure without a noisy throw, raise `transaction_abort{reply.error()}` — the scope
 rolls back and you get a failed `Reply` instead of an attempted `COMMIT` on an aborted transaction:
@@ -556,7 +556,7 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:180-187,192-193, src/qbm/pgsql/transaction.h:484-487 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:250-257,267-269, src/qbm/pgsql/transaction.h:484-487 -->
 
 ---
 

@@ -1187,6 +1187,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   leaves an `await_suspend` returning `void` makes `cl` (14.51, `/O1` and `/O2`) destroy objects of the awaiting coroutine
   declared after that `co_await`, which nothing had constructed: an allocation refused as a statement was queued ended in
   an access violation. The awaiters of this module return `bool`.
+- **A unit of work takes its frame from the frame pool under MSVC too (Huly QB-1284).** `cl` keeps in a coroutine's frame
+  the temporaries of the functions it inlines there: `with_transaction`'s was 4,240 octets in 3.3.0, past the 4,096 the
+  pool keeps, so each unit paid an aligned `operator new` and its delete. It is 1,904 octets, plus the body's value.
 
 ### Security
 

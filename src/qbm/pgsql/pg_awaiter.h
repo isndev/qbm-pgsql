@@ -136,6 +136,24 @@ public:
         }
         return std::move(*shared_->out);
     }
+
+    /**
+     * @brief `await_resume()` for an awaiter that hands no reply on: whether the operation succeeded.
+     * @param failure Where its error goes when it did not; null when nobody is to be told.
+     */
+    [[nodiscard]] bool
+    succeeded(std::optional<error::db_error> *failure) {
+        if (!shared_ || !shared_->out.has_value()) {
+            if (failure != nullptr)
+                failure->emplace(await_resume().error());
+            return false;
+        }
+        if (shared_->out->ok())
+            return true;
+        if (failure != nullptr)
+            failure->emplace(shared_->out->error());
+        return false;
+    }
 };
 
 /**
