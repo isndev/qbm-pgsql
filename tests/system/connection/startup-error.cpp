@@ -16179,6 +16179,8 @@ struct Asked {
     std::size_t calls = 0, bytes = 0, largest = 0;
     std::size_t from = 0, below = 0, between = 0; ///< how many asked for `from` bytes or more and less than `below`
     std::size_t sizes[8] = {};                    ///< what the first of them asked for
+    std::size_t past = 0, pasts = 0;              ///< how many asked for more than `past`, when it is given
+    std::size_t past_sizes[256] = {};             ///< what each of them asked for
 };
 inline thread_local bool  counting = false;
 inline thread_local Asked asked;
@@ -16217,6 +16219,9 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
         startup_error_test::asked.bytes += bytes;
         if (bytes > startup_error_test::asked.largest)
             startup_error_test::asked.largest = bytes;
+        if (startup_error_test::asked.past != 0 && bytes > startup_error_test::asked.past) {
+            startup_error_test::asked.past_sizes[startup_error_test::asked.pasts++ % std::size(startup_error_test::asked.past_sizes)] = bytes;
+        }
         if (bytes >= startup_error_test::asked.from && bytes < startup_error_test::asked.below) {
             startup_error_test::asked.sizes[startup_error_test::asked.between++ % std::size(startup_error_test::asked.sizes)] = bytes;
             if (startup_error_test::spare > 0)
@@ -16231,48 +16236,75 @@ qb::test::global_allocation::admit(std::size_t bytes) noexcept {
 }
 
 // A unit of work takes its frames from the coroutine frame pool, whatever its body answers -- nothing, an int, a 32-byte
-// value -- and when it rolls back: once two units have filled the pool's lists and the connection's buffers, no unit asks
-// the global allocator for a block larger than the largest frame the pool keeps -- or than the largest its statements
-// ask by themselves, the connection's read blocks. A frame past the pool is an aligned ::operator new and its delete at
-// every unit: 3.3.0's unit made none, and the frame of `with_transaction` had grown past the pool's 4,096 bytes since
-// (Huly QB-1283).
+// value -- and when it rolls back: once two units have filled the pool's lists and the connection's buffers, the units ask
+// the global allocator for no block larger than the largest frame the pool keeps but those their statements, sent by
+// themselves, ask for: as many of each size, the connection's read blocks. A frame past the pool is an aligned
+// ::operator new and its delete at every unit: 3.3.0's unit made none under g++ and clang, one under cl, and the frame of
+// `with_transaction` had grown past the pool's 4,096 bytes since (Huly QB-1283, QB-1284).
 TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
     using qb::io::async::detail::CoroutineFrameAllocator;
-    constexpr int units = 32;
-    TxSession     s;
-    const auto    statements = [&s](int n) {
-        return qb::io::async::run_sync([](qb::pg::tcp::database &db, int count) -> qb::io::async::task<int> {
-            int ok = 0;
-            for (int i = 0; i < count; ++i)
-                ok += (co_await db.execute(insert(1))).ok() ? 1 : 0;
-            co_return ok;
-        }(s.db, n));
-    };
-    ASSERT_EQ(statements(2), 2);
-    asked    = {};
-    counting = true;
-    ASSERT_EQ(statements(units), units);
-    counting                  = false;
-    const std::size_t bound   = std::max(CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket, asked.largest);
-    const auto        counted = [&](char const *what, auto &&run, int each) {
-        SCOPED_TRACE(what);
-        ASSERT_EQ(run(2), 2 * each) << "the premise: the two units that fill the pool's lists";
+    constexpr int         units   = 32;
+    constexpr std::size_t largest = CoroutineFrameAllocator::kAlign * CoroutineFrameAllocator::kMaxBucket;
+    using Sizes                   = std::map<std::size_t, int>; // how many blocks of each size, past the largest frame
+    TxSession  s;
+    const auto past_the_pool = [&](auto &&run) {
         asked        = {};
+        asked.past   = largest;
         counting     = true;
         const int ok = run(units);
         counting     = false;
+        EXPECT_LE(asked.pasts, std::size(asked.past_sizes)) << "the premise: every size is kept";
+        Sizes sizes;
+        for (std::size_t at = 0; at < std::min(asked.pasts, std::size(asked.past_sizes)); ++at)
+            ++sizes[asked.past_sizes[at]];
+        return std::pair{ok, sizes};
+    };
+    // What a unit sends, statement by statement.
+    const auto statements = [&s](std::string const &body, std::string const &end) {
+        return [&s, body, end](int n) {
+            return qb::io::async::run_sync(
+                [](qb::pg::tcp::database &db, int count, std::string one, std::string last) -> qb::io::async::task<int> {
+                    int ok = 0;
+                    for (int i = 0; i < count; ++i) {
+                        (void) co_await db.execute("BEGIN ");
+                        (void) co_await db.execute(one);
+                        ok += (co_await db.execute(last)).ok() ? 1 : 0;
+                    }
+                    co_return ok;
+                }(s.db, n, body, end));
+        };
+    };
+    const auto counted = [&](char const *what, auto &&run, int each, auto &&alone) {
+        SCOPED_TRACE(what);
+        ASSERT_EQ(alone(2), 2);
+        const auto [sent, bound] = past_the_pool(alone);
+        ASSERT_EQ(sent, units);
+        ASSERT_EQ(run(2), 2 * each) << "the premise: the two units that fill the pool's lists";
+        const auto [ok, sizes] = past_the_pool(run);
         EXPECT_EQ(ok, units * each) << "the premise: every unit ended as its body did";
-        EXPECT_LE(asked.largest, bound) << "a unit asked the global allocator for a block of " << asked.largest
-                                        << " bytes: past the largest frame the pool keeps, taken and given back at every unit";
+        for (auto const &[size, count] : sizes) {
+            const auto found = bound.find(size);
+            EXPECT_LE(count, found == bound.end() ? 0 : found->second)
+                << units << " units asked the global allocator " << count << " times for a block of " << size
+                << " bytes, which their statements do not: past the largest frame the pool keeps, taken and given back at every unit";
+        }
         std::cout << "a unit of work, " << what << ": " << asked.calls / units << " allocations and " << asked.bytes / units
                   << " bytes a unit, the largest block " << asked.largest << " bytes" << std::endl;
     };
-    counted("its body answers nothing", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, insert(1))); }, 1);
-    counted("its body answers an int", [&](int n) { return qb::io::async::run_sync(units_of_work<int>(s.db, n, insert(1))); }, 1);
-    counted("its body answers 32 bytes", [&](int n) { return qb::io::async::run_sync(units_of_work<FourWords>(s.db, n, insert(1))); }, 1);
-    counted("its body's statement fails: rolled back", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, kBad)); }, 0);
+    counted(
+        "its body answers nothing", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, insert(1))); }, 1,
+        statements(insert(1), "COMMIT"));
+    counted(
+        "its body answers an int", [&](int n) { return qb::io::async::run_sync(units_of_work<int>(s.db, n, insert(1))); }, 1,
+        statements(insert(1), "COMMIT"));
+    counted(
+        "its body answers 32 bytes", [&](int n) { return qb::io::async::run_sync(units_of_work<FourWords>(s.db, n, insert(1))); }, 1,
+        statements(insert(1), "COMMIT"));
+    counted(
+        "its body's statement fails: rolled back", [&](int n) { return qb::io::async::run_sync(units_of_work<void>(s.db, n, kBad)); }, 0,
+        statements(kBad, "ROLLBACK"));
 }
 
 // The text a statement never sent is told -- why, and the server's message -- is made where one hears it, and nowhere
