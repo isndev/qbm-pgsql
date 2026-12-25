@@ -16211,10 +16211,27 @@ units_of_work(qb::pg::tcp::database &db, int units, std::string statement) {
     co_return ok;
 }
 
+/// Below CRIT, no log line is written while the answer lives. A line asks for memory of its own when its text is long, and
+/// is cut when that is refused: it is not the memory of the call that writes it, and who made the call is told nothing.
+[[nodiscard]] inline auto
+no_log_lines() {
+#ifdef QB_WITH_LOGGING
+    const auto level = nanolog::is_logged(nanolog::log_level_debug) ? nanolog::log_level_debug : qb::io::log::Level::INFO;
+    qb::io::log::setLevel(qb::io::log::Level::CRIT);
+    return qb::scope_guard([level] { qb::io::log::setLevel(level); });
+#else
+    return 0;
+#endif
+}
+
 } // namespace startup_error_test
 
 bool
 qb::test::global_allocation::admit(std::size_t bytes) noexcept {
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
+    if (bytes == sizeof(std::_Container_proxy)) // MSVC's debug library asks for one in moves that are noexcept
+        return true;
+#endif
     if (startup_error_test::counting) {
         ++startup_error_test::asked.calls;
         startup_error_test::asked.bytes += bytes;
@@ -16318,12 +16335,9 @@ TEST(PgsqlStartupError, ATextNoStatementHearsIsNotMade) {
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be counted";
     using Tx                  = qb::pg::detail::Transaction;
     const std::string message = std::string(2000, 'm');
-#ifdef QB_WITH_LOGGING // the log line of a server's error copies its message, in blocks of the same size: none is written here
-    const auto level = nanolog::is_logged(nanolog::log_level_debug) ? nanolog::log_level_debug : qb::io::log::Level::INFO;
-    qb::io::log::setLevel(qb::io::log::Level::CRIT);
-    const auto logs_again = qb::scope_guard([level] { qb::io::log::setLevel(level); });
-#endif
-    const auto sizes = [] {
+    // The log line of a server's error copies its message, in blocks of the same size.
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    const auto                  sizes = [] {
         std::string list;
         for (std::size_t at = 0; at < std::min(asked.between, std::size(asked.sizes)); ++at)
             list += ' ' + std::to_string(asked.sizes[at]);
@@ -16762,12 +16776,13 @@ struct Waiting : qb::pg::detail::Transaction {
 template <typename F>
 bool
 refused_at(int nth, F &&call, bool *left = nullptr) {
-    asked       = {};
-    asked.below = ~std::size_t{0};
-    spare       = nth;
-    refuse      = 1;
-    bool threw  = false;
-    counting    = true;
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    asked                             = {};
+    asked.below                       = ~std::size_t{0};
+    spare                             = nth;
+    refuse                            = 1;
+    bool threw                        = false;
+    counting                          = true;
     try {
         call();
     } catch (std::bad_alloc const &) {
