@@ -947,7 +947,7 @@ hanging forever. `fail_all_pending` swaps the queues out before draining (tells 
 for that is refused), so an error callback that enqueues new work does not re-enter the traversal. The connection
 drains through `fail_all_pending_counted`, which hands the traversal a `drained_query_observer`: every drained query is
 counted in `stats()` and reported to an `on_query_complete` hook before its own error callback runs (Huly QB-115).
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5889-6024,5991 (in that order: the on disconnected handler; the fail_all_pending_counted call); qbm/pgsql/src/qbm/pgsql/transaction.h:704; qbm/pgsql/src/qbm/pgsql/transaction.cpp:311-323,360-405 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5889-6024,5991 (in that order: the on disconnected handler; the fail_all_pending_counted call); qbm/pgsql/src/qbm/pgsql/transaction.h:699; qbm/pgsql/src/qbm/pgsql/transaction.cpp:311-323,360-405 -->
 
 This also covers a malformed wire message and an unsupported/hostile auth method: both mark the protocol invalid (
 `not_ok()`), which disposes the I/O layer and fires `event::disconnected`, whose handler fails pending work; during a
