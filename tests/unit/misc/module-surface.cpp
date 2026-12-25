@@ -110,6 +110,22 @@ TEST(ModuleSurface, ClientErrorWrapsExceptionMessage) {
 }
 
 // ---------------------------------------------------------------------------
+// An error a program makes at namespace scope may be made before the module's own
+// objects are: its SQLSTATE is read from a constant. Read from a map of the module's,
+// it was unknown -- the map not made yet --, or its reading ended the process.
+// ---------------------------------------------------------------------------
+namespace module_surface_test {
+error::client_error const made_at_namespace_scope{"made as the program loads"};
+error::query_error const  another{"duplicate key", "ERROR", "23505", ""};
+} // namespace module_surface_test
+
+TEST(ModuleSurface, AnErrorMadeAtNamespaceScopeHasItsSqlstate) {
+    EXPECT_EQ(module_surface_test::made_at_namespace_scope.sqlstate, sqlstate::successful_completion);
+    EXPECT_EQ(module_surface_test::another.sqlstate, sqlstate::unique_violation);
+    EXPECT_STREQ(module_surface_test::another.what(), "duplicate key");
+}
+
+// ---------------------------------------------------------------------------
 // qb::pg::sqlstate::code_to_state returns unknown_code for an unknown code.
 // ---------------------------------------------------------------------------
 
@@ -118,6 +134,9 @@ TEST(ModuleSurface, ClientErrorWrapsExceptionMessage) {
 TEST(ModuleSurface, UnknownSqlstateMapsToUnknownCode) {
     EXPECT_EQ(sqlstate::code_to_state("ZZZZZ"), sqlstate::unknown_code);
     EXPECT_NE(sqlstate::code_to_state("00000"), sqlstate::unknown_code); // successful_completion
+    EXPECT_EQ(sqlstate::code_to_state(""), sqlstate::unknown_code);
+    EXPECT_EQ(sqlstate::code_to_state("2350"), sqlstate::unknown_code);
+    EXPECT_EQ(sqlstate::code_to_state("XX003"), sqlstate::unknown_code); // past the last text
 }
 
 // ---------------------------------------------------------------------------

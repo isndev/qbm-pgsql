@@ -895,6 +895,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   for it: that allocation refused, that coroutine alone is not told, as in 3.3.0. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
+- **An error made at namespace scope has its SQLSTATE (Huly QB-1284).** An `error::client_error`, or any `db_error` given a
+  code, looked its code up in a table the module makes as it loads. Made by a program before that table was, `sqlstate`
+  read `unknown_code` with libstdc++, and the process ended on an invalid read with MSVC. The table is a constant now.
+  Case: `ModuleSurface.AnErrorMadeAtNamespaceScopeHasItsSqlstate`.
 - **A reply of success makes no error (Huly QB-1284).** Each `Reply` made an error of its own, the text `unknown error`,
   a success too: on Linux and macOS that is an allocation for every answer, and one refused was lost between the answer
   and the coroutine, which waited for ever. The `error()` of a success is one object every reply shares, with that text.
