@@ -5382,7 +5382,7 @@ public:
                 // The failure, for a stream that joined behind it; a block its string opened, then failed: the guard's rule.
                 if (streams->block == mine)
                     streams->failed = true;
-                co_return qb::pg::Reply<void>::failure(detail::resumed_error(alive, b.error()));
+                co_return qb::pg::Reply<void>::failure(detail::resumed_error(alive, std::move(b).error()));
             }
         }
 
@@ -5412,7 +5412,7 @@ public:
         if (declare_reply.ok()) {
             declared = true;
         } else {
-            err    = declare_reply.error();
+            err    = std::move(declare_reply).error();
             failed = true;
             if (not_sent())
                 err = told_block_end();
@@ -5422,7 +5422,7 @@ public:
             for (;;) {
                 auto batch = co_await statement(fetch_sql, known);
                 if (!batch.ok()) {
-                    err    = batch.error();
+                    err    = std::move(batch).error();
                     failed = true;
                     // The server's 34000 (CLOSE ALL, ROLLBACK TO past the DECLARE) or the block's end seen: no CLOSE after.
                     cursor_gone = err.code == "34000";
@@ -5470,7 +5470,7 @@ public:
                 } else if (block->live()) {
                     auto c = co_await statement("COMMIT", block);
                     if (!c.ok()) {
-                        err    = c.error();
+                        err    = std::move(c).error();
                         failed = !not_sent();   // not sent: the client read the block as ended before its turn
                         (void) co_await sync(); // the COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended it: nothing
                         if (block->live())

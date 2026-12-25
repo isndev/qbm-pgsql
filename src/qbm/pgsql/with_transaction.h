@@ -101,16 +101,23 @@ nested_transaction_error() {
                                "-- with the session, should the server refuse its ROLLBACK"};
 }
 
-/// What a block its body ended itself is told: success when it ended by the statement the server accepted (a COMMIT, a
-/// ROLLBACK, a PREPARE TRANSACTION: the body's own outcome); the failure if answered against it, or the session ended.
+/// Whether a block its body ended itself ended by a statement the server accepted -- a COMMIT, a ROLLBACK, a PREPARE
+/// TRANSACTION --: the body's own outcome, the unit's success.
+[[nodiscard]] inline bool
+body_ended_well(block_watch const &watch) noexcept {
+    using end_type = block_watch::end_type;
+    return watch.how == end_type::committed || watch.how == end_type::rolled_back || watch.how == end_type::prepared;
+}
+
+/// What the unit is told where it did not (body_ended_well()): the failure answered against it, or the session's end.
 [[nodiscard]] inline std::optional<error::db_error>
 body_ended_failure(block_watch const &watch) {
     using end_type = block_watch::end_type;
-    if (watch.how == end_type::committed || watch.how == end_type::rolled_back || watch.how == end_type::prepared)
-        return std::nullopt;
     if (watch.how == end_type::lost || doubt_of(watch.how) != plain_end::none) // never sent, or sent and never answered
         return lost_block_failure(watch.how == end_type::lost ? plain_end::lost : doubt_of(watch.how));
-    return watch.error ? *watch.error : failed_transaction_error();
+    if (watch.error)
+        return *watch.error;
+    return failed_transaction_error();
 }
 
 /// A block open on the connection that no unit and no stream owns: one plain SQL opened -- a body's `COMMIT; BEGIN`, or
@@ -121,12 +128,13 @@ plain_block_open(Transaction const &tr, std::uint64_t session, bool alive) noexc
     return alive && tr.sessions_ended_now() == session && tr.in_transaction() && !tr.block_owned();
 }
 
-/// The unit's wait for one statement: whether it succeeded, its error put in `failure` where it is to be told. The reply
-/// never enters the unit's frame: this and the functions below keep out of it what one wait or one answer needs. A
-/// coroutine's frame holds what every one of its waits may keep, whichever a run takes, and cl gives a place of its own
-/// to each temporary, those of the functions it inlines too. Past the largest frame the pool keeps, a frame is an
-/// aligned ::operator new and its delete at every unit, which 3.3.0's was under cl and nowhere else (Huly QB-1283,
-/// QB-1284).
+/// The unit's wait for one statement: whether it succeeded, its error moved into `failure` where it is to be told: a unit
+/// asks nothing of an answer that could throw before its block has ended -- no copy of its texts --, for a block its body
+/// opened by plain SQL has no owner and would stay open. The reply never enters the unit's frame: this and the functions
+/// below keep out of it what one wait or one answer needs. A coroutine's frame holds what every one of its waits may
+/// keep, whichever a run takes, and cl gives a place of its own to each temporary, those of the functions it inlines
+/// too. Past the largest frame the pool keeps, a frame is an aligned ::operator new and its delete at every unit, which
+/// 3.3.0's was under cl and nowhere else (Huly QB-1283, QB-1284).
 template <typename T>
 struct unit_wait {
     pg_reply_awaiter<T>             statement;
@@ -185,8 +193,8 @@ unit_rollback_at_sync_point(Transaction &tr, block_owner const &owner) {
         (void) co_await unit_rollback(tr, owner.alive);
 }
 
-/// The end of a unit whose body ended the block itself: how it ended is its outcome (body_ended_failure()), put in
-/// `failure`, empty until then.
+/// The end of a unit whose body ended the block itself: how it ended is its outcome (body_ended_well()), its failure put
+/// in `failure`, empty until then, once nothing is left to end (body_ended_failure() writes a text).
 /// A block open now that plain SQL opened on the unit's own session -- the body's `COMMIT; BEGIN`, or another
 /// coroutine's -- is ended by what the unit answers, never left open: COMMIT when it answers success, as through
 /// 3.3.0 a unit committed what was open when its body returned, and that COMMIT's failure is the unit's; ROLLBACK
@@ -197,18 +205,20 @@ unit_rollback_at_sync_point(Transaction &tr, block_owner const &owner) {
 QBM_PGSQL_OUT_OF_FRAME inline qb::io::async::task<void>
 unit_end_after_its_body_ended_the_block(Transaction &tr, block_owner const &owner, std::uint64_t session,
                                         std::optional<error::db_error> &failure) {
-    failure = body_ended_failure(*owner.watch);
+    const bool well = body_ended_well(*owner.watch);
     if (plain_block_open(tr, session, owner.alive.alive())) {
-        if (failure) {
+        if (!well) {
             (void) co_await unit_rollback(tr, owner.alive);
         } else if (!co_await unit_commit(tr, owner.alive, failure)) {
             (void) co_await unit_sync_point(tr, owner.alive);
             if (plain_block_open(tr, session, owner.alive.alive()))
                 (void) co_await unit_rollback(tr, owner.alive);
         }
-    } else if (!failure) { // what the unit's own session left of a plain block, in its record
+    } else if (well) { // what the unit's own session left of a plain block, in its record
         failure = lost_block_failure(owner.alive.lost_in_session(session));
     }
+    if (!well)
+        failure = body_ended_failure(*owner.watch);
 }
 
 /// The unit's failure is `error()`.
@@ -216,6 +226,18 @@ template <typename Error>
 QBM_PGSQL_OUT_OF_FRAME void
 unit_fails(std::optional<error::db_error> &failure, Error (*error)()) {
     failure.emplace(error());
+}
+
+/// The error of its body's transaction_abort, copied: that object is the body's own. What the copy throws is rethrown as
+/// the body's exceptions are, once the block has ended.
+[[nodiscard]] QBM_PGSQL_OUT_OF_FRAME inline std::exception_ptr
+unit_aborts(std::optional<error::db_error> &failure, ::qb::pg::transaction_abort const &abort) noexcept {
+    try {
+        failure.emplace(abort.err);
+        return nullptr;
+    } catch (...) {
+        return std::current_exception();
+    }
 }
 
 /// The body's coroutine.
@@ -261,7 +283,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     const std::uint64_t            session = tr.sessions_ended_now(); // the unit's own session: the one its BEGIN goes on
     std::optional<error::db_error> failure;                           // what the unit answers where it fails: one answer, at its end
     std::optional<held_type>       value;
-    std::exception_ptr             thrown; // by the body, a transaction_abort apart
+    std::exception_ptr             thrown; // by the body, a transaction_abort apart (unit_aborts())
 
     const bool begun = co_await unit_begin(tr, mode, owner, failure);
     if (watch.not_opened) { // its BEGIN found a block open: another unit's, begun since the test above
@@ -284,7 +306,7 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
             value.emplace(co_await ::qb::pg::detail::unit_body(std::forward<F>(f), tr));
         }
     } catch (::qb::pg::transaction_abort const &ab) {
-        failure = ab.err;
+        thrown = unit_aborts(failure, ab);
     } catch (...) {
         thrown = std::current_exception();
     }

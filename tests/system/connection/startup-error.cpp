@@ -167,9 +167,9 @@ using namespace qb::pg::test::fake;
 
 namespace startup_error_test {
 
-/// An ErrorResponse: severity, its non-localized form, the SQLSTATE and the message.
+/// An ErrorResponse: severity, its non-localized form, the SQLSTATE, the message and, if any, the detail.
 std::vector<std::uint8_t>
-error_response(std::string const &severity, std::string const &code, std::string const &message) {
+error_response(std::string const &severity, std::string const &code, std::string const &message, std::string const &detail = {}) {
     std::vector<std::uint8_t> body;
 
     auto field = [&body](char type, std::string const &value) {
@@ -181,6 +181,8 @@ error_response(std::string const &severity, std::string const &code, std::string
     field('V', severity);
     field('C', code);
     field('M', message);
+    if (!detail.empty())
+        field('D', detail);
     body.push_back(0);
     return backend_msg('E', body);
 }
@@ -1765,6 +1767,7 @@ struct Wish {
     bool        commit_says_rollback = false;
     std::string force_error_code     = {};                   ///< the first statement answers an ERROR with this code, whatever the state says
     std::string force_error_text     = "forced by the case"; ///< that ERROR's text
+    std::string force_error_detail   = {};                   ///< and its detail
     /// That ERROR ends the block (a COMMIT that ran and failed: Z:I).
     bool error_ends_block = false;
     /// A FETCH answered with one row (a column `g`, the value 1), as a cursor's batch.
@@ -2000,7 +2003,7 @@ private:
             // One answer per statement of the string -- a simple query may hold several --, stopping at the first ERROR, as
             // PostgreSQL does; a statement's keywords are read past its leading blanks and comments.
             std::vector<std::uint8_t> answers;
-            std::string               code, message;
+            std::string               code, message, detail;
             std::size_t               from            = 0;
             bool                      first_statement = true;
             for (;;) {
@@ -2015,6 +2018,7 @@ private:
                     if (first_statement && !w.force_error_code.empty()) {
                         code    = w.force_error_code;
                         message = w.force_error_text;
+                        detail  = w.force_error_detail;
                     } else if (!first_statement && !w.later_error_code.empty()) {
                         code    = w.later_error_code;
                         message = "canceling statement due to user request";
@@ -2121,7 +2125,7 @@ private:
                         in_txn = failed = false;
                         cursors.clear();
                     }
-                    const auto answer = code.empty() ? command_complete(tag) : error_response("ERROR", code, message);
+                    const auto answer = code.empty() ? command_complete(tag) : error_response("ERROR", code, message, detail);
                     answers.insert(answers.end(), answer.begin(), answer.end());
                     first_statement = false;
                 }
@@ -17165,6 +17169,23 @@ goes_on(qb::pg::tcp::database &db, std::list<Ended> &ended) {
     return statement.ok && copy.ok && unit.ok;
 }
 
+/// The unit `call()` makes, awaited to its end: its error whole in `told`, or its memory's refusal. Nothing is counted after it.
+template <typename Call>
+InPlace
+unit_ended(Call call, Ended &ended, qb::pg::error::db_error &told) {
+    try {
+        auto reply = co_await call();
+        counting   = false;
+        ended.ok   = reply.ok();
+        if (!ended.ok)
+            told = reply.error();
+    } catch (std::bad_alloc const &) {
+        counting    = false;
+        ended.threw = true;
+    }
+    ++ended.ends;
+}
+
 /// A program's namespace whose functions have the names of the unit's own: found by their arguments, the body's class and
 /// what it answers.
 namespace programs_own {
@@ -17325,6 +17346,95 @@ TEST(PgsqlStartupError, AStatementThatCannotBeSentIsNotQueued) {
         };
         run(false);
         run(true);
+    }
+}
+
+// A unit ends the block it leaves before it does anything of an answer that may throw. The error of its failed COMMIT was
+// copied first, its texts with it: memory refused there left the unit, and a block its body had opened by plain SQL, which
+// has no owner, stayed open on the connection. The same of how the block its body ended had ended, and of the error of the
+// body's transaction_abort. Each copy of the error's detail refused in turn: the server is left no block, and what the
+// unit tells is that error, whole -- or the refusal, where a copy is the body's or the block's record's (Huly QB-1284).
+TEST(PgsqlStartupError, AUnitEndsItsBlockBeforeItCopiesTheAnswer) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
+    using Tx                 = qb::pg::detail::Transaction;
+    const std::string detail = std::string(3000, 'd'); // no other block of the unit has its size
+    struct Row {
+        char const *name;
+        char const *fails; ///< the statement answered with the error
+        bool        ends_the_block;
+        int         copies; ///< of the detail, once that answer was read; -1, those of a thrown object, the implementation's
+        char const *wire;
+        qb::io::async::task<void> (*body)(Tx &);
+    };
+    const std::array<Row, 4> rows{
+        {{"the COMMIT of its own block", "COMMIT", false, 0, "BEGIN | COMMIT | ROLLBACK", sends_nothing},
+         {"the COMMIT of a block its body opened", "COMMIT", false, 0, "BEGIN | COMMIT; BEGIN | COMMIT | ROLLBACK",
+          [](Tx &tr) -> qb::io::async::task<void> { (void) co_await tr.execute("COMMIT; BEGIN"); }},
+         {"its body's own COMMIT, a block opened after it", "COMMIT", true, 1, "BEGIN | COMMIT | BEGIN | ROLLBACK",
+          [](Tx &tr) -> qb::io::async::task<void> {
+              (void) co_await tr.execute("COMMIT");
+              (void) co_await tr.execute("BEGIN");
+          }},
+         {"its body's abort, in a block it opened", kBad, false, -1, "BEGIN | COMMIT; BEGIN | INSERT INTO T (BAD_COL) VALUES (99) | ROLLBACK",
+          [](Tx &tr) -> qb::io::async::task<void> {
+              (void) co_await tr.execute("COMMIT; BEGIN");
+              auto reply = co_await tr.execute(kBad);
+              throw qb::pg::transaction_abort{reply.error()};
+          }}}
+    };
+    for (Row const &row : rows) {
+        SCOPED_TRACE(row.name);
+        std::string fails = row.fails;
+        for (char &c : fails)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        for (int nth = 0;; ++nth) {
+            SCOPED_TRACE("copy " + std::to_string(nth) + " refused");
+            TxResponder backend([&](std::string const &text, int) {
+                Wish w;
+                if (text == fails) {
+                    w.force_error_code   = "40001";
+                    w.force_error_text   = "could not serialize access";
+                    w.force_error_detail = detail;
+                    w.error_ends_block   = row.ends_the_block;
+                    w.notifies           = true;
+                }
+                return w;
+            });
+            ASSERT_TRUE(backend.listening());
+            qb::pg::tcp::notify_cb_consumer db;
+            db.on_notify([&](qb::pg::notification &&) { // read behind that answer, before the coroutine that waits for it is resumed
+                asked       = {};
+                asked.from  = detail.size();
+                asked.below = detail.size() + 100;
+                spare       = nth;
+                refuse      = 1;
+                counting    = true;
+            });
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+            Ended                   ended;
+            qb::pg::error::db_error told{"nothing"};
+            unit_ended([&] { return qb::pg::with_transaction(db, row.body); }, ended, told);
+            EXPECT_TRUE(qb::pg::test::pump_until([&ended] { return ended.ends == 1; }, 5s)) << "never answered";
+            counting           = false;
+            const bool refused = refuse == 0;
+            refuse = spare = 0;
+            EXPECT_TRUE(qb::pg::test::pump_until([&] { return !db.in_transaction() && Waiting::on(db) == 0; }, 2s)) << "a block is left open";
+            EXPECT_EQ(backend.read(), row.wire);
+            EXPECT_FALSE(ended.ok);
+            EXPECT_EQ(ended.threw, refused);
+            if (!refused) {
+                EXPECT_STREQ(told.what(), "could not serialize access");
+                EXPECT_EQ(told.code, "40001");
+                EXPECT_TRUE(told.detail == detail) << told.detail.size() << " octets";
+                EXPECT_EQ(asked.between, static_cast<std::size_t>(nth)) << "a copy no turn refused";
+                EXPECT_TRUE(row.copies < 0 ? nth > 0 : nth == row.copies) << nth << " copies";
+            }
+            db.disconnect();
+            EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s));
+            if (!refused || HasFailure())
+                break;
+        }
     }
 }
 

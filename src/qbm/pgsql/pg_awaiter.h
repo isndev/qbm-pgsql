@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 #include <qb/io/async.h>
@@ -28,6 +29,9 @@
 #include "./pg_reply.h"
 
 namespace qb::pg::detail {
+
+template <typename T>
+struct unit_wait;
 
 /**
  * @brief Completion hook passed into coroutine operations; call exactly once with the outcome.
@@ -137,21 +141,19 @@ public:
         return std::move(*shared_->out);
     }
 
-    /**
-     * @brief `await_resume()` for an awaiter that hands no reply on: whether the operation succeeded.
-     * @param failure Where its error goes when it did not; null when nobody is to be told.
-     */
+private:
+    template <typename U>
+    friend struct unit_wait;
+
+    /// `await_resume()` for a unit's wait, which hands no reply on: whether the operation succeeded, its error moved into
+    /// `failure` when it did not; null when nobody is to be told. An answer that came is told without an allocation.
     [[nodiscard]] bool
     succeeded(std::optional<error::db_error> *failure) {
-        if (!shared_ || !shared_->out.has_value()) {
-            if (failure != nullptr)
-                failure->emplace(await_resume().error());
-            return false;
-        }
-        if (shared_->out->ok())
+        static_assert(std::is_nothrow_move_constructible_v<error::db_error>, "a unit takes an answer's error before it ends its block");
+        if (shared_ && shared_->out.has_value() && shared_->out->ok())
             return true;
         if (failure != nullptr)
-            failure->emplace(shared_->out->error());
+            failure->emplace(shared_ && shared_->out.has_value() ? std::move(*shared_->out).error() : await_resume().error());
         return false;
     }
 };

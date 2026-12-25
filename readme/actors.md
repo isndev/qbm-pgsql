@@ -195,13 +195,13 @@ owns the full inventory. The entry for this module is one line:
 > **`pg_reply_awaiter` is not cancellation-aware.** It registers no `on_cancel` hook and consults no token, so
 > `cancel()` — and therefore `kill()` — neither wakes nor unwinds a coroutine parked on `co_await db.query(...)`,
 > `execute`, `prepare`, `begin`, `commit`, or `connect`.
-> <!-- src: qbm/pgsql/src/qbm/pgsql/pg_awaiter.h:94-124 (await_ready false; await_suspend stores the handle and launches the operation — no token, no hook) -->
+> <!-- src: qbm/pgsql/src/qbm/pgsql/pg_awaiter.h:98-128 (await_ready false; await_suspend stores the handle and launches the operation — no token, no hook) -->
 
 The awaiter is a callback bridge and nothing more: `await_ready()` returns `false`, the handle is stored, the operation
 is launched with a completion lambda, and resumption goes through `qb::io::async::resume_via_current` (queued on the current scheduler; dropped once the thread's loop is destroyed). What it *does*
 carry is a `shared_ptr<bool> alive` cleared in its destructor, so a completion that arrives after the awaiter is gone is
 a silent no-op instead of a use-after-free.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pg_awaiter.h:80-83 (destructor clears alive), :115-117 (the completion checks it first) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pg_awaiter.h:84-87 (destructor clears alive), :119-121 (the completion checks it first) -->
 
 So a parked `co_await` on this module ends in exactly four ways:
 

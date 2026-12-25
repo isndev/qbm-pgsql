@@ -1194,6 +1194,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A unit of work takes its frame from the frame pool under MSVC too (Huly QB-1284).** `cl` keeps in a coroutine's frame
   the temporaries of the functions it inlines there: `with_transaction`'s was 4,240 octets in 3.3.0, past the 4,096 the
   pool keeps, so each unit paid an aligned `operator new` and its delete. It is 1,904 octets, plus the body's value.
+- **A unit of work ends its block before it copies anything of an answer (Huly QB-1284).** The error of its failed COMMIT
+  was copied first, its texts with it: memory refused there left the unit with the exception, and a block its body had
+  opened by plain SQL (`COMMIT; BEGIN`) open on the connection, every later statement inside it. That error is moved, and
+  the two that must be copied -- a `transaction_abort`'s, and the failure of a block the body ended itself -- are copied
+  once nothing is left open or with what the copy throws kept until the ROLLBACK is answered. The unit then tells the
+  COMMIT's own error.
 - **A unit of work calls its own functions, whatever the body's namespace declares (Huly QB-1284).** A body whose class
   lived beside a function template named as one of the unit's was handed to it.
 
