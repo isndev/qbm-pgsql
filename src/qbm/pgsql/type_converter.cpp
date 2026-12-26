@@ -100,7 +100,7 @@ TypeConverter<qb::uuid>::from_binary(std::span<const byte> buffer) {
     }
 
     if (buffer.size() < 4 + 16) {
-        throw std::runtime_error("Buffer too small for UUID");
+        throw error::client_error("Buffer too small for UUID");
     }
 
     for (size_t i = 0; i < 16; ++i) {
@@ -416,7 +416,7 @@ check_wall_time(std::int64_t pg_usecs) {
 
 QB_NOINLINE void
 throw_malformed_timestamp(std::size_t size) {
-    throw std::runtime_error(size < 8 ? "Buffer too small for timestamp" : "Malformed timestamp buffer size");
+    throw error::client_error(size < 8 ? "Buffer too small for timestamp" : "Malformed timestamp buffer size");
 }
 
 void
@@ -563,7 +563,7 @@ TypeConverter<qb::json>::from_binary(std::span<const byte> buffer) {
         // of pairs is an array, with no object marker to infer from its shape.
         return qb::json::parse(json_str);
     } catch (const std::exception &e) {
-        throw std::runtime_error(std::string("Failed to parse JSON data: ") + e.what());
+        throw error::db_error(std::string("Failed to parse JSON data: ") + e.what());
     }
 }
 
@@ -572,7 +572,7 @@ TypeConverter<qb::json>::from_text(const std::string &text) {
     try {
         return qb::json::parse(text);
     } catch (const std::exception &e) {
-        throw std::runtime_error(std::string("Failed to parse JSON text: ") + e.what());
+        throw error::db_error(std::string("Failed to parse JSON text: ") + e.what());
     }
 }
 
@@ -837,7 +837,7 @@ TypeConverter<qb::jsonb>::from_binary(std::span<const byte> buffer) {
     } catch (const error::client_error &) {
         throw;
     } catch (const std::exception &e) {
-        throw std::runtime_error(std::string("Failed to parse JSONB data: ") + e.what());
+        throw error::db_error(std::string("Failed to parse JSONB data: ") + e.what());
     }
 }
 
@@ -848,7 +848,7 @@ TypeConverter<qb::jsonb>::from_text(const std::string &text) {
     } catch (const error::client_error &) {
         throw;
     } catch (const std::exception &e) {
-        throw std::runtime_error(std::string("Failed to parse JSONB text: ") + e.what());
+        throw error::db_error(std::string("Failed to parse JSONB text: ") + e.what());
     }
 }
 

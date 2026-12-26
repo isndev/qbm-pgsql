@@ -14,9 +14,9 @@
 #include <cstring>
 #include <iostream>
 #include <span>
-#include <stdexcept>
 #include <qb/system/endian.h>
 
+#include "./error.h"
 #include "./param_unserializer.h"
 
 namespace qb::pg::detail {
@@ -35,7 +35,7 @@ smallint
 ParamUnserializer::read_smallint(std::span<const byte> buffer) {
     // Verify minimum buffer size for a smallint
     if (buffer.size() < sizeof(smallint)) {
-        throw std::runtime_error("Buffer too small for smallint");
+        throw error::client_error("Buffer too small for smallint");
     }
 
     // Convert from network byte order (big-endian). memcpy + qb::endian (not a
@@ -59,7 +59,7 @@ integer
 ParamUnserializer::read_integer(std::span<const byte> buffer) {
     // Verify minimum buffer size for an integer
     if (buffer.size() < sizeof(integer)) {
-        throw std::runtime_error("Buffer too small for integer");
+        throw error::client_error("Buffer too small for integer");
     }
 
     // Convert from network byte order (big-endian). memcpy + qb::endian (not a
@@ -83,7 +83,7 @@ bigint
 ParamUnserializer::read_bigint(std::span<const byte> buffer) {
     // Verify minimum buffer size for a bigint
     if (buffer.size() < sizeof(bigint)) {
-        throw std::runtime_error("Buffer too small for bigint");
+        throw error::client_error("Buffer too small for bigint");
     }
 
     // Create a temporary bigint value from the buffer
@@ -108,7 +108,7 @@ float
 ParamUnserializer::read_float(std::span<const byte> buffer) {
     // Verify minimum buffer size for a float
     if (buffer.size() < sizeof(float)) {
-        throw std::runtime_error("Buffer too small for float");
+        throw error::client_error("Buffer too small for float");
     }
 
     // Create a temporary value to hold the bytes
@@ -139,7 +139,7 @@ double
 ParamUnserializer::read_double(std::span<const byte> buffer) {
     // Verify minimum buffer size for a double
     if (buffer.size() < sizeof(double)) {
-        throw std::runtime_error("Buffer too small for double");
+        throw error::client_error("Buffer too small for double");
     }
 
     // Create a temporary value to hold the bytes
@@ -218,7 +218,7 @@ std::string
 ParamUnserializer::read_binary_string(std::span<const byte> buffer) {
     // Binary format has a 4-byte length prefix
     if (buffer.size() < 4) {
-        throw std::runtime_error("Buffer too small for binary string");
+        throw error::client_error("Buffer too small for binary string");
     }
 
     // Read the length (first 4 bytes)
@@ -231,7 +231,7 @@ ParamUnserializer::read_binary_string(std::span<const byte> buffer) {
     }
 
     if (static_cast<size_t>(length) + 4 > buffer.size()) {
-        throw std::runtime_error("String length exceeds buffer size");
+        throw error::client_error("String length exceeds buffer size");
     }
 
     // Extract the string
@@ -252,7 +252,7 @@ bool
 ParamUnserializer::read_bool(std::span<const byte> buffer) {
     // Empty buffer check
     if (buffer.empty()) {
-        throw std::runtime_error("Empty buffer for boolean value");
+        throw error::client_error("Empty buffer for boolean value");
     }
 
     // PostgreSQL binary format for bool (length + value)

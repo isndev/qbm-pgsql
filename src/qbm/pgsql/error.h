@@ -552,7 +552,7 @@ public:
  *
  * Thrown when attempting to convert a field to an incompatible C++ type.
  * This exception helps catch type mismatch errors during data extraction. A
- * `client_error` (since 3.4): what a conversion throws is caught as one or the other.
+ * `client_error` (since 3.4), as what any conversion throws is, but for malformed JSON: a plain `db_error`.
  *
  * Common scenarios:
  * - Attempting to convert a string field to an integer when it contains non-numeric data

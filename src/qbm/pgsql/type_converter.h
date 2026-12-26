@@ -532,7 +532,7 @@ public:
      *
      * @param buffer Buffer containing the PostgreSQL binary format data
      * @return value_type Deserialized C++ value
-     * @throws std::runtime_error If the buffer contains invalid or malformed data
+     * @throws error::client_error If the buffer contains invalid or malformed data (malformed JSON: error::db_error)
      */
     static value_type
     from_binary(std::span<const byte> buffer) {
@@ -551,7 +551,7 @@ public:
                 const bigint wide =
                     buffer.size() == sizeof(integer) ? bigint{unserializer.read_integer(buffer)} : unserializer.read_bigint(buffer);
                 if (wide > bigint{std::numeric_limits<smallint>::max()} || wide < bigint{std::numeric_limits<smallint>::min()}) {
-                    throw std::runtime_error("Integer value out of range for int16");
+                    throw error::client_error("Integer value out of range for int16");
                 }
                 return static_cast<smallint>(wide);
             }
@@ -565,7 +565,7 @@ public:
                 const bigint wide = unserializer.read_bigint(buffer);
                 if (wide > static_cast<bigint>(std::numeric_limits<integer>::max())
                     || wide < static_cast<bigint>(std::numeric_limits<integer>::min())) {
-                    throw std::runtime_error("Integer value out of range for int32");
+                    throw error::client_error("Integer value out of range for int32");
                 }
                 return static_cast<integer>(wide);
             }
@@ -585,7 +585,7 @@ public:
             // The field value buffer never contains a length prefix — that is stripped
             // by the protocol layer before this function is called.
             if (buffer.empty()) {
-                throw std::runtime_error("Empty buffer for boolean value");
+                throw error::client_error("Empty buffer for boolean value");
             }
             return buffer[0] != 0;
         } else if constexpr (std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
@@ -595,7 +595,7 @@ public:
         } else if constexpr (std::is_same_v<value_type, qb::uuid>) {
             // Its sixteen octets, from a uuid or a bytea.
             if (buffer.size() != 16) {
-                throw std::runtime_error("Invalid UUID binary data size");
+                throw error::client_error("Invalid UUID binary data size");
             }
 
             // Create UUID from binary data
@@ -633,7 +633,7 @@ public:
      *
      * @param text PostgreSQL text representation to convert
      * @return value_type Deserialized C++ value
-     * @throws std::runtime_error If the text contains invalid or malformed data
+     * @throws error::client_error If the text contains invalid or malformed data (malformed JSON: error::db_error)
      * @throws std::out_of_range If numeric values are outside the type's range
      */
     static value_type
@@ -841,7 +841,7 @@ struct TypeConverter<qb::uuid> {
      *
      * @param buffer Buffer containing the PostgreSQL binary UUID data
      * @return qb::uuid Converted UUID object
-     * @throws std::runtime_error If the buffer is too small or malformed
+     * @throws error::client_error If the buffer is too small or malformed
      */
     static qb::uuid from_binary(std::span<const byte> buffer);
 
@@ -932,7 +932,7 @@ struct TypeConverter<qb::wall_time> {
      *
      * @param buffer Buffer containing the PostgreSQL binary timestamp data
      * @return qb::wall_time Converted timestamp object
-     * @throws std::runtime_error If the buffer is too small or malformed
+     * @throws error::client_error If the buffer is too small or malformed
      */
     static qb::wall_time from_binary(std::span<const byte> buffer);
 
@@ -945,7 +945,7 @@ struct TypeConverter<qb::wall_time> {
      *
      * @param text Text representation of a timestamp
      * @return qb::wall_time Converted timestamp object
-     * @throws std::runtime_error If the text is not a valid timestamp format
+     * @throws error::client_error If the text is not a valid timestamp format
      */
     static qb::wall_time from_text(const std::string &text);
 
@@ -1008,7 +1008,7 @@ struct TypeConverter<qb::json> {
      *
      * @param buffer Buffer containing the PostgreSQL binary format data
      * @return value_type Deserialized JSON object
-     * @throws std::runtime_error If the buffer contains invalid or malformed data
+     * @throws error::db_error If the buffer contains invalid or malformed data
      */
     static value_type from_binary(std::span<const byte> buffer);
 
@@ -1019,7 +1019,7 @@ struct TypeConverter<qb::json> {
      *
      * @param text PostgreSQL text representation to convert
      * @return value_type Deserialized JSON object
-     * @throws std::runtime_error If the text contains invalid or malformed JSON
+     * @throws error::db_error If the text contains invalid or malformed JSON
      */
     static value_type from_text(const std::string &text);
 
@@ -1087,7 +1087,7 @@ struct TypeConverter<qb::jsonb> {
      *
      * @param buffer Buffer containing the PostgreSQL binary format data
      * @return value_type Deserialized JSONB object
-     * @throws std::runtime_error For malformed data; error::client_error for numeric value loss
+     * @throws error::db_error For malformed data; error::client_error for numeric value loss
      */
     static value_type from_binary(std::span<const byte> buffer);
 
@@ -1098,7 +1098,7 @@ struct TypeConverter<qb::jsonb> {
      *
      * @param text PostgreSQL text representation to convert
      * @return value_type Deserialized JSONB object
-     * @throws std::runtime_error For malformed JSON; error::client_error for numeric value loss
+     * @throws error::db_error For malformed JSON; error::client_error for numeric value loss
      */
     static value_type from_text(const std::string &text);
 
@@ -1195,7 +1195,7 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         } else if (buffer.size() >= sizeof(integer) + 16) {
             base = sizeof(integer);
         } else {
-            throw std::runtime_error("Invalid INTERVAL binary format");
+            throw error::client_error("Invalid INTERVAL binary format");
         }
 
         auto rd64 = [](const byte *p) {

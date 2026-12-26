@@ -436,6 +436,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `error::client_error` from a text, `error::field_type_mismatch` from a binary column. Cast it in the query (`t::time`,
   `t::timetz`).
 
+- **A value that cannot be converted throws an `error::db_error`, in binary as in text (Huly QB-1334).** The same value out
+  of an `int`'s range threw `error::client_error` from `query()`, and a plain `std::runtime_error` from a prepared
+  statement: a handler of the module's errors let the second through. So did a value too short for its type, and JSON that is
+  malformed, in either form. Each is now an `error::client_error`, malformed JSON an `error::db_error` that is no
+  `client_error`: a number that a `qb::jsonb` does not hold stays told apart from it. Both are still a `std::runtime_error`,
+  with the same texts.
+
 - **Every integer type reads every integer column (Huly QB-1307).** `int` alone did. An `int4` read as an `int64_t` threw
   `Buffer too small for bigint`, and read as a `short` it gave its two high octets. The value is now read whole, and a value
   the type cannot hold throws `std::runtime_error`. The elements of an array follow, and a `std::vector<double>` or

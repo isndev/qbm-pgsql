@@ -516,6 +516,45 @@ TEST(BinaryColumnType, TheRefusalSaysWhatTheColumnIsAndWhatTheTypeReads) {
         EXPECT_EQ(BinaryResult({other, "00000005"}).as<int>(), 5);
 }
 
+// What a value that is not one of its type throws: the module's own error, as its text does (Huly QB-1334).
+TEST(BinaryColumnType, AValueThatDoesNotConvertIsAClientError) {
+    EXPECT_THROW((void) BinaryResult({oid::int2, "00"}).as<short>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::int4, "00"}).as<int>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::int8, "00"}).as<std::int64_t>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::float4, "00"}).as<float>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::float8, "00"}).as<double>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::boolean, ""}).as<bool>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::uuid, "00"}).as<qb::uuid>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::timestamptz, "00"}).as<qb::wall_time>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::interval, "00"}).as<std::chrono::seconds>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::interval, "00"}).as<qb::calendar_interval>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::int8, "0000000080000000"}).as<int>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::int4, "00011170"}).as<short>(), error::client_error);
+    EXPECT_THROW((void) BinaryResult({oid::int8_array, array_of(oid::int8, "0000000080000000")}).as<std::vector<int>>(), error::client_error);
+}
+
+// Malformed JSON is the module's too, and no client_error: that is a number a qb::jsonb does not hold.
+TEST(BinaryColumnType, MalformedJsonIsADatabaseError) {
+    auto const thrown = [](auto const &convert) {
+        try {
+            (void) convert();
+        } catch (error::client_error const &) {
+            return "client_error";
+        } catch (error::db_error const &) {
+            return "db_error";
+        } catch (std::exception const &) {
+            return "another";
+        }
+        return "nothing";
+    };
+    EXPECT_STREQ(thrown([] { return BinaryResult({oid::bytea, "7b"}).as<qb::json>(); }), "db_error");
+    EXPECT_STREQ(thrown([] { return BinaryResult({oid::jsonb, "01"}).as<qb::jsonb>(); }), "db_error");
+    EXPECT_STREQ(thrown([] { return BinaryResult({oid::jsonb, "017b"}).as<qb::jsonb>(); }), "db_error");
+    EXPECT_STREQ(thrown([] { return TypeConverter<qb::json>::from_text("{"); }), "db_error");
+    EXPECT_STREQ(thrown([] { return TypeConverter<qb::jsonb>::from_text("{"); }), "db_error");
+    EXPECT_STREQ(thrown([] { return TypeConverter<qb::jsonb>::from_text("1e400"); }), "client_error");
+}
+
 // A program that caught client_error for a conversion catches this one, and the reverse.
 TEST(BinaryColumnType, TheRefusalIsAClientError) {
     BinaryResult id({oid::uuid, kUuid});

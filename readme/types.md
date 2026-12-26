@@ -151,7 +151,7 @@ works regardless of the declared parameter OID.
 
 Integers and floats round-trip in fixed-width binary. An integer type reads every integer column, `int2`, `int4` and
 `int8`: aggregates such as `COUNT(*)` return `int8`. A value outside the range of the type asked for throws
-`std::runtime_error`, it is never cut. `float` and `double` read every number, `numeric` included. The elements of an array
+`error::client_error`, it is never cut. `float` and `double` read every number, `numeric` included. The elements of an array
 follow the same rule. <!-- src: src/qbm/pgsql/type_converter.h:548-578 -->
 
 `float` / `double` carry `NaN`, `Infinity`, and `-Infinity` correctly in both binary and
@@ -198,8 +198,8 @@ payloads carry no marker that would turn a pair array into an object.
 PostgreSQL number would change **decimal value** when parsed into that DOM; this includes out-of-range integers
 whose decimal value changes and decimals rounded by `double`, even inside arrays or objects. Equal
 values with different spellings, such as `1.2300` and `1.23`, remain readable. A valid number beyond
-the DOM floating range (for example `1e400`) also throws `client_error`; malformed JSON follows the
-separate `std::runtime_error` parse path. <!-- src: src/qbm/pgsql/type_converter.cpp:697-796 -->
+the DOM floating range (for example `1e400`) also throws `client_error`; malformed JSON throws an
+`error::db_error` that is no `client_error`. <!-- src: src/qbm/pgsql/type_converter.cpp:697-796 -->
 
 Typed decoding validates each floating lexeme while building the DOM in supported
 nlohmann configurations. Other versions or configurations retain the checked public
