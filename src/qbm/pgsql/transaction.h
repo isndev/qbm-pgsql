@@ -939,17 +939,21 @@ public:
      * replace the unnamed statement between the two phases. This still costs two
      * server round-trips. For a hot, repeated query, prefer a named `prepare`.
      *
+     * The arguments are read by the call itself, as every other form reads its own: the task may be kept, returned or
+     * spawned, and nothing it was given has to outlive the call. A conversion that throws throws from the call.
+     *
      * Constrained to at least one bound argument so it never shadows `query(sql)`.
      */
     template <typename First, typename... Rest>
     [[nodiscard]] qb::io::async::task<qb::pg::Reply<resultset>>
     query(std::string sql, First &&first, Rest &&...rest) {
-        QueryParams qp(std::forward<First>(first), std::forward<Rest>(rest)...);
-        auto        reply = query_inline(std::move(sql), std::move(qp));
-        co_return co_await reply;
+        return query_bound(std::move(sql), QueryParams(std::forward<First>(first), std::forward<Rest>(rest)...));
     }
 
 private:
+    /// The coroutine of query(sql, args...): it owns the text and the parameters already written (Huly QB-1284).
+    [[nodiscard]] qb::io::async::task<qb::pg::Reply<resultset>> query_bound(std::string sql, QueryParams params);
+
     /**
      * @brief Queues both wire phases under a single command.
      */

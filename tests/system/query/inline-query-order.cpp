@@ -324,6 +324,48 @@ TEST(PgsqlInlineQueryOrder, TwoOverlappingQueriesKeepTheirOwnUnnamedStatement) {
     EXPECT_EQ(wire.order, (std::vector<std::string>{"Parse A", "Bind A", "Parse B", "Bind B"}));
 }
 
+// The task of query(sql, args...) owns what it was given: it may be kept, returned from a function or spawned, and what its
+// arguments named may have changed or ended when it runs.
+TEST(PgsqlInlineQueryOrder, AKeptTaskSendsTheValuesItWasGiven) {
+    using namespace inline_query_order_test;
+    qb::io::async::init();
+    qb::io::tcp::listener listener;
+    ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+    const auto port = listener.local_endpoint().port();
+    ASSERT_NE(port, 0);
+
+    std::atomic<int>      started{2}; // the server need not wait for the second query
+    WireResult            wire;
+    std::thread           server(backend, &listener, &started, &wire);
+    qb::pg::tcp::database db;
+    const bool            connected =
+        static_cast<bool>(qb::io::async::run_sync(db.connect("tcp://test:test@127.0.0.1:" + std::to_string(port) + "[test]")));
+    int a = -1, b = -1;
+    if (connected) {
+        const auto made_from_a_parameter = [&db](std::string sql, int value) {
+            return db.query(std::move(sql), value);
+        };
+        int  value        = 10;
+        auto first        = db.query("SELECT $1::int + 1", value);
+        auto second       = made_from_a_parameter("SELECT $1::int + 100", 20);
+        value             = 30;
+        const auto answer = [](auto reply) {
+            return reply.ok() && reply.result().size() == 1 ? reply.result()[0][0].template as<int>() : -1;
+        };
+        a = answer(qb::io::async::run_sync(std::move(first)));
+        b = answer(qb::io::async::run_sync(std::move(second)));
+    }
+    db.disconnect();
+    server.join();
+    listener.disconnect();
+
+    ASSERT_TRUE(connected);
+    ASSERT_TRUE(wire.ok);
+    EXPECT_EQ(a, 11);
+    EXPECT_EQ(b, 120);
+    EXPECT_EQ(wire.order, (std::vector<std::string>{"Parse A", "Bind A", "Parse B", "Bind B"}));
+}
+
 TEST(PgsqlInlineQueryOrder, ParseErrorSendsNoBindAndAllowsQueuedQuery) {
     using namespace inline_query_order_test;
     qb::io::async::init();
