@@ -21,6 +21,7 @@
  *     buffer growth path in add_vector).
  *   - serialize_params of a wide NUMERIC (decode_pg_numeric's inverse, set_var_from_str).
  *   - build_notify_sql with valid ASCII/UTF-8 payloads, including the 7999-byte boundary.
+ *   - the message of a prepared execution, Bind + Execute + Sync, from parameters already serialized.
  *
  * Daemon-free. Param sets mirror the constructions in the unit serializer suite
  * (`unit/serialization/param-serializer-encode.cpp`). Setup (the argument values) is built
@@ -231,5 +232,34 @@ BENCHMARK(BM_BuildNotifySql)
     ->Args({7999, 1})
     ->ArgNames({"payload_bytes", "utf8"})
     ->Unit(benchmark::kNanosecond);
+
+// The message a prepared execution sends: Bind with its parameters and a format a column, Execute, Sync.
+static void
+BM_BindExecuteSync(benchmark::State &state) {
+    const auto      text_bytes = static_cast<std::size_t>(state.range(0));
+    const auto      columns    = static_cast<std::size_t>(state.range(1));
+    PreparedStorage storage(4);
+    PreparedQuery   query{"bench_stmt", "SELECT 1", {}, {}};
+    query.row_description.resize(columns);
+    for (auto &column : query.row_description)
+        column.type_oid = oid::int4;
+    storage.push(std::move(query));
+    ExecuteQuery execution(storage, "bench_stmt", QueryParams{42, std::string(text_bytes, 'x'), true}, [] {}, [](error::db_error const &) {});
+
+    // Literal wire arithmetic: Bind's tag, length, unnamed portal and name; the format and the count; three values behind their
+    // lengths; a format a column. Then Execute and Sync.
+    const std::size_t expected = 5 + 1 + 11 + 2 + 2 + 2 + (4 + 4) + (4 + text_bytes) + (4 + 1) + 2 + 2 * columns + 10 + 5;
+    if (execution.get().buffer_size() != expected) {
+        state.SkipWithError("Bind + Execute + Sync byte count mismatch");
+        return;
+    }
+    for (auto _ : state) {
+        const message sent = execution.get();
+        benchmark::DoNotOptimize(sent.buffer().first);
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_BindExecuteSync)->Args({19, 8})->Args({4096, 40})->ArgNames({"text_bytes", "columns"})->Unit(benchmark::kNanosecond);
 
 BENCHMARK_MAIN();

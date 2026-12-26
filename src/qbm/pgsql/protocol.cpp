@@ -88,11 +88,14 @@ message::message()
  * Initializes a message with a specific tag and space for length field.
  *
  * @param tag Message type tag
+ * @param room Bytes about to be written
  */
-message::message(message_tag tag)
-    : payload(5, 0)
-    , packed_(false) {
+message::message(message_tag tag, std::size_t room)
+    : packed_(false) {
     assert(message::frontend_tags().count(tag) != 0 && "Outgoing PostgreSQL messages must use a frontend protocol tag");
+    constexpr std::size_t header = 5;
+    payload.reserve(header + room);
+    payload.resize(header);
     payload[0] = static_cast<char>(tag);
 }
 
@@ -487,11 +490,17 @@ message::check_room(std::size_t more, char const *what) const {
 }
 
 void
+message::make_room(std::size_t more) {
+    if (const std::size_t needed = payload.size() + more; needed > payload.capacity())
+        payload.reserve(std::max(needed, 2 * payload.capacity()));
+}
+
+void
 message::write(std::string_view text, char const *what) {
     check_room(text.size() + 1, what);
     if (const auto refusal = null_byte_in(text, what); !refusal.empty()) [[unlikely]]
         throw error::client_error{refusal};
-    payload.reserve(payload.size() + text.size() + 1);
+    make_room(text.size() + 1);
     payload.insert(payload.end(), text.begin(), text.end());
     payload.push_back(0);
 }
@@ -513,9 +522,9 @@ void
 message::pack(message const &m) {
     buffer(); // to write the length, if hasn't been packed already
     packed_ = true;
-    payload.reserve(payload.size() + m.payload.size());
+    make_room(m.payload.size());
     const_range r = m.buffer();
-    std::copy(r.first, r.second, std::back_inserter(payload));
+    payload.insert(payload.end(), r.first, r.second);
 }
 
 //----------------------------------------------------------------------------

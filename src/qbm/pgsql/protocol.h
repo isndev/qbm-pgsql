@@ -175,8 +175,9 @@ public:
      * The tag must be one of allowed for the frontend.
      *
      * @param tag Message type tag
+     * @param room Bytes about to be written, when they are known: they are asked for at once
      */
-    explicit message(message_tag tag);
+    explicit message(message_tag tag, std::size_t room = 0);
 
     /**
      * @brief Message is noncopyable
@@ -407,6 +408,10 @@ private:
 
     /// Throws when `more` bytes would take the message past `max_length`, naming them.
     void check_room(std::size_t more, char const *what) const;
+
+    /// Room for `more` bytes, asked for once and growing as a vector does: an exact reserve before each text makes every one
+    /// of them move all that is already written.
+    void make_room(std::size_t more);
 
     // The framer validated the header. Own the available prefix, which may be the whole frame.
     template <typename It>

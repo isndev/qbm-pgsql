@@ -155,6 +155,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   question checked the row and the column again. An `int4` field is read in 4.1 ns on an Apple M-series, against
   10.5 ns in 3.3.0, with the check of the column's type that this version adds. What it throws is the same.
 
+- **The message of a prepared execution is asked for once (Huly QB-1326).** Bind, Execute and Sync are written in one
+  buffer whose size is known before the first byte: 0.14 µs for three parameters and eight columns, against 0.29 µs in
+  3.3.0, and 0.29 µs against 3.3 µs with a text of 4 KiB and forty columns. A message made of several texts no longer
+  moves what it holds at each of them.
+
 - **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
   `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
   The move constructor and move assignment of `detail::pg_awaiter<T, Operation>` follow `Operation`. The statement

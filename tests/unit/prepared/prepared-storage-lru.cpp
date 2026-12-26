@@ -389,6 +389,33 @@ TEST(PreparedStorageLRU, EvictingParseCarriesTheCloseInItsOwnMessage) {
     EXPECT_EQ(frontend_messages(bind2.get()).size(), 3u);
 }
 
+/// What a prepared execution sends is one buffer, asked for once: neither the parameters nor the columns make it grow
+/// (Huly QB-1326). A build whose library allocates by itself is compared with itself.
+TEST(PreparedStorageLRU, TheMessageOfAnExecutionIsAskedForOnce) {
+    PreparedStorage storage(4);
+    PreparedQuery   wide = make_query("wide", "SELECT 1");
+    for (int column = 0; column < 40; ++column)
+        wide.row_description.push_back(field_description{});
+    storage.push(make_query("bare", "SELECT 1"));
+    storage.push(std::move(wide));
+
+    const auto allocations = [&storage](std::string_view name, QueryParams &&params) {
+        ExecuteQuery execution(storage, name, std::move(params), [] {}, [](error::db_error const &) {});
+        allocations_counted = 0;
+        counting            = true;
+        const message sent  = execution.get();
+        counting            = false;
+        EXPECT_EQ(frontend_messages(sent).size(), 3u) << name;
+        return allocations_counted;
+    };
+    const std::size_t bare = allocations("bare", QueryParams{});
+    if (qb::test::global_allocation::replaced) {
+        EXPECT_GT(bare, 0u);
+    }
+    EXPECT_EQ(allocations("bare", QueryParams{1, std::int64_t{2}, 3.0, std::string(3000, 'x'), true}), bare);
+    EXPECT_EQ(allocations("wide", QueryParams{std::string(100, 'y')}), bare);
+}
+
 TEST(PreparedStorageLRU, CopyConstructionKeepsQueriesAndOrderIndependent) {
     PreparedStorage source(2);
     source.push(make_query("q1", "SELECT 1"));

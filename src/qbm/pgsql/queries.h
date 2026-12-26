@@ -1058,7 +1058,10 @@ private:
     [[nodiscard]] message
     bind_execute_sync() const {
         const auto &query = _storage.get(_query_name);
-        message     cmd(bind_tag);
+        // The three messages are one buffer, asked for once: the texts' null bytes, the counts and the parameters' format; the
+        // parameters; a format a column; Execute (10) and Sync (5).
+        constexpr std::size_t fixed = 1 + 1 + 3 * sizeof(smallint) + sizeof(smallint) + 10 + 5;
+        message               cmd(bind_tag, fixed + query.name.size() + _params.get().size() + query.row_description.size() * sizeof(smallint));
 
         // Exact format expected by PostgreSQL for a Bind message:
         // 1. Portal name (empty = unnamed)
@@ -1110,7 +1113,7 @@ private:
         }
 
         // 7. Execute message (empty portal, no row limit)
-        message execute(execute_tag);
+        message execute(execute_tag, 1 + sizeof(integer));
         execute.write("");
         execute.write(0);
         cmd.pack(execute);
