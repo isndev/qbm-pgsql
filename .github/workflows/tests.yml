@@ -54,7 +54,7 @@
 #
 # ANTI-VACUITY
 # ------------
-# ctest counts `Skipped` as passed, and 14 of these 34 tests are `REQUIRES live` -- with no
+# ctest counts `Skipped` as passed, and 20 of these 62 tests are `REQUIRES live` -- with no
 # reachable PostgreSQL this lane would run them, skip every one, exit 0 and print `100% tests
 # passed`. So it asserts, separately: a registration floor before the build (module total AND
 # the integration tier on its own), a non-zero translation-unit count, an executable on disk
@@ -106,9 +106,17 @@ concurrency:
 
 jobs:
   tests:
-    name: qbm-pgsql suite (live postgres with TLS)
+    name: qbm-pgsql suite (live postgres with TLS)${{ matrix.logging == 'OFF' && ', without the logger' || '' }}
     runs-on: ubuntu-24.04 # a named image (Huly QB-1283), the organisation's runners' release: an input of the verdict, moved only by a change run green first; it stops the release float alone -- GitHub still rebuilds it weekly
     timeout-minutes: 90
+
+    # The second row builds qb and this module without the logger (QB_WITH_LOGGING, ON by default): every QB_LOG_* line is
+    # then no code at all, and what only such a line reads is unused. Warnings are errors in the libraries too on that
+    # row, not in the tests alone: an unused name is all this configuration has to say of them (Huly QB-1284).
+    strategy:
+      fail-fast: false
+      matrix:
+        logging: ['ON', 'OFF'] # quoted: a bare ON is a boolean to YAML
 
     env:
       # Defaults baked into the fixtures are user/password/database `test` on localhost:5432
@@ -227,7 +235,7 @@ jobs:
 
       # A daemon that is merely "started" is not a daemon the tests can reach. This step proves
       # reachability and TLS BEFORE the suite runs, so a container problem reports as itself
-      # rather than as 14 mysterious skips 20 minutes later.
+      # rather than as 20 mysterious skips 20 minutes later.
       - name: Prove postgres is reachable, and that it really has TLS on
         run: |
           set -euo pipefail
@@ -276,6 +284,8 @@ jobs:
           cmake -S module/.github/ci/superbuild -B build -G Ninja \
                 -DCMAKE_BUILD_TYPE=Release \
                 -DQB_CXX_STANDARD=20 \
+                -DQB_WITH_LOGGING=${{ matrix.logging }} \
+                -DCMAKE_COMPILE_WARNING_AS_ERROR=${{ matrix.logging == 'OFF' && 'ON' || 'OFF' }} \
                 -DCMAKE_C_COMPILER="clang-${LLVM_VERSION}" \
                 -DCMAKE_CXX_COMPILER="clang++-${LLVM_VERSION}" \
                 -DQBM_CI_QB_DIR="${GITHUB_WORKSPACE}/qb" \
@@ -289,13 +299,15 @@ jobs:
             *clang++-${LLVM_VERSION}) ;;
             *) echo "::error::configured with '${got}', not clang++-${LLVM_VERSION}"; exit 1 ;;
           esac
+          grep -qx 'QB_WITH_LOGGING:[A-Z]*=${{ matrix.logging }}' build/CMakeCache.txt ||
+            { echo "::error::the cache does not say QB_WITH_LOGGING=${{ matrix.logging }}, which this row is for"; exit 1; }
 
       # Registration floors need only the configure step, so a suite that vanished from
       # registration fails here rather than being silently absent from the totals later.
       #
       # UNLIKE qbm-http, NOTHING HERE IS HOST-VARYING, and that is a measurement rather than an
-      # assumption: qbm-pgsql registers 34 (18 unit + 2 system + 14 integration) on a
-      # maintainer's macOS box and 34 on ubuntu-24.04. qbm-http's http3 tests have to be
+      # assumption: qbm-pgsql registers the same 62 tests on a maintainer's macOS box and on
+      # ubuntu-24.04, 20 of them in the integration tier. qbm-http's http3 tests have to be
       # derived from a capability because ubuntu-24.04 has no ngtcp2 OpenSSL crypto helper;
       # this module has no such gate, so the floor is the constant. If one is ever added --
       # anything wrapped in an if(QB_HAS_*) or a find_package() result -- this step must start
@@ -317,12 +329,12 @@ jobs:
             fi
           }
 
-          check "qbm-pgsql (integration tier)" "$(count -L 'module:qbm-pgsql' -L 'tier:integration')" 14
+          check "qbm-pgsql (integration tier)" "$(count -L 'module:qbm-pgsql' -L 'tier:integration')" 20
           total="$(count -L 'module:qbm-pgsql')"
-          check "qbm-pgsql (total)" "${total}" 34
+          check "qbm-pgsql (total)" "${total}" 62
 
           # Every later step gates on the same number; computing it twice is how the two drift.
-          echo "QBM_TEST_FLOOR=34" >> "${GITHUB_ENV}"
+          echo "QBM_TEST_FLOOR=62" >> "${GITHUB_ENV}"
           exit "${fail}"
 
       # Build this module's test binaries only -- not qb's own ~174, which this lane does not
@@ -433,7 +445,7 @@ jobs:
           # The floor is computed once, in the registration step, and carried here through
           # GITHUB_ENV. A 0 means that step never ran, which is itself a failure: it would let
           # an empty report satisfy `total >= floor`.
-          if floor < 34:
+          if floor < 62:
               print(f"::error::floor is {floor}; the registration step did not run or did not export one"); bad = True
           if total < floor:
               print(f"::error::only {total} qbm-pgsql tests in the report, floor is {floor}"); bad = True
