@@ -141,6 +141,7 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -156,6 +157,7 @@
 
 #include <gtest/gtest-spi.h>
 #include "../../shared/pg_fake_backend.h"
+#include "../../shared/pg_auth_server.h"
 #include "../../shared/pg_fake_tls.h"
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
@@ -164,6 +166,9 @@
 
 using namespace std::chrono_literals;
 using namespace qb::pg::test::fake;
+#ifdef QB_HAS_SSL
+using namespace qb::pg::test::auth;
+#endif
 
 namespace startup_error_test {
 
@@ -908,102 +913,6 @@ struct Watched {
 };
 
 #ifdef QB_HAS_SSL
-/// A self-signed certificate and its key, made once: the server's on the TLS links of this suite. RSA signed with
-/// SHA-256, or Ed25519 -- a signature that has no digest of its own.
-struct TestIdentity {
-    enum class Signed { rsa_sha256, ed25519 };
-
-    X509     *certificate = nullptr;
-    EVP_PKEY *key         = nullptr;
-
-    explicit TestIdentity(Signed how = Signed::rsa_sha256) {
-        key             = how == Signed::ed25519 ? EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519") : EVP_RSA_gen(2048);
-        certificate     = X509_new();
-        X509_NAME *name = X509_NAME_new();
-        const bool made =
-            key && certificate && name && ASN1_INTEGER_set(X509_get_serialNumber(certificate), 1) == 1
-            && X509_gmtime_adj(X509_getm_notBefore(certificate), -3600) != nullptr
-            && X509_gmtime_adj(X509_getm_notAfter(certificate), 3600) != nullptr && X509_set_pubkey(certificate, key) == 1
-            && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("localhost"), -1, -1, 0) == 1
-            && X509_set_subject_name(certificate, name) == 1 && X509_set_issuer_name(certificate, name) == 1
-            && X509_sign(certificate, key, how == Signed::ed25519 ? nullptr : EVP_sha256()) > 0;
-        X509_NAME_free(name);
-        if (!made) {
-            X509_free(certificate);
-            certificate = nullptr;
-        }
-    }
-    TestIdentity(TestIdentity const &)            = delete;
-    TestIdentity &operator=(TestIdentity const &) = delete;
-    ~TestIdentity() {
-        X509_free(certificate);
-        EVP_PKEY_free(key);
-    }
-};
-
-/// Whether the server's certificate lets qb-io compute the TLS end-point hash.
-enum class EndPointHash { computable, not_computable, no_digest };
-
-/// A server TLS context presenting the suite's certificate. `no_digest`: the suite's Ed25519 certificate, as a
-/// PostgreSQL server may be given one -- its signature has no digest of its own, so RFC 5929 defines no end-point hash
-/// for it and qb-io's tls_server_end_point() is empty. `not_computable`: the RSA certificate with its two
-/// signatureAlgorithm OIDs -- the certificate's and its TBS's, sha256WithRSAEncryption (1.2.840.113549.1.1.11) --
-/// rewritten in the DER to md2WithRSAEncryption (1.2.840.113549.1.1.2). It still parses and its signature no longer
-/// verifies; the digest its signature names is one OpenSSL has no method for, so qb-io's tls_server_end_point() is
-/// empty WITH a peer certificate -- what anyone who answers the TLS handshake can present to a client that does not
-/// verify the certificate, the client's default. No cipher-suite family is needed: an OpenSSL server presents it at
-/// its default security level and an unverifying client completes the handshake over it (measured: OpenSSL 4.1.0, TLS
-/// 1.3). Falsy when this OpenSSL does not take it.
-qb::io::ssl::Context
-server_tls(EndPointHash hash) {
-    static const TestIdentity rsa;
-    static const TestIdentity ed25519{TestIdentity::Signed::ed25519};
-    const TestIdentity       &identity = hash == EndPointHash::no_digest ? ed25519 : rsa;
-    if (identity.certificate == nullptr)
-        return {};
-    X509 *presented = nullptr;
-    if (hash != EndPointHash::not_computable) {
-        presented = X509_dup(identity.certificate);
-    } else {
-        static const unsigned char sha256_with_rsa[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
-        unsigned char             *der               = nullptr;
-        const int                  size              = i2d_X509(identity.certificate, &der);
-        int                        rewritten         = 0;
-        for (int i = 0; size > 0 && i + static_cast<int>(sizeof sha256_with_rsa) <= size; ++i) {
-            if (std::memcmp(der + i, sha256_with_rsa, sizeof sha256_with_rsa) == 0) {
-                der[i + static_cast<int>(sizeof sha256_with_rsa) - 1] = 0x02; // ...1.1.2: md2WithRSAEncryption
-                ++rewritten;
-            }
-        }
-        const unsigned char *from = der;
-        if (rewritten == 2)
-            presented = d2i_X509(nullptr, &from, size);
-        OPENSSL_free(der);
-    }
-    SSL_CTX   *ctx   = presented ? SSL_CTX_new(TLS_server_method()) : nullptr;
-    const bool taken = ctx && SSL_CTX_use_certificate(ctx, presented) == 1 && SSL_CTX_use_PrivateKey(ctx, identity.key) == 1;
-    X509_free(presented);
-    if (!taken) {
-        SSL_CTX_free(ctx);
-        return {};
-    }
-    return qb::io::ssl::Context::adopt(ctx);
-}
-
-/// Read until the peer closes the TLS link (true) or 5 s pass (false).
-bool
-tls_read_until_closed(qb::io::tcp::ssl::socket &session) {
-    const auto   deadline = std::chrono::steady_clock::now() + 5s;
-    std::uint8_t sink[256];
-    for (;;) {
-        const int n = session.read(sink, sizeof sink);
-        if (n < 0)
-            return true;
-        if (n == 0 && !wait_tls_io(session, deadline))
-            return false;
-    }
-}
-
 /// A backend on one TLS link, its certificate `tls`'s: it negotiates PostgreSQL's TLS, reads the StartupMessage, offers
 /// `mechanisms` (AuthenticationSASL), then reads the client's SASLInitialResponse -- its mechanism and its first
 /// message kept -- and closes the link; or, when the client sends none, sees it close the link. What TLS said of a
@@ -10106,6 +10015,391 @@ TEST(PgsqlStartupError, TheAuthenticationOptionsAreReadPerAttempt) {
     }
 }
 
+#endif // QB_HAS_SSL
+
+#ifdef QB_HAS_SSL
+// The SCRAM exchange is a state machine of ONE link (libpq's four states): AuthenticationSASLFinal is read
+// only after this link's proof. (1) The FIRST link of a database, the server skipping AuthenticationSASLContinue: its
+// final message is refused by the client's own rule, whatever OpenSSL does with an empty key.
+TEST(PgsqlStartupError, AFinalMessageBeforeThisLinksProofIsRefusedByTheState) {
+    auto       seen = std::make_shared<AuthSeen>();
+    AuthServer server({skip_the_continue({"SCRAM-SHA-256"}, seen)}, std::nullopt);
+    ASSERT_TRUE(server.listening());
+    auto options         = qb::pg::connection_options::parse(server.dsn());
+    options.require_auth = "scram-sha-256";
+    qb::pg::tcp::database db;
+    const auto            o = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(seen->first_message) << "the premise: the client began a SCRAM exchange";
+    EXPECT_FALSE(o.connected);
+    EXPECT_FALSE(o.scram);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_NE(o.error.find("AuthenticationSASLFinal before this link's SCRAM proof"), std::string::npos) << o.error;
+}
+
+// (2), (3): the SECOND link of the same database, after a link that took a proof and dropped: its server skips
+// AuthenticationSASLContinue and sends a final message -- on a cleartext link under require_auth=scram-sha-256, over TLS
+// under channel_binding=require too. Refused; no query leaves.
+TEST(PgsqlStartupError, ASecondLinkCannotFinishTheExchangeOfTheFirst) {
+    for (const bool tls : {false, true}) {
+        SCOPED_TRACE(tls ? "TLS, channel_binding=require, require_auth=scram-sha-256 (3)" : "cleartext, require_auth=scram-sha-256 (2)");
+        const std::vector<std::string> mechanisms =
+            tls ? std::vector<std::string>{"SCRAM-SHA-256-PLUS"} : std::vector<std::string>{"SCRAM-SHA-256"};
+        auto       first = std::make_shared<AuthSeen>(), second = std::make_shared<AuthSeen>();
+        AuthServer server({proof_then_drop(mechanisms, first), skip_the_continue(mechanisms, second)},
+                          tls ? std::optional<qb::io::ssl::Context>{server_tls(EndPointHash::computable)} : std::nullopt);
+        ASSERT_TRUE(server.listening());
+        auto options         = qb::pg::connection_options::parse(server.dsn());
+        options.require_auth = "scram-sha-256";
+        if (tls)
+            options.channel_binding = qb::pg::channel_binding_mode::require;
+        AuthOutcome one, two;
+        bool        query = false;
+        auto        run   = [&](auto &db) {
+            one = connect_once(db, options);
+            two = connect_once(db, options);
+            if (two.connected)
+                query = query_reaches(db, second);
+            db.disconnect();
+        };
+        if (tls) {
+            qb::pg::tcp::ssl::database db;
+            run(db);
+        } else {
+            qb::pg::tcp::database db;
+            run(db);
+        }
+        (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+        server.join();
+        ASSERT_TRUE(first->final_message) << "the premise: link 1 made the client compute a proof";
+        ASSERT_TRUE(second->first_message) << "the premise: link 2 began a SCRAM exchange";
+        EXPECT_FALSE(one.connected);
+        EXPECT_FALSE(two.connected) << "accepted without a finished exchange";
+        EXPECT_FALSE(two.scram);
+        EXPECT_FALSE(two.bound);
+        EXPECT_FALSE(query) << "a query left for a server whose exchange did not finish";
+        EXPECT_NE(two.error.find("AuthenticationSASLFinal before this link's SCRAM proof"), std::string::npos) << two.error;
+    }
+}
+
+// (4) channel_binding=require alone, TLS: on link 2 the server asks for NO SASL exchange -- a final message, then
+// AuthenticationOk. The final message is refused out of its state; the gate at AuthenticationOk reads THIS link's
+// exchange, never the gs2 header link 1 left.
+TEST(PgsqlStartupError, ChannelBindingRequireReadsThisLinksExchange) {
+    auto       first = std::make_shared<AuthSeen>(), second = std::make_shared<AuthSeen>();
+    AuthServer server({proof_then_drop({"SCRAM-SHA-256-PLUS"}, first), skip_the_continue({}, second, false), trust_session()},
+                      server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    auto options            = qb::pg::connection_options::parse(server.dsn());
+    options.channel_binding = qb::pg::channel_binding_mode::require;
+    qb::pg::tcp::ssl::database db;
+    const auto                 one = connect_once(db, options), two = connect_once(db, options), three = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(first->final_message) << "the premise: link 1 made the client compute a bound proof";
+    EXPECT_FALSE(one.connected);
+    EXPECT_FALSE(two.connected) << "channel_binding=require: accepted a server that ran no SASL exchange on this link";
+    EXPECT_NE(two.error.find("AuthenticationSASLFinal before this link's SCRAM proof"), std::string::npos) << two.error;
+    EXPECT_FALSE(three.connected) << "channel_binding=require: AuthenticationOk alone, after a bound attempt";
+    EXPECT_NE(three.error.find("channel_binding=require: the server authenticated the client without channel binding"), std::string::npos)
+        << three.error;
+}
+
+// (5) scram_authenticated() and used_channel_binding() describe the CURRENT link: false on a trust session that
+// follows a bound attempt; true after an exchange the test's server COMPLETED (bound over TLS), false again after it.
+TEST(PgsqlStartupError, TheAuthenticationObserversDescribeTheCurrentLink) {
+    auto       first = std::make_shared<AuthSeen>(), bound = std::make_shared<AuthSeen>();
+    AuthServer server({proof_then_drop({"SCRAM-SHA-256-PLUS"}, first), trust_session(),
+                       scram_server({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, "secret-pw", bound), trust_session()},
+                      server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    const auto                 options = qb::pg::connection_options::parse(server.dsn());
+    qb::pg::tcp::ssl::database db;
+    const auto                 one = connect_once(db, options);
+    const auto                 two = connect_once(db, options);
+    db.disconnect();
+    const auto three = connect_once(db, options);
+    db.disconnect();
+    const auto four = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(first->final_message) << "the premise: link 1 began a bound exchange";
+    EXPECT_FALSE(one.connected);
+    ASSERT_TRUE(two.connected) << "the premise: a trust session -- " << two.error;
+    EXPECT_FALSE(two.bound) << "used_channel_binding() on a session that ran no SASL exchange";
+    EXPECT_FALSE(two.scram);
+    ASSERT_TRUE(three.connected) << three.error;
+    EXPECT_TRUE(three.scram);
+    EXPECT_TRUE(three.bound);
+    ASSERT_TRUE(four.connected) << four.error;
+    EXPECT_FALSE(four.scram) << "a trust session after a completed exchange";
+    EXPECT_FALSE(four.bound);
+}
+
+// (6) require_auth=password on link 2 of a database whose link 1 began a SCRAM exchange: the server's FIRST message is
+// an AuthenticationSASLContinue extending link 1's nonce. Refused out of its state; no proof is sent.
+TEST(PgsqlStartupError, AnUnsolicitedSaslContinueIsRefusedAndNoProofSent) {
+    auto        first = std::make_shared<AuthSeen>(), second = std::make_shared<AuthSeen>();
+    std::string nonce;
+    std::mutex  m;
+    AuthSession one = [first, &nonce, &m](AuthIo &io) {
+        if (!read_startup_io(io) || !io.send(authentication_sasl({"SCRAM-SHA-256"})))
+            return;
+        const auto f = read_p(io);
+        if (!f)
+            return;
+        first->first_message = true;
+        std::lock_guard lock{m};
+        nonce = nonce_of(f->substr(f->find('\0') + 5));
+    };
+    AuthSession two = [second, &nonce, &m](AuthIo &io) {
+        if (!read_startup_io(io))
+            return;
+        std::string n;
+        {
+            std::lock_guard lock{m};
+            n = nonce;
+        }
+        if (!io.send(authentication_sasl_continue("r=" + n + "0123456789abcdef,s=MDEyMzQ1,i=1")))
+            return;
+        if (const auto fin = read_p(io)) {
+            second->final_message = true;
+            second->final_text    = *fin;
+        }
+    };
+    AuthServer server({one, two}, std::nullopt);
+    ASSERT_TRUE(server.listening());
+    auto                  options = qb::pg::connection_options::parse(server.dsn());
+    qb::pg::tcp::database db;
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(options)));
+    options.require_auth = "password";
+    const auto o         = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(first->first_message) << "the premise: link 1 began a SCRAM exchange";
+    EXPECT_FALSE(o.connected);
+    EXPECT_FALSE(second->final_message) << "the client answered an unasked continuation with a SCRAM proof: " << second->final_text;
+    EXPECT_NE(o.error.find("AuthenticationSASLContinue with no SCRAM client-first of this link waiting for it"), std::string::npos) << o.error;
+    EXPECT_NE(o.error.find("a protocol violation"), std::string::npos) << o.error;
+}
+
+// (7) a reconnection run after a bound session (SCRAM-SHA-256-PLUS completed), channel_binding=require and
+// require_auth=scram-sha-256: the link is cut, and the server of the run's link skips the continuation -- refused, never
+// ready again, no query sent.
+TEST(PgsqlStartupError, AReconnectionRunAfterABoundSessionRunsAnExchangeOfItsOwn) {
+    auto       legit = std::make_shared<AuthSeen>(), fake = std::make_shared<AuthSeen>();
+    AuthServer server(
+        {scram_server({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, "secret-pw", legit, true), skip_the_continue({"SCRAM-SHA-256-PLUS"}, fake)},
+        server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    auto options            = qb::pg::connection_options::parse(server.dsn());
+    options.channel_binding = qb::pg::channel_binding_mode::require;
+    options.require_auth    = "scram-sha-256";
+    qb::pg::tcp::ssl::database db;
+    int                        readies = 0;
+    db.on_connected([&readies] { ++readies; });
+    db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(1).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(5s));
+    ASSERT_TRUE(static_cast<bool>(qb::io::async::run_sync(db.connect(options)))) << db.error().what();
+    EXPECT_TRUE(db.scram_authenticated());
+    EXPECT_TRUE(db.used_channel_binding());
+    EXPECT_EQ(legit->mechanism, "SCRAM-SHA-256-PLUS") << "the premise: session 1 is a real, bound SCRAM session";
+    EXPECT_TRUE(legit->proof_verified) << "the premise: the server verified the client's proof";
+    EXPECT_TRUE(qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 10s)) << "the run did not end";
+    const bool again = readies == 2;
+    db.disable_auto_reconnect();
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(fake->first_message) << "the premise: the run's link began a SCRAM exchange";
+    EXPECT_FALSE(again) << "the reconnection run accepted a link whose exchange did not finish";
+    EXPECT_FALSE(fake->query) << "a query left for a server whose exchange did not finish";
+    EXPECT_FALSE(db.scram_authenticated());
+    EXPECT_FALSE(db.used_channel_binding());
+}
+
+// (8) ONE connect_with_retry(options, policy) under channel_binding=require and require_auth=scram-sha-256: attempt 1
+// takes the client's proof and drops -- a transport failure, the run goes on --; attempt 2 skips the continuation and
+// sends its final message. Refused.
+TEST(PgsqlStartupError, AnAttemptFinishesNoExchangeOfTheAttemptBefore) {
+    auto       first = std::make_shared<AuthSeen>(), second = std::make_shared<AuthSeen>();
+    AuthServer server({proof_then_drop({"SCRAM-SHA-256-PLUS"}, first), skip_the_continue({"SCRAM-SHA-256-PLUS"}, second)},
+                      server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    auto options            = qb::pg::connection_options::parse(server.dsn());
+    options.channel_binding = qb::pg::channel_binding_mode::require;
+    options.require_auth    = "scram-sha-256";
+    qb::pg::tcp::ssl::database db;
+    const bool                 up    = qb::io::async::run_sync(db.connect_with_retry(
+        options, qb::pg::RetryPolicy{}.with_max_attempts(3).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(5s)));
+    const std::string          error = db.error().what();
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(first->final_message) << "the premise: attempt 1 took a proof and dropped";
+    ASSERT_TRUE(second->first_message) << "the premise: attempt 2 began a SCRAM exchange";
+    EXPECT_FALSE(up) << "accepted a link whose exchange did not finish";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::handshake_refused);
+    EXPECT_NE(error.find("AuthenticationSASLFinal before this link's SCRAM proof"), std::string::npos) << error;
+}
+
+// channel_binding=require reads a FINISHED exchange of this link: a server that offers SCRAM-SHA-256-PLUS, takes the
+// bound client-first (the binding sent) and answers AuthenticationOk at once is refused by the binding's own gate --
+// the exchange began bound and never finished (libpq's channel_bound(): a finished exchange).
+TEST(PgsqlStartupError, ChannelBindingRequireRefusesABoundExchangeThatDidNotFinish) {
+    auto        seen = std::make_shared<AuthSeen>();
+    AuthSession cut  = [seen](AuthIo &io) {
+        if (!read_startup_io(io) || !io.send(authentication_sasl({"SCRAM-SHA-256-PLUS"})))
+            return;
+        const auto first = read_p(io);
+        if (!first)
+            return;
+        seen->first_message = true;
+        seen->gs2           = first->substr(first->find('\0') + 5, 24);
+        if (io.send(together({authentication_ok(), ready_for_query()})))
+            io.until_closed();
+    };
+    AuthServer server({cut}, server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    auto options            = qb::pg::connection_options::parse(server.dsn());
+    options.channel_binding = qb::pg::channel_binding_mode::require;
+    qb::pg::tcp::ssl::database db;
+    const auto                 o = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(seen->first_message) << "the premise: the client began a bound exchange";
+    ASSERT_EQ(seen->gs2, "p=tls-server-end-point,,") << "the premise: the binding was sent";
+    EXPECT_FALSE(o.connected);
+    EXPECT_NE(o.error.find("channel_binding=require: the server authenticated the client without channel binding"), std::string::npos)
+        << o.error;
+}
+
+// The end-point hash is read on a link only when its server offers SCRAM-SHA-256-PLUS: after a bound exchange that
+// completed, the next link of the same database, whose server offers SCRAM-SHA-256 alone, runs an exchange of its own --
+// SCRAM-SHA-256, `y,,` --, never the earlier link's binding (Huly QB-1286).
+TEST(PgsqlStartupError, AnEarlierLinksBindingIsNotThisLinks) {
+    auto       bound = std::make_shared<AuthSeen>(), plain = std::make_shared<AuthSeen>();
+    AuthServer server(
+        {scram_server({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, "secret-pw", bound), scram_server({"SCRAM-SHA-256"}, "secret-pw", plain)},
+        server_tls(EndPointHash::computable));
+    ASSERT_TRUE(server.listening());
+    const auto                 options = qb::pg::connection_options::parse(server.dsn());
+    qb::pg::tcp::ssl::database db;
+    const auto                 one = connect_once(db, options);
+    db.disconnect();
+    const auto two = connect_once(db, options);
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(one.connected) << one.error;
+    ASSERT_TRUE(one.bound) << "the premise: link 1's exchange completed, bound";
+    EXPECT_TRUE(two.connected) << two.error;
+    EXPECT_EQ(plain->mechanism, "SCRAM-SHA-256") << "link 2 chose a mechanism its server did not offer";
+    EXPECT_EQ(plain->gs2, "y,,");
+    EXPECT_TRUE(two.scram);
+    EXPECT_FALSE(two.bound);
+}
+
+// A second AuthenticationSASL during an exchange is refused (libpq's "duplicate SASL authentication request") -- the
+// exchange is never started over. A message the protocol does not allow there, not a verdict of authentication: the
+// attempt fails, the run's policy decides (Huly QB-1286).
+TEST(PgsqlStartupError, ASecondSaslRequestDuringAnExchangeIsRefused) {
+    auto        seen  = std::make_shared<AuthSeen>();
+    AuthSession twice = [seen](AuthIo &io) {
+        if (!read_startup_io(io) || !io.send(authentication_sasl({"SCRAM-SHA-256"})) || !read_p(io))
+            return;
+        seen->first_message = true;
+        if (!io.send(authentication_sasl({"SCRAM-SHA-256"})))
+            return;
+        if (read_p(io))
+            seen->final_message = true; // a second client-first
+    };
+    AuthServer server({twice}, std::nullopt);
+    ASSERT_TRUE(server.listening());
+    qb::pg::tcp::database db;
+    const auto            o = connect_once(db, qb::pg::connection_options::parse(server.dsn()));
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+    server.join();
+    ASSERT_TRUE(seen->first_message) << "the premise: an exchange began";
+    EXPECT_FALSE(o.connected);
+    EXPECT_FALSE(seen->final_message) << "the client started the exchange over";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer) << "an attempt that failed, never a refusal";
+    EXPECT_NE(o.error.find("a second AuthenticationSASL on this link (duplicate SASL authentication request"), std::string::npos) << o.error;
+    EXPECT_NE(o.error.find("a protocol violation"), std::string::npos) << o.error;
+}
+
+// Exchanges the test's own server COMPLETES, for a known password -- `require` ACCEPTS a bound,
+// completed SCRAM-SHA-256-PLUS exchange (the server verified the proof and read the client's binding: this link's
+// certificate hash); require_auth=scram-sha-256 accepts a completed SCRAM-SHA-256 one; a wrong server signature is refused.
+TEST(PgsqlStartupError, ACompletedScramExchangeIsAcceptedUnderEitherOption) {
+    {
+        SCOPED_TRACE("TLS, channel_binding=require, SCRAM-SHA-256-PLUS completed");
+        auto       seen = std::make_shared<AuthSeen>();
+        AuthServer server({scram_server({"SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"}, "secret-pw", seen)}, server_tls(EndPointHash::computable));
+        ASSERT_TRUE(server.listening());
+        auto options            = qb::pg::connection_options::parse(server.dsn());
+        options.channel_binding = qb::pg::channel_binding_mode::require;
+        qb::pg::tcp::ssl::database db;
+        const auto                 o = connect_once(db, options);
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+        server.join();
+        EXPECT_TRUE(o.connected) << o.error;
+        EXPECT_TRUE(o.scram);
+        EXPECT_TRUE(o.bound);
+        EXPECT_EQ(seen->mechanism, "SCRAM-SHA-256-PLUS");
+        EXPECT_TRUE(seen->proof_verified) << "the server could not verify the client's proof";
+        EXPECT_EQ(seen->cbind, seen->expected_cbind) << "the binding the client sent is not this link's certificate hash";
+        EXPECT_FALSE(seen->expected_cbind.empty());
+    }
+    for (const bool tls : {false, true}) {
+        SCOPED_TRACE(tls ? "TLS, require_auth=scram-sha-256, SCRAM-SHA-256 completed"
+                         : "cleartext, require_auth=scram-sha-256, SCRAM-SHA-256 completed");
+        auto       seen = std::make_shared<AuthSeen>();
+        AuthServer server({scram_server({"SCRAM-SHA-256"}, "secret-pw", seen)},
+                          tls ? std::optional<qb::io::ssl::Context>{server_tls(EndPointHash::computable)} : std::nullopt);
+        ASSERT_TRUE(server.listening());
+        auto options         = qb::pg::connection_options::parse(server.dsn());
+        options.require_auth = "scram-sha-256";
+        AuthOutcome o;
+        if (tls) {
+            qb::pg::tcp::ssl::database db;
+            o = connect_once(db, options);
+            db.disconnect();
+        } else {
+            qb::pg::tcp::database db;
+            o = connect_once(db, options);
+            db.disconnect();
+        }
+        (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+        server.join();
+        EXPECT_TRUE(o.connected) << o.error;
+        EXPECT_TRUE(o.scram);
+        EXPECT_FALSE(o.bound);
+        EXPECT_TRUE(seen->proof_verified);
+    }
+    {
+        SCOPED_TRACE("a wrong server signature");
+        auto       seen = std::make_shared<AuthSeen>();
+        AuthServer server({scram_server({"SCRAM-SHA-256"}, "secret-pw", seen, false, true)}, std::nullopt);
+        ASSERT_TRUE(server.listening());
+        qb::pg::tcp::database db;
+        const auto            o = connect_once(db, qb::pg::connection_options::parse(server.dsn()));
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&server] { return server.ended.load(); }, 10s);
+        server.join();
+        EXPECT_TRUE(seen->final_message) << "the premise: the client sent its proof";
+        EXPECT_FALSE(o.connected);
+        EXPECT_FALSE(o.scram);
+        EXPECT_NE(o.error.find("server signature does not match"), std::string::npos) << o.error;
+    }
+}
 #endif // QB_HAS_SSL
 
 // The link's install sets no result, as in 3.3.0: a lost session's drain left the result false, no await() reported it,

@@ -751,7 +751,7 @@ without native TLS state keeps the combined read/write fallback (`pgsql.h:5615-5
 
 ```cpp
 bool t = db.in_transaction();          // true if backend is in a block ('T') or failed block ('E')
-bool b = db.used_channel_binding();    // true iff SCRAM-SHA-256-PLUS (tls-server-end-point) was negotiated
+bool b = db.used_channel_binding();    // true iff this link's SCRAM-SHA-256-PLUS exchange finished, bound
 std::optional<std::string_view> v = db.parameter_status("server_version");  // PQparameterStatus
 int  ver = db.server_version();        // PQserverVersion, e.g. 160002 (16.2); 0 if unknown
 int  pid = db.backend_pid();           // PQbackendPID; 0 if not connected
@@ -855,7 +855,14 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   failed -- stays in `error()`, SQLSTATE and message, never the loss of the link that
   follows; a link closed before any answer reads `database disconnected`; an ERROR the
   hook went on after ended nothing (the loss); an authentication request once the
-  startup is settled ends the link (`protocol`), `error()` reading the loss. A run that
+  startup is settled ends the link (`protocol`), `error()` reading the loss. A message the
+  protocol does not allow during the authentication is one more attempt, its words ending
+  "a protocol violation": a request that is not the exchange's own once the client-first
+  left (nothing answered), a second AuthenticationSASL, a continuation with no client-first,
+  a second final after one that verified, an AuthenticationSASL naming no mechanism, any
+  request but AuthenticationOk after an answered password request. A method `require_auth`
+  forbids ends the run for every request and in every state, an AuthenticationSASL's
+  method being the mechanisms it names. A run that
   spends its policy (`connect_with_retry()`, an armed run) ends
   `down(retries_exhausted)` with `error()` = `reconnection attempts exhausted -- the
   last attempt: <its error>` (` (SQLSTATE <code>)` for a server's), the words alone

@@ -218,7 +218,7 @@ The `connect()` overloads, all returning `connect_awaiter`:
 | `connect(connection_options opts)`                            | the struct defines this connection's options (e.g. to set `connect_timeout` or the TLS material), then connect |
 | `connect(std::string const& dsn, transport_io_type&& raw_io)` | adopt an already-connected transport (e.g. from a pool) for the first connection and run the handshake on it; `dsn` still names the session, and a reconnection dials it. On `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake: the link's verification is the caller's, `ssl_verify` is not applied to it -- the one exception to its rule. Busy or ready: `false`, the transport closed unused (Huly QB-1096) |
 | `connect(connection_options opts, transport_io_type&& raw_io)` | the adoption under `opts`: an adopted transport can be required to bind, or restricted to a method, without a DSN |
-| `connect_with_retry(RetryPolicy policy)` (a `task<bool>`, also DSN-first and options-first) | the policy's attempts, each a whole handshake, until ready, refused or spent |
+| `connect_with_retry(RetryPolicy policy)` (a `task<bool>`, also DSN-first and options-first) | the policy's attempts, each a whole handshake, until ready, refused or spent: the run ends on a verdict of authentication, from any of its three parties -- the server's on this connection (its credentials or its database refused: class 28, 3D000), this connection's on the server (its link did not finish the exchange the options require: a signature that does not verify, a final message before this link's proof, an exchange skipped; or, by what it offers, cannot: `channel_binding`, `require_auth`), the application's (its handshake hook refused) --; everything below or beside authentication fails the attempt and the policy decides (the link refused or lost, a certificate the client refuses, 53300, 57P03, a message the protocol does not allow at that point). What bounds those retries is the policy's `max_attempts` alone: unlimited by default (-1), each wait growing from `initial_delay` (100 ms) to `max_delay` (30 s) -- a server that breaks the protocol at every attempt is retried for as long as the policy allows (Huly QB-1286) |
 
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4309-4451,4663-4712,4453-4512 (in that order: four connect overloads; the transport overload; connect_with_retry) -->
 
@@ -282,9 +282,31 @@ the server signature (`v=`) in the `AuthenticationSASLFinal` message is recomput
 raw HMAC bytes. This second check is **enforced**: once a SCRAM exchange has started, `AuthenticationOk` is **refused**
 unless that server signature verified — an impersonating server or active MITM that skips (or fails) `SASLFinal` and
 sends a bare `AuthenticationOk` is rejected, not trusted, because the client's own proof leaks nothing that would stop
-it — a refusal: `down(handshake_refused)`, never retried. The gate is re-armed at the start of every handshake (where
-the connection installs a new link, the single choke point all connect paths funnel through), so a bare reconnect
-cannot carry a stale "verified" flag across connections. GSS/SSPI/Kerberos, an SCM credential, a SASL mechanism other
+it — a refusal: `down(handshake_refused)`, never retried. The exchange is a state machine of ONE link, libpq's four
+states (none, client-first sent, proof sent, finished), held in one object MADE with every link -- at its install, the
+single choke point all connect paths funnel through: a `connect()`, an adoption, a reconnection run -- and DESTROYED
+where that link ends: lost, refused, disconnected, an attempt that failed (with no link, both observers below read
+false):
+`AuthenticationSASLContinue` is accepted only after this link's client-first and a second `AuthenticationSASL` during
+an exchange is refused (libpq's "duplicate SASL authentication request"), as is any other request once this link's
+client-first has left -- a cleartext or an MD5 one is answered with nothing --, a second `AuthenticationSASLFinal` after
+one that verified, an `AuthenticationSASL` that names no mechanism, and, once this link has answered a password request
+(cleartext or MD5), any request but `AuthenticationOk` -- messages the protocol does not allow there: the attempt fails,
+nothing more is sent, the run's policy decides --; the options' verdict is read first, for every request and in every state: a method
+`require_auth` forbids ends the run, after an answered password and inside an exchange too -- an `AuthenticationSASL`'s
+method is the mechanisms it names; `AuthenticationSASLFinal` only after this link's proof, its signature
+verified against the keys this exchange derived -- with none the client refuses by its own rule, a verdict of
+authentication that ends a run --; each refusal names the message and the state. Nothing an earlier link's exchange kept -- its state, its keys,
+its nonce, its gs2 header -- is read on a later link (Huly QB-1286). The exchange keeps the protocol's order: after
+`AuthenticationOk` no authentication request is answered; a `ReadyForQuery` before it is refused when it arrives, and so
+is a `NegotiateProtocolVersion`: this client asks for protocol 3.0 and for no protocol option, a case in which
+PostgreSQL's startup code (`ProcessStartupPacket`) sends none, and libpq refuses the message there too, in
+`pqGetNegotiateProtocolVersion3` -- libpq 17 fails the connection on every such message, libpq 18 refuses this case
+("server negotiated but asks for no changes"). A server-first message is read as RFC 5802 writes it -- `r=`, `s=`,
+`i=` in that order, a mandatory extension `m=` refused, the salt base64, the count with no leading zero -- and refused
+before any proof is computed; the proof is made over the server-first as received, and a
+final message that carries `e=` is refused with the server's value in the text. GSS/SSPI/Kerberos, an SCM credential, a SASL
+mechanism other
 than SCRAM-SHA-256 and other schemes are **not** implemented: since 3.4 each is a refusal that names it --
 `down(handshake_refused)`, never retried (Huly QB-1283) --, and so are SCRAM-SHA-256-PLUS offered on a link that is not
 TLS, whatever else is offered ("the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS: refused, whatever
@@ -299,7 +321,7 @@ client could not answer the server's authentication: <what>" (a plain `connect()
 it does **not** call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a
 ready session -- is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss,
 `database disconnected`, as for bytes the protocol refuses.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1573-1574,2912-2914,2864-2865 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (auth_exchange: the state machine of one link, made in install_link_ and ended with the link; answer_authentication_: each message in its state; scram_read_server_first; on_unhandled_message: NegotiateProtocolVersion); qbm/pgsql/src/qbm/pgsql/pgsql.h:1716,3089-3091,2975-2976 (in that order: the exchange made in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
 
 During the start-up the server's messages are the start-up's, and nothing else, as libpq's: before AuthenticationOk an
 authentication request, an ErrorResponse or a NegotiateProtocolVersion; from AuthenticationOk to the first
@@ -311,7 +333,7 @@ that link -- is applied: no transaction status, no parameter, no notice or notif
 backend key. A reconnection run tries again on a new link (Huly QB-1286).
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1213-1218,1283-1301,5949-5958 (in that order: startup_admits_; fail_startup_on_ and fail_startup_; the gate in on(message)) -->
 
-The password goes to the SCRAM key derivation as written: this client applies no SASLprep (RFC 4013), which libpq applies and PostgreSQL applies when it derives a role's keys. An ASCII password is unchanged by it; a password that the normalisation would change -- characters outside ASCII that it maps or removes -- derives keys the server does not hold, and such a role cannot log in with this client (set an ASCII password, or one SASLprep leaves as it is). The iteration count the server sends is accepted from 1 to 1 000 000 (`kMaxScramIterations`); a larger one, or one that is not a plain decimal number, fails the attempt before any proof is computed: each iteration is an HMAC on the event loop, so an unbounded count would hold every actor of the core.
+The password goes to the SCRAM key derivation as written: this client applies no SASLprep (RFC 4013), which libpq applies and PostgreSQL applies when it derives a role's keys. An ASCII password is unchanged by it; a password that the normalisation would change -- characters outside ASCII that it maps or removes -- derives keys the server does not hold, and such a role cannot log in with this client (set an ASCII password, or one SASLprep leaves as it is). The iteration count the server sends is accepted from 1 to 1 000 000 (`kMaxScramIterations`); a larger one, or one that is not a plain decimal number with no leading zero, fails the attempt before any proof is computed: each iteration is an HMAC on the event loop, so an unbounded count would hold every actor of the core.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (kMaxScramIterations, scram_validate_iteration_count) -->
 
 The `AuthenticationOk` row in the table above is therefore conditional: it lets the session go on *only after* the
@@ -341,7 +363,9 @@ This closes one row of the SCRAM table by name, nothing more: on an unverified l
 cleartext or an MD5 password instead, which the client answers on any link unless `channel_binding =
 channel_binding_mode::require` or a `require_auth` list forbids it -- the TLS channel itself stays unprotected until
 `ssl_verify_mode::full` verifies the
-server. Negotiation is automatic; check the result with `db.used_channel_binding()`.
+server. Negotiation is automatic; check the result with `db.used_channel_binding()` -- it, and `scram_authenticated()`,
+describe the CURRENT link's exchange: finished, and bound (false on a trust session after a bound attempt); the exchange
+ends with its link, so both read false when there is no link.
 
 **`channel_binding` and `require_auth` (libpq's, since 3.4; Huly QB-1283).** Two fields of `connection_options`,
 appended after 3.3.0's (no field of 3.3.0 moves; a positional initialisation of 3.3.0's fields compiles as it did), set

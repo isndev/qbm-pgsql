@@ -342,9 +342,9 @@ public:
         message_->reset_read();
         // This is a noexcept boundary: a message handler that throws would call
         // std::terminate. A hostile or misconfigured server can make on_authentication
-        // throw before the connection is established (a malformed SCRAM server message
-        // makes parse_header_attributes / the iteration-count parse / PBKDF2 throw; an
-        // unsupported auth method is a refusal, never a throw). Contain any
+        // throw before the connection is established (a SCRAM server-first that is not
+        // RFC 5802's, an iteration count out of bounds, PBKDF2; an unsupported auth
+        // method is a refusal, never a throw). Contain any
         // handler exception and mark the protocol invalid so the I/O layer disposes and
         // fires event::disconnected, whose handler fails pending queries and resumes a
         // pending connect awaiter with an error instead of crashing the process.
@@ -469,6 +469,61 @@ scram_validate_iteration_count(std::string_view text) {
     }
     return *parsed;
 }
+
+#ifdef QB_HAS_SSL
+/// A base64 text as RFC 4648 writes it: the 64 letters, `=` only as the last one or two of a length that is a multiple of
+/// four -- what a SCRAM salt is (Huly QB-1286).
+[[nodiscard]] inline bool
+scram_strict_base64(std::string_view text) noexcept {
+    if (text.empty() || text.size() % 4 != 0)
+        return false;
+    std::size_t pad = 0;
+    while (pad < 2 && text[text.size() - 1 - pad] == '=')
+        ++pad;
+    for (std::size_t i = 0; i < text.size() - pad; ++i) {
+        const char c = text[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'))
+            return false;
+    }
+    return true;
+}
+
+/// RFC 5802's server-first-message, read exactly: `r=` the nonce, `s=` the salt, `i=` the count, in that order --
+/// extensions may follow --; a mandatory extension `m=` the client does not understand fails the exchange (section
+/// 5.1); the salt strict base64 (never empty); the count a decimal number with no leading zero, within
+/// kMaxScramIterations. A message that fails it is refused before anything is computed or sent (Huly QB-1286).
+struct scram_server_first {
+    std::string                nonce;
+    std::vector<unsigned char> salt;
+    int                        iterations = 0;
+};
+[[nodiscard]] inline scram_server_first
+scram_read_server_first(std::string_view text) {
+    if (text.substr(0, 2) == "m=")
+        throw error::connection_error("SCRAM: the server-first message carries a mandatory extension (m=) this client does not understand");
+    std::vector<std::string_view> fields;
+    for (std::size_t from = 0;;) {
+        const auto comma = text.find(',', from);
+        fields.push_back(text.substr(from, comma == std::string_view::npos ? std::string_view::npos : comma - from));
+        if (comma == std::string_view::npos)
+            break;
+        from = comma + 1;
+    }
+    if (fields.size() < 3 || fields[0].substr(0, 2) != "r=" || fields[1].substr(0, 2) != "s=" || fields[2].substr(0, 2) != "i=")
+        throw error::connection_error("SCRAM: a server-first message that is not r=, s=, i= in that order");
+    scram_server_first out;
+    out.nonce             = std::string{fields[0].substr(2)};
+    const auto salt_text  = fields[1].substr(2);
+    const auto count_text = fields[2].substr(2);
+    if (!scram_strict_base64(salt_text))
+        throw error::connection_error("SCRAM: the server's salt is not base64");
+    out.salt = qb::crypto::base64_decode(std::string{salt_text}); // strict base64 is never empty: at least one byte
+    if (!count_text.empty() && count_text.front() == '0')
+        throw error::connection_error("SCRAM iteration count missing, malformed, or out of range");
+    out.iterations = scram_validate_iteration_count(count_text);
+    return out;
+}
+#endif // QB_HAS_SSL
 
 /**
  * @brief Escape a SCRAM `saslname` (RFC 5802): `=` -> `=3D`, `,` -> `=2C`.
@@ -1641,8 +1696,8 @@ private:
      *   them, the ParameterStatus cache, the transaction status and the cancel key (a bare reconnect kept
      *   the statement cache, and an `execute(name)` of the old backend's statement failed on the server
      *   with 26000 instead of being refused client-side, Huly QB-1095);
-     * - the SCRAM mutual-auth gate: a stale `_scram_server_verified` from a previous login would let an
-     *   impersonating server on this link skip SASL and send a bare AuthenticationOk.
+     * - the authentication exchange, replaced by a fresh one (`auth_exchange`): nothing an earlier link's
+     *   exchange kept -- its state, its keys, its nonce, its gs2 header -- is read on this one.
      * Then the StartupMessage leaves, the connection is `handshaking`, and the attempt's deadline covers
      * the whole handshake -- authentication, the user's hook and the LISTEN replay.
      *
@@ -1666,11 +1721,7 @@ private:
         serverPid_             = 0;
         serverSecret_          = 0;
         this->transport()      = std::forward<Sock_>(sock);
-        _scram_pending         = false;
-        _scram_server_verified = false;
-        _password_salt.clear();
-        _auth_message.clear();
-        _auth_requested        = false; // AuthenticationOk alone on this link: no method was asked for (require_auth "none")
+        _auth                  = auth_exchange{}; // a fresh exchange: nothing of an earlier link's authentication is kept
         _error                 = error::db_error{no_error_yet};
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
@@ -1895,7 +1946,7 @@ private:
             _error_stale = false;
             if (outcome == attempt_outcome::ready)
                 co_return true;
-            if (outcome == attempt_outcome::refused) {
+            if (outcome == attempt_outcome::refused) { // a verdict of authentication, from one of its parties (Huly QB-1286)
                 enter_down_(qb::io::down_reason::handshake_refused);
                 co_return false;
             }
@@ -1996,14 +2047,16 @@ private:
     /// names the option, its value and what the server asked -- nothing secret has been sent (Huly QB-1283).
     [[nodiscard]] std::optional<error::db_error>
     auth_request_refusal_(integer auth_state) {
-        if (auth_state == SCRAM_SHA256_CLIENT_PROOF || auth_state == SCRAM_SHA256_SERVER_CHECK || auth_state == GSSContinue)
-            return std::nullopt; // the continuation of an exchange already let through
+        if (auth_state == SCRAM_SHA256_CLIENT_PROOF || auth_state == SCRAM_SHA256_SERVER_CHECK)
+            return std::nullopt; // a SASL continuation: accepted only in the state that expects it (answer_authentication_)
+        if (auth_state == GSSContinue)
+            return std::nullopt; // not implemented: refused as such
         if (auth_state == OK) {
-            // require: the session goes on only over a SCRAM-SHA-256-PLUS exchange this link verified -- not over a
-            // server that asked for nothing (this client's check, at this message).
-            if (_binding == binding_mode::require && (_gs2_header.rfind("p=", 0) != 0 || !_scram_server_verified))
+            // require: the session goes on only over a SCRAM-SHA-256-PLUS exchange of THIS link that finished with a
+            // binding sent -- not over a server that asked for nothing (this client's check, at this message).
+            if (_binding == binding_mode::require && !_auth->bound())
                 return error::connection_error{"channel_binding=require: the server authenticated the client without channel binding"};
-            if (!_auth_requested && !(_auth_accepted & method_none))
+            if (!_auth->requested && !(_auth_accepted & method_none))
                 return error::connection_error{
                     "require_auth=" + conn_opts_.require_auth
                     + ": the server authenticated the client without asking for any method (none), which it "
@@ -2011,7 +2064,7 @@ private:
                 };
             return std::nullopt;
         }
-        _auth_requested = true;
+        _auth->requested = true;
         if (auth_state == SCRAM_SHA256)
             return std::nullopt; // SASL: its mechanisms say which method it is -- checked where they are read
         const std::uint8_t asked = auth_state == Cleartext     ? method_password
@@ -2155,6 +2208,7 @@ private:
         _gate->live = 0;
         _startup.reset();
         _replay.reset();
+        // The attempt's exchange ends with its link, in on(disconnected) -- its one owner, which drop_link_() reaches.
         connect_deadline_timer_.reset();
         drop_link_(qb::io::down_reason::peer); // a link already gone keeps the cause it went with
         return outcome;
@@ -2801,18 +2855,51 @@ private:
     }
 
 private:
-    std::string          _nonce;         ///< Client nonce for SCRAM authentication
-    std::vector<uint8_t> _password_salt; ///< Salted password for SCRAM authentication
-    std::string          _auth_message;  ///< Authentication message for SCRAM protocol
-    /// SECURITY (SCRAM mutual auth): true once a SCRAM-SHA-256 exchange has started. While set,
-    /// AuthenticationOk MUST NOT be accepted unless _scram_server_verified is also true — otherwise
-    /// an impersonating server / active MITM that does not know the password can skip
-    /// AuthenticationSASLFinal and send AuthenticationOk to be trusted (defeats SCRAM mutual auth).
-    bool _scram_pending = false;
-    /// Set only when the server's SASLFinal ServerSignature (`v=`) verified successfully.
-    bool                       _scram_server_verified = false;
-    std::string                _gs2_header;      ///< SCRAM gs2-header chosen at SASL init (`n,,` / `y,,` / `p=tls-server-end-point,,`)
-    std::vector<unsigned char> _channel_binding; ///< SCRAM-SHA-256-PLUS channel-binding data (tls-server-end-point); empty when unbound
+    /// Everything an authentication exchange keeps for ONE link: a SCRAM state machine of libpq's four states. The install
+    /// of a link REPLACES it by a fresh one (install_link_(), prepare_reconnect()), so no part of a link's exchange can
+    /// outlive that link -- a member added later included. Each SCRAM message is accepted only in the state that
+    /// expects it; the server's signature is verified against the keys THIS exchange derived (Huly QB-1286).
+    struct auth_exchange {
+        enum class step : std::uint8_t {
+            none,              ///< no SASL exchange on this link: an AuthenticationSASL may begin one
+            client_first_sent, ///< the client-first left: only AuthenticationSASLContinue is expected
+            proof_sent,        ///< the client's proof left: only AuthenticationSASLFinal is expected
+            finished,          ///< the server's signature verified against this exchange's keys
+        };
+        step                       state     = step::none;
+        bool                       requested = false;         ///< the server asked for a method on this link (AuthenticationOk alone: none)
+        std::string                mechanism;                 ///< the SASL mechanism the client chose
+        std::string                gs2_header;                ///< chosen at the client-first (`n,,` / `y,,` / `p=tls-server-end-point,,`)
+        std::vector<unsigned char> binding_data;              ///< the tls-server-end-point hash sent (-PLUS); empty when unbound
+        std::string                nonce;                     ///< the client nonce of the client-first
+        std::vector<std::uint8_t>  salted_password;           ///< derived for the proof: the key the server's signature is checked with
+        std::string                auth_message;              ///< the AuthMessage of the proof
+        bool                       ok                = false; ///< AuthenticationOk accepted: no request is answered after it
+        bool                       password_answered = false; ///< this link answered a cleartext or MD5 request: only Ok or an error may follow
+
+        /// The exchange FINISHED with SCRAM-SHA-256-PLUS and a binding sent (libpq's channel_bound()).
+        [[nodiscard]] bool
+        bound() const noexcept {
+            return state == step::finished && mechanism == "SCRAM-SHA-256-PLUS" && gs2_header.rfind("p=", 0) == 0 && !binding_data.empty();
+        }
+    };
+    /// The exchange of the link installed, made with it and destroyed where it ends: none without a link (Huly QB-1286).
+    std::optional<auth_exchange> _auth;
+
+    /// What a state of the exchange is called in a refusal.
+    [[nodiscard]] static char const *
+    step_name_(typename auth_exchange::step s) noexcept {
+        switch (s) {
+            case auth_exchange::step::none:
+                return "no SASL exchange began on this link";
+            case auth_exchange::step::client_first_sent:
+                return "the client-first sent, the server-first awaited";
+            case auth_exchange::step::proof_sent:
+                return "the proof sent, the server's final message awaited";
+            default:
+                return "the exchange finished";
+        }
+    }
 
     /// channel_binding and require_auth as connect() validated them (auth_options_refusal_()) (Huly QB-1283).
     using binding_mode = qb::pg::channel_binding_mode;
@@ -2825,9 +2912,8 @@ private:
         method_none     = qb::pg::detail::auth_none,
         method_oauth    = qb::pg::detail::auth_oauth
     };
-    binding_mode _binding        = binding_mode::prefer;
-    std::uint8_t _auth_accepted  = 0xff;  ///< the methods require_auth accepts (every one when it is unset)
-    bool         _auth_requested = false; ///< the server asked for a method in this attempt (AuthenticationOk alone: none)
+    binding_mode _binding       = binding_mode::prefer;
+    std::uint8_t _auth_accepted = 0xff; ///< the methods require_auth accepts (every one when it is unset)
     struct CopyOperation {
         struct SinkInvocation {
             CopyOperation                                         &owner;
@@ -2959,6 +3045,13 @@ public:
     on_authentication(message &msg) {
         if (!startup_pending_()) [[unlikely]]
             throw error::connection_error{"an authentication request once the startup was settled"};
+        if (!_auth) [[unlikely]] // a link's messages are read only while it is installed
+            throw error::connection_error{"an authentication request with no link installed"};
+        if (_auth->ok) [[unlikely]] { // AuthenticationOk accepted: no request is answered after it (Huly QB-1286)
+            QB_LOG_CRIT("[pgsql] An authentication request after AuthenticationOk");
+            fail_startup_(error::connection_error{"an authentication request after AuthenticationOk: a protocol violation"});
+            return;
+        }
         try {
             answer_authentication_(msg);
         } catch (std::exception const &e) {
@@ -2991,27 +3084,86 @@ public:
     answer_authentication_(message &msg) {
         integer auth_state(-1);
         msg.read(auth_state);
+        // The options' verdict is read first, for every request and in every state: a method they forbid ends the run,
+        // after an answered password and inside an exchange too. An AuthenticationSASL's method is the mechanisms it
+        // names -- SCRAM when a SCRAM mechanism is offered (the one this client runs), OAuth when OAUTHBEARER is --, read
+        // here, before anything else of it (Huly QB-1283, QB-1286).
         if (auto refusal = auth_request_refusal_(auth_state)) [[unlikely]] {
             QB_LOG_CRIT("[pgsql] " << refusal->what());
             refuse_startup_(*refusal); // before anything is answered: nothing secret has left (Huly QB-1283)
+            return;
+        }
+        bool        offers_plus  = false;
+        bool        offers       = false;
+        bool        offers_oauth = false;
+        std::string offered;
+        if (auth_state == SCRAM_SHA256) {
+            // AuthenticationSASL body: the NUL-terminated mechanism names the server offers, ended by an empty string --
+            // named by a refusal in either build (Huly QB-1283).
+            std::string mech;
+            while (msg.read(mech) && !mech.empty()) {
+                if (mech == "SCRAM-SHA-256-PLUS")
+                    offers_plus = true;
+                else if (mech == "SCRAM-SHA-256")
+                    offers = true;
+                else if (mech == "OAUTHBEARER")
+                    offers_oauth = true;
+                offered += (offered.empty() ? "" : ", ") + mech;
+            }
+            if (const std::uint8_t sasl = offers || offers_plus ? method_scram
+                                          : offers_oauth        ? method_oauth
+                                                                : 0;
+                sasl != 0 && !(_auth_accepted & sasl)) [[unlikely]] {
+                const auto why = not_allowed_(sasl);
+                QB_LOG_CRIT("[pgsql] " << why.what());
+                refuse_startup_(why);
+                return;
+            }
+        }
+        // Once this link has answered a password request (cleartext or MD5), the server answers AuthenticationOk or an
+        // ErrorResponse (the protocol's own text): any other request there is a message it does not allow -- the attempt
+        // fails, nothing more is sent (Huly QB-1286).
+        if (_auth->password_answered && auth_state != OK) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] Authentication request " << auth_state << " after this link answered a password request");
+            fail_startup_(error::connection_error{
+                "an authentication request (code " + std::to_string(auth_state)
+                + ") after this link answered a password request: a protocol violation"
+            });
+            return;
+        }
+        // Once this link's client-first has left, the exchange keeps the protocol's order: only its own continuation, its
+        // final message, AuthenticationOk -- or a second AuthenticationSASL, refused by its own arm -- may follow. Any other
+        // request there (a cleartext or an MD5 one) is a message the protocol does not allow at that point: the attempt
+        // fails, nothing is sent (Huly QB-1286).
+        if (_auth->state != auth_exchange::step::none && auth_state != OK && auth_state != SCRAM_SHA256
+            && auth_state != SCRAM_SHA256_CLIENT_PROOF && auth_state != SCRAM_SHA256_SERVER_CHECK) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] Authentication request " << auth_state << " during this link's SCRAM exchange");
+            fail_startup_(error::connection_error{
+                std::string{
+                    auth_state == Cleartext     ? "an AuthenticationCleartextPassword"
+                    : auth_state == MD5Password ? "an AuthenticationMD5Password"
+                                                : "an authentication request"
+                }
+                + " (code " + std::to_string(auth_state) + ") during this link's SCRAM exchange (" + step_name_(_auth->state)
+                + "): a protocol violation"
+            });
             return;
         }
 
         QB_LOG_DEBUG("[pgsql] Handle auth_event");
         switch (auth_state) {
             case OK: {
-                // SCRAM mutual auth: if a SCRAM-SHA-256 exchange is in flight, the server MUST have
-                // proved knowledge of the password via a verified SASLFinal ServerSignature before
-                // we accept AuthenticationOk. Without this gate an impersonating server / active
-                // MITM that never sent (or failed) AuthenticationSASLFinal would be trusted — the
-                // client's own SCRAM proof leaks nothing, so nothing else stops it.
-                if (_scram_pending && !_scram_server_verified) {
+                // SCRAM mutual auth: an exchange this link began must have FINISHED -- the server's signature verified
+                // against the keys this exchange derived -- before AuthenticationOk is accepted (libpq: the handshake not
+                // fully completed fails the connection).
+                if (_auth->state != auth_exchange::step::none && _auth->state != auth_exchange::step::finished) {
                     QB_LOG_CRIT("[pgsql] AuthenticationOk without a verified SCRAM server signature — refusing (possible MITM/impersonation)");
                     refuse_startup_(error::connection_error{"AuthenticationOk without a verified SCRAM server signature"});
                     break;
                 }
                 QB_LOG_INFO("[pgsql] Authenticated with server");
                 _session_live = true;
+                _auth->ok     = true;
                 // Apply keepalive settings if configured (P1-1)
                 apply_keepalive_settings();
                 begin_session_();
@@ -3022,6 +3174,7 @@ public:
                 pm.write(conn_opts_.password);
 
                 send_message(pm);
+                _auth->password_answered = true;
             } break;
             case MD5Password: {
 #ifndef QB_HAS_SSL
@@ -3042,35 +3195,27 @@ public:
                 pm.write(md5digest);
 
                 send_message(pm);
+                _auth->password_answered = true;
 #endif // QB_HAS_SSL
             } break;
             case SCRAM_SHA256: {
-                // AuthenticationSASL body: the NUL-terminated mechanism names the
-                // server offers, ended by an empty string -- named by a refusal in
-                // either build (Huly QB-1283).
-                bool        offers_plus  = false;
-                bool        offers       = false;
-                bool        offers_oauth = false;
-                std::string offered;
-                std::string mech;
-                while (msg.read(mech) && !mech.empty()) {
-                    if (mech == "SCRAM-SHA-256-PLUS")
-                        offers_plus = true;
-                    else if (mech == "SCRAM-SHA-256")
-                        offers = true;
-                    else if (mech == "OAUTHBEARER")
-                        offers_oauth = true;
-                    offered += (offered.empty() ? "" : ", ") + mech;
+                // One SASL exchange per link: a second AuthenticationSASL during one is never an exchange started over
+                // (libpq's "duplicate SASL authentication request"). A message the protocol does not allow there, not a
+                // verdict of authentication: it fails the attempt, and the run's policy decides (Huly QB-1286).
+                if (_auth->state != auth_exchange::step::none) {
+                    QB_LOG_CRIT("[pgsql] A second AuthenticationSASL on this link (" << step_name_(_auth->state) << ")");
+                    fail_startup_(error::connection_error{
+                        std::string{"a second AuthenticationSASL on this link (duplicate SASL authentication request; "}
+                        + step_name_(_auth->state) + "): a protocol violation"
+                    });
+                    break;
                 }
-                // require_auth, against the method this SASL request is: SCRAM when a SCRAM mechanism is offered (the one
-                // this client runs), OAuth when OAUTHBEARER is -- before anything is answered (Huly QB-1283).
-                if (const std::uint8_t sasl = offers || offers_plus ? method_scram
-                                              : offers_oauth        ? method_oauth
-                                                                    : 0;
-                    sasl != 0 && !(_auth_accepted & sasl)) {
-                    const auto why = not_allowed_(sasl);
-                    QB_LOG_CRIT("[pgsql] " << why.what());
-                    refuse_startup_(why);
+                // Its mechanisms were read, and the options' verdict on them given, before anything else (above).
+                // An AuthenticationSASL that names no mechanism is malformed -- not a method this client cannot do: the
+                // attempt fails, the run's policy decides (Huly QB-1286).
+                if (offered.empty()) {
+                    QB_LOG_CRIT("[pgsql] An AuthenticationSASL that names no mechanism");
+                    fail_startup_(error::connection_error{"an AuthenticationSASL that names no mechanism: a protocol violation"});
                     break;
                 }
                 if (!offers && !offers_plus) {
@@ -3115,7 +3260,6 @@ public:
                 //                                   what a server that offered -PLUS must fail (PostgreSQL: 28000).
                 //                                   The client fails closed (Huly QB-1283)
                 using transport_sock = std::remove_cvref_t<typename QB_IO_::transport_io_type>;
-                _channel_binding.clear();
                 // channel_binding=disable: never bind -- SCRAM-SHA-256 and `n,,`, a server that offers -PLUS alone refused
                 // (libpq's way to a server whose certificate gives no end-point hash) (Huly QB-1283).
                 if (_binding == binding_mode::disable && !offers) {
@@ -3126,8 +3270,8 @@ public:
                 }
                 if constexpr (transport_sock::is_secure()) {
                     if (offers_plus && _binding != binding_mode::disable) {
-                        _channel_binding = this->transport().tls_server_end_point();
-                        if (_channel_binding.empty()) {
+                        _auth->binding_data = this->transport().tls_server_end_point();
+                        if (_auth->binding_data.empty()) {
                             QB_LOG_CRIT("[pgsql] Server offers SCRAM-SHA-256-PLUS, and this TLS link gives no end-point hash to bind with");
                             if (_binding == binding_mode::require) {
                                 refuse_startup_(error::connection_error{
@@ -3145,7 +3289,7 @@ public:
                         }
                     }
                 }
-                if (_binding == binding_mode::require && _channel_binding.empty()) {
+                if (_binding == binding_mode::require && _auth->binding_data.empty()) {
                     QB_LOG_CRIT("[pgsql] channel_binding=require, and the server offers no SCRAM-SHA-256-PLUS: " << offered);
                     refuse_startup_(error::connection_error{
                         "channel_binding=require: the server offers " + offered
@@ -3154,33 +3298,33 @@ public:
                     break;
                 }
                 QB_LOG_INFO("[pgsql] SCRAM-SHA-256 authentication requested");
-                _scram_pending         = true; // gate AuthenticationOk until SASLFinal verifies (mutual auth)
-                _scram_server_verified = false;
 
                 std::string selected_mechanism = "SCRAM-SHA-256";
                 if constexpr (transport_sock::is_secure()) {
-                    if (!_channel_binding.empty()) {
+                    if (!_auth->binding_data.empty()) {
                         selected_mechanism = "SCRAM-SHA-256-PLUS";
-                        _gs2_header        = "p=tls-server-end-point,,";
+                        _auth->gs2_header  = "p=tls-server-end-point,,";
                     } else if (_binding == binding_mode::disable) {
-                        _gs2_header = "n,,"; // channel_binding=disable: the client does not support binding
+                        _auth->gs2_header = "n,,"; // channel_binding=disable: the client does not support binding
                     } else {
-                        _gs2_header = "y,,"; // the server offered no -PLUS: offered and unbindable, it was refused above
+                        _auth->gs2_header = "y,,"; // the server offered no -PLUS: offered and unbindable, it was refused above
                     }
                 } else {
-                    _gs2_header = "n,,";
+                    _auth->gs2_header = "n,,";
                 }
+                _auth->mechanism = selected_mechanism;
 
                 message pm(password_message_tag);
                 // SECURITY: the SCRAM client nonce is an anti-replay/freshness value and
                 // MUST come from a CSPRNG (OpenSSL RAND_bytes), not the non-cryptographic
                 // mt19937 behind generate_random_string.
-                _nonce          = qb::crypto::generate_secure_random_string(32, qb::crypto::range_hex_lower);
-                const auto data = _gs2_header + "n=" + scram_escape_saslname(conn_opts_.user) + ",r=" + _nonce;
+                _auth->nonce    = qb::crypto::generate_secure_random_string(32, qb::crypto::range_hex_lower);
+                const auto data = _auth->gs2_header + "n=" + scram_escape_saslname(conn_opts_.user) + ",r=" + _auth->nonce;
                 pm.write(selected_mechanism);
                 pm.write(static_cast<qb::pg::integer>(data.size()));
                 pm.write_sv(data);
                 send_message(pm);
+                _auth->state = auth_exchange::step::client_first_sent;
 #endif // QB_HAS_SSL
             } break;
             case SCRAM_SHA256_CLIENT_PROOF: {
@@ -3189,17 +3333,28 @@ public:
                 // above), but a hostile/buggy peer can still send it unsolicited.
                 refuse_auth_without_ssl("SCRAM-SHA-256");
 #else
+                // Only after this link's client-first: a continuation with no exchange of this link waiting for it is never
+                // answered with a proof (libpq: "AUTH_REQ_SASL_CONT without AUTH_REQ_SASL"). A message the protocol does
+                // not allow there, not a verdict of authentication: it fails the attempt (Huly QB-1286).
+                if (_auth->state != auth_exchange::step::client_first_sent) {
+                    QB_LOG_CRIT("[pgsql] AuthenticationSASLContinue out of its state (" << step_name_(_auth->state) << ")");
+                    fail_startup_(error::connection_error{
+                        std::string{"AuthenticationSASLContinue with no SCRAM client-first of this link waiting for it ("}
+                        + step_name_(_auth->state) + "): a protocol violation"
+                    });
+                    break;
+                }
                 QB_LOG_INFO("[pgsql] SCRAM-SHA-256 authentication client proof check");
                 std::string data;
                 msg.read(data);
-                auto params = parse_header_attributes(data.c_str(), data.size());
+                // RFC 5802's grammar, exactly, before anything is computed or sent (scram_read_server_first).
+                const auto first = scram_read_server_first(data);
 
                 // SCRAM inputs
-                const std::string clientNonce = _nonce; // Nonce generated by client
+                const std::string clientNonce = _auth->nonce; // Nonce generated by client
                 const std::string username    = conn_opts_.user;
                 const std::string password    = conn_opts_.password;
-                const std::string serverNonce = std::move(params["r"]); // Combined nonce (client + server)
-                const std::string salt_base64 = std::move(params["s"]); // Salt (base64)
+                const std::string serverNonce = first.nonce; // Combined nonce (client + server)
 
                 // SECURITY (RFC 5802 §5.1): the server's combined nonce must begin with
                 // the exact client nonce we sent and extend it. Reject otherwise — a
@@ -3209,33 +3364,29 @@ public:
                     throw error::connection_error("SCRAM: server nonce does not extend the client nonce");
                 }
 
-                // Parse + bound-check the iteration count. SECURITY: the count is
+                // The iteration count, bound-checked by the reader. SECURITY: the count is
                 // server-controlled and feeds PBKDF2 SYNCHRONOUSLY on the I/O event-loop
                 // thread, so an unbounded value is a DoS (see scram_validate_iteration_count
                 // / kMaxScramIterations).
-                const auto it = params.find("i");
-                if (it == params.end()) {
-                    throw error::connection_error("Missing iteration count in SCRAM response");
-                }
-                const int iteration = scram_validate_iteration_count(it->second);
+                const int iteration = first.iterations;
 
                 // Client-first-message-bare — MUST match the bytes sent in the SASL
                 // client-first (same saslname escaping of the username).
-                std::string client_first_message_bare = "n=" + scram_escape_saslname(username) + ",r=" + clientNonce;
-                std::string server_first_message      = "r=" + serverNonce + ",s=" + salt_base64 + ",i=" + std::to_string(iteration);
+                std::string        client_first_message_bare = "n=" + scram_escape_saslname(username) + ",r=" + clientNonce;
+                std::string const &server_first_message      = data; // as received: the AuthMessage the server computes
                 // c = base64( gs2-header-bytes || channel-binding-data ). Unbound -> the
                 // data is empty so this is base64("n,,")="biws" or base64("y,,"); with
                 // tls-server-end-point the server-certificate hash is appended (binds the
                 // SCRAM proof to this exact TLS channel).
-                std::string cbind_input = _gs2_header;
-                cbind_input.append(reinterpret_cast<const char *>(_channel_binding.data()), _channel_binding.size());
+                std::string cbind_input = _auth->gs2_header;
+                cbind_input.append(reinterpret_cast<const char *>(_auth->binding_data.data()), _auth->binding_data.size());
                 const std::string channel_binding_b64 =
                     qb::crypto::base64_encode(reinterpret_cast<const unsigned char *>(cbind_input.data()), cbind_input.size());
                 std::string client_final_message_without_proof = "c=" + channel_binding_b64 + ",r=" + serverNonce;
-                _auth_message = client_first_message_bare + "," + server_first_message + "," + client_final_message_without_proof;
+                _auth->auth_message = client_first_message_bare + "," + server_first_message + "," + client_final_message_without_proof;
                 // Compute SaltedPassword using PBKDF2-HMAC-SHA256
-                std::vector<unsigned char> salt = qb::crypto::base64_decode(salt_base64);
-                std::vector<unsigned char> saltedPassword(32); // 32 bytes for SHA256
+                std::vector<unsigned char> const &salt = first.salt;
+                std::vector<unsigned char>        saltedPassword(32); // 32 bytes for SHA256
                 if (PKCS5_PBKDF2_HMAC(password.c_str(), static_cast<int>(password.size()), salt.data(), static_cast<int>(salt.size()),
                                       iteration, EVP_sha256(), 32, saltedPassword.data())
                     != 1) {
@@ -3246,7 +3397,7 @@ public:
                 // Compute storedKey: SHA256(clientKey)
                 std::vector<unsigned char> storedKey = qb::crypto::sha256(clientKey);
                 // Compute clientSignature: HMAC(storedKey, authMessage)
-                std::vector<unsigned char> clientSignature = qb::crypto::hmac_sha256(storedKey, _auth_message);
+                std::vector<unsigned char> clientSignature = qb::crypto::hmac_sha256(storedKey, _auth->auth_message);
                 // Compute clientProof: XOR(clientKey, clientSignature)
                 std::vector<unsigned char> clientProof = qb::crypto::xor_bytes(clientKey, clientSignature);
                 // Encode clientProof in base64
@@ -3257,28 +3408,51 @@ public:
                 message pm(password_message_tag);
                 pm.write_sv(client_final_message);
                 send_message(pm);
-                _password_salt = std::move(saltedPassword);
+                _auth->salted_password = std::move(saltedPassword);
+                _auth->state           = auth_exchange::step::proof_sent;
 #endif // QB_HAS_SSL
             } break;
             case SCRAM_SHA256_SERVER_CHECK: {
 #ifndef QB_HAS_SSL
                 refuse_auth_without_ssl("SCRAM-SHA-256");
 #else
+                // Only after this link's proof (libpq reads a final message only in that state): a final message on a link
+                // whose exchange sent no proof is refused, whatever signature it carries (Huly QB-1286).
+                // A second final message after one that VERIFIED: the server proved the password, so no verdict of
+                // authentication, but a message the protocol does not allow there: it fails the attempt (Huly QB-1286).
+                if (_auth->state == auth_exchange::step::finished) {
+                    QB_LOG_CRIT("[pgsql] A second AuthenticationSASLFinal after this link's exchange finished");
+                    fail_startup_(error::connection_error{
+                        "a second AuthenticationSASLFinal after this link's exchange finished (its signature verified): a protocol "
+                        "violation"
+                    });
+                    break;
+                }
+                if (_auth->state != auth_exchange::step::proof_sent) {
+                    QB_LOG_CRIT("[pgsql] AuthenticationSASLFinal out of its state (" << step_name_(_auth->state) << ")");
+                    refuse_startup_(error::connection_error{
+                        std::string{"AuthenticationSASLFinal before this link's SCRAM proof ("} + step_name_(_auth->state) + "): refused"
+                    });
+                    break;
+                }
                 try {
                     std::string serverFinalMessage;
 
                     msg.read(serverFinalMessage);
-                    // Extract the server signature from the final message
-                    const std::string prefix = "v=";
-                    size_t            pos    = serverFinalMessage.find(prefix);
-                    if (pos == std::string::npos) {
+                    // RFC 5802's server-final-message: `e=` the server's error, or `v=` its signature (extensions after a
+                    // comma) -- nothing else (Huly QB-1286).
+                    if (serverFinalMessage.rfind("e=", 0) == 0)
+                        throw std::runtime_error("the server's final message is an error: " + serverFinalMessage.substr(2));
+                    if (serverFinalMessage.rfind("v=", 0) != 0)
                         throw std::runtime_error("server final message does not contain a signature");
-                    }
-                    std::string receivedServerSignatureBase64 = serverFinalMessage.substr(pos + prefix.size());
+                    std::string receivedServerSignatureBase64 = serverFinalMessage.substr(2, serverFinalMessage.find(',') - 2);
+                    // No key derived, no verification: the client's own rule, whatever OpenSSL does with an empty key.
+                    if (_auth->salted_password.empty() || _auth->auth_message.empty())
+                        throw std::runtime_error("this exchange derived no key to verify it with");
                     // Compute the ServerKey: HMAC(saltedPassword, "Server Key")
-                    std::vector<unsigned char> serverKey = qb::crypto::hmac_sha256(_password_salt, "Server Key");
+                    std::vector<unsigned char> serverKey = qb::crypto::hmac_sha256(_auth->salted_password, "Server Key");
                     // Compute the ServerSignature: HMAC(serverKey, authMessage)
-                    std::vector<unsigned char> computedServerSignature = qb::crypto::hmac_sha256(serverKey, _auth_message);
+                    std::vector<unsigned char> computedServerSignature = qb::crypto::hmac_sha256(serverKey, _auth->auth_message);
                     // Constant-time compare of the raw 32-byte HMAC values (base64-decode the
                     // received `v=`) rather than the base64 strings, whose operator!= short-circuits.
                     // This value is the SCRAM mutual-auth linchpin, so it must not leak via timing.
@@ -3286,7 +3460,7 @@ public:
                     if (!qb::crypto::constant_time_compare(computedServerSignature, receivedServerSignature)) {
                         throw std::runtime_error("server signature does not match. Authentication failed");
                     }
-                    _scram_server_verified = true; // mutual auth satisfied — AuthenticationOk may now be accepted
+                    _auth->state = auth_exchange::step::finished; // mutual auth satisfied: AuthenticationOk may now be accepted
                     QB_LOG_INFO("[pgsql] SCRAM-SHA-256 Authentication successful: server "
                                 "signature verified");
                     break;
@@ -4569,8 +4743,14 @@ public:
      *        whole handshake, until the connection is ready (Huly QB-111).
      *
      * Attempt 1 is immediate; between attempts the run sleeps the policy's `next_delay()` (jittered) and
-     * calls `on_retry(attempt, next_delay)` first. A handshake the server refuses -- SQLSTATE class 28 or
-     * 3D000 -- or that the hook refuses ends the run at once, `down` with `handshake_refused`; a spent
+     * calls `on_retry(attempt, next_delay)` first. The run ends at once, `down` with `handshake_refused`, on a
+     * verdict of authentication, from any of its three parties: the server's on this connection -- its credentials or
+     * its database refused (SQLSTATE class 28, 3D000) --; this connection's on the server -- its link did not finish the
+     * exchange the options require (a signature that does not verify, a final message before this link's proof, an
+     * exchange skipped) or, by what it offers, cannot (`channel_binding`, `require_auth`) --; the application's -- its
+     * handshake hook refused the session. Everything below or beside authentication fails the attempt, and the policy
+     * decides: the link (refused, lost), its TLS (a certificate the client refuses), a server that is busy (53300,
+     * 57P03: any other class of FATAL), a message the protocol does not allow at that point (Huly QB-1286). A spent
      * policy ends it `down` with `retries_exhausted`, `error()` reading `reconnection attempts exhausted --
      * the last attempt: ` and that attempt's error -- the words alone for a policy of zero attempts, which
      * makes none (Huly QB-1283). Resolves `false` at once when a connection, a
@@ -5038,14 +5218,14 @@ public:
      * @return true if the handshake negotiated **SCRAM-SHA-256-PLUS** with
      *         `tls-server-end-point` channel binding (only possible over TLS, when the
      *         server offers the `-PLUS` mechanism); false for plain SCRAM-SHA-256,
-     *         cleartext/MD5 auth, or a `trust` connection.
+     *         cleartext/MD5 auth, a `trust` connection, or no link at all.
      * @details Channel binding ties the SCRAM proof to this specific TLS certificate,
      *          so even an active man-in-the-middle holding valid credentials cannot
      *          relay the authentication onto a different channel.
      */
     [[nodiscard]] bool
     used_channel_binding() const noexcept {
-        return _gs2_header.rfind("p=", 0) == 0;
+        return _auth && _auth->bound(); // the CURRENT link's exchange, finished and bound; none without a link (QB-1286)
     }
 
     /**
@@ -5234,12 +5414,12 @@ public:
      * trusted, so it is `true` exactly when a real SCRAM exchange completed *and* the peer
      * proved it knew the password.
      *
-     * Read-only; per connection. Reset by `prepare_reconnect()`, and set again by the next
-     * handshake whose server signature verifies.
+     * Read-only; per link: the exchange is made with a link and ends where the link ends (lost, refused,
+     * disconnected, an attempt that failed), so this describes the CURRENT link's and is false with no link.
      */
     [[nodiscard]] bool
     scram_authenticated() const noexcept {
-        return _scram_server_verified;
+        return _auth && _auth->state == auth_exchange::step::finished; // the CURRENT link's exchange (Huly QB-1286)
     }
 
     /**
@@ -6033,8 +6213,9 @@ public:
      */
     void
     on(qb::io::async::event::disconnected const &ev) {
-        _link_ending = true;       // a loss the peer or the socket caused begins its teardown here
-        this->protocol()->reset(); // release the framer's partial copy before calling any teardown hook
+        _link_ending = true;         // a loss the peer or the socket caused begins its teardown here
+        _auth        = std::nullopt; // the link is gone: its exchange with it -- the observers read false
+        this->protocol()->reset();   // release the framer's partial copy before calling any teardown hook
         const bool was_ready = _session_ready;
         const bool was_live  = _session_live;
         _session_ready       = false;
@@ -6206,15 +6387,14 @@ public:
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
-        // P1: the next handshake renegotiates SCRAM from scratch; clear the mutual-auth gate.
-        _scram_pending         = false;
-        _scram_server_verified = false;
-        _error                 = error::db_error{no_error_yet};
-        _current_command       = root_transaction();
-        _current_query         = nullptr;
-        _replan                = replan_phase::none;
-        _query_sent            = false;
-        _ready_for_query       = false;
+        // No link, no exchange: on(disconnected), its one owner, cleared it when the last link ended; a reset all the same.
+        _auth            = std::nullopt;
+        _error           = error::db_error{no_error_yet};
+        _current_command = root_transaction();
+        _current_query   = nullptr;
+        _replan          = replan_phase::none;
+        _query_sent      = false;
+        _ready_for_query = false;
         _error_kept.reset(); // error() was reset above: the connection's own word
         _found_cause.reset();
         // A new attempt owes nothing of the old session: each of its statements was told its outcome when it ended. A
@@ -6338,6 +6518,10 @@ private:
             return {};
         _session_live = false;
         ++_session_ends; // the client's end ends the session
+        // And its exchange, before any callback of the application runs: the connection is down from here, its link only
+        // about to be dropped, and nothing of it may read authenticated or bound (Huly QB-1286). on(disconnected) ends
+        // the exchange of a link the peer or the socket ends.
+        _auth = std::nullopt;
         std::exception_ptr thrown;
         say_client_end_();
         note_session_end_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)

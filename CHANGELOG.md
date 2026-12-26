@@ -207,6 +207,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   still sends, and closes the descriptor on the server's EOF, a socket error or qb-io's close bound (2 s by default).
   The change is qb-io's and is described in qb's CHANGELOG; this module's sources are untouched and its reference
   says the new behaviour (`llm/qbm-pgsql.llm.api.md`, `disconnect()`).
+- **The SCRAM exchange belongs to one connection and keeps the protocol's order (Huly QB-1286).** The exchange is made
+  with each link and ends with it -- lost, refused, disconnected, an attempt that failed. `scram_authenticated()` and
+  `used_channel_binding()` describe the current link's, once it finished, and read false when there is no link. Each
+  authentication message is accepted in the state of that exchange that expects it, and nowhere else. The server-first
+  message is read as RFC 5802 writes it -- `r=`, `s=`, `i=` in that order, no mandatory extension `m=`, a base64 salt, a
+  count with no leading zero -- before any proof is computed, and the proof is made over it as received; a final message
+  that carries `e=` is refused with the server's value in the text. `AuthenticationOk` is accepted once the exchange
+  begun on the link has finished, and no request is answered after it. What `require_auth` and `channel_binding` say is
+  read first, for every request and in every state, the method of an `AuthenticationSASL` being the mechanisms it names.
+  A request that has no place where it comes -- another method once the client-first has left, a second
+  `AuthenticationSASL`, a continuation with no client-first, a second final message, an `AuthenticationSASL` that names no
+  mechanism, anything but `AuthenticationOk` once a password request was answered -- fails the attempt, and nothing is
+  sent for it.
 - **A connection's start-up reads the start-up's messages, and no other (Huly QB-1286).** As libpq does: before
   `AuthenticationOk` an authentication request, an ErrorResponse or a NegotiateProtocolVersion; from it to the first
   ReadyForQuery, BackendKeyData, ParameterStatus, NoticeResponse, NotificationResponse, an ErrorResponse and the
@@ -216,6 +229,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   NegotiateProtocolVersion: this client asks for protocol 3.0 and for no option, so there is nothing to negotiate. An
   `on_notice` handler hears the notices that follow `AuthenticationOk`; a notification received there -- a login event
   trigger that listens has one sent, from PostgreSQL 17 on -- is delivered once the session is ready.
+- **A reconnection run ends on a verdict of authentication (Huly QB-1286).** The server's (SQLSTATE class 28, 3D000);
+  this connection's, when the link did not finish the exchange its options require or, by what it offers, cannot; the
+  application's, when its `on_connected` hook refuses the session. The rest is one more attempt, as the policy allows: a
+  link refused or lost, a certificate the client refuses, a busy server (53300, 57P03), a message the protocol does not
+  allow where it comes.
 
 ### Fixed
 

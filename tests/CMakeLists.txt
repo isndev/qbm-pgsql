@@ -160,6 +160,13 @@ if (TEST qbm-pgsql-test-system-startup-error)
     endif ()
 endif ()
 qpg_test(system completion-after-loop system/connection/completion-after-loop.cpp EXTRA_LABELS connection coroutine)
+# The authentication against scripted servers: every order and form their messages may come in, against every cell of the
+# link, channel_binding and require_auth, and a server that completes the exchange, across links (Huly QB-1286). The
+# matrix's thousands of connections take longer than the system tier's default. No daemon.
+qpg_test(system auth-exchange system/connection/auth-exchange.cpp REQUIRES ssl EXTRA_LABELS connection coroutine)
+if (TEST qbm-pgsql-test-system-auth-exchange)
+    set_tests_properties(qbm-pgsql-test-system-auth-exchange PROPERTIES TIMEOUT 1200)
+endif ()
 # A Database with static storage -- destroyed after the main thread's event loop -- ends cleanly at process exit, one
 # child process per state, against a scripted backend (Huly QB-1246). The relay and the judge's tools are qb's
 # (static_exit_support.h). No daemon.

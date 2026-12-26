@@ -37,7 +37,7 @@ daemon (a connect-to-dead-host timeout), and `integration/` needs a live server.
 | Tier        | Suites                                                                                                                                                                                                                                                                              | Server required |
 |-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------|
 | Unit        | `unserializer-primitives`, `typeconverter-codecs`, `result-format-routing`, `param-serializer-encode`, `typeconverter-{scalar,numeric,temporal,array,json,adversarial}`, `datastructures`, `oid-stream`, `protocol-message-codec`, `identifier-quoting`, `dsn-parse`, `scram-and-cancel`, `prepared-storage-lru`, `prepared-storage-stale`, `module-surface`, `metrics`, `savepoint-command-order`, `callable-ownership`, and two `invalid-{simple,prepared}-execute-callback` compile-negative checks | No |
-| System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts, `unit-body-ownership` (a unit of work kept and awaited later owns its body, on a root answered by hand); none needs a daemon | No |
+| System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `auth-exchange` (the authentication against scripted servers: every order their messages may come in, and one that verifies), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts, `unit-body-ownership` (a unit of work kept and awaited later owns its body, on a root answered by hand); none needs a daemon | No |
 | Integration | `connection-lifecycle`, `queries`, `inline-query`, `prepared-statements`, `transaction-basic`, `transaction-advanced`, `datatypes-roundtrip`, `wire-formats`, `listen-notify`, `coro-api`, `copy-owner`, `await-in-actors` (an `await()` in one or two actors on a core), `errors-sqlstate`, `database-api-extra`, `param-roundtrip`, `resilience`, `reconnect-contract`, and `connection-ssl` (TLS only) | Yes |
 
 The unit suites exercise wire-format encoding and decoding, parameter serialization, type conversion, and
@@ -116,9 +116,9 @@ directory (<!-- src: qb/cmake/qbFunctions.cmake:655-656, qb/cmake/qbFunctions.cm
 from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.h`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
 
-The TLS suites are conditional: `tls-warning-race` has `REQUIRES ssl`, and `connection-ssl` is registered inside
-`if (QB_HAS_SSL)` with the same gate. They require the `qb::pg::tcp::ssl::database` alias, which exists only with
-OpenSSL (<!-- src: qbm/pgsql/tests/CMakeLists.txt:118,211-213 -->).
+The TLS suites are conditional: `tls-warning-race` and `auth-exchange` have `REQUIRES ssl`, and `connection-ssl`
+is registered inside `if (QB_HAS_SSL)` with the same gate. They need what exists only with OpenSSL: the
+`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,161,204-206 -->).
 
 ## Configuring the server
 
@@ -167,7 +167,7 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 `connection-ssl` connects over `QB_PG_SSL_DSN`, and skips by configuration -- the gate is the `ssl_dsn_pinned()` helper
 keyed on the `QB_PG_SSL_DSN` environment variable: when it is not set its cases skip before any connect, saying so;
 when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
-refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,84-97 -->). On a build without OpenSSL the suite is not
+refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,83-95 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
 Every case of `connection-ssl` needs TLS: with `QB_PG_SSL_DSN` not set, or no server serving TLS at it, none runs, and

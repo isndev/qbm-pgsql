@@ -112,9 +112,28 @@ TEST_F(ConnectionLifecycle, HandshakeUsesScramSha256WithMutualAuth) {
     // A reconnect must renegotiate from scratch, not inherit the previous session's verdict.
     db_->disconnect();
     db_->prepare_reconnect();
-    EXPECT_FALSE(db_->scram_authenticated()) << "the SCRAM verdict must be per-session; prepare_reconnect() left it set";
+    EXPECT_FALSE(db_->scram_authenticated()) << "the SCRAM verdict must be per-session; it survived disconnect() and prepare_reconnect()";
     ASSERT_TRUE(qb::io::async::run_sync(db_->connect(dsn_tcp_string())));
     EXPECT_TRUE(db_->scram_authenticated()) << "the re-handshake did not run SCRAM";
+}
+
+/**
+ * @brief PostgreSQL itself, the FIRST link of a database: the server completes the SCRAM exchange -- the client verified
+ *        its signature --, then refuses the startup (3D000, a database that does not exist). `connect()` answers false,
+ *        the connection is down, and the observers read false: the exchange lived exactly as long as its link (Huly
+ *        QB-1286).
+ */
+TEST_F(ConnectionLifecycle, AStartupRefusedAfterAFinishedExchangeLeavesNothingAuthenticated) {
+    if (std::getenv("QB_PG_AUTH_NOT_SCRAM") != nullptr)
+        GTEST_SKIP() << "QB_PG_AUTH_NOT_SCRAM set: this server is configured for a non-SCRAM method";
+    auto options     = qb::pg::connection_options::parse(dsn_tcp_string());
+    options.database = "qb_pgsql_no_such_database";
+    const bool up    = qb::io::async::run_sync(db_->connect(options));
+    EXPECT_FALSE(up);
+    EXPECT_EQ(db_->state(), qb::io::connection_state::down);
+    EXPECT_NE(std::string{db_->error().what()}.find("does not exist"), std::string::npos) << db_->error().what();
+    EXPECT_FALSE(db_->scram_authenticated()) << "connect() answered false, the connection is down, and the observer reads a finished exchange";
+    EXPECT_FALSE(db_->used_channel_binding());
 }
 
 /// `co_await connect()` on a spawned task (libev + coro_scheduler).
