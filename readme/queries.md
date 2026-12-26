@@ -279,7 +279,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3092-3131,3139-3156,4542-4558,5703-5711 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3092-3131,3139-3156,4544-4560,5705-5713 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -350,7 +350,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5796-6000,5825-5866,5868-5871,5961-5992,5436-5444, qbm/pgsql/src/qbm/pgsql/commands.h:2060-2073,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5476-5482 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5798-6006,5827-5868,5870-5873,5963-5998,5438-5446, qbm/pgsql/src/qbm/pgsql/commands.h:2060-2073,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5478-5484 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
