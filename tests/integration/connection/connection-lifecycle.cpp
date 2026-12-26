@@ -568,6 +568,69 @@ TEST_F(ConnectionLifecycle, DisconnectEndsTheServerBackend) {
     observer->disconnect();
 }
 
+/**
+ * @brief PostgreSQL's own start-up is admitted whole by libpq's rule (Huly QB-1286): its authentication requests, then
+ *        after AuthenticationOk its ParameterStatus messages, its BackendKeyData and its ReadyForQuery. The session is
+ *        ready, and what those messages carry is applied.
+ */
+TEST_F(ConnectionLifecycle, AServersStartUpIsAdmittedWholeByTheStartUpsRule) {
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(dsn_tcp_string()))) << db.error().what();
+    EXPECT_EQ(db.state(), qb::io::connection_state::ready);
+    EXPECT_NE(db.backend_pid(), 0) << "its BackendKeyData was not applied";
+    EXPECT_TRUE(db.parameter_status("server_version").has_value()) << "its ParameterStatus messages were not applied";
+    EXPECT_GE(db.server_version(), 100000);
+    db.disconnect();
+}
+
+/**
+ * @brief A login event trigger that listens and notifies has a NotificationResponse sent before the first ReadyForQuery
+ *        (PostgreSQL 17 and later): the session is ready, and the notification and the notice are delivered. The trigger
+ *        stands in a database of its own, dropped at the end: no other session logs in through it.
+ */
+TEST_F(ConnectionLifecycle, ANotificationALoginEventTriggerSendsIsDelivered) {
+    qb::pg::tcp::database admin;
+    ASSERT_TRUE(qb::io::async::run_sync(admin.connect(dsn_tcp_string()))) << admin.error().what();
+    if (admin.server_version() < 170000 || admin.parameter_status("is_superuser").value_or("off") != "on")
+        GTEST_SKIP() << "a login event trigger needs PostgreSQL 17 and a superuser: server " << admin.server_version();
+    const auto done = [](qb::pg::tcp::database &db, std::string const &sql) {
+        auto reply = qb::io::async::run_sync(db.query(sql));
+        EXPECT_TRUE(reply.ok()) << sql << ": " << reply.error().what();
+        return reply.ok();
+    };
+    const std::string name = "qb_login_" + std::to_string(admin.backend_pid());
+    std::string       dsn  = dsn_tcp_string();
+    const auto        from = dsn.find('['), to = dsn.find(']', from);
+    ASSERT_NE(to, std::string::npos) << "the DSN names no database: " << dsn;
+    dsn.replace(from + 1, to - from - 1, name);
+
+    ASSERT_TRUE(done(admin, "CREATE DATABASE " + name + " TEMPLATE template0"));
+    {
+        qb::pg::tcp::database owner;
+        EXPECT_TRUE(qb::io::async::run_sync(owner.connect(dsn))) << owner.error().what();
+        const bool triggered =
+            done(owner, "CREATE FUNCTION at_login() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN "
+                        "EXECUTE 'LISTEN greetings'; PERFORM pg_notify('greetings', 'hello'); RAISE NOTICE 'welcome'; END $$")
+            && done(owner, "CREATE EVENT TRIGGER at_login ON login EXECUTE FUNCTION at_login()");
+        owner.disconnect();
+
+        qb::pg::tcp::notify_cb_consumer db;
+        std::vector<std::string>        heard;
+        int                             notices = 0;
+        db.on_notify([&heard](qb::pg::notification &&n) { heard.push_back(n.channel + ": " + n.payload); });
+        db.on_notice([&notices](qb::pg::notice const &) { ++notices; });
+        if (triggered) {
+            EXPECT_TRUE(qb::io::async::run_sync(db.connect(dsn))) << db.error().what();
+            EXPECT_TRUE(qb::pg::test::pump_until([&heard] { return !heard.empty(); })) << "the notification was not delivered";
+            EXPECT_EQ(heard, std::vector<std::string>{"greetings: hello"});
+            EXPECT_EQ(notices, 1);
+        }
+        db.disconnect();
+    }
+    EXPECT_TRUE(done(admin, "DROP DATABASE " + name + " WITH (FORCE)"));
+    admin.disconnect();
+}
+
 int
 main(int argc, char **argv) {
     qb::io::async::init();

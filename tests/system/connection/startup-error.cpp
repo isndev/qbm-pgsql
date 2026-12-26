@@ -5265,10 +5265,12 @@ TEST(PgsqlStartupError, ALinkLostBeforeAuthenticationOkReadsAsTheLossAfterAQuery
     EXPECT_EQ(o.reason, qb::io::down_reason::peer);
 }
 
-// A notice handler that submits, then disconnects, before AuthenticationOk: disconnect() reads error() to decide what
-// an attempt that holds no error of its own ends with -- on the connection's own word, not on the refused push.
+// A notice handler that submits, then disconnects, during the start-up -- after AuthenticationOk, before the first
+// ReadyForQuery: before AuthenticationOk no message reaches a handler, a NoticeResponse there being a protocol violation
+// (Huly QB-1286) --: disconnect() reads error() to decide what the attempt ends with -- on the connection's own word,
+// not on the refused push.
 TEST(PgsqlStartupError, ADisconnectThatEndsAnAttemptReadsTheConnectionsWordNotARefusedPush) {
-    Backend backend({{say(notice_response("before the authentication's answer")), read_until_closed()}});
+    Backend backend({{say(authentication_ok()), say(notice_response("before the first ReadyForQuery")), read_until_closed()}});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     Watched               seen;
@@ -18877,4 +18879,158 @@ TEST(PgsqlStartupError, AStreamStatementDroppedAtItsTurnIsAlwaysAnswered) {
     EXPECT_TRUE(rolled_back) << "the premise: the block ended under the stream";
     EXPECT_TRUE(answered) << "the stream was never answered";
     EXPECT_FALSE(ended.ok);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// libpq's rule on a start-up (Huly QB-1286): before AuthenticationOk a server sends only an authentication request, an
+// ErrorResponse or a NegotiateProtocolVersion; from AuthenticationOk to the first ReadyForQuery, only BackendKeyData,
+// ParameterStatus, NoticeResponse, NotificationResponse, an ErrorResponse and that ReadyForQuery. Anything else fails the attempt as a
+// protocol violation naming the type, and nothing of it is applied.
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace startup_error_test {
+/// A backend message of each type a start-up does not admit somewhere, with a payload its handler would read.
+struct Typed {
+    char const               *name;
+    std::vector<std::uint8_t> bytes;
+};
+std::vector<Typed>
+messages_of_every_kind() {
+    std::vector<std::uint8_t> key{0, 0, 0x10, 0x92, 0, 0, 0, 7}; // pid 4242, secret 7
+    return {
+        {"CommandComplete", command_complete("BEGIN")},  {"ParameterStatus", parameter_status("application_name", "set_early")},
+        {"NoticeResponse", notice_response("a notice")}, {"NotificationResponse", notification("a_channel")},
+        {"BackendKeyData", backend_msg('K', key)},       {"CopyInResponse", backend_msg('G', {0, 0, 0})},
+        {"DataRow", backend_msg('D', {0, 0})},           {"RowDescription", backend_msg('T', {0, 0})},
+        {"ParseComplete", backend_msg('1', {})},         {"message of unknown type 0x58", backend_msg('X', {})},
+    };
+}
+
+/// What one connect() reads when the backend sends `script` after the StartupMessage.
+struct StartupReading {
+    bool        connected = false;
+    std::string what;
+    bool        in_transaction = true;
+    std::string application_name;
+    int         notices = 0, notifications = 0;
+    int         backend_pid = -1;
+};
+StartupReading
+read_startup_of(Script script) {
+    StartupReading out;
+    Backend        backend({std::move(script)});
+    if (!backend.listening())
+        return out;
+    qb::pg::tcp::notify_cb_consumer db;
+    db.on_notice([&out](qb::pg::notice const &) { ++out.notices; });
+    db.on_notify([&out](qb::pg::notification &&) { ++out.notifications; });
+    out.connected = static_cast<bool>(qb::io::async::run_sync(db.connect(backend.dsn())));
+    out.what      = db.error().what();
+    db.disconnect();
+    (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+    backend.join();
+    out.in_transaction   = db.in_transaction();
+    out.application_name = std::string{db.parameter_status("application_name").value_or("")};
+    out.backend_pid      = static_cast<int>(db.backend_pid());
+    return out;
+}
+} // namespace startup_error_test
+
+// Before AuthenticationOk, every type but an authentication request, an ErrorResponse and a NegotiateProtocolVersion is
+// a protocol violation: the attempt fails naming it, and nothing of the message is applied -- no status, no parameter,
+// no handler, no key.
+TEST(PgsqlStartupError, BeforeAuthenticationOkAnyOtherMessageIsAProtocolViolation) {
+    for (auto const &m : messages_of_every_kind()) {
+        SCOPED_TRACE(m.name);
+        const auto r = read_startup_of({say(m.bytes), read_until_closed()});
+        EXPECT_FALSE(r.connected);
+        EXPECT_EQ(r.what, std::string{"a "} + m.name + " before AuthenticationOk: a protocol violation");
+        EXPECT_FALSE(r.in_transaction);
+        EXPECT_EQ(r.application_name, "");
+        EXPECT_EQ(r.notices, 0);
+        EXPECT_EQ(r.notifications, 0);
+        EXPECT_EQ(r.backend_pid, 0);
+    }
+}
+
+// From AuthenticationOk to the first ReadyForQuery, every type but BackendKeyData, ParameterStatus, NoticeResponse,
+// NotificationResponse, an ErrorResponse and the ReadyForQuery is a protocol violation: the attempt fails naming it --
+// error() keeps it past the link's loss --, nothing of it is applied, and nothing read after it on that link is either (a
+// NoticeResponse in the same read reaches no handler). The admitted ones are applied and the session is ready: a
+// notification there is what PostgreSQL 17 sends when a login event trigger listens and notifies.
+TEST(PgsqlStartupError, BetweenAuthenticationOkAndTheFirstReadyForQueryOnlyItsMessagesAreAdmitted) {
+    for (auto const &m : messages_of_every_kind()) {
+        const std::string name = m.name;
+        if (name == "ParameterStatus" || name == "NoticeResponse" || name == "NotificationResponse" || name == "BackendKeyData")
+            continue;
+        SCOPED_TRACE(m.name);
+        const auto r =
+            read_startup_of({say(authentication_ok()), say(together({m.bytes, notice_response("read after it")})), read_until_closed()});
+        EXPECT_FALSE(r.connected);
+        EXPECT_EQ(r.what, std::string{"a "} + m.name + " between AuthenticationOk and the first ReadyForQuery: a protocol violation");
+        EXPECT_FALSE(r.in_transaction);
+        EXPECT_EQ(r.notices, 0) << "a message read after the violation reached a handler";
+        EXPECT_EQ(r.notifications, 0);
+    }
+    const auto keep     = messages_of_every_kind();
+    const auto admitted = read_startup_of(
+        {say(authentication_ok()), say(together({keep[1].bytes, keep[2].bytes, keep[3].bytes, keep[4].bytes, ready_for_query()})),
+         read_until_closed()});
+    EXPECT_TRUE(admitted.connected) << admitted.what;
+    EXPECT_EQ(admitted.application_name, "set_early");
+    EXPECT_EQ(admitted.notices, 1);
+    EXPECT_EQ(admitted.notifications, 1) << "a notification received before the first ReadyForQuery was not delivered";
+}
+
+// A server that answers the StartupMessage with CommandComplete("BEGIN") and closes: no session ran on that link. The
+// connect fails as a protocol violation and nothing reads a transaction block; prepare_reconnect() then resets, never
+// aborts; the next connect() succeeds; a reconnection run's next attempt succeeds -- a violation fails the attempt, it
+// does not refuse the run (Huly QB-1286).
+TEST(PgsqlStartupError, ABeginTagBeforeAnyAuthenticationIsAProtocolViolationAndNothingMore) {
+    const Script begin_tag = {say(command_complete("BEGIN")), read_until_closed()};
+    {
+        SCOPED_TRACE("what the connection reads");
+        Backend backend({begin_tag});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        EXPECT_EQ(std::string{db.error().what()}, "a CommandComplete before AuthenticationOk: a protocol violation");
+        EXPECT_FALSE(db.in_transaction());
+        std::string unit = "<not told>";
+        bool        ran = false, done = false;
+        qb::io::async::coro_scheduler().spawn(unit_of_work(db, insert(1), unit, ran, done));
+        ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
+        EXPECT_EQ(unit.find("transaction block"), std::string::npos) << unit;
+        EXPECT_FALSE(ran);
+        SCOPED_TRACE("prepare_reconnect() after it");
+        db.prepare_reconnect();
+        EXPECT_FALSE(db.in_transaction());
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("the next connect()");
+        Backend backend({begin_tag, kHeldSession});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(backend.dsn())));
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+        EXPECT_FALSE(db.in_transaction());
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a reconnection run");
+        Backend backend({begin_tag, kHeldSession});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        EXPECT_TRUE(
+            qb::io::async::run_sync(db.connect_with_retry(backend.dsn(), qb::pg::RetryPolicy{}.with_max_attempts(3).with_initial_delay(20ms))))
+            << db.error().what();
+        EXPECT_FALSE(db.in_transaction());
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
+        backend.join();
+    }
 }

@@ -301,6 +301,16 @@ ready session -- is a protocol violation: the link ends (`protocol`), unanswered
 `database disconnected`, as for bytes the protocol refuses.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1573-1574,2912-2914,2864-2865 (in that order: gate re-armed in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->
 
+During the start-up the server's messages are the start-up's, and nothing else, as libpq's: before AuthenticationOk an
+authentication request, an ErrorResponse or a NegotiateProtocolVersion; from AuthenticationOk to the first
+ReadyForQuery, BackendKeyData, ParameterStatus, NoticeResponse, NotificationResponse, an ErrorResponse and the
+ReadyForQuery. A notification comes there from PostgreSQL 17 on, when a login event trigger listens: it is delivered
+once the session is ready. Any other message fails the attempt as a protocol violation that names its type ("a
+CommandComplete before AuthenticationOk: a protocol violation"), and nothing of it -- nor of anything read after it on
+that link -- is applied: no transaction status, no parameter, no notice or notification handed to the application, no
+backend key. A reconnection run tries again on a new link (Huly QB-1286).
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:1213-1218,1283-1301,5949-5958 (in that order: startup_admits_; fail_startup_on_ and fail_startup_; the gate in on(message)) -->
+
 The password goes to the SCRAM key derivation as written: this client applies no SASLprep (RFC 4013), which libpq applies and PostgreSQL applies when it derives a role's keys. An ASCII password is unchanged by it; a password that the normalisation would change -- characters outside ASCII that it maps or removes -- derives keys the server does not hold, and such a role cannot log in with this client (set an ASCII password, or one SASLprep leaves as it is). The iteration count the server sends is accepted from 1 to 1 000 000 (`kMaxScramIterations`); a larger one, or one that is not a plain decimal number, fails the attempt before any proof is computed: each iteration is an HMAC on the event loop, so an unbounded count would hold every actor of the core.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (kMaxScramIterations, scram_validate_iteration_count) -->
 

@@ -207,6 +207,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   still sends, and closes the descriptor on the server's EOF, a socket error or qb-io's close bound (2 s by default).
   The change is qb-io's and is described in qb's CHANGELOG; this module's sources are untouched and its reference
   says the new behaviour (`llm/qbm-pgsql.llm.api.md`, `disconnect()`).
+- **A connection's start-up reads the start-up's messages, and no other (Huly QB-1286).** As libpq does: before
+  `AuthenticationOk` an authentication request, an ErrorResponse or a NegotiateProtocolVersion; from it to the first
+  ReadyForQuery, BackendKeyData, ParameterStatus, NoticeResponse, NotificationResponse, an ErrorResponse and the
+  ReadyForQuery. Any other message fails the attempt, `error()` naming its type (`a CommandComplete before AuthenticationOk: a protocol
+  violation`), and nothing of it -- nor of what is read after it on that link -- is applied. A ReadyForQuery before
+  `AuthenticationOk` fails the attempt when it arrives, not at the attempt's deadline, and so does a
+  NegotiateProtocolVersion: this client asks for protocol 3.0 and for no option, so there is nothing to negotiate. An
+  `on_notice` handler hears the notices that follow `AuthenticationOk`; a notification received there -- a login event
+  trigger that listens has one sent, from PostgreSQL 17 on -- is delivered once the session is ready.
 
 ### Fixed
 

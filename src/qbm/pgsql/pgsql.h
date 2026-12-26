@@ -1155,6 +1155,102 @@ private:
         return _startup && _startup->outcome == startup_outcome::pending;
     }
 
+    /// Whether a start-up admits a message of type `tag` where it stands (libpq's rule): before AuthenticationOk an
+    /// authentication request, an ErrorResponse, a NegotiateProtocolVersion; from AuthenticationOk to the first
+    /// ReadyForQuery, BackendKeyData, ParameterStatus, NoticeResponse, NotificationResponse, an ErrorResponse, the ReadyForQuery. The
+    /// ReadyForQuery before AuthenticationOk, an authentication request after it and a NegotiateProtocolVersion are let
+    /// through to their own refusals (Huly QB-1286).
+    [[nodiscard]] bool
+    startup_admits_(char tag) const noexcept {
+        if (!_session_live)
+            return tag == 'R' || tag == 'E' || tag == 'v' || tag == 'Z';
+        return tag == 'K' || tag == 'S' || tag == 'N' || tag == 'E' || tag == 'Z' || tag == 'R' || tag == 'v' || tag == 'A';
+    }
+
+    /// The name of a backend message type, for the client's own words.
+    [[nodiscard]] static std::string
+    backend_message_name_(char tag) {
+        switch (tag) {
+            case 'R':
+                return "Authentication";
+            case 'K':
+                return "BackendKeyData";
+            case '2':
+                return "BindComplete";
+            case '3':
+                return "CloseComplete";
+            case 'C':
+                return "CommandComplete";
+            case 'd':
+                return "CopyData";
+            case 'c':
+                return "CopyDone";
+            case 'G':
+                return "CopyInResponse";
+            case 'H':
+                return "CopyOutResponse";
+            case 'W':
+                return "CopyBothResponse";
+            case 'D':
+                return "DataRow";
+            case 'I':
+                return "EmptyQueryResponse";
+            case 'E':
+                return "ErrorResponse";
+            case 'V':
+                return "FunctionCallResponse";
+            case 'v':
+                return "NegotiateProtocolVersion";
+            case 'n':
+                return "NoData";
+            case 'N':
+                return "NoticeResponse";
+            case 'A':
+                return "NotificationResponse";
+            case 't':
+                return "ParameterDescription";
+            case 'S':
+                return "ParameterStatus";
+            case '1':
+                return "ParseComplete";
+            case 's':
+                return "PortalSuspended";
+            case 'Z':
+                return "ReadyForQuery";
+            case 'T':
+                return "RowDescription";
+            default:
+                break;
+        }
+        const auto            byte  = static_cast<unsigned char>(tag);
+        static constexpr char hex[] = "0123456789abcdef";
+        return std::string{"message of unknown type 0x"} + hex[byte >> 4] + hex[byte & 0xF];
+    }
+
+    /// A message a start-up does not admit where it stands (startup_admits_()): a protocol violation that fails this
+    /// attempt, naming the type -- a reconnection run's next attempt, if one is armed, starts from a new link -- and nothing
+    /// of the message is applied (Huly QB-1286).
+    QB_NOINLINE QB_COLD void
+    fail_startup_on_(char tag) {
+        const std::string what = "a " + backend_message_name_(tag)
+                                 + (_session_live ? " between AuthenticationOk and the first ReadyForQuery" : " before AuthenticationOk")
+                                 + ": a protocol violation";
+        QB_LOG_CRIT("[pgsql] " << what);
+        fail_startup_(error::connection_error{what});
+    }
+
+    /// A message the protocol does not allow at that point of a start-up: this attempt fails, and a reconnection run's
+    /// policy decides -- nothing of this connection's credentials was decided against it (Huly QB-1286).
+    void
+    fail_startup_(error::db_error const &why) {
+        own_error_(why);
+        if (_session_live) { // the session of AuthenticationOk ends with the link: its loss keeps this word, as a FATAL's
+            _server_failed = true;
+            _server_error  = _error;
+        }
+        _startup->settle(startup_outcome::failed);
+    }
+
     /// The server or the client's own check refused the startup: terminal for the attempt and for any run.
     void
     refuse_startup_(error::db_error const &why) {
@@ -3390,7 +3486,10 @@ public:
         msg.read(cmpl.command_tag);
         QB_LOG_DEBUG("[pgsql] Command complete (" << cmpl.command_tag << ")");
         // What a tag writes of the session -- its transaction status, the mark of its last block, a raw LISTEN -- is written
-        // while the session is live only, as the ReadyForQuery's status is (Huly QB-1283).
+        // while the session is live only, as the ReadyForQuery's status is. Unreachable here: a start-up admits only its
+        // own messages (a tag before the first ReadyForQuery fails the attempt before any handler), and a session's end
+        // drops what follows it. Kept so that these two writers hold their own precondition, whoever calls them (Huly
+        // QB-1283, QB-1286).
         if (_session_live && is_tag_(cmpl.command_tag, "LISTEN")) [[unlikely]]
             _raw_listen_seen = true; // cleared by listen()'s own completion, before ReadyForQuery reads it
         // Only a query's FIRST CommandComplete can be that of the statement it begins with: a later statement of the same
@@ -3707,6 +3806,11 @@ public:
         _ready_clock     = qb::mono_now();
         _ready_clock_set = true;
         auto clock_guard = qb::scope_guard([this] { _ready_clock_set = false; });
+        if (startup_pending_() && !_session_live) [[unlikely]] { // the startup's ReadyForQuery comes after AuthenticationOk only
+            QB_LOG_CRIT("[pgsql] A ReadyForQuery before AuthenticationOk");
+            fail_startup_(error::connection_error{"a ReadyForQuery before AuthenticationOk: a protocol violation"});
+            return;
+        }
         if (startup_pending_() && _session_live) [[unlikely]]
             _startup->settle(startup_outcome::up);
         // The ReadyForQuery of a string answered early (_ends_answered): its status is the word on that string's block. After a
@@ -4124,6 +4228,16 @@ public:
      */
     void
     on_unhandled_message(message &msg) {
+        // NegotiateProtocolVersion: this client asks for protocol 3.0 and for no protocol option, a case in which
+        // PostgreSQL's startup code (ProcessStartupPacket) sends none. libpq refuses it there too, in
+        // pqGetNegotiateProtocolVersion3 (17: every such message; 18: "server negotiated but asks for no changes").
+        if (msg.tag() == 'v' && startup_pending_()) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] A NegotiateProtocolVersion this client did not ask for");
+            fail_startup_(error::connection_error{
+                "a NegotiateProtocolVersion, but this client asked for protocol 3.0 and no protocol option: a protocol violation"
+            });
+            return;
+        }
         QB_LOG_WARN("[pgsql] Unhandled backend message tag " << (char) msg.tag() << " (length " << msg.length()
                                                              << ") — check protocol coverage");
     }
@@ -5856,6 +5970,21 @@ public:
         if (!_session_live && !startup_pending_()) [[unlikely]] {
             QB_LOG_DEBUG("[pgsql] a message read after the session ended: dropped");
             return;
+        }
+        // libpq's rule on a start-up (Huly QB-1286): before AuthenticationOk, only an authentication request, an ErrorResponse
+        // or a NegotiateProtocolVersion; from it to the first ReadyForQuery, only BackendKeyData, ParameterStatus, NoticeResponse,
+        // NotificationResponse (PostgreSQL 17 sends one when a login event trigger listens), an ErrorResponse and that
+        // ReadyForQuery. Any other message fails the attempt as a protocol violation, in the client's own words naming its type,
+        // and nothing of it is applied -- nor of anything read after it on that link: the attempt is over.
+        if (_startup && _startup->outcome != startup_outcome::up) [[unlikely]] {
+            if (_startup->outcome != startup_outcome::pending) {
+                QB_LOG_DEBUG("[pgsql] a message read after the start-up was refused or failed: dropped");
+                return;
+            }
+            if (!startup_admits_(msg->tag())) {
+                fail_startup_on_(msg->tag());
+                return;
+            }
         }
         const auto it = routes_.find(msg->tag());
         if (qb::likely(it != routes_.end()))
