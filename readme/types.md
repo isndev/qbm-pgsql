@@ -102,7 +102,8 @@ qb::date      day  = row["expires_day"].as<qb::date>();       // 9999-12-31 on e
 
 `qb::date` holds every date PostgreSQL does, 4714 BC to 5874897, on every platform; the two infinities of a `date` are
 the same error, and `column::text` is their way out. Written, a date is the one read back, and an instant is read back to
-the microsecond, all PostgreSQL holds of a clock of nanoseconds; one it has no value for is refused before it is sent. To
+the microsecond, all PostgreSQL holds of a clock of nanoseconds; one the wire format cannot carry is refused before it is
+sent, and one past PostgreSQL's own range is refused by the server. To
 store "no end", bind the text `infinity` (`$1::text::timestamptz`).
 `results.json()` writes every value, the infinities included, and throws for none of them.
 <!-- src: src/qbm/pgsql/type_converter.h:118-147; src/qbm/pgsql/type_converter.cpp:375-399,1157-1160 -->

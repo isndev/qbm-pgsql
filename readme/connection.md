@@ -165,7 +165,7 @@ attempts (Huly QB-111).
 | `alias=`        | optional leading label, e.g. `readonly=tcp://…`                                       |
 | `scheme`        | `tcp`, `ssl`, or `socket` (used to build the `qb::io::uri`; see the alias note above). `unix` is `socket` spelled as qb-io spells it: the two are one everywhere, and through 3.3.0 only `unix` connected |
 | `user:password` | credentials, `@`-separated from the host                                              |
-| `host:port`     | port optional; PostgreSQL default is `5432`. An IPv6 address is written without brackets and with its port, the last `:` beginning it: `tcp://user:pass@::1:5432[db]` (3.3.0 and since). In brackets (`[::1]:5432[db]`, `[::1][db]`) it is refused, naming that form -- 3.3.0 read `::1` as the database --; with no port (`::1[db]`) it is refused too: its last group would be read as the port (3.3.0 connected nowhere) |
+| `host:port`     | port optional; PostgreSQL default is `5432`. An IPv6 address is written without brackets and with its port, the last `:` beginning it: `tcp://user:pass@::1:5432[db]` (3.3.0 and since). In brackets (`[::1]:5432[db]`, `[::1][db]`) it is refused, naming that form -- 3.3.0 read `::1` as the database --; with no port (`::1[db]`) it is refused too: its last group is read as the port, and what is left is no address (3.3.0 connected nowhere). Where what is left is an address, it is not refused: `2001:db8::1:5432[db]` is `2001:db8::1`, port 5432 -- always write the port |
 | `[database]`    | database name in **square brackets** — this module's convention, not a libpq URI      |
 | `?name=value&…` | after the database, libpq's URI parameters: `channel_binding` (`disable`, `prefer`, `require`), `require_auth` (libpq's list), `ssl_verify` (`none`, `full`: on a type that makes no TLS -- `tcp::database`, a socket -- `full` is refused before any link, naming the TLS type, in the string and on the struct alike, as `channel_binding=require` is; the exception is an adopted transport on the TLS type, whose link and TLS handshake are the caller's: `ssl_verify` is not applied to it); white space may follow. Any other text after the database, an unknown name, a value that is not one or a name given twice is refused, naming it (3.3.0 accepted and ignored any text there) |
 
@@ -292,7 +292,7 @@ an exchange is refused (libpq's "duplicate SASL authentication request"), as is 
 client-first has left -- a cleartext or an MD5 one is answered with nothing --, a second `AuthenticationSASLFinal` after
 one that verified, an `AuthenticationSASL` that names no mechanism, and, once this link has answered a password request
 (cleartext or MD5), any request but `AuthenticationOk` -- messages the protocol does not allow there: the attempt fails,
-nothing more is sent, the run's policy decides --; the options' verdict is read first, for every request and in every state: a method
+nothing more is sent, the run's policy decides --; before `AuthenticationOk` the options' verdict is read first, for every request and in every state: a method
 `require_auth` forbids ends the run, after an answered password and inside an exchange too -- an `AuthenticationSASL`'s
 method is the mechanisms it names; `AuthenticationSASLFinal` only after this link's proof, its signature
 verified against the keys this exchange derived -- with none the client refuses by its own rule, a verdict of
@@ -465,10 +465,11 @@ or the next query fails.
 TCP keepalive is configured through `connection_options` or
 `enable_keepalive(int interval, int idle = 60, int probes = 3)`. Settings are applied to the socket **after** the
 connection is established (on `Authentication OK`); calling `enable_keepalive` before connecting only stores them, and
-calling it on a live connection applies them at once. The keepalive asked for last holds for every later link, whichever
+calling it on a live connection applies them at once. What `enable_keepalive` set last holds for every later link, whichever
 `connect` form or reconnection run makes it: a string carries none and leaves it, as options without one do; options
 that carry one (`keepalive_interval` past 0), given while the connection is idle or down, take its place (3.3.0 lost what
-`enable_keepalive` had set at every `connect` given a string or options). An `interval` of 0 leaves keepalive disabled on
+`enable_keepalive` had set at every `connect` given a string or options). A keepalive that came with options ends with
+them: the next string, or options without one, drop it. An `interval` of 0 leaves keepalive disabled on
 the next links; a live one keeps what it has.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5350-5370,3343,6292-6341 (in that order: enable_keepalive; applied on AuthenticationOk; apply_keepalive_settings) -->
 

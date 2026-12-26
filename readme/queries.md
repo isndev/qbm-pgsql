@@ -42,7 +42,8 @@ reference when its type cannot be built from the name -- no usable copy; a funct
 is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by
 the type it is named with, as in 3.3.0: `std::move` of a reference to a base class moves the base alone. The success
 callback of `listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it:
-given by name it is always copied, as the type named, and one that cannot be copied does not compile -- move it in. A
+given by name it is always copied, as the type named without its const (the copy of a const callable is called as an
+object that is not const), and one that cannot be copied does not compile -- move it in. A
 callable is destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`,
 `prepare_file`, `notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a
 callable throws as it is copied propagates as it is.
@@ -322,7 +323,8 @@ Should the block end otherwise before that end goes out, the last one out is tol
 its outcome is unknown (SQLSTATE 08007) --; another coroutine's ROLLBACK or failed end, that its end was not sent
 (SQLSTATE 34000); another coroutine's COMMIT, `ok`. A stream that is not the last one out returns once its own work is
 done: its `ok` says its rows were delivered -- its cursor closed, or gone with its session when its CLOSE was not
-answered --, never that the block was committed: the block's fate is told to the last one out. Every
+answered --, never that the block was committed: a COMMIT that fails is told to the last one out. When another stream
+failed, the last one out sends the `ROLLBACK` and its `ok` still says its own rows alone: test every stream's reply. Every
 statement the streams send for that block — each `DECLARE`, `FETCH` and `CLOSE`, the last one out's `COMMIT` or
 `ROLLBACK`, and the `ROLLBACK` the connection sends when the last stream's frame is destroyed (its block open, or its
 `BEGIN` not answered yet) — goes out at its turn only while the client still reads the block as the streams': no block
