@@ -92,6 +92,7 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
 endif ()
 qpg_test(unit prepared-storage-stale unit/prepared/prepared-storage-stale.cpp EXTRA_LABELS prepared)
 qpg_test(unit module-surface unit/misc/module-surface.cpp)
+qpg_test(unit program-names unit/misc/program-names.cpp)
 qpg_test(unit metrics unit/metrics/metrics.cpp EXTRA_LABELS metrics)
 qpg_test(unit savepoint-command-order unit/transaction/savepoint-command-order.cpp)
 # What a callback statement keeps of the callable it is given: a temporary moved in, a name copied, std::ref shared, a
