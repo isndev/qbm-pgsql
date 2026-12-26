@@ -293,7 +293,9 @@ db.prepare("sel_user", "SELECT name FROM users WHERE id = $1", {oid::int4},
 
 - **NULL parameter** → bind `std::optional<T>{}` (empty) → SQL NULL.
 - `prepare_file(name, path, types)` / `execute_file(path)` load SQL from a file
-  (file read is **blocking** on the I/O thread); a file that cannot be read whole is an error, and nothing is sent.
+  (file read is **blocking** on the I/O thread); a file that cannot be read whole is an error, and nothing is sent. On a file error, the callback forms call `on_error` during the call, then
+  throw the same `error::query_error`. Awaited statements give a failed `Reply`. A refused allocation throws
+  `std::bad_alloc` in either form and calls no error callback.
 - The prepared-statement cache is a **bounded LRU** (default 100,
   `db.prepared_cache_capacity(n)`; `0` restores the default). Heavy churn evicts the
   least recently used statement, on the server as well: its protocol `Close` message travels
@@ -552,7 +554,7 @@ co_await db.begin();
 
 ### 3.8 Error handling
 
-- **Coroutine:** every awaited op yields `Reply<T>`. Test with `if (reply)` /
+- **Coroutine:** each awaited statement yields `Reply<T>`. Test with `if (reply)` /
   `reply.ok()`; read payload with `reply.result()`, failure with
   `reply.error()` (an `error::db_error`). `std::move(reply)` gives either away:
   `result()` a `T &&`, `error()` an `error::db_error &&`, no copy.
@@ -605,7 +607,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:145-156`,
-`src/qbm/pgsql/commands.h:1629-1647,2059-2061`).
+`src/qbm/pgsql/commands.h:1620-1638,2041-2043`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -687,7 +689,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:2735-2774,2782-2799,4074-4090,5200-5208)_
+_(src/qbm/pgsql/pgsql.h:3070-3109,3117-3134,4514-4530,5674-5682)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -760,13 +762,13 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:5615-5626`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6089-6100`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
 ```cpp
 bool t = db.in_transaction();          // true if backend is in a block ('T') or failed block ('E')
-bool b = db.used_channel_binding();    // true iff SCRAM-SHA-256-PLUS (tls-server-end-point) was negotiated
+bool b = db.used_channel_binding();    // true iff this link's SCRAM-SHA-256-PLUS exchange finished, bound
 std::optional<std::string_view> v = db.parameter_status("server_version");  // PQparameterStatus
 int  ver = db.server_version();        // PQserverVersion, e.g. 160002 (16.2); 0 if unknown
 int  pid = db.backend_pid();           // PQbackendPID; 0 if not connected
@@ -870,7 +872,14 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   failed -- stays in `error()`, SQLSTATE and message, never the loss of the link that
   follows; a link closed before any answer reads `database disconnected`; an ERROR the
   hook went on after ended nothing (the loss); an authentication request once the
-  startup is settled ends the link (`protocol`), `error()` reading the loss. A run that
+  startup is settled ends the link (`protocol`), `error()` reading the loss. A message the
+  protocol does not allow during the authentication is one more attempt, its words ending
+  "a protocol violation": a request that is not the exchange's own once the client-first
+  left (nothing answered), a second AuthenticationSASL, a continuation with no client-first,
+  a second final after one that verified, an AuthenticationSASL naming no mechanism, any
+  request but AuthenticationOk after an answered password request. A method `require_auth`
+  forbids ends the run for every request and in every state, an AuthenticationSASL's
+  method being the mechanisms it names. A run that
   spends its policy (`connect_with_retry()`, an armed run) ends
   `down(retries_exhausted)` with `error()` = `reconnection attempts exhausted -- the
   last attempt: <its error>` (` (SQLSTATE <code>)` for a server's), the words alone
@@ -1202,6 +1211,10 @@ This document provides a detailed API reference for the `qb::pg` module, part of
 The `qb::pg` module provides a high-performance, asynchronous C++20/23 client for PostgreSQL databases, designed for integration with the QB Actor Framework. It utilizes `qb-io` for its asynchronous I/O operations. It is a compiled library (**STATIC** by default, **SHARED** when `QB_BUILD_SHARED_LIBS`/`BUILD_SHARED_LIBS` is set; alias `qbm::pgsql`); the umbrella header is `<qbm/pgsql/pgsql.h>`.
 
 Key features include:
+- Awaited statements yield `Reply<T>`. For both `Reply<void>` and `Reply<T>`,
+  `error::db_error const &error() const & noexcept` borrows the error and `error::db_error error() && noexcept`
+  takes it by value. For non-void `T`, `T &result() &` and `T &&result() &&` give references to the payload.
+  Check `ok()` before taking the result and move the value out before a temporary reply expires.
 - Two interchangeable completion styles with the **same method names**: a coroutine API (`co_await`-only, yielding `Reply<T>`) and a fluent, callback-based transaction API. The single-op coroutine entry points (`execute`, `query(sql)`, `prepare`, `begin`/`commit`/`rollback`, savepoints, `notify`/`listen`) return `pg_reply_awaiter<T>`. Inline `query(sql, args...)` returns `qb::io::async::task<Reply<T>>` and admits Parse/Describe plus Bind/Execute as one logical queued command; `copy_out`, `copy_in`, and `query_stream` also return `qb::io::async::task<Reply<T>>`. All are `co_await`-only and yield `Reply<T>`.
 - TCP and SSL/TLS encrypted connections.
 - Comprehensive transaction management including savepoints.
@@ -1275,9 +1288,9 @@ public:
         query_stream(std::string sql, std::size_t batch_size, RowFn on_row);
 
     // Connection introspection / control:
-    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (SYNCHRONOUS, ≤2s, plaintext); NOT [[nodiscard]] (pgsql.h:5514-5515)
+    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (SYNCHRONOUS, ≤2s, plaintext); NOT [[nodiscard]] (pgsql.h:5988-5989)
     void enable_keepalive(int interval, int idle = 60, int probes = 3); // TCP keepalive: the live link and every later one (a DSN carries none and leaves it; options with keepalive_interval > 0 replace it); 0 = none on the next links
-    [[nodiscard]] qb::io::async::task<bool> cancel_async(); // the same request, non-blocking, TLS on a secure database (pgsql.h:5559-5560)
+    [[nodiscard]] qb::io::async::task<bool> cancel_async(); // the same request, non-blocking, TLS on a secure database (pgsql.h:6033-6034)
     [[nodiscard]] bool in_transaction() const noexcept; // backend session in a transaction block ('T'/'E')
     [[nodiscard]] bool used_channel_binding() const noexcept; // SCRAM-SHA-256-PLUS tls-server-end-point binding negotiated
     [[nodiscard]] std::optional<std::string_view> parameter_status(std::string_view key) const; // PQparameterStatus
@@ -1336,7 +1349,7 @@ struct tcp {
     - `copy_in(std::string sql, std::function<std::optional<std::string>()> source) -> task<Reply<resultset>>`: Runs a `COPY … FROM STDIN`, calling `source` repeatedly and sending each returned chunk as `CopyData` until it returns `std::nullopt` (then `CopyDone`). A throwing `source` aborts the COPY with `CopyFail`. Resolves to `ok()` (the `COPY n` count) on success; the connection stays usable on error. **NOT constant-memory** — it drains the whole source into the output pipe synchronously (capped by the write-buffer ceiling); only `copy_out` and `query_stream` stream in constant memory.
     - `copy_in(std::string sql, std::string data) -> task<Reply<resultset>>`: Convenience overload that sends the entire `data` payload in one shot.
     - The connection admits one COPY at a time, in either direction. A second COPY returns a failed `Reply` without sending SQL or invoking its source/sink. Destroying the awaiting coroutine detaches its callback; its command keeps the reservation until completion, so a later COPY cannot answer the old server response. A source that destroys its own waiter causes its returned chunk to be discarded and `CopyFail` to be sent without another source call.
-    - A COPY OUT sink and its owned captures stay alive until its invocation returns, including self-cancellation or disconnect; detachment prevents later calls. Ordinary chunk delivery borrows the operation and callable without copying either shared owner. Cancellation or completion during the call retains the needed ownership in the operation's outermost sink invocation, shared by nested calls until return. Borrowed capture data needs its own lifetime. Command admission and query association remain unchanged (`src/qbm/pgsql/pgsql.h:2735-2774,2782-2799,4074-4090,5200-5208`).
+    - A COPY OUT sink and its owned captures stay alive until its invocation returns, including self-cancellation or disconnect; detachment prevents later calls. Ordinary chunk delivery borrows the operation and callable without copying either shared owner. Cancellation or completion during the call retains the needed ownership in the operation's outermost sink invocation, shared by nested calls until return. Borrowed capture data needs its own lifetime. Command admission and query association remain unchanged (`src/qbm/pgsql/pgsql.h:3070-3109,3117-3134,4514-4530,5674-5682`).
     - `query_stream(std::string sql, std::size_t batch_size, RowFn on_row) -> task<Reply<void>>`: Streams a large result via a server-side `CURSOR` (`DECLARE`/`FETCH`, `batch_size` rows per round trip), invoking `on_row` per row in **constant memory**. Auto-manages a transaction when idle (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when `in_transaction()` it declares the cursor in the caller's transaction and touches only the cursor. Cursor names are unique per connection (`qb_stream_cursor_<n>`), so streams **may overlap** on one `database` — and because a session has a single transaction, overlapping streams **share** the self-opened block: the first opens it, later ones only join, the last one out `COMMIT`s (or `ROLLBACK`s if any participant failed) -- every statement of the streams' own block, its end and a destroyed frame's `ROLLBACK` included, goes out at its turn only while the client reads the block as theirs (its count of block ends holds, the connection's record of it lives), never into a block another coroutine's string opened or chained; not seen: `ROLLBACK AND CHAIN` later in a string --, so a server error in one stream aborts the block for the others. Who enters a block (your own `begin()`'s included), what an abandoned block -- a unit's, or the LAST stream's -- leaves, and what a stream begun while its `ROLLBACK` is to come meets: readme/transaction.md, "One connection, one block". `on_row` exceptions are rethrown after the cursor is closed and any self-opened transaction rolled back. `batch_size` is clamped to ≥ 1.
 - **Connection introspection / control:**
     - `bool cancel()`: Sends an out-of-band PostgreSQL `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel` style). It is **synchronous / blocking** (capped at ≤ 2s) and plaintext even when the main link is SSL. Surfaces on the in-flight query as `sqlstate::query_canceled` (57014). Note: it briefly blocks the calling thread — prefer `cancel_async()`.
@@ -1344,8 +1357,8 @@ struct tcp {
     - `bool in_transaction() const noexcept`: True when the backend session is in a transaction block (`'T'`) or a failed transaction block (`'E'`); false when idle (`'I'`), and when no session runs: a session's end (the link lost, `disconnect()`) ends its block.
     - Packet-write readiness in `cancel_async()`: native TLS `WANT_READ` waits for read only;
       other native TLS/plain writes wait for write. Custom secure transports without native
-      TLS state retain the combined read/write fallback (`pgsql.h:5615-5626`).
-    - `bool used_channel_binding() const noexcept`: True when **SCRAM-SHA-256-PLUS** with `tls-server-end-point` channel binding was negotiated (only over TLS, when the server offers the `-PLUS` mechanism).
+      TLS state retain the combined read/write fallback (`pgsql.h:6089-6100`).
+    - `bool used_channel_binding() const noexcept`: True when **SCRAM-SHA-256-PLUS** with `tls-server-end-point` channel binding was negotiated (only over TLS, when the server offers the `-PLUS` mechanism) by the CURRENT link's exchange, finished -- false on a link that ran no SCRAM exchange, whatever an earlier link did; `scram_authenticated()` likewise (the exchange of this link finished, the server's signature verified). The exchange is a state machine of one link, made with it and ended where it ends (lost, refused, disconnected, an attempt that failed): with no link both read false. A message that has no place where it comes fails the attempt, nothing is sent for it and the run's policy decides: a SASL continuation out of its state, a second SASL request, a second final message after one that verified, a request after AuthenticationOk, a ReadyForQuery before it, a NegotiateProtocolVersion, a server-first that is not RFC 5802's `r=`, `s=`, `i=` (an `m=` extension, a salt that is not base64, a count with a leading zero). A verdict of authentication is a refusal (`handshake_refused`) and ends the run: a final message before this link's proof, one whose signature does not verify or that carries `e=`, an AuthenticationOk without a verified one.
     - `std::optional<std::string_view> parameter_status(std::string_view key) const`: Value of a server `ParameterStatus` report (libpq `PQparameterStatus`); e.g. `"server_version"`, `"server_encoding"`, `"TimeZone"`. `std::nullopt` if the key was never reported.
     - `int server_version() const`: Server version as a libpq-style integer (`PQserverVersion`), e.g. `160002` for 16.2. Returns 0 if the `server_version` parameter is unknown.
     - `int backend_pid() const noexcept`: Server-side backend PID captured at connect (`BackendKeyData`); libpq `PQbackendPID`. Returns 0 if not connected.
@@ -1358,13 +1371,15 @@ struct tcp {
     - `execute(...)`: Executes a simple SQL query or a prepared statement. Callbacks handle results or errors.
     - `prepare(...)`: Prepares a named SQL statement. Callbacks for success/failure.
     - `execute_file(...)`: Executes SQL commands from a file.
-    - `prepare_file(...)`: Prepares SQL commands from a file.
+    - `prepare_file(...)`: Prepares SQL commands from a file. On a file error, the callback forms call `on_error` during the call, then
+      throw the same `error::query_error`. Awaited statements give a failed `Reply`. A refused allocation throws
+      `std::bad_alloc` in either form and calls no error callback.
     - `notify(channel, payload={}) -> pg_reply_awaiter<void>` or `notify(channel, payload, success, error)`:
       payloads must contain fewer than 8,000 bytes. A 7,999-byte payload is accepted; 8,000 bytes or more
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.
       The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`
-      (`src/qbm/pgsql/transaction.h:950-962`, `src/qbm/pgsql/pg_notify_sql.cpp:65-74`,
-      `src/qbm/pgsql/error.cpp:145-156`, `src/qbm/pgsql/commands.h:1629-1647,2059-2061`).
+      (`src/qbm/pgsql/transaction.h:964-976`, `src/qbm/pgsql/pg_notify_sql.cpp:65-74`,
+      `src/qbm/pgsql/error.cpp:145-156`, `src/qbm/pgsql/commands.h:1620-1638,2041-2043`).
     - `savepoint(...)`: Creates a savepoint within a transaction. A handled child failure rolls back to and releases it, then the outer block continues; failed creation or cleanup aborts the outer block. The savepoint error callback runs once after cleanup, including when its success callback throws.
     - `then(...)`: Chains an operation to be executed if the previous one succeeds. A thrown callback becomes a client error visible to `error(...)` and `await()`; completed SQL is not undone.
     - `error(...)`: Registers an error handler for the preceding operation(s).
@@ -1636,7 +1651,7 @@ namespace qb::pg {
   Copies rebuild their own LRU iterators; self-move assignment preserves the cache. A move (construction or assignment) carries the entries, their marks and the pending Closes; the moved-from storage is left as `clear()` leaves it (no entry, no pending Close, no mark counted). `get()` promotes recency even on a const storage object.
   Every eviction of a named statement queues its server-side Close: `make_room_for(name)` runs as a Parse is written (so the Close rides in that message), `set_max_size()` evicts down to the new bound at once, and the next Parse or Bind drains the queue (`has_pending_close()` / `take_pending_close()`, prefixed by `close_evicted_statements_before`). That message is made first and the cache changed last: one that throws evicts nothing and loses no Close; `evicts_for(name)` and `pending_close()` say what it closes. `clear()` drops the queue with the cache. `hits()` / `misses()` count named executions found / refused at dispatch (`lookup_for_execute`); the unnamed `""` slot is not counted. (Huly QB-207) `mark_stale(name)` records a statement whose cached plan the server reported stale, `has_stale()` is the one test an execution pays, `is_stale(name)` decides that its execution re-prepares first, and `refresh(name, description)` stores the re-preparation's columns and clears the mark; an eviction or `clear()` drops the mark with the entry. (Huly QB-114)
   ```cpp
-  class PreparedStorage {      // queries.h:89 — `PreparedQueryStorage` is the ALIAS (queries.h:349)
+  class PreparedStorage {      // queries.h:89 — `PreparedQueryStorage` is the ALIAS (queries.h:358)
   public:
       bool has(std::string_view name) const;
       const PreparedQuery& push(PreparedQuery &&query);
@@ -1661,7 +1676,7 @@ namespace qb::pg {
 
 ### `qb::pg::results` (alias for `qb::pg::resultset`)
 
-Represents the set of rows returned by a query. The class is declared publicly as `qb::pg::resultset` in `resultset.h`; `qb::pg::results` is its public alias (`qbm/pgsql/src/qbm/pgsql/pgsql.h:6573`). Both spellings are valid, with `results` preferred for application code. Row and field are reachable as `qb::pg::results::row` / `qb::pg::results::field`.
+Represents the set of rows returned by a query. The class is declared publicly as `qb::pg::resultset` in `resultset.h`; `qb::pg::results` is its public alias (`qbm/pgsql/src/qbm/pgsql/pgsql.h:7100`). Both spellings are valid, with `results` preferred for application code. Row and field are reachable as `qb::pg::results::row` / `qb::pg::results::field`.
 
 **Definition (`qbm/pgsql/src/qbm/pgsql/resultset.h`):**
 ```cpp

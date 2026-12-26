@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-112,114-213 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-118,120-232 -->
 
 ### How a missing server is handled
 
@@ -118,7 +118,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` and `auth-exchange` have `REQUIRES ssl`, and `connection-ssl`
 is registered inside `if (QB_HAS_SSL)` with the same gate. They need what exists only with OpenSSL: the
-`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:115,161,204-206 -->).
+`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:124,178,230-231 -->).
 
 ## Configuring the server
 
@@ -146,7 +146,7 @@ in [connection.md](./connection.md); the test config only wraps it.
 detects this and skips rather than fail, but only when you have not set `QB_PG_INVALID_DSN` yourself:
 
 ```cpp
-// src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:145-154
+// src: qbm/pgsql/tests/integration/connection/connection-lifecycle.cpp:164-173
 const bool connected = qb::io::async::run_sync(invalid_db->connect(qb::pg::test::dsn_invalid_auth_string()));
 
 if (connected) {
@@ -167,7 +167,7 @@ passwords (a `md5` or `scram-sha-256` socket with a wrong password).
 `connection-ssl` connects over `QB_PG_SSL_DSN`, and skips by configuration -- the gate is the `ssl_dsn_pinned()` helper
 keyed on the `QB_PG_SSL_DSN` environment variable: when it is not set its cases skip before any connect, saying so;
 when it is set a failed probe is a hard failure -- the client's own verdict included -- unless the network
-refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,83-95 -->). On a build without OpenSSL the suite is not
+refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,84-97 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
 Every case of `connection-ssl` needs TLS: with `QB_PG_SSL_DSN` not set, or no server serving TLS at it, none runs, and

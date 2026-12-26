@@ -46,7 +46,7 @@ given by name it is always copied, as the type named, and one that cannot be cop
 callable is destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`,
 `prepare_file`, `notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a
 callable throws as it is copied propagates as it is.
-<!-- src: src/qbm/pgsql/commands.h:33-48 -->
+<!-- src: src/qbm/pgsql/commands.h:47-62 -->
 
 ---
 
@@ -63,7 +63,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1315-1324,1411-1420 -->
+<!-- src: src/qbm/pgsql/commands.h:1306-1315,1402-1411 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -278,7 +278,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:2735-2774,2782-2799,4074-4090,5200-5208 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3070-3109,3117-3134,4514-4530,5674-5682 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -348,7 +348,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5292-5492,5317-5358,5360-5363,5453-5484,4937-4945, qbm/pgsql/src/qbm/pgsql/commands.h:2078-2091,772-778,815-828, qbm/pgsql/src/qbm/pgsql/pgsql.h:4977-4983 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5766-5966,5791-5832,5834-5837,5927-5958,5407-5415, qbm/pgsql/src/qbm/pgsql/commands.h:2060-2073,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5447-5453 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -396,7 +396,7 @@ db.prepare_file("mig", std::filesystem::path{"mig.sql"},
 The payload must contain fewer than 8,000 bytes. Both public forms accept 7,999 bytes and reject 8,000 bytes or more
 locally before SQL is queued, with `client_error` (`code == "00000"`). Empty payloads still omit the payload clause.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2059-2061 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1620-1638,2041-2043 -->
 
 **Coroutine**
 

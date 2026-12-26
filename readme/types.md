@@ -26,7 +26,7 @@ here so you can navigate the implementation — application code never includes 
 - **`type_oid_sequence`.** `using type_oid_sequence = std::vector<oid>` ([`src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). You pass
   one to `prepare()` to declare each parameter's type. <!-- src: src/qbm/pgsql/common.h:602-607 -->
 - **`params`.** `using params = detail::QueryParams` ([`pgsql.h`](../src/qbm/pgsql/pgsql.h)). A heterogeneous container of bind values
-  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:6581 -->
+  serialized to PostgreSQL **binary** wire form. <!-- src: pgsql.h:7108 -->
 - **`type_mapping<T>`.** Compile-time C++-type → OID lookup ([`src/qbm/pgsql/type_mapping.h`](../src/qbm/pgsql/type_mapping.h)). Drives
   `get_type_oid<T>()` and `fill_types<T...>()`. The primary template is **intentionally ill-formed** (a `static_assert`):
   a C++ type with no mapping is a **hard compile error**, not a silent fallback to OID `705` (unknown). Add a
@@ -224,7 +224,7 @@ the direct converter's legacy four-byte-prefixed compatibility does not extend t
 The text is exact relative to PostgreSQL's canonical `jsonb::text` output, which may already
 differ from the input in spaces, key order or
 duplicate keys. `jsonb_text_copy()` makes an owning copy. SQL NULL throws `value_is_null`; invalid
-OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:189-216,284-293 -->
+OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:189-216,287-293 -->
 
 ### UUID
 
@@ -357,7 +357,7 @@ auto ex = co_await db.execute("ins",
 
 The parameter count and the declared-type count must each fit in a signed 16-bit field (≤ 32767); `prepare` rejects more
 declared types and `params` serialization throws `std::length_error` past 32767 values, because a wrapped `int16` count
-would desynchronize the wire stream. <!-- src: src/qbm/pgsql/queries.h:965-977; src/qbm/pgsql/param_serializer.h:91-106 -->
+would desynchronize the wire stream. <!-- src: src/qbm/pgsql/queries.h:974-986; src/qbm/pgsql/param_serializer.h:91-106 -->
 
 Each individual bind value is also framed as `[int32 byte-length][payload]`, so a **single parameter ≥ 2 GiB** is
 rejected — `checked_param_length` throws `std::length_error` rather than let the signed `int32` length wrap while the
@@ -371,7 +371,7 @@ safer for overloaded operators and for `NULL` parameters whose type the server c
 
 ## Binary versus text on the wire
 
-- **Parameters:** always binary (format code 1, applied uniformly). <!-- src: src/qbm/pgsql/queries.h:1074-1083 -->
+- **Parameters:** always binary (format code 1, applied uniformly). <!-- src: src/qbm/pgsql/queries.h:1083-1092 -->
 - **Result columns:** chosen per column by `type_oid_prefers_binary_result_format(oid)` ([
   `src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). After `Bind`, the client patches each `RowDescription` column's `format_code` to
   match what it requested, via `sync_field_format_codes_with_extended_query_bind` (because `Describe('S')` always
