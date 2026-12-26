@@ -885,6 +885,23 @@ TypeConverter<std::string>::from_binary(std::span<const byte> buffer) {
 }
 
 // ============================================================================
+// The type of a binary column against the C++ type it is read as
+// ============================================================================
+
+QB_NOINLINE QB_COLD void
+refuse_binary_column(std::string_view const what, oid const column, std::span<const oid> const accepted, bool const element) {
+    // text and json come in binary as the elements of their arrays alone.
+    if (!type_oid_prefers_binary_result_format(column) && !(element && (column == oid::text || column == oid::json)))
+        return;
+    std::ostringstream out;
+    out << what << " is of type " << column << "; the C++ type asked for is read from ";
+    for (std::size_t i = 0; i < accepted.size(); ++i)
+        out << (i == 0 ? "" : i + 1 == accepted.size() ? " or " : ", ") << accepted[i];
+    out << ": cast it in the query, or read it as the type it has";
+    throw error::field_type_mismatch(out.str());
+}
+
+// ============================================================================
 // NUMERIC limb codec (free functions)
 // ============================================================================
 

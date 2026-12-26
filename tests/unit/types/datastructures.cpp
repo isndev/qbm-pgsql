@@ -18,6 +18,9 @@
 // header of the module includes it (Huly QB-1283).
 #include <qbm/pgsql/field_handler.h>
 
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -26,6 +29,7 @@
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -285,6 +289,246 @@ TEST(ResultsetPopulated, OptionalDoubleUsesBinaryColumnOid) {
     EXPECT_TRUE(rs[0][0].to(through_to));
     ASSERT_TRUE(through_to.has_value());
     EXPECT_DOUBLE_EQ(*through_to, 1.0);
+}
+
+namespace {
+
+/// Every type of column the module asks for in binary (type_oid_prefers_binary_result_format), with a value of it.
+struct BinaryColumn {
+    oid         type;
+    std::string hex;
+};
+
+const std::string kUuid = "00112233445566778899aabbccddeeff";
+
+/// A one-dimensional array of one element.
+std::string
+array_of(oid element, std::string const &hex) {
+    const auto word = [](std::size_t n) {
+        std::string digits(8, '0');
+        for (std::size_t i = 8; i-- != 0; n >>= 4)
+            digits[i] = "0123456789abcdef"[n & 15];
+        return digits;
+    };
+    return word(1) + word(0) + word(static_cast<std::size_t>(element)) + word(1) + word(1) + word(hex.size() / 2) + hex;
+}
+
+std::vector<BinaryColumn>
+binary_columns() {
+    namespace gt                 = qb::pg::test::gt;
+    const std::string five       = "00010000000000000005"; // numeric 5
+    const std::string an_object  = "7b2261223a317d";       // {"a":1}
+    const std::string an_instant = gt::temporal::ts_2024_03_15;
+    return {
+        {oid::boolean, "01"},
+        {oid::int2, "0005"},
+        {oid::int4, "00000005"},
+        {oid::int8, "0000000000000005"},
+        {oid::float4, "3fc00000"},
+        {oid::float8, "3ff8000000000000"},
+        {oid::numeric, five},
+        {oid::bytea, "7b2261223a313233343536373839307d"}, // {"a":1234567890}: a text of JSON, and the octets of a uuid
+        {oid::uuid, kUuid},
+        {oid::jsonb, "01" + an_object},
+        {oid::timestamp, an_instant},
+        {oid::timestamptz, an_instant},
+        {oid::date, gt::temporal::date_2024_03_15},
+        {oid::time, gt::temporal::time_14_30_45},
+        {oid::timetz, gt::temporal::timetz_14_30_45_p02},
+        {oid::interval, "00000000000000000000000100000000"}, // one day
+        {oid::boolean_array, array_of(oid::boolean, "01")},
+        {oid::int2_array, array_of(oid::int2, "0005")},
+        {oid::int4_array, array_of(oid::int4, "00000005")},
+        {oid::int8_array, array_of(oid::int8, "0000000000000005")},
+        {oid::float4_array, array_of(oid::float4, "3fc00000")},
+        {oid::float8_array, array_of(oid::float8, "3ff8000000000000")},
+        {oid::text_array, array_of(oid::text, "6869")},
+        {oid::uuid_array, array_of(oid::uuid, kUuid)},
+        {oid::timestamptz_array, array_of(oid::timestamptz, an_instant)},
+        {oid::numeric_array, array_of(oid::numeric, five)},
+        {oid::json_array, array_of(oid::json, an_object)},
+        {oid::jsonb_array, array_of(oid::jsonb, "01" + an_object)},
+    };
+}
+
+/// A result of one row and one column, named "total", in binary.
+struct BinaryResult : PopulatedResult {
+    explicit BinaryResult(BinaryColumn const &column)
+        : PopulatedResult({"total"}, {{octets(column.hex)}}) {
+        impl.row_description()[0].type_oid    = column.type;
+        impl.row_description()[0].format_code = protocol_data_format::Binary;
+    }
+
+    static std::string
+    octets(std::string const &hex) {
+        const auto bytes = qb::pg::test::hex_to_bytes(hex);
+        return {bytes.begin(), bytes.end()};
+    }
+
+    template <typename T>
+    T
+    as() {
+        return rs()[0][0].as<T>();
+    }
+};
+
+/// Reads every binary column as a T, as an optional and through to(): those of @p read give a value, the others are refused by
+/// their name and their type.
+template <typename T>
+void
+reads_only(std::vector<oid> const &read) {
+    for (auto const &column : binary_columns()) {
+        std::ostringstream type;
+        type << column.type;
+        SCOPED_TRACE("column of type " + type.str());
+        BinaryResult result(column);
+        if (std::find(read.begin(), read.end(), column.type) != read.end()) {
+            EXPECT_NO_THROW((void) result.as<T>());
+            EXPECT_NO_THROW((void) result.as<std::optional<T>>());
+            continue;
+        }
+        EXPECT_THROW((void) result.as<std::optional<T>>(), error::field_type_mismatch);
+        T value{};
+        EXPECT_THROW((void) result.rs()[0][0].to(value), error::db_error);
+        try {
+            (void) result.as<T>();
+            ADD_FAILURE() << "read as a value of another type";
+        } catch (error::field_type_mismatch const &e) {
+            const std::string text = e.what();
+            EXPECT_NE(text.find("total is of type " + type.str()), std::string::npos) << text;
+        }
+    }
+}
+
+/// The same for a vector of T, whose element may be NULL or not: a column that is no array is refused by its name, an array
+/// of another element by the element's type.
+template <typename T>
+void
+array_reads_only(std::vector<oid> const &read) {
+    for (auto const &column : binary_columns()) {
+        std::ostringstream type;
+        type << column.type;
+        SCOPED_TRACE("column of type " + type.str());
+        BinaryResult result(column);
+        if (std::find(read.begin(), read.end(), column.type) != read.end()) {
+            EXPECT_EQ(result.as<std::vector<T>>().size(), 1u);
+            EXPECT_EQ(result.as<std::vector<std::optional<T>>>().size(), 1u);
+        } else {
+            EXPECT_THROW((void) result.as<std::vector<T>>(), error::field_type_mismatch);
+            EXPECT_THROW((void) result.as<std::vector<std::optional<T>>>(), error::field_type_mismatch);
+        }
+    }
+}
+
+} // namespace
+
+// The octets of a column of one type are some value of another: 5 as numeric read as a bigint is 281474976710656. Each C++
+// type says which columns it is read from, and any other is refused.
+TEST(BinaryColumnType, AScalarIsReadFromTheColumnsThatHoldItsValues) {
+    const std::vector<oid> integers{oid::int2, oid::int4, oid::int8};
+    const std::vector<oid> numbers{oid::int2, oid::int4, oid::int8, oid::float4, oid::float8, oid::numeric};
+    reads_only<short>(integers);
+    reads_only<int>(integers);
+    reads_only<long>(integers);
+    reads_only<long long>(integers);
+    reads_only<float>(numbers);
+    reads_only<double>(numbers);
+    reads_only<bool>({oid::boolean});
+    reads_only<numeric>({oid::numeric});
+    reads_only<qb::uuid>({oid::uuid, oid::bytea});
+    reads_only<qb::jsonb>({oid::jsonb});
+    reads_only<qb::json>({oid::bytea}); // a json column comes as text
+    reads_only<qb::wall_time>({oid::timestamp, oid::timestamptz});
+    reads_only<qb::date>({oid::date});
+    reads_only<qb::time_of_day>({oid::time});
+    reads_only<qb::time_of_day_tz>({oid::timetz});
+    reads_only<qb::calendar_interval>({oid::interval});
+    reads_only<std::chrono::seconds>({oid::interval});
+}
+
+TEST(BinaryColumnType, AnArrayIsReadByTheTypeOfItsElements) {
+    const std::vector<oid> integers{oid::int2_array, oid::int4_array, oid::int8_array};
+    const std::vector<oid> numbers{oid::int2_array, oid::int4_array, oid::int8_array, oid::float4_array, oid::float8_array, oid::numeric_array};
+    array_reads_only<smallint>(integers);
+    array_reads_only<integer>(integers);
+    array_reads_only<long>(integers);
+    array_reads_only<long long>(integers);
+    array_reads_only<float>(numbers);
+    array_reads_only<double>(numbers);
+    array_reads_only<bool>({oid::boolean_array});
+    array_reads_only<numeric>({oid::numeric_array});
+    array_reads_only<qb::uuid>({oid::uuid_array});
+    array_reads_only<qb::wall_time>({oid::timestamptz_array});
+    array_reads_only<qb::json>({oid::json_array});
+    array_reads_only<qb::jsonb>({oid::jsonb_array});
+    array_reads_only<std::string>(
+        {oid::boolean_array, oid::int2_array, oid::int4_array, oid::int8_array, oid::float4_array, oid::float8_array, oid::text_array,
+         oid::uuid_array, oid::timestamptz_array, oid::numeric_array, oid::json_array, oid::jsonb_array}); // the octets of each element
+}
+
+// The octets of a column of any type, as they came: what std::string and the vectors of octets are for.
+TEST(BinaryColumnType, AStringAndAVectorOfOctetsReadAnyColumn) {
+    for (auto const &column : binary_columns()) {
+        BinaryResult      result(column);
+        const std::string octets = BinaryResult::octets(column.hex);
+        EXPECT_EQ(result.as<std::string>(), octets);
+        const auto bytes = result.as<bytea>();
+        EXPECT_EQ(std::string(bytes.begin(), bytes.end()), octets);
+        EXPECT_EQ(result.as<std::vector<unsigned char>>().size(), octets.size());
+        EXPECT_EQ(result.as<std::vector<std::byte>>().size(), octets.size());
+    }
+}
+
+TEST(BinaryColumnType, ANumberOfAnotherWidthIsReadByItsValue) {
+    EXPECT_EQ(BinaryResult({oid::int4, "fffffffb"}).as<std::int64_t>(), -5);
+    EXPECT_EQ(BinaryResult({oid::int2, "fffb"}).as<std::int64_t>(), -5);
+    EXPECT_EQ(BinaryResult({oid::int4, "fffffffb"}).as<short>(), -5);
+    EXPECT_EQ(BinaryResult({oid::int8, "fffffffffffffffb"}).as<short>(), -5);
+    EXPECT_THROW((void) BinaryResult({oid::int4, "00011170"}).as<short>(), std::runtime_error); // 70000
+    EXPECT_EQ(BinaryResult({oid::int4_array, array_of(oid::int4, "fffffffb")}).as<std::vector<std::int64_t>>(), std::vector<std::int64_t>{-5});
+    EXPECT_THROW((void) BinaryResult({oid::int8_array, array_of(oid::int8, "0000000080000000")}).as<std::vector<int>>(), std::runtime_error);
+    EXPECT_EQ(BinaryResult({oid::float4_array, array_of(oid::float4, "3fc00000")}).as<std::vector<double>>(), std::vector<double>{1.5});
+    EXPECT_EQ(BinaryResult({oid::float8_array, array_of(oid::float8, "3ff8000000000000")}).as<std::vector<float>>(), std::vector<float>{1.5f});
+    EXPECT_EQ(BinaryResult({oid::numeric_array, array_of(oid::numeric, "00010000000000000005")}).as<std::vector<double>>(),
+              std::vector<double>{5.});
+}
+
+TEST(BinaryColumnType, ABytesColumnIsAUuidOfSixteenOctetsOrATextOfJson) {
+    BinaryResult octets({oid::bytea, kUuid});
+    EXPECT_EQ(octets.as<qb::uuid>(), BinaryResult({oid::uuid, kUuid}).as<qb::uuid>());
+    EXPECT_THROW((void) octets.as<qb::json>(), std::runtime_error);
+    EXPECT_THROW((void) octets.as<qb::jsonb>(), error::field_type_mismatch);
+    EXPECT_EQ(BinaryResult({oid::bytea, "7b2261223a317d"}).as<qb::json>(), qb::json({{"a", 1}}));
+    for (std::string const &other : {std::string(), kUuid.substr(2), kUuid + "00"})
+        EXPECT_THROW((void) BinaryResult({oid::bytea, other}).as<qb::uuid>(), std::runtime_error) << other;
+}
+
+TEST(BinaryColumnType, TheRefusalSaysWhatTheColumnIsAndWhatTheTypeReads) {
+    BinaryResult sum({oid::numeric, "00010000000000000005"});
+    try {
+        (void) sum.as<std::int64_t>();
+        FAIL() << "a numeric read as a bigint";
+    } catch (error::field_type_mismatch const &e) {
+        EXPECT_STREQ(e.what(), "Type conversion error: total is of type numeric; the C++ type asked for is read from int4, int8 or int2: "
+                               "cast it in the query, or read it as the type it has");
+    }
+    // A type the module never asks for in binary, which a binary cursor sends, is read as in 3.3.0; so is a type not given.
+    for (oid const other : {static_cast<oid>(99999), static_cast<oid>(0), oid::oid_t, oid::text, oid::json})
+        EXPECT_EQ(BinaryResult({other, "00000005"}).as<int>(), 5);
+}
+
+// A program that caught client_error for a conversion catches this one, and the reverse.
+TEST(BinaryColumnType, TheRefusalIsAClientError) {
+    BinaryResult id({oid::uuid, kUuid});
+    EXPECT_THROW((void) id.as<double>(), error::client_error);
+    EXPECT_THROW((void) id.as<double>(), error::field_type_mismatch);
+    try {
+        (void) id.as<bool>();
+        FAIL() << "a uuid read as a bool";
+    } catch (error::client_error const &e) {
+        EXPECT_EQ(std::string(e.what()).rfind("Type conversion error: ", 0), 0u) << e.what();
+        EXPECT_EQ(e.code, "00000");
+    }
 }
 
 // field::view()/text() zero-copy accessors: bytes for a value, empty for NULL.

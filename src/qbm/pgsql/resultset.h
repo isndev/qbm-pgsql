@@ -591,56 +591,21 @@ public:
             //    The span stays valid for the duration of this call (the result set
             //    outlives it); input_iterator_buffer is contiguous.
             field_buffer                buffer    = input_buffer();
-            bool                        is_binary = (description().format_code == pg::protocol_data_format::Binary);
+            field_description const    &column    = description();
+            bool                        is_binary = (column.format_code == pg::protocol_data_format::Binary);
             const auto                  sz        = static_cast<std::size_t>(buffer.end() - buffer.begin());
             const std::span<const byte> data =
                 sz == 0 ? std::span<const byte>{} : std::span<const byte>(reinterpret_cast<const byte *>(&*buffer.begin()), sz);
 
             // 3. Use the TypeConverter to convert according to format
             if (is_binary) {
-                // A floating value over the BINARY wire must be decoded per the COLUMN's
-                // actual type, NOT by blindly reading sizeof(result_type) bytes: a NUMERIC /
-                // int8 / temporal / uuid binary value is not IEEE-754, and a plain
-                // from_binary<double> read the first 8 bytes as a double -> garbage (the
-                // size guard only catches buffers < 8). int and NUMERIC columns convert to
-                // the requested float; a column with no numeric meaning fails LOUDLY with a
-                // typed error instead of silently returning a corrupt value.
-                if constexpr (std::is_floating_point_v<result_type>) {
-                    static detail::ParamUnserializer fconv;
-                    switch (description().type_oid) {
-                        case oid::float4:
-                            return static_cast<result_type>(fconv.read_float(data));
-                        case oid::float8:
-                            return static_cast<result_type>(fconv.read_double(data));
-                        case oid::int2:
-                            return static_cast<result_type>(fconv.read_smallint(data));
-                        case oid::int4:
-                            return static_cast<result_type>(fconv.read_integer(data));
-                        case oid::int8:
-                            return static_cast<result_type>(fconv.read_bigint(data));
-                        case oid::numeric: {
-                            // NBASE digit-array -> canonical decimal string -> double
-                            // (qb::to_number<double> also accepts "NaN"/"Infinity"/
-                            // "-Infinity", matching the old std::stod here). The decoded
-                            // text is a single canonical number, so parse it STRICTLY;
-                            // a value the decoder could not render finite/canonical
-                            // fails loud with the module's domain error rather than the
-                            // raw std::stod exception.
-                            const std::string num    = detail::decode_pg_numeric(data.data(), data.size());
-                            const auto        parsed = qb::to_number<double>(num);
-                            if (!parsed)
-                                throw error::client_error("field '" + name() + "' NUMERIC value '" + num
-                                                          + "' could not be decoded as a floating-point number");
-                            return static_cast<result_type>(*parsed);
-                        }
-                        default:
-                            throw error::client_error("field '" + name() + "' (type OID "
-                                                      + std::to_string(static_cast<int>(description().type_oid))
-                                                      + ") is not a numeric/floating-point column; read it via "
-                                                        "as<std::string>() or the type matching its column");
-                    }
-                }
-                return detail::TypeConverter<result_type>::from_binary(data);
+                // The octets of one type are some value of another: which columns a T is read from is said in one place
+                // (binary_columns_of), and any other is `error::field_type_mismatch`, not that value.
+                detail::check_binary_column<result_type>(column.name, column.type_oid);
+                if constexpr (std::is_floating_point_v<result_type>)
+                    return detail::read_floating<result_type>(column.name, column.type_oid, data);
+                else
+                    return detail::TypeConverter<result_type>::from_binary(data);
             } else {
                 // Text format: the protocol layer already stripped the per-field
                 // length prefix, so the bytes ARE the text value — read them
