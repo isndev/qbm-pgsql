@@ -331,6 +331,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A callback may own the last reference to its connection, and end after its result (Huly QB-1351).** With
+  `db->execute(sql, [db](auto &&...) { ... }, qb::pg::discard_error)` a connection lives as long as its last statement. In
+  3.3.0 the callback ended inside the connection's own read, and the connection with it, which the read then used. What
+  the connection was given now ends once its own calls on the stack are over: a callback told its result, a hook or a
+  policy replaced or taken off, the sink or the source of a COPY. Told from the loop, it ends in the same pass, after the
+  pass's other handlers, before what `qb::io::async::defer()` queued and before an `await()` made outside every callback
+  returns. Told inside a call of the program's (`disconnect()`, an `execute()` that is refused, a setter), it ends as the
+  last step of that call: such a call still returns a reference to the connection, so do not chain another one on it when
+  the callback may have destroyed the connection. A callback whose type is trivially destructible, and an awaited
+  statement, end as before.
+
 - **A text that holds a null byte is refused before it is sent, by its name (Huly QB-1284).** A null byte ends a text in
   PostgreSQL's protocol. A query, a statement's or a savepoint's name, a channel or a payload that holds one is not
   sent, and the session goes on; 3.3.0 sent most of them as they were. The operation fails with a `client_error` that

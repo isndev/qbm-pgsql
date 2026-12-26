@@ -734,7 +734,8 @@ What a completion callback may and may not do with the connection's lifecycle fo
   the back-off, and at the end `reconnection attempts exhausted -- the last attempt: connection timeout: ...`. An
   attempt that waits holds a transport already made (TCP, and TLS for a secure database) idle for up to that deadline; a
   server may close it meanwhile (PostgreSQL's `authentication_timeout`), and the attempt then fails as a lost link;
-- it must not DESTROY its `Database`: the frames under the callback still write to it when the callback returns;
+- it must not DESTROY its `Database`: the frames under the callback still write to it when the callback returns. It may
+  OWN it: what a callback captured ends once those frames have returned (below);
 - the error callback the client calls from `execute()` itself -- its own refusal of a query it cannot send -- may throw:
   the exception reaches the caller of `execute()`, and the queue goes on as if the callback had returned (a second
   refusal reached as it goes on, whose callback throws too: the caller gets that later exception).
@@ -765,6 +766,23 @@ in 3.3.0). Defer the destruction past the callback -- `qb::io::async::defer([&db
 run the loop until every callback and hook of this connection on the stack has returned -- the drain, the teardown and
 its hooks included: the deferred destruction runs at the tail of the next loop pass ANYONE runs, which a loop run by any
 of them would be (`async::callback(fn)` without a delay would run it inline).
+
+What a callback captured may be the last reference to its `Database` (Huly QB-1351): with
+`db->execute(sql, [db](auto &&...) { ... }, qb::pg::discard_error)`, `db` a `std::shared_ptr`, the connection lives as
+long as its last statement. So nothing the connection was given ends under one of its own calls: a callback that was told
+its result, a hook or a policy that was replaced or taken off, the sink or the source of a COPY. It ends
+
+- told from the loop -- an answer, a lost link --, in the same pass, after the pass's other handlers, before what
+  `qb::io::async::defer()` queued, and before an `await()` made outside every callback returns; that `await()` answers
+  false (`the connection was destroyed while this await() waited`) when the connection went with the callback;
+- told inside a call the program makes -- a `disconnect()`, an `execute()` that is refused, a setter such as
+  `on_down({})` --, as the last step of that call. Read nothing of the connection after such a call, and chain nothing on
+  what it returns, when the callback may own the connection. A call that an exception leaves is over all the same: what
+  waited for it has ended when the program catches it.
+
+A callback made under another one ends with the outermost. One whose type is trivially destructible -- no capture, or
+`this`, pointers, integers -- ends with its statement, as an awaited statement does.
+<!-- src: qbm/pgsql/src/qbm/pgsql/ended_callables.h (ended_callables) -->
 
 The queue does not advance under such a callback either: the query queued behind it leaves when it has returned.
 `prepare_reconnect()` does nothing there, nor while a link is still installed (under a failure callback of a

@@ -47,6 +47,7 @@
 #include <vector>
 #include <qb/io/async.h>
 
+#include "./ended_callables.h"
 #include "./pg_awaiter.h"
 #include "./queries.h"
 #include "./result_impl.h"
@@ -169,7 +170,7 @@ struct block_watch {
         return state == state_type::open || state == state_type::failed;
     }
 };
-class Transaction {
+class Transaction : public ended_callable {
 protected:
     Transaction                             *_parent{nullptr}; ///< Parent transaction (for nested transactions)
     std::queue<std::unique_ptr<Transaction>> _sub_commands;    ///< Queue of sub-transactions
@@ -183,6 +184,8 @@ protected:
     std::unique_ptr<std::optional<error::db_error>> _error_kept;
     /// Decides at its turn whether what it queued is sent (hook_at_its_turn()) (Huly QB-1283).
     bool _turn_check{false};
+    /// Its end releases nothing of the application's (`ends_quietly_v` of what it keeps): it ends where it leaves the queue.
+    bool _ends_quietly{false};
 
     /**
      * @brief Who owns the connection's error(): its own events, and of a callback only its connect*() and disconnect().
@@ -363,6 +366,48 @@ protected:
     }
     virtual void
     hook_forget_found_cause(hook_key) noexcept {}
+    /// On the ROOT, the Database overrides it: where the nodes that hold callables of the application end, once the calls of
+    /// the connection on the stack are over (Huly QB-1351).
+    [[nodiscard]] virtual ended_callables *
+    hook_ended(hook_key) noexcept {
+        return nullptr;
+    }
+    void
+    hook_end_() noexcept final {
+        delete this;
+    }
+    /// Whether the end of this node, and of what is queued on it, releases nothing of the application's.
+    [[nodiscard]] bool
+    ends_quietly_() const noexcept {
+        return _ends_quietly && _sub_commands.empty();
+    }
+    /// The same, from any node of the connection.
+    [[nodiscard]] ended_callables *ended_() noexcept;
+    /// `node` has left this one's queue, or was not taken into it: it ends here if it ends quietly, else once the calls of
+    /// the connection on the stack are over -- a callable it holds may own the connection's last reference (Huly QB-1351).
+    void let_go_(std::unique_ptr<Transaction> node) noexcept;
+    /// The await() frames open on this node and on what it holds are told that they go.
+    void leave_frames_() noexcept;
+    /// A node on its way out: let go with the scope, an exception's included.
+    struct leaving_node {
+        Transaction                 &from;
+        std::unique_ptr<Transaction> node;
+
+        ~leaving_node() {
+            from.let_go_(std::move(node));
+        }
+    };
+    /// A call of the application's that queues on this node's connection: what ends under it ends with it.
+    class queuing_call {
+        std::optional<ended_callables::call> _call;
+
+    public:
+        explicit queuing_call(Transaction &of) noexcept {
+            if (auto *const ended = of.ended_())
+                _call.emplace(*ended);
+        }
+    };
+
     /// This node goes while an await() on it may pump: each of its frames is told (`node_completed`), with the node's
     /// failure if it failed and nothing was recorded, and taken out of the list.
     void end_frames_() noexcept;
@@ -406,8 +451,9 @@ protected:
      * @brief Constructs a nested transaction
      *
      * @param parent Pointer to the parent transaction
+     * @param ends_quietly Whether the end of what it keeps releases nothing of the application's (`ends_quietly_v`)
      */
-    explicit Transaction(Transaction *parent);
+    explicit Transaction(Transaction *parent, bool ends_quietly = false);
 
     /**
      * @brief Constructs a root transaction
@@ -1366,9 +1412,14 @@ private:
     /// owners unless their statement has left or was told. Discarding a node runs no callback (Huly QB-1284).
     /// The session goes on. Whether the caller returns instead of
     /// rethrowing: its statement was told, and what could not be sent is another, which that callback had queued.
-    [[nodiscard]] bool push_threw_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> *closing) noexcept;
+    [[nodiscard]] bool take_back_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> &closing) noexcept;
+    /// The last step of a push that threw, called from its handler: take_back_(), then what it took back ends, the call over;
+    /// rethrows where the caller is told.
+    void push_threw_(Transaction *first, std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing);
     /// `node` refused, never queued: the connection is not usable, `err` says so here and up to the root, then to its callback.
     void refuse_push_(Transaction &node, error::connection_error const &err);
+    /// The last step of a push on a connection that is not usable: its node, or a block's two, refused, then ended.
+    void refuse_pushed_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing);
 };
 
 /// How a session ended with a block open that no unit and no stream owned -- one plain SQL opened (begin(), a fluent

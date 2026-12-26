@@ -38,10 +38,11 @@
 
 namespace qb::pg::detail {
 
-Transaction::Transaction(Transaction *parent)
+Transaction::Transaction(Transaction *parent, bool ends_quietly)
     : _parent(parent)
     , _query_storage(parent->_query_storage)
-    , _error{no_error()} {}
+    , _error{no_error()}
+    , _ends_quietly(ends_quietly) {}
 
 Transaction::Transaction(PreparedQueryStorage &storage)
     : _parent(nullptr)
@@ -188,37 +189,78 @@ struct container_of : std::queue<std::unique_ptr<Transaction>> {
 
 } // namespace
 
+ended_callables *
+Transaction::ended_() noexcept {
+    Transaction *root = this;
+    while (root->_parent != nullptr)
+        root = root->_parent;
+    return root->hook_ended(hook_key{});
+}
+
+void
+Transaction::leave_frames_() noexcept {
+    if (_awaited) [[unlikely]]
+        end_frames_();
+    for (auto const &sub : container_of::get(_sub_commands))
+        if (sub)
+            sub->leave_frames_();
+}
+
+void
+Transaction::let_go_(std::unique_ptr<Transaction> node) noexcept {
+    if (!node || node->ends_quietly_())
+        return;
+    auto *const ended = ended_();
+    if (ended == nullptr)
+        return;
+    // It outlives the nodes above it: an await() on it is told now, and it names no parent any more. So with what it keeps.
+    for (auto *const left : {node.get(), node->hook_kept(hook_key{})})
+        if (left != nullptr) {
+            left->leave_frames_();
+            left->_parent = nullptr;
+        }
+    ended->take(*node.release());
+}
+
 void
 Transaction::push_transaction(std::unique_ptr<Transaction> cmd) {
     Transaction *const first = cmd.get();
+    // Every callback API queues through this method. Match the coroutine
+    // overloads' closed-handle contract before a command can enter the
+    // queue or leave bytes in an output buffer that reconnect will clear.
+    if (!is_connection_usable()) [[unlikely]]
+        return refuse_pushed_(std::move(cmd), nullptr);
     try {
-        if (!is_connection_usable()) {
-            // Every callback API queues through this method. Match the coroutine
-            // overloads' closed-handle contract before a command can enter the
-            // queue or leave bytes in an output buffer that reconnect will clear.
-            refuse_push_(*cmd, pg_not_connected_error()); // the one writer of that refusal
-            return;
-        }
         _sub_commands.push(std::move(cmd));
-        on_new_command();
+        on_new_command(); // last: what ended in it may have ended the connection
     } catch (...) {
-        if (!push_threw_(first, cmd, nullptr))
-            throw;
+        push_threw_(first, std::move(cmd), nullptr);
     }
 }
 
+QB_NOINLINE QB_COLD void
+Transaction::push_threw_(Transaction *first, std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing) {
+    const queuing_call under{*this};
+    const bool         goes_on = take_back_(first, opening, closing);
+    let_go_(std::move(opening));
+    let_go_(std::move(closing));
+    if (!goes_on)
+        throw;
+}
+
 QB_NOINLINE QB_COLD bool
-Transaction::push_threw_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> *closing) noexcept {
+Transaction::take_back_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> &closing) noexcept {
     const bool dispatched = opening == nullptr; // else the queue could not grow, or the handle was closed
     if (dispatched) {
         // Behind it, what an error callback queued in that dispatch; none, if that callback ended the session.
         auto      &queued = container_of::get(_sub_commands);
         auto const at     = std::find_if(queued.begin(), queued.end(), [first](auto const &node) { return node.get() == first; });
         if (at != queued.end() && hook_take_back(first, hook_key{})) {
-            opening = std::move(at[0]);
-            if (closing != nullptr)
-                *closing = std::move(at[1]);
-            queued.erase(at, at + (closing != nullptr ? 2 : 1));
+            const bool block = first->hook_closer(hook_key{}) != nullptr;
+            opening          = std::move(at[0]);
+            if (block)
+                closing = std::move(at[1]);
+            queued.erase(at, at + (block ? 2 : 1));
         }
     }
     const bool taken_back = opening != nullptr;
@@ -241,16 +283,28 @@ Transaction::refuse_push_(Transaction &node, error::connection_error const &err)
     node.hook_drained(hook_key{});
 }
 
+QB_NOINLINE QB_COLD void
+Transaction::refuse_pushed_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing) {
+    const queuing_call            under{*this};
+    const leaving_node            first{*this, std::move(opening)};
+    const leaving_node            second{*this, std::move(closing)};
+    const error::connection_error err = pg_not_connected_error(); // the one writer of that refusal
+    try {
+        refuse_push_(*first.node, err);
+        if (second.node)
+            refuse_push_(*second.node, err);
+    } catch (...) {
+        first.node->discard_();
+        throw;
+    }
+}
+
 void
 Transaction::push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing) {
     Transaction *const first = opening.get();
+    if (!is_connection_usable()) [[unlikely]]
+        return refuse_pushed_(std::move(opening), std::move(closing));
     try {
-        if (!is_connection_usable()) {
-            const error::connection_error err = pg_not_connected_error();
-            refuse_push_(*opening, err);
-            refuse_push_(*closing, err);
-            return;
-        }
         auto &queued = container_of::get(_sub_commands);
         queued.push_back(std::move(opening));
         try {
@@ -260,10 +314,9 @@ Transaction::push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<T
             queued.pop_back();
             throw;
         }
-        on_new_command();
+        on_new_command(); // last, as push_transaction()'s
     } catch (...) {
-        if (!push_threw_(first, opening, &closing))
-            throw;
+        push_threw_(first, std::move(opening), std::move(closing));
     }
 }
 
@@ -271,10 +324,15 @@ std::unique_ptr<Transaction>
 Transaction::pop_transaction() {
     auto ret = std::move(_sub_commands.front());
     _sub_commands.pop();
-    ret->on_before_pop();
-    if (!ret->_result && !ret->holds_no_cause_())
-        note_failure_up_(ret->_error); // why the child failed, before this node hears that it did (QB-1283)
-    on_sub_command_status(ret->_result);
+    try {
+        ret->on_before_pop();
+        if (!ret->_result && !ret->holds_no_cause_())
+            note_failure_up_(ret->_error); // why the child failed, before this node hears that it did (QB-1283)
+        on_sub_command_status(ret->_result);
+    } catch (...) {
+        let_go_(std::move(ret));
+        throw;
+    }
     return ret;
 }
 
@@ -393,13 +451,13 @@ Transaction::tell_queued_(error::db_error const &why, drained_query_observer *ob
         }
     }
     for (; subs_left != 0 && !subs.empty(); --subs_left) {
-        auto sub = std::move(subs.front());
+        const leaving_node sub{*this, std::move(subs.front())};
         subs.pop();
-        if (sub) {
-            sub->fail_all_pending(why, observer);
+        if (sub.node) {
+            sub.node->fail_all_pending(why, observer);
             if (observer)
                 observer->hook_drained_node(hook_key{});
-            sub->hook_drained(hook_key{});
+            sub.node->hook_drained(hook_key{});
         }
     }
 }
@@ -430,9 +488,9 @@ Transaction::told_() const noexcept {
 
 void
 Transaction::drop_told_(drained_query_observer *observer) {
-    auto told = std::move(_sub_commands.front());
+    const leaving_node told{*this, std::move(_sub_commands.front())};
     _sub_commands.pop();
-    told->fail_all_pending(_error, observer); // nobody hears it: no callback, no query, no node kept under it
+    told.node->fail_all_pending(_error, observer); // nobody hears it: no callback, no query, no node kept under it
     if (observer)
         observer->hook_drained_node(hook_key{});
 }

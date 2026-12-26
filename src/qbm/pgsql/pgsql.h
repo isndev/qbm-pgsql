@@ -869,26 +869,28 @@ private:
     /// exception, owes the queue its next step. on(message) puts back what it found, however it is left.
     enum class dispatch_state : std::uint8_t { off, on, refused };
     std::optional<RetryPolicy> _reconnect_policy{};
-    qb::io::connection_state   _state         = qb::io::connection_state::idle;
-    qb::io::down_reason        _down_reason   = qb::io::down_reason::user;
-    qb::io::down_reason        _loss_cause    = qb::io::down_reason::peer; ///< why the last link went away
-    qb::io::down_reason        _drop_cause    = qb::io::down_reason::peer; ///< what drop_link_() named, until that link's on(disconnected)
-    bool                       _session_live  = false;                     ///< an authenticated protocol session runs on the installed link
-    bool                       _link_open     = false;                     ///< a link is installed and its teardown has not begun
-    bool                       _link_ending   = false;                     ///< the last link's teardown is owed or running: no install yet
-    bool                       _cause_set     = false;                     ///< the client named _loss_cause before it dropped the link
-    bool                       _server_failed = false;                     ///< the server's error ended this session: its link's loss keeps it
-    bool                       _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
-    bool                       _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
-    bool                       _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
-    bool                       _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
-    dispatch_state             _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
-    await_frame               *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
-    std::uint64_t              _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
-    std::uint64_t              _ready_times   = 0;                         ///< sessions begun: enter_ready_()
-    std::uint64_t              _block_ends    = 0;                         ///< transaction blocks seen end: hook_block_ends()
-    std::uint64_t              _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
-    plain_end                  _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
+    /// What the application gave and the connection called for the last time under one of its own calls (Huly QB-1351).
+    ended_callables          _ended;
+    qb::io::connection_state _state         = qb::io::connection_state::idle;
+    qb::io::down_reason      _down_reason   = qb::io::down_reason::user;
+    qb::io::down_reason      _loss_cause    = qb::io::down_reason::peer; ///< why the last link went away
+    qb::io::down_reason      _drop_cause    = qb::io::down_reason::peer; ///< what drop_link_() named, until that link's on(disconnected)
+    bool                     _session_live  = false;                     ///< an authenticated protocol session runs on the installed link
+    bool                     _link_open     = false;                     ///< a link is installed and its teardown has not begun
+    bool                     _link_ending   = false;                     ///< the last link's teardown is owed or running: no install yet
+    bool                     _cause_set     = false;                     ///< the client named _loss_cause before it dropped the link
+    bool                     _server_failed = false;                     ///< the server's error ended this session: its link's loss keeps it
+    bool                     _session_ready = false;                     ///< the installed link reached ready: its loss fires on_disconnected
+    bool                     _recovering    = false;                     ///< a reconnection run is in progress (is_reconnecting())
+    bool                     _stay_down     = false;                     ///< disconnect() on a client already down: no run before connect()
+    bool                     _error_stale   = false;                     ///< a connect() began; error() is still an earlier lifecycle's
+    dispatch_state           _dispatching   = dispatch_state::off;       ///< the read dispatch of this connection
+    await_frame             *_await_frames  = nullptr;                   ///< the await() records open (await_frame)
+    std::uint64_t            _session_ends  = 0;                         ///< sessions ended: a live link lost, a client's end
+    std::uint64_t            _ready_times   = 0;                         ///< sessions begun: enter_ready_()
+    std::uint64_t            _block_ends    = 0;                         ///< transaction blocks seen end: hook_block_ends()
+    std::uint64_t            _lost_block    = 0;                         ///< sessions ended when a plain block was lost with one; 0: none
+    plain_end                _lost_how      = plain_end::none;           ///< how that block ended: its end never sent, or sent unanswered
     /// What the session's end finds of a string answered before it, its ReadyForQuery not read: by the server's FATAL, or by
     /// the ROLLBACK that answers the COMMIT of a failed block, the server going on with the string; and, from the tag of a BEGIN
     /// that follows the end of a watched block in its string, that end, should a later statement fail (Huly QB-1283).
@@ -920,7 +922,7 @@ private:
     std::shared_ptr<startup_slot>   _startup{};
     std::shared_ptr<replay_slot>    _replay{};
     error::db_error                 _refusal{"handshake refused"}; ///< what refused the last handshake
-    handshake_hook                  _hs_hook{};
+    detail::hook_of<handshake_hook> _hs_hook{};
     /// The server's error that ended this session (`_server_failed`), kept apart from error(): what the link's loss
     /// leaves there, whatever reset error() in between -- a root `await()` (Huly QB-1283).
     error::db_error _server_error{no_error_yet};
@@ -932,10 +934,10 @@ private:
     bool                                              _raw_listen_seen   = false; ///< a CommandComplete "LISTEN" no API call claimed yet
     bool                                              _raw_listen_logged = false;
     // Observability hooks: empty until set, read only on the cold transitions.
-    std::function<void()>                    _on_connected{};
-    std::function<void(qb::io::down_reason)> _on_disconnected{};
-    std::function<void(qb::io::down_reason)> _on_down{};
-    liveness                                 _alive{liveness::made()};
+    detail::hook_of<std::function<void()>>                    _on_connected{};
+    detail::hook_of<std::function<void(qb::io::down_reason)>> _on_disconnected{};
+    detail::hook_of<std::function<void(qb::io::down_reason)>> _on_down{};
+    liveness                                                  _alive{liveness::made()};
     /// The liveness a coroutine of this module holds by value, read after each resumption (Transaction::liveness_()).
     [[nodiscard]] liveness
     liveness_(liveness_key) const override {
@@ -1097,17 +1099,17 @@ private:
     std::unique_ptr<qb::io::async::ScopedTimeout<std::function<void()>>> connect_deadline_timer_{};
 
     /// When `NotifyDerived` is `void`, optional handler for `NotificationResponse` (plain `database`).
-    std::function<void(::qb::pg::notification &&)> inbound_notify_handler_{};
+    detail::hook_of<std::function<void(::qb::pg::notification &&)>> inbound_notify_handler_{};
 
     /// `on_notice`: every NoticeResponse, with all its fields (Huly QB-108); empty: logged at INFO.
-    std::function<void(::qb::pg::notice const &)> notice_handler_{};
+    detail::hook_of<std::function<void(::qb::pg::notice const &)>> notice_handler_{};
 
     /// Out of line and cold: a notice is rare. An exception escaping the handler is contained and
     /// logged -- it runs inside the protocol handler.
     QB_NOINLINE QB_COLD void
     deliver_notice(::qb::pg::notice const &n) noexcept {
         try {
-            notice_handler_(n);
+            notice_handler_->value(n); // replaced while it runs, it waits in `_ended`
         } catch (std::exception const &e) {
             QB_LOG_WARN("[pgsql] on_notice handler threw: " << e.what());
         } catch (...) {
@@ -1147,6 +1149,58 @@ private:
     [[nodiscard]] std::uint64_t
     hook_sessions_begun(hook_key) const noexcept override {
         return _ready_times;
+    }
+    [[nodiscard]] ended_callables *
+    hook_ended(hook_key) noexcept override {
+        return &_ended;
+    }
+    /// A callable a coroutine of the connection holds for itself. It ends with that coroutine, which may end under a call of
+    /// the connection: a callback that runs the loop resumes it.
+    template <typename Hook>
+    class held_by_frame {
+        ended_callables &_ended;
+        liveness         _alive;
+        Hook            &_hook;
+
+    public:
+        held_by_frame(ended_callables &ended, liveness alive, Hook &hook) noexcept
+            : _ended(ended)
+            , _alive(std::move(alive))
+            , _hook(hook) {}
+        held_by_frame(held_by_frame const &)            = delete;
+        held_by_frame &operator=(held_by_frame const &) = delete;
+
+        ~held_by_frame() {
+            Hook last;
+            last.swap(_hook);
+            if (_alive.alive() && _ended.in_frame())
+                _ended.let_go(std::move(last));
+        }
+    };
+
+protected:
+    /// Sets a hook, or takes it off; the one before it ends with the call, its last step, or with the last call of the
+    /// connection below it: it may own the last reference to the connection (Huly QB-1351).
+    template <typename Hook>
+    void
+    set_hook_(detail::hook_of<Hook> &kept, std::type_identity_t<Hook> &&hook) {
+        const ended_callables::call under{_ended};
+        auto                        next = hook ? std::make_shared<detail::kept_hook<Hook>>(std::move(hook)) : nullptr;
+        kept.swap(next);
+        _ended.let_go(std::move(next));
+    }
+
+private:
+    /// The same for the reconnection policy, whose `on_retry` it is. Refused its memory, a second one replaced under the same
+    /// call of the connection ends here.
+    void
+    set_policy_(std::optional<RetryPolicy> next) noexcept {
+        decltype(RetryPolicy::on_retry) left;
+        const ended_callables::call     under{_ended};
+        if (_reconnect_policy)
+            left.swap(_reconnect_policy->on_retry);
+        _reconnect_policy = std::move(next);
+        _ended.let_go(std::move(left));
     }
 
     /// The first cause that reached the connection since its result was last made true (error() left alone), and a failure
@@ -1204,7 +1258,8 @@ private:
     template <typename Fn, typename... Args>
     void
     tell_(Fn &hook, char const *what, Args... args) noexcept {
-        const auto alive = _alive;
+        const ended_callables::frame under{_ended};
+        const auto                   alive = _alive;
         restore_error_();
         ++_hooks_told;
         notify_(hook, what, args...);
@@ -1212,6 +1267,16 @@ private:
             return;
         --_hooks_told;
         restore_error_();
+    }
+
+    /// The same for a hook the connection holds, or has none of. Held here too: it may destroy the connection.
+    template <typename Hook, typename... Args>
+    void
+    tell_(detail::hook_of<Hook> &hook, char const *what, Args... args) noexcept {
+        if (const auto held = hook)
+            tell_(held->value, what, args...);
+        else
+            restore_error_();
     }
 
     /// The notify consumer's part of a transition the connection goes through all the same: what it throws is contained.
@@ -1232,6 +1297,7 @@ private:
     void
     consumer_(Fn &&fn) {
         if constexpr (!std::is_same_v<NotifyDerived, void>) {
+            const ended_callables::frame under{_ended};
             ++_hooks_told; // a consumer's hook is a hook: calling_back() counts it, as tell_() counts the others
             const auto told = qb::scope_guard([this] { --_hooks_told; });
             std::forward<Fn>(fn)(*static_cast<NotifyDerived *>(this));
@@ -1646,6 +1712,33 @@ private:
         std::coroutine_handle<> runner{}; ///< the runner's frame while there is one: emptied by that frame as it goes
     };
 
+    /// The copy of the handshake hook its runner calls: it ends with that runner, started or not, as `held_by_frame` says.
+    class held_hook {
+        ended_callables *_ended;
+        liveness         _alive;
+        handshake_hook   _hook;
+
+    public:
+        held_hook(ended_callables &ended, liveness alive, handshake_hook const &hook)
+            : _ended(&ended)
+            , _alive(std::move(alive))
+            , _hook(hook) {}
+        held_hook(held_hook &&from) noexcept
+            : _ended(from._ended)
+            , _alive(from._alive) {
+            _hook.swap(from._hook);
+        }
+        held_hook &operator=(held_hook &&) = delete;
+        ~held_hook() {
+            const held_by_frame<handshake_hook> end{*_ended, std::move(_alive), _hook};
+        }
+
+        [[nodiscard]] qb::io::async::task<bool>
+        operator()(handshake_session &session) const {
+            return _hook(session);
+        }
+    };
+
     /**
      * @brief Runs the handshake hook to its end in a frame of its own, so that what ends the attempt can CANCEL it.
      * @details The handshake awaited the hook itself, and nothing but the hook's return ended that wait: a hook that
@@ -1664,7 +1757,7 @@ private:
      *          query's failure, and under the body of a hook that is executing (Huly QB-1283).
      */
     static qb::io::async::task<void>
-    run_hook_(handshake_hook hook, handshake_session session, qb::io::async::detail::spawned_state<hook_state> state) {
+    run_hook_(held_hook hook, handshake_session session, qb::io::async::detail::spawned_state<hook_state> state) {
         if (!state->waiter)
             co_return; // what ended the attempt came first, or the handshake's frame is gone: the hook never starts
         try {
@@ -1841,6 +1934,7 @@ private:
                                                                      (void) limit; // read by the log line alone
                                                                      if (!handshake_live_(id))
                                                                          return;
+                                                                     const ended_callables::frame under{_ended};
                                                                      QB_LOG_WARN("[pgsql] the connection was not ready within "
                                                                                  << qb::detail::to_ev_seconds(limit)
                                                                                  << "s of its attempt's beginning; dropping the link");
@@ -1868,17 +1962,16 @@ private:
         }
         auto slot = std::make_shared<replay_slot>();
         _replay   = slot;
+        const ended_callables::frame under{_ended}; // the push is the library's own
         admit_([&] {
-            this->execute(
-                std::string_view(sql),
-                [this, slot](Transaction &, resultset) {
-                    _raw_listen_seen = false; // the replay's LISTENs are not raw SQL
-                    slot->settle(std::nullopt);
-                },
-                [this, slot](error::db_error const &e) {
-                    _raw_listen_seen = false;
-                    slot->settle(copy_error(e));
-                });
+            this->execute(std::string_view(sql), own_callable{[this, slot](Transaction &, resultset) {
+                              _raw_listen_seen = false; // the replay's LISTENs are not raw SQL
+                              slot->settle(std::nullopt);
+                          }},
+                          own_callable{[this, slot](error::db_error const &e) {
+                              _raw_listen_seen = false;
+                              slot->settle(copy_error(e));
+                          }});
         });
     }
 
@@ -2079,6 +2172,7 @@ private:
         const auto         between = mode == run_mode::recovery ? qb::io::connection_state::reconnecting : qb::io::connection_state::connecting;
         const qb::duration limit   = attempt_timeout_(policy.connect_timeout);
         int                attempt = 0;
+        const held_by_frame<decltype(policy.on_retry)> on_retry{_ended, alive, policy.on_retry};
         while (policy.allows_attempt(attempt)) {
             if (alive.finished() || epoch != _epoch)
                 co_return false;
@@ -2351,7 +2445,7 @@ private:
             // where it waits, and so is the hook of a handshake whose frame is destroyed while it waits.
             auto state    = std::make_shared<hook_state>();
             state->runner = qb::io::async::coro_scheduler().spawn_tracked(
-                run_hook_(_hs_hook, handshake_session{*root_transaction(), _gate, id}, {state, state->runner}));
+                run_hook_({_ended, alive, _hs_hook->value}, handshake_session{*root_transaction(), _gate, id}, {state, state->runner}));
             co_await hook_awaiter{*this, alive, state};
             if (alive.finished() || epoch != _epoch)
                 co_return attempt_outcome::cancelled;
@@ -2692,12 +2786,12 @@ private:
     }
 
     // --- Observability (Huly QB-115) -----------------------------------------------------------
-    ::qb::pg::stats                                   _stats{};                 ///< The counts kept here; prepared_* are storage_'s
-    std::function<void(::qb::pg::query_info const &)> _query_hook{};            ///< on_query_complete; empty: nothing is reported
-    qb::mono_time                                     _query_sent_at{};         ///< When the current query's message was written
-    bool                                              _query_sent = false;      ///< The current query left the client
-    qb::mono_time                                     _ready_clock{};           ///< The clock, read once per ReadyForQuery handler
-    bool                                              _ready_clock_set = false; ///< Inside that handler: _ready_clock is the time
+    ::qb::pg::stats                                                    _stats{};            ///< The counts kept here; prepared_* are storage_'s
+    detail::hook_of<std::function<void(::qb::pg::query_info const &)>> _query_hook{};       ///< on_query_complete; empty: nothing is reported
+    qb::mono_time                                                      _query_sent_at{};    ///< When the current query's message was written
+    bool                                                               _query_sent = false; ///< The current query left the client
+    qb::mono_time                                                      _ready_clock{};      ///< The clock, read once per ReadyForQuery handler
+    bool _ready_clock_set = false;                                                          ///< Inside that handler: _ready_clock is the time
 
     /// The time: inside a ReadyForQuery handler the instant read on entry, which the query it completes
     /// and the next one it sends share -- one clock read per query on a busy connection.
@@ -2735,7 +2829,7 @@ private:
             info.duration = took;
             info.ok       = err == nullptr;
             info.error    = err;
-            _query_hook(info);
+            _query_hook->value(info); // replaced while it runs, it waits in `_ended`
         } catch (std::exception const &e) {
             QB_LOG_WARN("[pgsql] on_query_complete hook threw: " << e.what());
         } catch (...) {
@@ -2915,6 +3009,8 @@ private:
                 auto popped = parent->pop_transaction();
                 if (closer != nullptr)
                     closer->hook_keep(std::move(popped), hook_key{}); // alive until its ROLLBACK / ROLLBACK TO is answered
+                else
+                    parent->let_go_(std::move(popped));
             }
             return _session_live && process_query(parent);
         }
@@ -2991,7 +3087,7 @@ private:
                             };
                         },
                         &_refusals);
-                next_cmd->pop_transaction();
+                next_cmd->let_go_(next_cmd->pop_transaction());
                 if (!_session_live)
                     return false;
                 // A node that failed inside the pop of one of its children (a `.then()` that threw) takes a failed
@@ -3201,11 +3297,12 @@ private:
     binding_mode _binding       = binding_mode::prefer;
     std::uint8_t _auth_accepted = 0xff; ///< the methods require_auth accepts (every one when it is unset)
     struct CopyOperation {
+        using sink_hook   = detail::hook_of<std::function<void(std::string_view)>>;
+        using source_hook = detail::hook_of<std::function<std::optional<std::string>()>>;
         struct SinkInvocation {
-            CopyOperation                                         &owner;
-            std::shared_ptr<CopyOperation>                         owner_pin;
-            std::shared_ptr<std::function<void(std::string_view)>> sink_pin;
-            bool                                                   outermost;
+            CopyOperation                 &owner;
+            std::shared_ptr<CopyOperation> owner_pin;
+            bool                           outermost;
 
             explicit SinkInvocation(CopyOperation &operation) noexcept
                 : owner(operation)
@@ -3215,7 +3312,7 @@ private:
             }
 
             ~SinkInvocation() noexcept {
-                // Clear the stack pointer before either pin releases a callback or
+                // Clear the stack pointer before the pin releases the
                 // operation. Nested calls share the outermost invocation's lifetime.
                 if (outermost)
                     owner.sink_invocation = nullptr;
@@ -3225,20 +3322,10 @@ private:
             SinkInvocation &operator=(SinkInvocation const &) = delete;
         };
 
-        std::shared_ptr<std::function<void(std::string_view)>>       sink;
-        std::shared_ptr<std::function<std::optional<std::string>()>> source;
-        ISqlQuery                                                   *query{};
-        SinkInvocation                                              *sink_invocation{};
-
-        void
-        detach_sink() noexcept {
-            if (!sink)
-                return;
-            if (sink_invocation)
-                sink_invocation->sink_pin = std::move(sink);
-            else
-                sink.reset();
-        }
+        sink_hook       sink;
+        source_hook     source;
+        ISqlQuery      *query{};
+        SinkInvocation *sink_invocation{};
     };
     // The query callbacks release the reservation. A cancelled coroutine detaches its
     // user callback immediately, but its SQL may still be in flight and must not let a
@@ -3270,20 +3357,22 @@ private:
     execute_copy(std::string sql, std::shared_ptr<CopyOperation> owner) {
         return pg_reply_awaiter<resultset>{[this, sql = std::move(sql),
                                             owner = std::move(owner)](pg_coro_complete<resultset> complete) mutable {
-            auto success = [this, owner, complete](Transaction &, resultset rs) mutable {
+            // Neither holds the last share of the operation while its sink or its source lives: the awaiting frame has one.
+            auto success  = own_callable{[this, owner, complete](Transaction &, resultset rs) {
                 finish_copy(owner);
                 complete(::qb::pg::Reply<resultset>::success(rs.deep_snapshot()));
-            };
-            auto failure = [this, owner, complete](error::db_error const &err) mutable {
+            }};
+            auto failure  = own_callable{[this, owner, complete](error::db_error const &err) {
                 finish_copy(owner);
                 complete(::qb::pg::Reply<resultset>::failure(copy_error(err)));
-            };
+            }};
             using Command = ResultQuery<decltype(success), decltype(failure)>;
             auto command  = std::make_unique<Command>(this, std::move(sql), std::move(success), std::move(failure));
             owner->query  = command->next_query();
             // The connection's one COPY from here, no sooner: nothing before this may leave it reserved and throw. A push
             // that throws has taken its command back, unless it is in flight (Huly QB-1283).
             _copy_operation = owner;
+            const ended_callables::call under{_ended};
             try {
                 this->push_transaction(std::move(command));
             } catch (...) {
@@ -4526,10 +4615,11 @@ public:
     /// Hand one NOTIFY to the consumer, the plain database's handler, or the log.
     void
     deliver_notification_(::qb::pg::notification &&n) {
+        const ended_callables::frame under{_ended};
         if constexpr (!std::is_same_v<NotifyDerived, void>) {
             static_cast<NotifyDerived *>(this)->consume_pg_notify(std::move(n));
         } else if (inbound_notify_handler_) {
-            inbound_notify_handler_(std::move(n));
+            inbound_notify_handler_->value(std::move(n)); // replaced while it runs, it waits in `_ended`
         } else {
             QB_LOG_INFO("[pgsql] NOTIFY pid=" << n.server_backend_pid << " channel=" << n.channel << " payload=" << n.payload);
         }
@@ -4540,8 +4630,9 @@ public:
      */
     void
     on_copy_in_response(message &msg) {
-        char     overall{};
-        smallint ncols{};
+        const ended_callables::call under{_ended}; // the source may be detached while it runs
+        char                        overall{};
+        smallint                    ncols{};
         if (!msg.read(overall) || !msg.read(ncols)) {
             QB_LOG_WARN("[pgsql] Malformed CopyInResponse");
             send_copy_fail();
@@ -4560,9 +4651,9 @@ public:
                 return;
             }
         }
-        auto copy   = _active_copy_operation;
-        auto source = copy ? copy->source : nullptr;
-        if (!source || !*source) {
+        auto        copy   = _active_copy_operation;
+        auto *const source = copy ? copy->source.get() : nullptr; // detached while it runs, it waits in `_ended`
+        if (!source || !source->value) {
             QB_LOG_WARN("[pgsql] CopyInResponse with no copy_in() source registered; failing the COPY");
             on_error_query(error::client_error{"COPY FROM STDIN requires copy_in() with a data source"});
             send_copy_fail();
@@ -4578,13 +4669,13 @@ public:
             // wrap message::length() and desynchronize the stream.
             static constexpr std::size_t kMaxCopyDataBody = 1u << 30; // 1 GiB
             while (true) {
-                std::optional<std::string> chunk = (*source)();
+                std::optional<std::string> chunk = source->value();
                 if (!_session_live)
                     return; // the source may have disconnected the session
                 // The source may destroy its own awaiting coroutine. Its scope guard
-                // detaches the callback, but this local shared_ptr keeps the current
-                // invocation alive. Do not call it again or send its returned bytes.
-                if (_active_copy_operation != copy || copy->source != source) {
+                // detaches the callback, which waits in `_ended` until this call is
+                // over. Do not call it again or send its returned bytes.
+                if (_active_copy_operation != copy || copy->source.get() != source) {
                     QB_LOG_WARN("[pgsql] copy_in source detached during callback; aborting the COPY with CopyFail");
                     send_copy_fail();
                     return;
@@ -4655,16 +4746,17 @@ public:
     on_copy_data(message &msg) {
         // During a COPY ... TO STDOUT, hand the opaque payload (one row, or a chunk in
         // binary format) to the active sink without copying. No sink -> drop the chunk.
-        // The operation owns the callable through ordinary rows. Detachment moves
-        // its strong handle into the outermost invocation only on cancellation;
-        // finish_copy retains the operation there before clearing its owners.
-        auto *const copy = _active_copy_operation.get();
-        auto *const sink = copy ? copy->sink.get() : nullptr;
-        if (sink && *sink) {
+        // The operation owns the callable through ordinary rows. Detached while it runs,
+        // the callable waits in `_ended` until this call is over; finish_copy retains the
+        // operation in the outermost invocation before clearing its owners.
+        const ended_callables::call under{_ended};
+        auto *const                 copy = _active_copy_operation.get();
+        auto *const                 sink = copy ? copy->sink.get() : nullptr;
+        if (sink && sink->value) {
             const std::string_view chunk = msg.remaining();
             if (!chunk.empty()) {
                 typename CopyOperation::SinkInvocation invocation(*copy);
-                (*sink)(chunk);
+                sink->value(chunk);
             }
         }
         msg.discard_remaining();
@@ -5201,14 +5293,14 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     enable_auto_reconnect(RetryPolicy policy = RetryPolicy{}) noexcept {
-        _reconnect_policy = std::move(policy);
+        set_policy_(std::move(policy));
         return *this;
     }
 
     /** @brief Disarm the reconnection run for the next loss (a run in progress still finishes). */
     Database<QB_IO_, NotifyDerived> &
     disable_auto_reconnect() noexcept {
-        _reconnect_policy.reset();
+        set_policy_(std::nullopt);
         return *this;
     }
 
@@ -5267,7 +5359,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     set_handshake(handshake_hook hook) {
-        _hs_hook = std::move(hook);
+        set_hook_(_hs_hook, std::move(hook));
         return *this;
     }
 
@@ -5284,7 +5376,8 @@ public:
      *          not, as a completion callback must not: `on_disconnected`, `on_down` told at a link's loss or by a
      *          `disconnect()`, `on_notice`, `on_query_complete`, the handshake hook, a notify consumer's
      *          `on_notify`, `on_gap`, `on_notify_dropped` and `on_pg_notify_*` -- qb-io's dispatch, or the
-     *          connection itself, reads the object after them (as in 3.3.0). Defer the destruction past the callback --
+     *          connection itself, reads the object after them (as in 3.3.0). Each may OWN the connection: what it
+     *          captured ends once those calls have returned (Huly QB-1351). Defer the destruction past the callback --
      *          `qb::io::async::defer([&db] { db.reset(); })` -- and let nothing run the loop until every callback and
      *          hook of this connection on the stack has returned -- the drain, the teardown and its hooks included: the
      *          deferred destruction runs at the tail of the next loop pass anyone runs (`async::callback(fn)` without a
@@ -5292,7 +5385,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     on_connected(std::function<void()> hook) {
-        _on_connected = std::move(hook);
+        set_hook_(_on_connected, std::move(hook));
         return *this;
     }
 
@@ -5307,7 +5400,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     on_disconnected(std::function<void(qb::io::down_reason)> hook) {
-        _on_disconnected = std::move(hook);
+        set_hook_(_on_disconnected, std::move(hook));
         return *this;
     }
 
@@ -5321,7 +5414,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     on_down(std::function<void(qb::io::down_reason)> hook) {
-        _on_down = std::move(hook);
+        set_hook_(_on_down, std::move(hook));
         return *this;
     }
 
@@ -5441,7 +5534,7 @@ public:
     Database<QB_IO_, NotifyDerived> &
     on_incoming_notify(std::function<void(::qb::pg::notification &&)> fn) {
         if constexpr (std::is_same_v<NotifyDerived, void>)
-            inbound_notify_handler_ = std::move(fn);
+            set_hook_(inbound_notify_handler_, std::move(fn));
         return *this;
     }
 
@@ -5460,7 +5553,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     on_notice(std::function<void(::qb::pg::notice const &)> fn) {
-        notice_handler_ = std::move(fn);
+        set_hook_(notice_handler_, std::move(fn));
         return *this;
     }
 
@@ -5523,7 +5616,7 @@ public:
      */
     Database<QB_IO_, NotifyDerived> &
     on_query_complete(std::function<void(::qb::pg::query_info const &)> hook) {
-        _query_hook = std::move(hook);
+        set_hook_(_query_hook, std::move(hook));
         return *this;
     }
 
@@ -5684,6 +5777,11 @@ public:
     /// would take in what is begun next, which nobody would commit. True when that ROLLBACK is queued (Huly QB-1283).
     [[nodiscard]] bool
     end_abandoned_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
+        const ended_callables::call under{_ended}; // two statements queued: the first is not the last step
+        return abandon_block_(watch);
+    }
+    [[nodiscard]] bool
+    abandon_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept {
         watch->abandoned = true;
         if (watch->ends_at_turn == ~std::uint64_t{0}) { // not at its turn: never armed either
             detail::give_back_begin(*this, *watch);     // not at its turn yet: never sent, it stops counting here
@@ -5899,10 +5997,10 @@ public:
         if (_copy_operation)
             co_return ::qb::pg::Reply<resultset>::failure(error::client_error{"another COPY is active on this connection"});
         auto owner  = std::make_shared<CopyOperation>();
-        owner->sink = std::make_shared<std::function<void(std::string_view)>>(std::move(sink));
+        owner->sink = std::make_shared<detail::kept_hook<std::function<void(std::string_view)>>>(std::move(sink));
         // A destroyed awaiting frame may own the sink's captures. Detach it now,
         // while the command keeps the reservation until its query callback runs.
-        auto guard = qb::scope_guard([owner] { owner->detach_sink(); });
+        const held_by_frame<typename CopyOperation::sink_hook> guard{_ended, _alive, owner->sink};
         co_return co_await execute_copy(std::move(sql), owner);
     }
 
@@ -5932,8 +6030,8 @@ public:
         if (_copy_operation)
             co_return ::qb::pg::Reply<resultset>::failure(error::client_error{"another COPY is active on this connection"});
         auto owner    = std::make_shared<CopyOperation>();
-        owner->source = std::make_shared<std::function<std::optional<std::string>()>>(std::move(source));
-        auto guard    = qb::scope_guard([owner] { owner->source.reset(); });
+        owner->source = std::make_shared<detail::kept_hook<std::function<std::optional<std::string>()>>>(std::move(source));
+        const held_by_frame<typename CopyOperation::source_hook> guard{_ended, _alive, owner->source};
         co_return co_await execute_copy(std::move(sql), owner);
     }
 
@@ -6558,6 +6656,7 @@ public:
      */
     void
     on(typename pg_protocol::message msg) {
+        const ended_callables::frame under{_ended}; // what ends under it ends once it is over
         // The read dispatch of this connection is on the stack from here: a refusal whose callback throws under it
         // sends nothing more (process_query()). An exception that leaves through here ends the link -- qb-io ends a
         // connection whose handler throws.
@@ -6633,6 +6732,7 @@ public:
      */
     void
     on(qb::io::async::event::disconnected const &ev) {
+        const ended_callables::frame under{_ended};
         _link_ending = true;         // a loss the peer or the socket caused begins its teardown here
         _auth        = std::nullopt; // the link is gone: its exchange with it -- the observers read false
         this->protocol()->reset();   // release the framer's partial copy before calling any teardown hook
@@ -6865,6 +6965,13 @@ public:
      */
     void
     disconnect() {
+        const ended_callables::call under{_ended};
+        disconnect_();
+    }
+
+private:
+    void
+    disconnect_() {
         switch (_state) {
             case qb::io::connection_state::idle:
                 return;
@@ -7012,14 +7119,15 @@ template <typename QB_IO_>
 class notify_cb_consumer : public notify_consumer<QB_IO_, notify_cb_consumer<QB_IO_>> {
     using base_type = notify_consumer<QB_IO_, notify_cb_consumer<QB_IO_>>;
 
-    std::function<void(::qb::pg::notification &&)> on_notify_{};
-    std::function<void(::qb::io::gap_info)>        on_gap_{};
+    hook_of<std::function<void(::qb::pg::notification &&)>> on_notify_{};
+    hook_of<std::function<void(::qb::io::gap_info)>>        on_gap_{};
 
-    template <typename Fn, typename Arg>
+    /// `hook` by value: it may be replaced while it runs.
+    template <typename Hook, typename Arg>
     static void
-    call_(Fn &fn, Arg &&arg, char const *what) noexcept {
+    call_(hook_of<Hook> const hook, Arg &&arg, char const *what) noexcept {
         try {
-            fn(std::forward<Arg>(arg));
+            hook->value(std::forward<Arg>(arg));
         } catch (std::exception const &ex) {
             QB_LOG_WARN("[pgsql] notify_cb_consumer " << what << " callback error: " << ex.what());
         } catch (...) {
@@ -7037,14 +7145,14 @@ public:
     /** @brief The callback each NOTIFY is delivered to (replaces any previous one). */
     notify_cb_consumer<QB_IO_> &
     on_notify(std::function<void(::qb::pg::notification &&)> cb) {
-        on_notify_ = std::move(cb);
+        this->set_hook_(on_notify_, std::move(cb));
         return *this;
     }
 
     /** @brief The callback told of each hole in the stream, before the next `on_notify` (Huly QB-111). */
     notify_cb_consumer<QB_IO_> &
     on_gap(std::function<void(::qb::io::gap_info)> cb) {
-        on_gap_ = std::move(cb);
+        this->set_hook_(on_gap_, std::move(cb));
         return *this;
     }
 
@@ -7097,11 +7205,11 @@ class notify_co_consumer : public notify_consumer<QB_IO_, notify_co_consumer<QB_
 
     std::size_t                          notify_capacity_ = default_notify_channel_capacity;
     std::unique_ptr<notify_channel_type> notify_channel_ = std::make_unique<notify_channel_type>(default_notify_channel_capacity + marker_room);
-    std::function<void(::qb::pg::notification &&)> on_notify_dropped_{};
-    std::function<void(::qb::pg::notification &&)> on_notify_callback_{};
-    std::optional<::qb::io::gap_info>              pending_gap_{};    ///< losses no marker in the stream carries yet
-    std::deque<::qb::io::gap_info>                 marker_infos_{};   ///< what each marker in the stream says, oldest first
-    bool                                           marker_is_tail_{}; ///< the last element queued is a marker not yet read
+    hook_of<std::function<void(::qb::pg::notification &&)>> on_notify_dropped_{};
+    hook_of<std::function<void(::qb::pg::notification &&)>> on_notify_callback_{};
+    std::optional<::qb::io::gap_info>                       pending_gap_{};    ///< losses no marker in the stream carries yet
+    std::deque<::qb::io::gap_info>                          marker_infos_{};   ///< what each marker in the stream says, oldest first
+    bool                                                    marker_is_tail_{}; ///< the last element queued is a marker not yet read
 
     /// Merge a loss into `into`: a reconnection among them makes the reason; drops add up.
     static void
@@ -7175,15 +7283,15 @@ public:
      */
     notify_co_consumer<QB_IO_> &
     on_notify(std::function<void(::qb::pg::notification &&)> cb) {
-        on_notify_callback_ = std::move(cb);
+        this->set_hook_(on_notify_callback_, std::move(cb));
         return *this;
     }
 
     void
     deliver_pg_notify(::qb::pg::notification &&n) {
-        if (on_notify_callback_) {
+        if (const auto told = on_notify_callback_) { // held: it may be replaced while it runs
             try {
-                on_notify_callback_(::qb::pg::notification{n});
+                told->value(::qb::pg::notification{n});
             } catch (std::exception const &ex) {
                 QB_LOG_WARN("[pgsql] notify_co_consumer on_notify callback error: " << ex.what());
             } catch (...) {
@@ -7196,9 +7304,9 @@ public:
         }
         this->count_notification_dropped();
         note_loss_(::qb::io::gap_info{::qb::io::gap_reason::overflow, 1});
-        if (on_notify_dropped_) {
+        if (const auto told = on_notify_dropped_) {
             try {
-                on_notify_dropped_(std::move(n));
+                told->value(std::move(n));
             } catch (std::exception const &ex) {
                 QB_LOG_WARN("[pgsql] notify_co_consumer on_notify_dropped error: " << ex.what());
             } catch (...) {
@@ -7247,7 +7355,7 @@ public:
 
     notify_co_consumer<QB_IO_> &
     on_notify_dropped(std::function<void(::qb::pg::notification &&)> cb) {
-        on_notify_dropped_ = std::move(cb);
+        this->set_hook_(on_notify_dropped_, std::move(cb));
         return *this;
     }
 
@@ -7466,7 +7574,15 @@ void
 Database<QB_IO_, NotifyDerived>::on_new_command() {
     if (_failed_in_call != 0 && (_completion_callback_depth | _drain_depth) == 0 && _dispatching == dispatch_state::off) [[unlikely]]
         _failed_in_call = 0; // another call: what failed before it is an earlier operation's, told to its own caller
-    process_if_query_ready();
+    if (!_ready_for_query || !_session_live)
+        return;                          // it waits for its turn: nothing leaves, nothing ends
+    ended_callables::call under{_ended}; // its end is the call's last step: a callback may have owned the connection
+    try {
+        process_if_query_ready();
+    } catch (...) {
+        under.leave(); // the push takes its command back, then ends what waits
+        throw;
+    }
 }
 
 template <typename QB_IO_, typename NotifyDerived>

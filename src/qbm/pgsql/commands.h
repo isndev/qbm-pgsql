@@ -52,7 +52,7 @@ using namespace qb::pg;
  * shares the caller's object. A const name is kept const. Kept by reference, as through 3.3.0, to be kept alive or
  * moved in: a name whose type cannot be built from it (a function is one), so that what compiled compiles; and one
  * whose class is polymorphic and not final, for a copy could be a slice. Only for a function that kept a reference to
- * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in qb and the three modules.
+ * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in the three modules.
  */
 template <typename F>
 using kept_callable_t =
@@ -77,7 +77,8 @@ class End final : public Transaction {
 public:
     void
     hook_keep(std::unique_ptr<Transaction> node, hook_key) noexcept override {
-        _kept = std::move(node);
+        _ends_quietly = _ends_quietly && node->_ends_quietly;
+        _kept         = std::move(node);
     }
     [[nodiscard]] Transaction *
     hook_kept(hook_key) const noexcept override {
@@ -101,7 +102,7 @@ public:
      * @param on_error Callback for error handling
      */
     End(Transaction *parent, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _on_error(std::forward<CB_ERROR>(on_error)) {}
 
     /**
@@ -185,7 +186,7 @@ public:
      * @param on_success Callback for successful transaction start
      */
     Begin(Transaction *parent, End<CB_ERROR> *end, transaction_mode mode, CB_SUCCESS &&on_success)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
         , _end(end)
         , _mode(mode)
         , _on_success(std::forward<CB_SUCCESS>(on_success)) {
@@ -260,7 +261,8 @@ class EndSavePoint final : public Transaction {
 public:
     void
     hook_keep(std::unique_ptr<Transaction> node, hook_key) noexcept override {
-        _kept = std::move(node);
+        _ends_quietly = _ends_quietly && node->_ends_quietly;
+        _kept         = std::move(node);
     }
     [[nodiscard]] Transaction *
     hook_kept(hook_key) const noexcept override {
@@ -281,7 +283,7 @@ public:
      * @param on_error Callback for error handling
      */
     EndSavePoint(Transaction *parent, std::string &&name, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _name(std::move(name))
         , _on_error(std::forward<CB_ERROR>(on_error)) {}
 
@@ -440,7 +442,7 @@ public:
      * @param on_success Callback for successful savepoint creation
      */
     SavePoint(Transaction *parent, EndSavePoint<CB_ERROR> *end, CB_SUCCESS &&on_success)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
         , _end(end)
         , _on_success(std::forward<CB_SUCCESS>(on_success)) {
         push_query(std::unique_ptr<ISqlQuery>(new SavePointQuery(
@@ -539,7 +541,7 @@ public:
      * @param on_error Callback for query execution errors
      */
     Query(Transaction *parent, std::string &&expr, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _on_success(std::forward<CB_SUCCESS>(on_success))
         , _on_error(std::forward<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
@@ -605,7 +607,7 @@ public:
      * @param on_error Callback for query execution errors
      */
     ResultQuery(Transaction *parent, std::string &&expr, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _on_success(std::forward<CB_SUCCESS>(on_success))
         , _on_error(std::forward<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
@@ -696,7 +698,7 @@ public:
      * @param on_success Callback to execute if the parent's result is successful
      */
     Then(Transaction *parent, CB_SUCCESS &&on_success)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
         , _on_success(std::forward<CB_SUCCESS>(on_success)) {}
 
     ~Then() noexcept override {}
@@ -729,7 +731,7 @@ class SyncPoint final : public Transaction {
 
 public:
     SyncPoint(Transaction *parent, std::function<void(Transaction &)> reached)
-        : Transaction(parent)
+        : Transaction(parent, true)
         , _reached(std::move(reached)) {}
 
     void
@@ -763,7 +765,7 @@ class BlockBegin final : public Transaction {
 
 public:
     BlockBegin(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> watch, std::function<void(Reply<resultset> &&)> complete)
-        : Transaction(parent)
+        : Transaction(parent, true)
         , _watch(std::move(watch))
         , _complete(std::move(complete)) {
         _turn_check = true;
@@ -825,7 +827,7 @@ class StreamStatement final : public Transaction {
 public:
     StreamStatement(Transaction *parent, std::string &&sql, std::shared_ptr<block_watch> block,
                     std::function<void(Reply<resultset> &&)> complete, bool abandoned_end = false)
-        : Transaction(parent)
+        : Transaction(parent, true)
         , _block(std::move(block))
         , _complete(std::move(complete))
         , _abandoned_end(abandoned_end) {
@@ -901,7 +903,7 @@ public:
      * @param on_error Callback to execute if the parent's result is unsuccessful
      */
     Error(Transaction *parent, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _on_error(std::forward<CB_ERROR>(on_error)) {}
 
     ~Error() noexcept override {}
@@ -965,7 +967,7 @@ public:
      * @param on_error Callback for preparation errors
      */
     Prepare(Transaction *parent, PreparedQuery &&query, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _query(std::move(query))
         , _on_success(std::forward<CB_SUCCESS>(on_success))
         , _on_error(std::forward<CB_ERROR>(on_error)) {
@@ -1034,7 +1036,7 @@ public:
      * @param on_error Callback for execution errors
      */
     ExecutePrepared(Transaction *parent, std::string &&query_name, QueryParams &&params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _query_name(std::move(query_name))
         , _on_success(std::forward<CB_SUCCESS>(on_success))
         , _on_error(std::forward<CB_ERROR>(on_error)) {
@@ -1092,7 +1094,7 @@ public:
      * @param on_error Callback for execution errors
      */
     QueryPrepared(Transaction *parent, std::string const &query_name, QueryParams &&params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
         , _on_success(std::forward<CB_SUCCESS>(on_success))
         , _on_error(std::forward<CB_ERROR>(on_error))
         , _query_name(query_name) {
@@ -1146,21 +1148,21 @@ public:
 template <typename T>
 [[nodiscard]] auto
 answers_with_error(pg_coro_complete<T> complete) {
-    return [complete = std::move(complete)](error::db_error const &why) {
+    return own_callable{[complete = std::move(complete)](error::db_error const &why) {
         complete(::qb::pg::Reply<T>::failure(copy_error(why)));
-    };
+    }};
 }
 [[nodiscard]] inline auto
 answers_with_rows(pg_coro_complete<resultset> complete) {
-    return [complete = std::move(complete)](Transaction &, resultset rows) {
+    return own_callable{[complete = std::move(complete)](Transaction &, resultset rows) {
         complete(::qb::pg::Reply<resultset>::success(rows.deep_snapshot()));
-    };
+    }};
 }
 [[nodiscard]] inline auto
 answers_with_query(pg_coro_complete<PreparedQuery> complete) {
-    return [complete = std::move(complete)](Transaction &, PreparedQuery const &query) {
+    return own_callable{[complete = std::move(complete)](Transaction &, PreparedQuery const &query) {
         complete(::qb::pg::Reply<PreparedQuery>::success(query));
-    };
+    }};
 }
 
 /**
@@ -1211,7 +1213,10 @@ read_sql_file(std::filesystem::path const &path) {
 // 3.3.0 already copied it whatever its type: the success callable of listen, unlisten and unlisten_all, copied as the
 // type named -- a reference there would take a program that worked into freed memory --, and refused at compile time
 // when it cannot be copied: move it in. A callable is destroyed with its statement -- answered, refused, or dropped
-// with the connection --, whose destructor is noexcept: a copy whose own destructor throws there ends the program.
+// with the connection --, whose destructor is noexcept: a copy whose own destructor throws there ends the program. That
+// end may be the connection's: a callable may own the last reference to it. So it comes once the calls of the connection
+// on the stack are over -- in the same pass of the loop for a statement answered under a read (ended_callables, Huly
+// QB-1351).
 
 /**
  * @brief Begins a new transaction with success and error callbacks
@@ -1659,19 +1664,31 @@ namespace detail_subscription {
  * @brief The success callback of an API LISTEN / UNLISTEN: records the change on the connection (Huly
  *        QB-111), then calls the user's callback in whichever of its two shapes it has.
  */
-template <typename CB_SUCCESS>
-[[nodiscard]] auto
-recording(Transaction::subscription_change change, std::string_view channel, CB_SUCCESS &&on_success) {
-    return [change, ch = std::string(channel), cb = std::forward<CB_SUCCESS>(on_success)](Transaction &t, resultset rs) mutable {
-        t.on_subscription_changed(change, ch);
-        if constexpr (std::is_invocable_v<std::decay_t<CB_SUCCESS> &, Transaction &, resultset>)
-            cb(t, std::move(rs));
+template <typename Callback>
+struct recorder {
+    Transaction::subscription_change change;
+    std::string                      channel;
+    Callback                         callback;
+
+    void
+    operator()(Transaction &t, resultset rs) {
+        t.on_subscription_changed(change, channel);
+        if constexpr (std::is_invocable_v<Callback &, Transaction &, resultset>)
+            callback(t, std::move(rs));
         else
-            cb(t);
-    };
+            callback(t);
+    }
+};
+template <typename CB_SUCCESS>
+[[nodiscard]] recorder<std::decay_t<CB_SUCCESS>>
+recording(Transaction::subscription_change change, std::string_view channel, CB_SUCCESS &&on_success) {
+    return {change, std::string(channel), std::forward<CB_SUCCESS>(on_success)};
 }
 
 } // namespace detail_subscription
+
+template <typename Callback>
+inline constexpr bool ends_quietly_v<detail_subscription::recorder<Callback>> = ends_quietly_v<Callback>;
 
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
@@ -1756,9 +1773,8 @@ pg_not_connected_error() {
 [[nodiscard]] inline pg_reply_awaiter<void>
 pg_execute_void_sql(Transaction *self, std::string sql) {
     return pg_reply_awaiter<void>{[self, sql = std::move(sql)](pg_coro_complete<void> complete) mutable {
-        self->execute(
-            std::string_view(sql), [complete](Transaction &, resultset) mutable { complete(::qb::pg::Reply<void>::success()); },
-            answers_with_error(complete));
+        self->execute(std::string_view(sql), own_callable{[complete](Transaction &, resultset) { complete(::qb::pg::Reply<void>::success()); }},
+                      answers_with_error(complete));
     }};
 }
 
@@ -1785,13 +1801,11 @@ pg_subscription_sql(Transaction *self, Transaction::subscription_change change, 
         return pg_fail_void(e);
     }
     return pg_reply_awaiter<void>{[self, change, ch = std::string(channel), sql = std::move(sql)](pg_coro_complete<void> complete) mutable {
-        self->execute(
-            std::string_view(sql),
-            [complete, change, ch](Transaction &t, resultset) mutable {
-                t.on_subscription_changed(change, ch);
-                complete(::qb::pg::Reply<void>::success());
-            },
-            answers_with_error(complete));
+        self->execute(std::string_view(sql), own_callable{[complete, change, ch](Transaction &t, resultset) {
+                          t.on_subscription_changed(change, ch);
+                          complete(::qb::pg::Reply<void>::success());
+                      }},
+                      answers_with_error(complete));
     }};
 }
 
@@ -1841,7 +1855,7 @@ class InlineQuery final : public Transaction {
 
 public:
     InlineQuery(Transaction *parent, std::string sql, QueryParams params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent)
+        : Transaction(parent, ends_quietly_v<CB_SUCCESS> && ends_quietly_v<CB_ERROR>)
         , _query{"", std::move(sql), {}, {}}
         , _params(std::move(params))
         , _on_success(std::forward<CB_SUCCESS>(on_success))

@@ -17604,7 +17604,8 @@ refused_at(int nth, F &&call, bool *left = nullptr) {
 // second destroyed it under the opening one, which was queued and told its end through it. Every allocation of each call
 // refused in turn, over more blocks than one buffer of the queue holds and at both parities, so that it grows for the
 // opening node and for the closing one; then on a handle with no connection, where nothing is queued. A session's end
-// then tells each block that was queued, once (Huly QB-1283).
+// then tells each block that was queued, once (Huly QB-1283). A savepoint() is called here under a callback of the
+// connection: what it took back ends with the read that runs that callback, not with the call (Huly QB-1351).
 TEST(PgsqlStartupError, ABlockThatCannotBeQueuedLeavesTheQueueAsItWas) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
@@ -17657,7 +17658,9 @@ TEST(PgsqlStartupError, ABlockThatCannotBeQueuedLeavesTheQueueAsItWas) {
         }
         EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.saw(savepoint ? "SAVEPOINT" : "SELECT 1"); }, 5s));
         EXPECT_GT(refused, blocks) << "the premise: each call asks for something";
-        EXPECT_EQ(left, 0) << "callbacks of a call that threw are alive";
+        if (!savepoint) {
+            EXPECT_EQ(left, 0) << "callbacks of a call that threw are alive";
+        }
         EXPECT_EQ(queued, 0) << "nodes of a call that threw are queued";
         EXPECT_EQ(alive, 2 * blocks);
         db.disconnect();
@@ -17801,7 +17804,7 @@ TEST(PgsqlStartupError, ABlockIsQueuedWholeBeforeAnEarlierStatementsCallbackRuns
         EXPECT_EQ(first, "the first statement's own");
         EXPECT_EQ(thrown, row.throws ? "the earlier statement's own" : "");
         EXPECT_EQ(refused, 1);
-        EXPECT_EQ(held, row.throws ? 0 : 2) << "the block's two callbacks";
+        EXPECT_EQ(held, 2) << "the block's two callbacks: queued, or taken back, which end once the read is over";
         const std::string wire = std::string{"SELECT 0"} + (*row.wire != 0 ? " | " : "") + row.wire;
         EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.read() == wire && Waiting::on(db) == 0; }, 5s)) << backend.read();
         EXPECT_EQ(opened, row.throws ? 0 : 1);
@@ -19494,7 +19497,7 @@ TEST(PgsqlStartupError, ACallThatThrowsUnderAHandlerLeavesTheSessionGoing) {
                 while (refused_at(thrown, [&] { db.execute("SELECT 7", heard.ok(), heard.failed()); })) {
                     ++thrown;
                     EXPECT_EQ(Waiting::on(db), 0u);
-                    EXPECT_EQ(heard.alive(), 0);
+                    EXPECT_EQ(heard.ran + heard.told, 0);
                 }
         });
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));

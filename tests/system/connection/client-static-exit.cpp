@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -245,6 +246,11 @@ query_in_flight(database &db) {
         "SELECT 1", [](qb::pg::transaction &, qb::pg::results) { called_with(1); }, [](qb::pg::error::db_error const &) { called_with(2); });
 }
 
+void
+exit_now(ev::timer &, int) {
+    std::exit(3);
+}
+
 int g_retry_waits = 0; ///< waits the reconnection run announced (`on_retry`)
 
 qb::pg::RetryPolicy
@@ -264,6 +270,7 @@ enum class state {
     query,               ///< a query written and a second queued behind it, their callbacks pending
     coroutine,           ///< a coroutine parked on a query
     own_callback,        ///< `exit()` called by the callback of a result
+    ended_callback,      ///< `exit()` in the pass that told a callback its result, before that callback has ended
     disconnected,        ///< disconnect(), then `exit()`
     reconnecting,        ///< the server gone, the run waiting for its next attempt
     reconnect_handshake, ///< the server back, the run's startup unanswered
@@ -316,6 +323,21 @@ run_database(state const st, bool const policy_armed, site const where) {
                 [](qb::pg::error::db_error const &) { called_with(2); });
             pump_for(&peer, 30s);
             setup_failed("the result never came");
+        case state::ended_callback: {
+            make_ready(db, peer);
+            static ev::timer exits; // fed by the callback: the same pass, behind this read, ahead of the callback's end
+            exits.set(async::listener::current.loop());
+            exits.set<exit_now>();
+            db.execute(
+                "SELECT 1",
+                [counted = std::make_unique<frame_local>()](qb::pg::transaction &, qb::pg::results) {
+                    called_with(1);
+                    exits.feed_event(EV_CUSTOM);
+                },
+                [](qb::pg::error::db_error const &) { called_with(2); });
+            pump_for(&peer, 30s);
+            setup_failed("the result never came");
+        }
         case state::disconnected:
             make_ready(db, peer);
             db.disconnect();
@@ -401,6 +423,12 @@ class PgsqlDatabaseStaticExitOnceDeathTest : public with_peer<in_a_child> {};
 // `exit()` from the callback of a result: the database's own dispatch is on the stack when its destructor runs.
 TEST_F(PgsqlDatabaseStaticExitOnceDeathTest, ExitFromTheCallbackOfAResult) {
     EXPECT_EXIT(run_database(state::own_callback, false, site::main), ::testing::ExitedWithCode(0), stderr_is(verdict(0, 1, 0, 1, 0, 0, 0)));
+}
+
+// `exit()` from the handler that comes after that read in the same pass: the callback was told its result, and waits for the
+// end of the pass to end (Huly QB-1351). It ends once, in the last passes the thread's listener runs as it is destroyed.
+TEST_F(PgsqlDatabaseStaticExitOnceDeathTest, ExitBeforeACallbackThatWasToldHasEnded) {
+    EXPECT_EXIT(run_database(state::ended_callback, false, site::main), ::testing::ExitedWithCode(0), stderr_is(verdict(0, 1, 0, 1, 0, 1, 0)));
 }
 
 // A coroutine that calls `exit()`: the thread's scheduler is destroyed from inside one of its coroutines, abandons

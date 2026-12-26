@@ -949,7 +949,13 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   handshake hook, a notify consumer's callbacks and hooks): qb-io's dispatch or the
   connection reads it after them -- defer it past the callback (qb-io's `async::defer`)
   and let nothing run the loop until every callback and hook of the connection on the
-  stack has returned (the drain, the teardown, its hooks).
+  stack has returned (the drain, the teardown, its hooks). A callback may OWN the last
+  reference (`db->execute(sql, [db](auto &&...) {}, qb::pg::discard_error)`): told from
+  the loop, it ends in the same pass, after the pass's other handlers, before what
+  `defer()` queued and before `await()` returns (at once when trivially destructible), as
+  does a hook, a policy, a sink or a source a callback replaces; told inside a call of the
+  program's (`disconnect()`, a refused `execute()`, a setter), it is that call's last step:
+  touch nothing of the connection after it, chain nothing on it (3.4, Huly QB-1351).
   `await()` (on the connection or a block): its `status` is the first failure written on
   the awaiting NODE during its window (per node: an `await()` reports its node's
   outcome, and never changes a node below the root -- a failed block is rolled back,
@@ -1059,7 +1065,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   attempt is accepted, never started again for a step (3.4, Huly QB-1284) --;
   an expired wait is a failed attempt -- `down(peer)` for a `connect()` or an adoption,
   one more attempt for a run --, and the transport it held idle may have been closed by
-  the server meanwhile. A completion callback must not destroy its `Database`. The queue
+  the server meanwhile. A completion callback must not destroy its `Database`, and may own it. The queue
   does not advance under a completion callback either, and `prepare_reconnect()` does
   nothing there, nor while a link is still installed. An error callback of a lost link
   that calls `disconnect()` or `connect()` owns the connection, as the `on_disconnected`

@@ -44,7 +44,8 @@ the type it is named with, as in 3.3.0: `std::move` of a reference to a base cla
 callback of `listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it:
 given by name it is always copied, as the type named without its const (the copy of a const callable is called as an
 object that is not const), and one that cannot be copied does not compile -- move it in. A
-callable is destroyed with its statement: answered, refused, or dropped with the connection. `execute_file`,
+callable is destroyed with its statement: answered, refused, or dropped with the connection -- once the connection's own
+calls on the stack are over, for it may own the connection ([connection.md](./connection.md)). `execute_file`,
 `prepare_file`, `notify`, `listen` and `unlisten` tell their error callback of the file or the channel alone: what a
 callable throws as it is copied propagates as it is.
 <!-- src: src/qbm/pgsql/commands.h:47-62 -->
