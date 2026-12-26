@@ -23,7 +23,6 @@
 #include "./result_impl.h"
 #include <exception>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <qb/system/parse.h>
 
@@ -90,9 +89,7 @@ result_impl::snapshot() const {
 void
 result_impl::check_row_index(uinteger row) const {
     if (row >= rows_.size()) {
-        std::ostringstream out;
-        out << "Row index " << row << " is out of bounds [0.." << rows_.size() << ")";
-        throw std::out_of_range(out.str().c_str());
+        throw std::out_of_range("Row index " + std::to_string(row) + " is out of bounds [0.." + std::to_string(rows_.size()) + ")");
     }
 }
 

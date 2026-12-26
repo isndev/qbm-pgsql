@@ -923,6 +923,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   where they stand -- an `await()` made under one of those callbacks is then refused while any is left. Case
   (`tests/system/connection/startup-error.cpp`):
   `WhateverAllocationASessionsEndIsRefusedItsStatementsAreToldAndNoneIsSentLater`, which refuses each in turn.
+- **A transaction begins in the mode it was asked for, or does not begin (Huly QB-1284).** The text of a `transaction_mode`
+  was made by a `std::ostream`, which keeps a refused allocation to itself and gives the text it has: with MSVC's library
+  a `BEGIN` asked SERIALIZABLE, READ ONLY was then sent bare, and the block ran READ COMMITTED, READ WRITE with nothing to
+  say so; with the others it was cut short, which the server refuses. The refusal now goes to the caller of `begin()` or
+  `with_transaction()`, in place of the statement. The alias a connection string gives itself is made the same way.
+  Case: `BeginTextAllocFailure.ATransactionModeIsWholeOrRefused`.
 - **A message of the server there is no memory for ends the connection, not the program (Huly QB-1284).** Keeping what
   arrived of a message asked for memory in a function that throws nothing: refused, `std::terminate`, in 3.3.0 too. The
   link ends as on a message that is not valid, and each statement waiting is told `database disconnected`. Case

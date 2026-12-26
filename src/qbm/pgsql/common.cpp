@@ -103,32 +103,28 @@ operator<<(::std::ostream &os, isolation_level val) {
 ::std::ostream &
 operator<<(::std::ostream &os, transaction_mode const &val) {
     ::std::ostream::sentry s(os);
-    if (s) {
-        bool need_comma = false;
-        if (val.isolation != isolation_level::read_committed) {
-            os << " ISOLATION LEVEL " << val.isolation;
-            need_comma = true;
-        }
-        if (val.read_only) {
-            if (need_comma)
-                os << ",";
-            os << " READ ONLY";
-            need_comma = true;
-        }
-        if (val.deferrable) {
-            if (need_comma)
-                os << ",";
-            os << " DEFERRABLE";
-        }
-    }
+    if (s)
+        os << to_string(val);
     return os;
 }
 
+// By a string, never a stream: a stream keeps a refused allocation to itself, and a BEGIN whose text is cut short opens
+// the block in another mode than the one asked for (Huly QB-1284).
 ::std::string
 to_string(transaction_mode const &val) {
-    ::std::ostringstream os;
-    os << val;
-    return os.str();
+    ::std::string text;
+    if (val.isolation != isolation_level::read_committed) {
+        text += " ISOLATION LEVEL ";
+        if (const char *name = isolation_level_name(val.isolation))
+            text += name;
+        else
+            text += "Unknown transaction isolation level " + ::std::to_string(static_cast<int>(val.isolation));
+    }
+    if (val.read_only)
+        text += text.empty() ? " READ ONLY" : ", READ ONLY";
+    if (val.deferrable)
+        text += text.empty() ? " DEFERRABLE" : ", DEFERRABLE";
+    return text;
 }
 
 /**
@@ -423,9 +419,7 @@ struct connect_string_parser {
  */
 void
 connection_options::generate_alias() {
-    std::ostringstream al;
-    al << user << "@" << uri << "[" << database << "]";
-    alias = al.str();
+    alias = user + "@" + uri + "[" + database + "]";
 }
 
 /**

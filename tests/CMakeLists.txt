@@ -76,13 +76,15 @@ qpg_test(unit protocol-message-codec unit/protocol/protocol-message-codec.cpp EX
 qpg_test(unit identifier-quoting unit/protocol/identifier-quoting.cpp EXTRA_LABELS protocol security)
 qpg_test(unit dsn-parse unit/dsn/dsn-parse.cpp EXTRA_LABELS dsn)
 qpg_test(unit scram-and-cancel unit/auth/scram-and-cancel.cpp EXTRA_LABELS auth)
-# prepared-storage-lru replaces the global allocation functions (it fails one allocation of a cache call): not under
+# These replace the global allocation functions (prepared-storage-lru fails one allocation of a cache call): not under
 # clang's Thread-, Memory- or DataFlowSanitizer off Apple, nor its LeakSanitizer alone, whose runtimes -- static
 # archives -- define every form strong, each replaced one a duplicate definition at the link (Huly QB-1283;
 # the gate of qb and qbm-http).
 if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
          AND (QB_SANITIZE MATCHES "thread|memory|dataflow" OR (QB_SANITIZE MATCHES "leak" AND NOT QB_SANITIZE MATCHES "address"))))
     qpg_test(unit prepared-storage-lru unit/prepared/prepared-storage-lru.cpp EXTRA_LABELS prepared)
+    # The same replacement: the text of a BEGIN is whole or refused (Huly QB-1284).
+    qpg_test(unit begin-text-alloc-failure unit/transaction/begin-text-alloc-failure.cpp)
 endif ()
 qpg_test(unit prepared-storage-stale unit/prepared/prepared-storage-stale.cpp EXTRA_LABELS prepared)
 qpg_test(unit module-surface unit/misc/module-surface.cpp)

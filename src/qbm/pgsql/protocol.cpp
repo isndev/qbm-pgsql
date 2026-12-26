@@ -557,9 +557,7 @@ row_data::swap(row_data &rhs) {
 void
 row_data::check_index(size_type index) const {
     if (index >= offsets.size()) {
-        std::ostringstream out;
-        out << "Field index " << index << " is out of range [0.." << size() << ")";
-        throw std::out_of_range(out.str().c_str());
+        throw std::out_of_range("Field index " + std::to_string(index) + " is out of range [0.." + std::to_string(size()) + ")");
     }
 }
 
