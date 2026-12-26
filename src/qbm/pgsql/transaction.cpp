@@ -385,8 +385,10 @@ Transaction::tell_queued_(error::db_error const &why, drained_query_observer *ob
                 observer->on_drained_query(*q, why);
             try {
                 q->on_error(why);
+            } catch (std::exception const &thrown) { // a failing user error-callback must not abort the drain: logged
+                QB_LOG_WARN("[pgsql] the error callback of a drained query threw: " << thrown.what());
             } catch (...) {
-                // A failing user error-callback must not abort the drain.
+                QB_LOG_WARN("[pgsql] the error callback of a drained query threw a non-std exception");
             }
         }
     }
