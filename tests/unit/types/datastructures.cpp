@@ -229,6 +229,28 @@ TEST(ResultsetPopulated, NullFieldSemantics) {
     EXPECT_EQ(*o_val, "v");
 }
 
+// A field is read in one walk to its row (Huly QB-1337): its own bytes wherever it stands, and the refusals of a field that is
+// not there, which a row or a description that changed after the field was made can cause.
+TEST(ResultsetPopulated, AFieldReadsItsOwnBytesWhereverItStands) {
+    PopulatedResult pr({"first", "empty", "null", "long", "last"}, {{"a", "", "", "middle", "z"}, {"", "", "", "", ""}},
+                       {false, false, true, false, false, true, false, false, true, false});
+    resultset       rs   = pr.rs();
+    const auto      read = [&rs](std::size_t row, std::uint16_t column) {
+        return rs[row][column].as<std::optional<std::string>>().value_or("NULL");
+    };
+    EXPECT_EQ((std::vector{read(0, 0), read(0, 1), read(0, 2), read(0, 3), read(0, 4)}),
+              (std::vector<std::string>{"a", "", "NULL", "middle", "z"}));
+    EXPECT_EQ((std::vector{read(1, 0), read(1, 1), read(1, 2), read(1, 3), read(1, 4)}),
+              (std::vector<std::string>{"NULL", "", "", "NULL", ""}));
+
+    const auto last = rs[1][4];
+    pr.impl.rows()[1].offsets.pop_back();
+    EXPECT_THROW((void) last.as<std::string>(), std::out_of_range);
+    pr.impl.rows().pop_back();
+    EXPECT_THROW((void) last.as<std::string>(), std::out_of_range);
+    EXPECT_THROW((void) last.as<std::optional<std::string>>(), std::out_of_range);
+}
+
 // SQL NULL is metadata, not an empty text payload. The primitive optional
 // converter treats empty text as disengaged when used without field metadata;
 // field::as must preserve the distinction, including resultset::json().

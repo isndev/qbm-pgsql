@@ -554,8 +554,10 @@ public:
         as() const {
             using result_type = typename std::decay<T>::type;
 
-            // 1. Check if the value is NULL
-            if (is_null()) {
+            // 1. Check if the value is NULL, and view its bytes in the row storage: no copy.
+            //    They stay valid for the duration of this call (the result set outlives it).
+            std::span<const byte> data;
+            if (!read(data)) {
                 if constexpr (io::traits::is_nullable<result_type>::value) {
                     result_type val;
                     io::traits::nullable_traits<result_type>::set_null(val);
@@ -565,7 +567,7 @@ public:
                 }
             }
 
-            return as_present<result_type>();
+            return as_present<result_type>(data);
         }
 
     private:
@@ -573,7 +575,7 @@ public:
         // conversion shared by scalar and optional reads without checking it again.
         template <typename T>
         typename std::decay<T>::type
-        as_present() const {
+        as_present(std::span<const byte> const data) const {
             using result_type = typename std::decay<T>::type;
 
             // SQL NULL is already decided by the field metadata. Decode a
@@ -582,20 +584,12 @@ public:
             // the column OID, exactly as as<T>() does without the wrapper.
             if constexpr (detail::ParamUnserializer::is_optional<result_type>::value) {
                 using inner_type = typename result_type::value_type;
-                return result_type{std::in_place, as_present<inner_type>()};
+                return result_type{std::in_place, as_present<inner_type>(data)};
             }
 
-            // 2. Retrieve the data and format. The converters and the text reader
-            //    take std::span<const byte>, so view the row storage in place — no
-            //    copy (the old buffer.to_vector() allocated + copied every field).
-            //    The span stays valid for the duration of this call (the result set
-            //    outlives it); input_iterator_buffer is contiguous.
-            field_buffer                buffer    = input_buffer();
-            field_description const    &column    = description();
-            bool                        is_binary = (column.format_code == pg::protocol_data_format::Binary);
-            const auto                  sz        = static_cast<std::size_t>(buffer.end() - buffer.begin());
-            const std::span<const byte> data =
-                sz == 0 ? std::span<const byte>{} : std::span<const byte>(reinterpret_cast<const byte *>(&*buffer.begin()), sz);
+            // 2. The format is the column's
+            field_description const &column    = description();
+            bool                     is_binary = (column.format_code == pg::protocol_data_format::Binary);
 
             // 3. Use the TypeConverter to convert according to format
             if (is_binary) {
@@ -663,6 +657,9 @@ public:
         }
 
         field_buffer input_buffer() const;
+
+        /// Whether the field is present, and its bytes in the row when it is.
+        bool read(std::span<const byte> &bytes) const;
 
     protected:
         friend class resultset;

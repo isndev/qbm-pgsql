@@ -226,7 +226,7 @@ the direct converter's legacy four-byte-prefixed compatibility does not extend t
 The text is exact relative to PostgreSQL's canonical `jsonb::text` output, which may already
 differ from the input in spaces, key order or
 duplicate keys. `jsonb_text_copy()` makes an owning copy. SQL NULL throws `value_is_null`; invalid
-OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:189-216,287-293 -->
+OID, format or version throws `client_error`. <!-- src: src/qbm/pgsql/resultset.cpp:194-221,292-298 -->
 
 ### UUID
 
@@ -398,7 +398,7 @@ A **simple** query (`execute("SELECT …")` without a prepared statement) common
 regardless of OID; `field::as<T>()` branches on the actual `format_code` and routes to `from_text` or `from_binary`
 accordingly, so the same `as<T>()` call works on either path. An `as<std::optional<T>>()` read first checks SQL NULL
 metadata, then decodes a present value as `T`; empty text stays present and binary numeric values keep their
-column-OID conversion. <!-- src: src/qbm/pgsql/resultset.h:558-586,595,608,618 -->
+column-OID conversion. <!-- src: src/qbm/pgsql/resultset.h:560-588,592,602,612 -->
 
 An OID the whitelist does not name — every extension type, `citext` among them — therefore arrives as **text**, which
 `as<std::string>()` reads correctly; there is no "silently classified as binary" direction to guard against. To move a
@@ -499,7 +499,7 @@ row.to(std::tie(a, b, c));
 ```
 
 `row_to_impl` expands into one `as<T>()` per column, matched to the tuple element at the same index — so each element
-is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:855-859,867-871,969-983 -->
+is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:852-856,864-868,966-980 -->
 
 ---
 

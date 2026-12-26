@@ -28,6 +28,7 @@
 #include <iterator>
 #include <limits>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -508,6 +509,26 @@ struct row_data {
      * @throw value_is_null if the field is null
      */
     field_buffer field_data(size_type index) const;
+
+    /**
+     * @brief Read a field at once: whether it is NULL, and its bytes in the row
+     *
+     * @param index Field index (0-based)
+     * @param bytes The field's bytes, which live as the row does; untouched for a NULL
+     * @return false for a NULL
+     * @throw std::out_of_range if the index is out of range
+     */
+    bool
+    read(size_type index, std::span<const byte> &bytes) const {
+        if (index >= offsets.size()) [[unlikely]]
+            check_index(index);
+        if (null_map[index])
+            return false;
+        const std::size_t begin = offsets[index];
+        const std::size_t end   = index + 1u == offsets.size() ? data.size() : offsets[index + 1u];
+        bytes                   = std::span<const byte>(data).subspan(begin, end - begin);
+        return true;
+    }
 
     /**
      * @brief Swap contents with another row_data

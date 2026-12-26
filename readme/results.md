@@ -36,13 +36,13 @@ You include nothing extra: `#include <qbm/pgsql/pgsql.h>` pulls `resultset.h` th
 
 ### Ownership: owning vs borrowing result sets
 
-`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:815`), so copying one is cheap and copies
+`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:812`), so copying one is cheap and copies
 are safe. There are two flavors:
 
 - An **owning** result set holds a real allocation and keeps its rows alive. `deep_snapshot()` and the coroutine path
   produce owning result sets. A snapshot of an answer with no column, no row and no count, like a default-constructed
   result set, has nothing to own: it reads as an empty one, for as long as you keep it, and allocates nothing.
-- A **borrowing** result set points at a caller-owned `result_impl` (`resultset.cpp:284-285`). It observes the live row
+- A **borrowing** result set points at a caller-owned `result_impl` (`resultset.cpp:289-290`). It observes the live row
   buffer but neither frees nor extends it. The result set handed to a synchronous success callback is borrowing.
 
 This matters when you hand rows off past the synchronous callback's return: call `deep_snapshot()` to take an owning
@@ -67,7 +67,7 @@ use `rows_affected()` (`resultset.h:298`), which returns the count parsed from t
 ### Binary vs text decoding is per column
 
 Each column carries a `field_description::format_code` (`Text` or `Binary`). `field::as<T>()` branches on it: binary
-fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:594-600,608,618`). After an
+fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:591-592,602,612`). After an
 extended-query execute, the client rewrites the row description's format codes to match what `Bind` requested, so
 columns from a prepared/parameterized query are often binary while the same columns from a simple query stay text. You
 do not choose the format — `as<T>()` reads it and dispatches correctly.
@@ -180,9 +180,9 @@ for (qb::pg::results::row const &row : rows) {
 qb::pg::results::row first = rows.at(0);          // checked
 ```
 
-`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:367-376`) —
+`index_of_name(name)` returns the column index, or `results::npos` if the name is absent (`resultset.cpp:372-381`) —
 useful for a presence check that does not throw. `field(name)` (metadata-by-name) instead throws `std::runtime_error`
-when the name is missing (`resultset.cpp:384-393`).
+when the name is missing (`resultset.cpp:389-398`).
 
 ---
 
@@ -221,7 +221,7 @@ row.to({"id", "name", "active"}, id, name, active);
 ```
 
 The named form requires at least as many names as targets, or it throws `error::db_error` with message
-`"Not enough names in row data extraction"` before changing any target (`resultset.h:948-958`). Each target decodes through the same path as
+`"Not enough names in row data extraction"` before changing any target (`resultset.h:945-955`). Each target decodes through the same path as
 `field::as<T>()`, so a NULL into a non-`std::optional` target throws `value_is_null` (see below).
 
 ### Typed tuples & structured bindings
@@ -273,7 +273,7 @@ A `results::field` is a non-owning view of one cell. Its core members:
 ### Typed conversion: `as<T>()`
 
 `as<T>()` is the primary accessor. It reads the field's `format_code`, picks the binary or text path, and returns
-`std::decay_t<T>` (`resultset.h:553-565`):
+`std::decay_t<T>` (`resultset.h:553-567`):
 
 ```cpp
 <!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:290-295 -->
@@ -293,7 +293,7 @@ not use them.
 ### NULL handling
 
 A direct `as<T>()` (or `to(T&)`) on a NULL cell, where `T` is not nullable, throws `error::value_is_null(name())` (
-`resultset.h:564`, `resultset.h:638`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
+`resultset.h:566`, `resultset.h:632`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
 
 ```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:553 -->
@@ -312,9 +312,9 @@ if (!field.is_null())
 ```
 
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
-(`resultset.cpp:686-701`).
+(`resultset.cpp:691-706`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
-empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,603-608`).
+empty text and the column-OID conversion for binary numerics (`resultset.h:560-588,597-602`).
 
 ### Type mismatches
 
@@ -322,7 +322,7 @@ A binary column whose type a `T` is not read from throws `error::field_type_mism
 type: a `numeric` read as an `int64_t`, a `timestamptz` read as an `int64_t`, a `uuid` read as a `std::chrono::duration`. Which
 columns each type reads is in [types.md](./types.md#binary-versus-text-on-the-wire). `field.to(value)` throws
 `error::db_error` for a `T` that has no binary parser. See [error_handling.md](./error_handling.md).
-<!-- src: src/qbm/pgsql/resultset.h:601-604 -->
+<!-- src: src/qbm/pgsql/resultset.h:595-598 -->
 
 ---
 
@@ -332,7 +332,7 @@ columns each type reads is in [types.md](./types.md#binary-versus-text-on-the-wi
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:686-701 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:691-706 -->
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 
@@ -354,7 +354,7 @@ into one string: the bounds first, then each element's text appended in place, w
 per element (Huly QB-1087). The returned JSON owns its strings,
 so those temporary views impose no lifetime requirement on the exported value and add no public array view type. Each completed row object is moved into the output array,
 avoiding a deep copy of its keys and strings. Repeated exports leave the source result unchanged.
-<!-- src: src/qbm/pgsql/resultset.cpp:464-589,686-701 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:469-594,691-706 -->
 Binary `timestamptz` values, including elements of `timestamptz[]`, render in UTC with a `+00` suffix,
 independently of the session `TimeZone`. Text-format results retain the server's session-formatted representation;
 the exact-text guarantee above applies to JSON/JSONB element content and to preserved array bounds.
@@ -372,19 +372,19 @@ This export is convenient for diagnostics and admin endpoints; use typed `as<T>(
   (`resultset.h:319-321`). Storing a `row` or `field` past the lifetime of the `results` that vended it is a
   use-after-free. Copy the data out, or snapshot the whole set with `deep_snapshot()` (`resultset.h:161`).
 - **The callback result set is borrowing.** It does not extend the lifetime of the live row buffer. To retain rows after
-  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:287-293`).
+  a synchronous success callback returns, call `deep_snapshot()` first (`resultset.cpp:292-298`).
 - **`operator[]`, `front()`, `back()` assert; they do not throw.** `results::operator[]` only asserts on an out-of-range
   index (UB in a release build past the end); `front()`/`back()` assert on an empty set. Use `at()` for a checked row,
-  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:327-346`).
+  and guard `front()`/`back()` with `empty()` or `operator bool` (`resultset.cpp:332-351`).
 - **`operator bool` is a row-presence test, not DML success.** A successful DML statement with no returned rows is
   falsy. Use `rows_affected()` to detect an effect (`resultset.h:268,298`).
 - **Iterators are bidirectional, not random-access.** Comparing iterators from different result sets — or, for field
-  iterators, different rows — trips an assert (`resultset.cpp:110,225-226`).
+  iterators, different rows — trips an assert (`resultset.cpp:110,230-231`).
 - **Do not share a result set across cores/threads.** Text-format `as<T>()` uses a function-local
   `static ParamUnserializer`; this is safe only because an actor/connection runs on a single `VirtualCore` (one thread).
-  Sharing a `results` across cores is a data race (`resultset.h:616`).
+  Sharing a `results` across cores is a data race (`resultset.h:610`).
 - **NULL into a non-`std::optional` target throws.** Always decode possibly-NULL columns as `std::optional<U>`, or guard
-  with `is_null()` (`resultset.h:558-565`, `:482`).
+  with `is_null()` (`resultset.h:560-568`, `:482`).
 - **Retired time tokens are gone.** `timestamptz` maps to `qb::wall_time`; `qb::Timestamp` / `qb::UtcTimestamp` /
   `to_timestamp(...)` no longer exist in this API.
 - **A multi-statement simple query yields ONE result.** `execute("SELECT …; SELECT …", …)` collects every statement's

@@ -167,6 +167,11 @@ resultset::field::input_buffer() const {
     return result_->at(row_index_, field_index_);
 }
 
+bool
+resultset::field::read(std::span<const byte> &bytes) const {
+    return result_->pimpl_->read(row_index_, field_index_, bytes);
+}
+
 std::span<const std::byte>
 resultset::field::view() const {
     const field_buffer buffer = input_buffer();

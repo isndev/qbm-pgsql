@@ -151,6 +151,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   takes 2615 against 1.13 million. The bytes sent are the same. `NOTIFY` builds its statement in one string. A
   `TypeConverter` a program writes for a type of its own is still given an empty buffer.
 
+- **A field is read in one walk to its row (Huly QB-1337).** `as<T>()` asked for the NULL, then for the bytes, and each
+  question checked the row and the column again. An `int4` field is read in 4.1 ns on an Apple M-series, against
+  10.5 ns in 3.3.0, with the check of the column's type that this version adds. What it throws is the same.
+
 - **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
   `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
   The move constructor and move assignment of `detail::pg_awaiter<T, Operation>` follow `Operation`. The statement

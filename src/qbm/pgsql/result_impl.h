@@ -25,6 +25,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -149,6 +150,20 @@ public:
      * @return true if the field is NULL, false otherwise
      */
     bool is_null(uinteger row, usmallint col) const;
+
+    /**
+     * @brief Read a field at once: `at()` and `is_null()` in one walk to the row
+     * @param row Row index
+     * @param col Column index
+     * @param bytes The field's bytes, which live as the result does; untouched for a NULL
+     * @return false for a NULL
+     */
+    bool
+    read(uinteger row, usmallint col, std::span<const byte> &bytes) const {
+        if (row >= rows_.size()) [[unlikely]]
+            check_row_index(row);
+        return rows_[row].read(col, bytes);
+    }
 
     /**
      * @brief Get column index by field name
