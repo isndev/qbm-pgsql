@@ -1533,6 +1533,37 @@ TEST(ReplyMonadicDataStructure, ASuccessBuildsItsPayloadOnceFromTheValue) {
     EXPECT_EQ(Counted::made, 0);
 }
 
+// Huly QB-1284: a reply that is a temporary gives its payload, it does not lend it. `for (auto const &row : (co_await
+// db.execute(sql)).result())` read the rows of a reply that the statement had destroyed. The types are read first: where
+// they are references, the lines after them read a reply that is gone.
+TEST(ReplyMonadicDataStructure, ATemporaryReplyGivesItsPayloadByValue) {
+    using Names = std::vector<std::string>;
+    using R     = qb::pg::Reply<Names>;
+    ASSERT_TRUE((std::is_same_v<decltype(std::declval<R>().result()), Names>) ) << "a temporary reply lends its payload";
+    ASSERT_TRUE((std::is_same_v<decltype(*std::declval<R>()), Names>) );
+    EXPECT_TRUE((std::is_same_v<decltype(std::declval<R &>().result()), Names &>) ) << "a reply that has a name still lends it";
+    EXPECT_TRUE((std::is_same_v<decltype(std::declval<R const &>().result()), Names const &>) );
+    EXPECT_TRUE((std::is_same_v<decltype(*std::declval<R &>()), Names &>) );
+    EXPECT_TRUE((std::is_same_v<decltype(*std::declval<R const &>()), Names const &>) );
+    EXPECT_TRUE(noexcept(*std::declval<R>()));
+
+    const Names names{std::string(40, 'a'), std::string(40, 'b')};
+    const auto  answered = [&] {
+        return R::success(names);
+    };
+    Names seen;
+    for (auto const &name : answered().result()) // as a program writes it over a co_await
+        seen.push_back(name);
+    EXPECT_EQ(seen, names);
+    auto const &kept = *answered();
+    EXPECT_EQ(kept, names);
+
+    auto        named = answered();
+    auto const *text  = named.result().front().data();
+    const Names taken = std::move(named).result();
+    EXPECT_EQ(taken.front().data(), text) << "the payload was copied";
+}
+
 template <typename T>
 class ReplyError : public ::testing::Test {};
 using ReplyErrorTypes = ::testing::Types<void, int, std::string>;
