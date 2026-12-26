@@ -4831,8 +4831,8 @@ TEST(PgsqlStartupError, AConnectTimeoutBoundsOneAttemptWhole) {
     EXPECT_FALSE(said->ok);
     EXPECT_EQ(backend.startups(), 2) << "the attempt sent no StartupMessage once the callback returned: the case tests nothing";
     EXPECT_GE(took, kWhole - 50ms) << "the attempt ended before its deadline";
-    EXPECT_LT(took, kWhole + 1s) << "the handshake was given a deadline of its own after the wait: "
-                                 << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
+    EXPECT_LT(took, kHeldFor + kWhole - 50ms) << "the handshake was given a deadline of its own after the wait: "
+                                              << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
     EXPECT_EQ(std::string{db.error().what()}, "reconnection attempts exhausted -- the last attempt: connection timeout");
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::retries_exhausted);
     backend.release();
@@ -18211,8 +18211,8 @@ TEST(PgsqlStartupError, AnAttemptsClockStartsWhenItIsAccepted) {
         EXPECT_FALSE(said->ok) << "a link was installed under the callback";
         EXPECT_EQ(under, kCallbackHeld);
         EXPECT_GE(took, kWhole - 50ms) << "it ended before its deadline";
-        EXPECT_LT(took, kWhole + 1s) << "its clock did not start when it was accepted: over after "
-                                     << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
+        EXPECT_LT(took, kSlept + kWhole - 50ms) << "its clock did not start when it was accepted: over after "
+                                                << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
         EXPECT_EQ(backend.startups(), 1) << "a StartupMessage left under the callback";
         EXPECT_EQ(db.state(), qb::io::connection_state::down);
         EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the transport close";
