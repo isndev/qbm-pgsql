@@ -104,13 +104,15 @@
  *    connect() began or a reconnection run wrote error(); a connect() superseded while its transport is being made
  *    answers at the next pass (the backend of those cases holds its end); prepare_reconnect() does nothing under a
  *    completion callback nor while a link is installed; a refusal callback that throws leaves the queue going; a
- *    wait that expires inside a reconnection run, an adoption begun under a callback, and the deadline's last look
- *    for an attempt and for an adoption.
+ *    wait that expires inside a reconnection run, an adoption begun under a callback, and an attempt and an adoption
+ *    let go as their deadline falls, which install nothing.
  *  - a connect form given options owns them from its call to its attempt (Huly QB-1284): two calls made on an idle
  *    connection each connect under their own, one that is never awaited leaves the connection's, and a string refused
  *    while a connection is in progress leaves error() to that attempt.
  *  - connect_with_retry(dsn, policy) owns its string from the call on: a task made from a temporary string and awaited
  *    in a later statement reads its own copy.
+ *  - `connect_timeout` bounds one attempt whole (Huly QB-1284): the wait for a callback's return and the handshake
+ *    share one deadline, counted from the attempt's beginning.
  */
 
 #include <algorithm>
@@ -338,10 +340,14 @@ const Script kAnsweringSession = {
 /// What an attempt reads when its link could not be installed within its deadline (qbm-pgsql's words).
 const std::string kCallbackHeld = "connection timeout: a completion callback of this connection had not returned at the attempt's deadline";
 const std::string kTeardownHeld = "connection timeout: the last link's teardown was not over at the attempt's deadline";
+/// And when what held the link ended as the deadline fell: the attempt is over all the same.
+const std::string kDeadlineFell = "connection timeout: the attempt's deadline fell while it waited for the last link's teardown or for a "
+                                  "completion callback of this connection";
 
 /// The deadline the cases that wait one out give their attempts (`connect_timeout`).
 constexpr auto kShortDeadline = 300ms;
-/// The deadline of the two "last look" cases: far above any stall of the loop they run before the thread sleeps past it.
+/// The deadline of the two cases whose attempt is let go as its deadline falls: far above any stall of the loop they run
+/// before the thread sleeps past it.
 constexpr auto kLastLookDeadline = 2s;
 
 /// How long the backend waits for the client's FIRST connection: as long as the longest deadline a case gives its client
@@ -4694,15 +4700,16 @@ TEST(PgsqlStartupError, AnAdoptionBegunUnderTheRefusalsCallbackAfterItsDisconnec
     EXPECT_EQ(backend.startups(), 2);
 }
 
-// The deadline's last look. A wait whose deadline falls reads once more whether a link may be installed, and installs
-// when it may: the callback returned between the timer and the frame. The deadline is made to fall with the loop's
-// timers ALONE under the callback (the thread sleeps past it, then libev runs once: no coroutine is resumed), so the
-// attempt is queued by its deadline and runs after the callback's return. The premise is asserted: the attempt WAS
-// parked in the link wait before the thread slept, and its deadline DID fall under the callback with nothing run (the
-// scheduler holds a frame to run, and connect() has not answered). The deadline is 2 s: no stall of the loop that
-// runs before the sleep can reach it.
-TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedInstallsItsLink) {
-    Backend backend({kHeldSession, kAnsweringSession});
+// An attempt has ONE deadline (Huly QB-1284). A wait whose deadline falls ends the attempt, whatever holds the link when
+// the attempt runs again: here the callback returned between the timer and the frame, and nothing holds it any more.
+// Each step had a deadline of its own: the wait looked once more, installed the link and gave the handshake a whole one. The
+// deadline is made to fall with the loop's timers ALONE under the callback (the thread sleeps past it, then libev runs
+// once: no coroutine is resumed), so the attempt is queued by its deadline and runs after the callback's return. The
+// premise is asserted: the attempt WAS parked in the link wait before the thread slept, and its deadline DID fall under
+// the callback with nothing run (the scheduler holds a frame to run, and connect() has not answered). The deadline is
+// 2 s: no stall of the loop that runs before the sleep can reach it.
+TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedIsOver) {
+    Backend backend({kHeldSession, may_not_start(kHeldSession), kAnsweringSession});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database   db;
     const ThreadSuspensions recorded;
@@ -4726,17 +4733,24 @@ TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedInstallsI
     ASSERT_TRUE(queued_under) << "the wait's deadline did not fall under the callback: the case tests nothing";
     ASSERT_FALSE(answered_under) << "the attempt ran under the callback: the case tests nothing";
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "connect() never answered";
-    EXPECT_TRUE(said->ok) << "the callback had returned when the attempt ran again, and no link was installed: " << db.error().what();
+    EXPECT_FALSE(said->ok) << "an attempt whose deadline had fallen installed its link, and was given another deadline for its handshake";
+    EXPECT_EQ(backend.startups(), 1) << "a StartupMessage left after the attempt's deadline";
+    EXPECT_EQ(std::string{db.error().what()}, kDeadlineFell);
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer);
+    // Nothing holds a link any more: the next connect() goes through.
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
     backend.join();
     EXPECT_TRUE(backend.scripted());
+    EXPECT_EQ(backend.unstarted(), 1) << "the transport of the attempt that ran out of time was not closed unstarted";
 }
 
-// The same last look for an adoption.
-TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedInstallsItsLink) {
-    Backend backend({kHeldSession, kAnsweringSession});
+// The same for an adoption: let go as its deadline falls, it adopts nothing, and its transport is closed unstarted.
+TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedIsOver) {
+    Backend backend({kHeldSession, may_not_start(kHeldSession), kAnsweringSession});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database   db;
     const ThreadSuspensions recorded;
@@ -4765,10 +4779,148 @@ TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedInstalls
     ASSERT_TRUE(queued_under) << "the wait's deadline did not fall under the callback: the case tests nothing";
     ASSERT_FALSE(answered_under) << "the adoption ran under the callback: the case tests nothing";
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "the adoption never answered";
-    EXPECT_TRUE(said->ok) << "the callback had returned when the adoption ran again, and no link was installed: " << db.error().what();
-    EXPECT_EQ(answer_of(db), 1) << "the adopted session answers nothing";
+    EXPECT_FALSE(said->ok) << "an adoption whose deadline had fallen installed its link, and was given another deadline for its handshake";
+    EXPECT_EQ(backend.startups(), 1) << "a StartupMessage left after the adoption's deadline";
+    EXPECT_EQ(std::string{db.error().what()}, kDeadlineFell);
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer);
+    // Nothing holds a link any more: a connect() under the options the adoption installed goes through.
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+    EXPECT_EQ(answer_of(db), 1) << "the session connected after the callback answers nothing";
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+    EXPECT_EQ(backend.unstarted(), 1) << "the transport of the adoption that ran out of time was not closed unstarted";
+}
+
+// `connect_timeout` bounds ONE attempt whole, from its beginning to ready (Huly QB-1284): the transport, the wait for a
+// callback's return and the handshake share one deadline. Each had the whole of it: an attempt that waited most of its
+// deadline for a callback, then met a server that never answers, ended one deadline after the callback's return --
+// nearly two after it began. A run of one attempt, its policy's `connect_timeout` 3 s: begun under the refusal's
+// callback, it waits 2 s for the callback's return, then its StartupMessage is left unanswered. It ends 3 s after it
+// began, the handshake having had the second that was left; it ended 5 s after.
+TEST(PgsqlStartupError, AConnectTimeoutBoundsOneAttemptWhole) {
+    constexpr auto kWhole   = 3s;
+    constexpr auto kHeldFor = 2s;
+    Backend        backend({kHeldSession, {until_released()}}); // the second connection: its StartupMessage read, nothing answered
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    auto                                  said   = std::make_shared<Said>();
+    bool                                  called = false, answered_under = true;
+    int                                   startups_under = 0;
+    std::chrono::steady_clock::time_point began{};
+    db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+        called = true;
+        db.disconnect();
+        began = std::chrono::steady_clock::now();
+        qb::io::async::coro_scheduler().spawn(run_in_a_coroutine(
+            db, backend.dsn(), qb::pg::RetryPolicy{}.with_max_attempts(1).with_jitter(false).with_connect_timeout(kWhole), said));
+        qb::pg::test::pump_for(kHeldFor); // the transport is made, and the attempt waits for this callback
+        answered_under = said->answered;
+        startups_under = backend.startups();
+    });
+    ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
+    ASSERT_FALSE(answered_under) << "the run answered under the callback: the case tests nothing";
+    ASSERT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
+    ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 10s)) << "the run never answered";
+    const auto took = std::chrono::steady_clock::now() - began;
+    EXPECT_FALSE(said->ok);
+    EXPECT_EQ(backend.startups(), 2) << "the attempt sent no StartupMessage once the callback returned: the case tests nothing";
+    EXPECT_GE(took, kWhole - 50ms) << "the attempt ended before its deadline";
+    EXPECT_LT(took, kWhole + 1s) << "the handshake was given a deadline of its own after the wait: "
+                                 << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
+    EXPECT_EQ(std::string{db.error().what()}, "reconnection attempts exhausted -- the last attempt: connection timeout");
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::retries_exhausted);
+    backend.release();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
+    backend.join();
+    EXPECT_TRUE(backend.scripted());
+}
+
+// An attempt, or an adoption, let go IN time by its callback's return and run only after its deadline has no time left
+// for a handshake: it installs nothing and queues nothing for the server -- a timer armed with what is left, zero or
+// less, would run inside the call that arms it, on a link installed and a StartupMessage queued for nothing. The
+// callback returns before the deadline (the frame is queued by that return); the thread then sleeps past the deadline
+// before the loop runs it.
+TEST(PgsqlStartupError, AnAttemptLetGoInTimeThatRunsAfterItsDeadlineSendsNothing) {
+    for (const bool adopts : {false, true}) {
+        SCOPED_TRACE(adopts ? "an adoption" : "a connect()");
+        Backend backend({kHeldSession, may_not_start(kHeldSession), kAnsweringSession});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database   db;
+        const ThreadSuspensions recorded;
+        ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kLastLookDeadline))));
+        auto said   = std::make_shared<Said>();
+        bool called = false, opened = true, waited_under = false, answered_under = true;
+        db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            called = true;
+            qb::io::tcp::socket fresh;
+            if (adopts)
+                opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
+            db.disconnect();
+            if (adopts)
+                qb::io::async::coro_scheduler().spawn(
+                    await_in_a_coroutine(db.connect(with_deadline(backend, kLastLookDeadline), std::move(fresh)), said));
+            else
+                qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
+            waited_under   = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
+            answered_under = said->answered;
+        });
+        ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
+        ASSERT_TRUE(opened) << "no transport to the backend: the case tests nothing";
+        ASSERT_TRUE(waited_under) << "nothing was parked in the link wait under the callback: the case tests nothing";
+        ASSERT_FALSE(answered_under) << "it ran under the callback: the case tests nothing";
+        ASSERT_GT(qb::io::async::coro_scheduler().pending_count(), 0u) << "the callback's return queued nothing: the case tests nothing";
+        const auto queued = db.stats().bytes_sent;
+        std::this_thread::sleep_for(kLastLookDeadline + 100ms); // its deadline passes before the loop runs it
+        ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "it never answered";
+        EXPECT_FALSE(said->ok) << "a link was installed with no time left of its deadline";
+        EXPECT_EQ(db.stats().bytes_sent, queued) << "a link was installed, and its StartupMessage queued, with no time left of the deadline";
+        EXPECT_EQ(backend.startups(), 1) << "a StartupMessage left after the deadline";
+        EXPECT_EQ(std::string{db.error().what()}, "connection timeout");
+        EXPECT_EQ(db.state(), qb::io::connection_state::down);
+        EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer);
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+        EXPECT_EQ(answer_of(db), 1) << "the session connected afterwards answers nothing";
+        db.disconnect();
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
+        backend.join();
+        EXPECT_TRUE(backend.scripted());
+        EXPECT_EQ(backend.unstarted(), 1) << "the transport that ran out of time was not closed unstarted";
+    }
+}
+
+// An attempt whose deadline has fallen before it first runs dials nothing: qb-io's connector reads a duration that is
+// not positive as "no deadline", so it must never be handed what is left of a deadline that has passed. A connect() of
+// one nanosecond: accepted at the `co_await`, it runs at the loop's next pass, later than that.
+TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellBeforeItRanDialsNothing) {
+    qb::io::tcp::listener listener;
+    ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+    qb::pg::tcp::database db{dsn_of(listener.local_endpoint().port())};
+    EXPECT_FALSE(qb::io::async::run_sync(db.connect(qb::duration{1})));
+    EXPECT_EQ(std::string{db.error().what()}, "connection timeout");
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer);
+    EXPECT_LE(qb::io::socket::handle_read_ready(listener.native_handle(), 200ms), 0) << "a transport was dialled after the deadline";
+    listener.disconnect();
+}
+
+// Each attempt of a run has its own deadline, counted from its own beginning: the first one spent whole -- a server
+// that never answers its StartupMessage --, the second still has all of its own, and connects. The deadline is one the
+// second attempt meets on a loaded machine.
+TEST(PgsqlStartupError, EachAttemptOfARunHasItsOwnDeadline) {
+    Backend backend({{read_until_closed()}, kHeldSession});
+    ASSERT_TRUE(backend.listening());
+    qb::pg::tcp::database db;
+    const auto policy = qb::pg::RetryPolicy{}.with_max_attempts(2).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(1500ms);
+    EXPECT_TRUE(qb::io::async::run_sync(db.connect_with_retry(backend.dsn(), policy)))
+        << "the second attempt was given what the first left of its deadline: " << db.error().what();
+    EXPECT_EQ(backend.startups(), 2);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s));
     backend.join();
     EXPECT_TRUE(backend.scripted());
 }
@@ -17926,7 +18078,67 @@ struct StatementFile {
     StatementFile &operator=(StatementFile const &) = delete;
 };
 
+/// An awaiter of connect() awaited by a coroutine that runs from the call that makes it: accepted when this returns.
+template <typename Awaiter>
+InPlace
+accepted_in_place(Awaiter awaiter, std::shared_ptr<Said> said) {
+    const bool up  = co_await std::move(awaiter);
+    said->ok       = up;
+    said->answered = true;
+}
+
 } // namespace startup_error_test
+
+// The clock of an attempt starts when the attempt is accepted -- at the `co_await` --, not when it first runs, and the
+// wait for a callback's return has what is left of it (Huly QB-1284). A connect(), then an adoption, awaited under the
+// refusal's callback by a coroutine that runs from its call: accepted there. The thread then sleeps three quarters of
+// the deadline before the loop runs anything of the attempt, which then waits for the callback: it is over one deadline
+// after it was accepted. An attempt whose clock started when it first ran, or a wait that started a clock of its own,
+// was over three quarters of a deadline later.
+TEST(PgsqlStartupError, AnAttemptsClockStartsWhenItIsAccepted) {
+    constexpr auto kWhole = 2s;
+    constexpr auto kSlept = 1500ms;
+    for (const bool adopts : {false, true}) {
+        SCOPED_TRACE(adopts ? "an adoption" : "a connect()");
+        Backend backend({kHeldSession, may_not_start(kHeldSession)});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kWhole))));
+        auto         said   = std::make_shared<Said>();
+        bool         called = false, opened = true;
+        qb::duration took{};
+        std::string  under;
+        db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
+            called = true;
+            qb::io::tcp::socket fresh;
+            if (adopts)
+                opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
+            db.disconnect();
+            const auto accepted = std::chrono::steady_clock::now();
+            if (adopts)
+                accepted_in_place(db.connect(with_deadline(backend, kWhole), std::move(fresh)), said);
+            else
+                accepted_in_place(db.connect(), said);
+            std::this_thread::sleep_for(kSlept); // accepted, and nothing of it has run
+            (void) qb::pg::test::pump_until([&said] { return said->answered; }, 2 * kWhole);
+            took  = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - accepted);
+            under = db.error().what();
+        });
+        ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
+        ASSERT_TRUE(opened) << "no transport to the backend: the case tests nothing";
+        ASSERT_TRUE(said->answered) << "it never answered";
+        EXPECT_FALSE(said->ok) << "a link was installed under the callback";
+        EXPECT_EQ(under, kCallbackHeld);
+        EXPECT_GE(took, kWhole - 50ms) << "it ended before its deadline";
+        EXPECT_LT(took, kWhole + 1s) << "its clock did not start when it was accepted: over after "
+                                     << std::chrono::duration_cast<std::chrono::milliseconds>(took).count() << " ms";
+        EXPECT_EQ(backend.startups(), 1) << "a StartupMessage left under the callback";
+        EXPECT_EQ(db.state(), qb::io::connection_state::down);
+        EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the transport close";
+        backend.join();
+        EXPECT_TRUE(backend.scripted());
+    }
+}
 
 // A call that throws leaves the session as it was before the call: what it would have queued is not, nobody is told, and
 // the next statement goes out. The statement stayed queued, taken for sent, and the session waited for an answer nobody
