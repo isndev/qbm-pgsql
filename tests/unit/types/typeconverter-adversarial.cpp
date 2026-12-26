@@ -75,21 +75,27 @@ TEST(TCAdversarialFixture, StripPrefixRejectsShortBuffers) {
 }
 
 // ============================================================================
-// SECTION 1 — from_text<int-family>: range/overflow vs. SILENT trailing garbage.
+// SECTION 1 — from_text<int-family>: the whole text is the number, and its range.
 //
-// std::stoi / std::stoll parse a leading numeric prefix and stop at the first
-// non-digit WITHOUT error. The converters therefore accept "12abc" as 12. This
-// is a TOLERANCE GAP versus PostgreSQL ('12abc'::int4 -> 22P02 invalid_text), but
-// it is non-corrupting (the prefix is exact). We PIN the current behaviour so a
-// future hardening (reject-on-trailing-garbage) flips these intentionally.
+// As PostgreSQL reads its own input ('12abc'::int4 is 22P02 there): blanks around
+// the number and one sign, nothing else. 3.3.0 read the number a text began with
+// and dropped the rest without a word (Huly QB-1339).
 // ============================================================================
 
-TEST(TCAdversarialFromText, IntFamilySilentTrailingGarbage) {
-    // Leading whitespace is skipped, trailing non-digits are dropped silently.
-    EXPECT_EQ(TypeConverter<smallint>::from_text("12abc"), static_cast<smallint>(12));
+TEST(TCAdversarialFromText, AnIntegerIsTheWholeText) {
+    // A char(n) column is padded with blanks: they are no part of the number.
     EXPECT_EQ(TypeConverter<smallint>::from_text("  42"), static_cast<smallint>(42));
-    EXPECT_EQ(TypeConverter<integer>::from_text("100 200"), 100);
-    EXPECT_EQ(TypeConverter<bigint>::from_text("9000000000xyz"), static_cast<bigint>(9000000000LL));
+    EXPECT_EQ(TypeConverter<integer>::from_text("42        "), 42);
+    EXPECT_EQ(TypeConverter<bigint>::from_text(" +9000000000 "), static_cast<bigint>(9000000000LL));
+
+    // What other types write: a numeric, a float8, a date, an address, an inet, two numbers.
+    for (const char *other : {"12.75", "12.00", "1e+20", "2026-12-26 10:00:00", "12 rue X", "10.0.0.1", "100 200", "12abc"}) {
+        EXPECT_THROW(TypeConverter<smallint>::from_text(other), error::client_error) << other;
+        EXPECT_THROW(TypeConverter<integer>::from_text(other), error::client_error) << other;
+        EXPECT_THROW(TypeConverter<bigint>::from_text(other), error::client_error) << other;
+        EXPECT_THROW(TypeConverter<std::optional<integer>>::from_text(other), error::client_error) << other;
+    }
+    EXPECT_THROW(TypeConverter<std::vector<integer>>::from_text("{1,2.5}"), error::client_error);
 
     // Fully-unparseable -> client_error (the catch path).
     EXPECT_THROW(TypeConverter<integer>::from_text("xyz"), error::client_error);
@@ -120,7 +126,7 @@ TEST(TCAdversarialFromText, IntFamilyRangeBoundaries) {
 
 // ============================================================================
 // SECTION 2 — from_text<float/double>: subnormals, non-finite spellings, and the
-// SILENT trailing-garbage tolerance (std::stof/stod stop at the first bad char).
+// whole text again (Huly QB-1339).
 // ============================================================================
 
 TEST(TCAdversarialFromText, FloatDoubleSpecialSpellings) {
@@ -136,9 +142,13 @@ TEST(TCAdversarialFromText, FloatDoubleSpecialSpellings) {
     EXPECT_TRUE(std::isinf(TypeConverter<double>::from_text("INF")));
     EXPECT_TRUE(std::isnan(TypeConverter<double>::from_text("NAN")));
 
-    // Trailing garbage after a finite value is silently dropped (tolerance gap).
-    EXPECT_DOUBLE_EQ(TypeConverter<double>::from_text("2.5 extra"), 2.5);
-    EXPECT_FLOAT_EQ(TypeConverter<float>::from_text("1.5xyz"), 1.5f);
+    // Blanks around a number, and nothing else beside it.
+    EXPECT_DOUBLE_EQ(TypeConverter<double>::from_text(" 2.5 "), 2.5);
+    EXPECT_FLOAT_EQ(TypeConverter<float>::from_text("1e+20"), 1e20f);
+    for (const char *other : {"2.5 extra", "1.5xyz", "10.0.0.1", "12:30:00", "infinity days"}) {
+        EXPECT_THROW(TypeConverter<double>::from_text(other), error::client_error) << other;
+        EXPECT_THROW(TypeConverter<float>::from_text(other), error::client_error) << other;
+    }
 
     // Truly unparseable -> client_error.
     EXPECT_THROW(TypeConverter<double>::from_text("garbage"), error::client_error);

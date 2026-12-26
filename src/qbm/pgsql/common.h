@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 #include <qb/system/container/unordered_map.h>
+#include <qb/system/parse.h>
 #include <qb/system/time.h>
 #include <qb/uuid.h>
 
@@ -656,6 +657,22 @@ inline constexpr std::string_view CLIENT_ENCODING = "client_encoding";
 inline constexpr std::string_view APPLICATION_NAME = "application_name";
 
 } // namespace options
+
+namespace detail {
+
+/// The number a text is, or none: blanks around it and one sign before it are read, as the server reads its own input, and
+/// anything else beside it refuses it (Huly QB-1339). "12.75" is no integer, "10.0.0.1" no number.
+template <typename T>
+[[nodiscard]] std::optional<T>
+whole_number(std::string_view text) noexcept {
+    std::size_t used  = 0;
+    auto        value = qb::to_number_prefix<T>(text, &used);
+    if (value && text.find_first_not_of(" \t\n\v\f\r", used) != std::string_view::npos)
+        value.reset();
+    return value;
+}
+
+} // namespace detail
 
 } // namespace pg
 } // namespace qb

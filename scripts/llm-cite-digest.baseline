@@ -32,23 +32,23 @@ llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/transaction.h:969-981	371ffdb8d432	templa
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:1084-1107	9612faccafbe	TypeConverter<numeric>::from_binary(std::span<const byte> buffer) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:425-443	b8cddcabdd45	TypeConverter<qb::wall_time>::to_text(const qb::wall_time &value) {
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.cpp:883-956	6c8d9c83e8f2	decode_pg_numeric(const byte *data, std::size_t size) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1928-1972	27c5ca6605a2	append_pg_array_quoted(std::string &out, std::string_view text) {
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1981-2022	ee97e6380422	template <typename T>
-llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:2071-2075	393396e1e05c	QB_PG_DEFINE_ARRAY_CONVERTER(qb::uuid, static_cast<integer>(oid::uuid...
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1909-1953	27c5ca6605a2	append_pg_array_quoted(std::string &out, std::string_view text) {
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:1962-2003	ee97e6380422	template <typename T>
+llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_converter.h:2052-2056	393396e1e05c	QB_PG_DEFINE_ARRAY_CONVERTER(qb::uuid, static_cast<integer>(oid::uuid...
 llm/qbm-pgsql.llm.api.md	src/qbm/pgsql/type_mapping.h:69-74	1d898ef4b879	template <typename T, typename Enable = void>
 llm/qbm-pgsql.llm.api.md	stats.h:31-31	75254081911a	enum class query_kind : std::uint8_t {
 llm/qbm-pgsql.llm.api.md	stats.h:50-50	96125e55b64b	struct query_info {
 llm/qbm-pgsql.llm.api.md	stats.h:75-75	8db3196a350c	struct stats {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1112-1112	f35a19148070	struct TypeConverter<std::chrono::duration<Rep, Period>> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1222-1222	2ea2442b025a	struct TypeConverter<std::string> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1317-1317	08899155e3f1	struct TypeConverter<numeric> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1358-1358	eb52156ec808	struct TypeConverter<qb::date> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1381-1381	a036a2eb131a	struct TypeConverter<qb::time_of_day> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1401-1401	9ae4d1e8f38c	struct TypeConverter<qb::time_of_day_tz> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1421-1421	83990a235a8d	struct TypeConverter<qb::calendar_interval> {
-llm/qbm-pgsql.llm.api.md	type_converter.h:1444-1444	f295c514857a	struct TypeConverter<std::vector<std::byte>> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1093-1093	f35a19148070	struct TypeConverter<std::chrono::duration<Rep, Period>> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1203-1203	2ea2442b025a	struct TypeConverter<std::string> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1298-1298	08899155e3f1	struct TypeConverter<numeric> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1339-1339	eb52156ec808	struct TypeConverter<qb::date> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1362-1362	a036a2eb131a	struct TypeConverter<qb::time_of_day> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1382-1382	9ae4d1e8f38c	struct TypeConverter<qb::time_of_day_tz> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1402-1402	83990a235a8d	struct TypeConverter<qb::calendar_interval> {
+llm/qbm-pgsql.llm.api.md	type_converter.h:1425-1425	f295c514857a	struct TypeConverter<std::vector<std::byte>> {
 llm/qbm-pgsql.llm.api.md	type_converter.h:405-405	5055bd28810c	public:
-llm/qbm-pgsql.llm.api.md	type_converter.h:766-767	e9e35cf613f8	static void
+llm/qbm-pgsql.llm.api.md	type_converter.h:747-748	e9e35cf613f8	static void
 llm/qbm-pgsql.llm.md	metrics.h:21-21	e2387997aabf	void describe(snapshot &snap, qb::pg::stats const &stats, label_set l...
 llm/qbm-pgsql.llm.md	pgsql.h:6315-6326	c0a478f5184b	int events = EV_WRITE; // A plain would-block write needs output capa...
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/commands.h:1629-1647	2180adbe9e0c	template <typename Build, typename CB_ERROR>
@@ -64,4 +64,4 @@ llm/qbm-pgsql.llm.md	src/qbm/pgsql/resultset.cpp:691-706	20cf059bd9e6	qb::json
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.cpp:1084-1107	9612faccafbe	TypeConverter<numeric>::from_binary(std::span<const byte> buffer) {
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.cpp:425-443	b8cddcabdd45	TypeConverter<qb::wall_time>::to_text(const qb::wall_time &value) {
 llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.cpp:883-956	6c8d9c83e8f2	decode_pg_numeric(const byte *data, std::size_t size) {
-llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.h:1928-1972	27c5ca6605a2	append_pg_array_quoted(std::string &out, std::string_view text) {
+llm/qbm-pgsql.llm.md	src/qbm/pgsql/type_converter.h:1909-1953	27c5ca6605a2	append_pg_array_quoted(std::string &out, std::string_view text) {

@@ -145,6 +145,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   now return the vector itself and leave the serializer without it. On any other they return a `const &`, as before. The
   `-Wstringop-overread` that g++ 13 reported on that copy is gone.
 
+- **A number is read from a text column only when the whole text is one (Huly QB-1339).** `as<int>()` and the other
+  number types read the number a text began with and dropped the rest: `12.75` gave 12, `2026-12-26` gave 2026, `1e+20`
+  gave 1, the address `10.0.0.1` gave 10. They throw `error::client_error` now, as a binary column of another type does.
+  Every column of `query(sql)` or `execute(sql)` without parameters comes as text. Blanks around the number are read, a
+  `char(n)` column's among them. If you relied on the cut, say it in SQL: `trunc(price)::int`, `avg(n)::int`.
+
 - **A parameter is written where it is sent (Huly QB-1336).** The value of each parameter, and each element of an array,
   went through a buffer of its own, which was then copied. The module's types now write into the statement's buffer. On
   an Apple M-series, encoding five scalars takes 485 instructions against 5528 in 3.3.0, and an array of 1000 `int4`

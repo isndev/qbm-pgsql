@@ -565,10 +565,8 @@ struct text_reader<smallint> {
             return begin;
 
         std::string text_value(begin, null_terminator);
-        // std::stoi parsed into int then narrowed to smallint; preserve that
-        // exact range/narrowing behaviour by parsing into int.
-        if (auto parsed = qb::to_number_prefix<int>(text_value)) {
-            value = static_cast<smallint>(*parsed);
+        if (auto parsed = pg::detail::whole_number<smallint>(text_value)) {
+            value = *parsed;
             return null_terminator + 1; // Skip the \0
         }
         return begin;
@@ -598,7 +596,7 @@ struct text_reader<integer> {
             return begin;
 
         std::string text_value(begin, null_terminator);
-        if (auto parsed = qb::to_number_prefix<integer>(text_value)) {
+        if (auto parsed = pg::detail::whole_number<integer>(text_value)) {
             value = *parsed;
             return null_terminator + 1; // Skip the \0
         }
@@ -629,7 +627,7 @@ struct text_reader<bigint> {
             return begin;
 
         std::string text_value(begin, null_terminator);
-        if (auto parsed = qb::to_number_prefix<bigint>(text_value)) {
+        if (auto parsed = pg::detail::whole_number<bigint>(text_value)) {
             value = *parsed;
             return null_terminator + 1; // Skip the \0
         }
@@ -660,7 +658,7 @@ struct text_reader<float> {
             return begin;
 
         std::string text_value(begin, null_terminator);
-        if (auto parsed = qb::to_number_prefix<float>(text_value)) {
+        if (auto parsed = pg::detail::whole_number<float>(text_value)) {
             value = *parsed;
             return null_terminator + 1; // Skip the \0
         }
@@ -691,7 +689,7 @@ struct text_reader<double> {
             return begin;
 
         std::string text_value(begin, null_terminator);
-        if (auto parsed = qb::to_number_prefix<double>(text_value)) {
+        if (auto parsed = pg::detail::whole_number<double>(text_value)) {
             value = *parsed;
             return null_terminator + 1; // Skip the \0
         }

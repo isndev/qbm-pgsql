@@ -640,10 +640,8 @@ public:
         if constexpr (std::is_same_v<value_type, std::string>) {
             return text;
         } else if constexpr (std::is_same_v<value_type, smallint>) {
-            // PREFIX parse (the std::stoi idiom): skip leading whitespace, take the
-            // longest numeric prefix, tolerate trailing characters ("12abc" -> 12).
-            // nullopt means no number at all or magnitude past int range -> fail loud.
-            const auto v = qb::to_number_prefix<int>(text);
+            // The whole text, blanks aside: "12abc" and "12.75" are none (Huly QB-1339), nor is a magnitude past int.
+            const auto v = detail::whole_number<int>(text);
             if (!v)
                 throw error::client_error("Cannot parse smallint from text: " + text);
             // int fits 40000, so it would NOT overflow but would silently wrap on the
@@ -652,17 +650,12 @@ public:
                 throw error::client_error("smallint value out of range: " + text);
             return static_cast<smallint>(*v);
         } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
-            // PREFIX parse: longest numeric prefix, trailing data ignored ("100 200"
-            // -> 100). nullopt on no-number or > int32 magnitude -> client_error
-            // (matches std::stoi's out_of_range -> caught -> client_error).
-            const auto v = qb::to_number_prefix<int>(text);
+            const auto v = detail::whole_number<int>(text);
             if (!v)
                 throw error::client_error("Cannot parse integer from text: " + text);
             return static_cast<integer>(*v);
         } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
-            // PREFIX parse via long long (the std::stoll idiom): "9000000000xyz" ->
-            // 9000000000; nullopt on no-number or > int64 magnitude -> client_error.
-            const auto v = qb::to_number_prefix<long long>(text);
+            const auto v = detail::whole_number<long long>(text);
             if (!v)
                 throw error::client_error("Cannot parse bigint from text: " + text);
             return static_cast<bigint>(*v);
@@ -674,15 +667,9 @@ public:
                 return std::numeric_limits<float>::infinity();
             if (text == "-Infinity" || text == "-inf")
                 return -std::numeric_limits<float>::infinity();
-            // PREFIX parse via qb::to_number_prefix<float> (the std::strtof idiom),
-            // which folds in the old errno/isinf handling: a SUBNORMAL underflow
-            // (e.g. FLT_TRUE_MIN ~1.4e-45) parses EXACTLY to its representable value
-            // (std::stof would throw out_of_range on it); a fully-unparseable string
-            // ("garbage") yields nullopt -> client_error; a true magnitude overflow
-            // ("1e40" > FLT_MAX) yields nullopt -> client_error. Trailing characters
-            // are tolerated ("1.5xyz" -> 1.5). from_chars recognises "inf"/"nan"
-            // case-insensitively just like strtof.
-            if (const auto v = qb::to_number_prefix<float>(text))
+            // A subnormal (FLT_TRUE_MIN, about 1.4e-45) is read exactly, where std::stof throws. Past the range ("1e40"),
+            // or not a number whole ("1.5xyz", Huly QB-1339): none. "inf" and "nan" are read in any case.
+            if (const auto v = detail::whole_number<float>(text))
                 return *v;
             throw error::client_error("Cannot parse float from text: " + text);
         } else if constexpr (std::is_same_v<value_type, double>) {
@@ -693,14 +680,8 @@ public:
                 return std::numeric_limits<double>::infinity();
             if (text == "-Infinity" || text == "-inf")
                 return -std::numeric_limits<double>::infinity();
-            // PREFIX parse via qb::to_number_prefix<double> (the std::strtod idiom),
-            // folding in the old errno/isinf handling: a SUBNORMAL underflow (e.g.
-            // DBL_TRUE_MIN ~4.9e-324) parses EXACTLY (std::stod would throw out_of_range
-            // on it); a fully-unparseable string ("garbage") -> nullopt -> client_error;
-            // a true magnitude overflow ("1e400") -> nullopt -> client_error. Trailing
-            // characters are tolerated ("2.5 extra" -> 2.5). from_chars recognises
-            // "inf"/"nan" case-insensitively just like strtod.
-            if (const auto v = qb::to_number_prefix<double>(text))
+            // As for a float: a subnormal exactly, nothing past the range, and the whole text (Huly QB-1339).
+            if (const auto v = detail::whole_number<double>(text))
                 return *v;
             throw error::client_error("Cannot parse double from text: " + text);
         } else if constexpr (std::is_same_v<value_type, bool>) {

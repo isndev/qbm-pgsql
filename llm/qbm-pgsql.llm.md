@@ -478,7 +478,7 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1928-1972 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1909-1953 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.

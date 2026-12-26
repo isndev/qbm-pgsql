@@ -123,7 +123,7 @@ rarely build it by hand — a connection string is parsed into it — but these 
 | `channel_binding`    | `channel_binding_mode` | SCRAM channel binding, libpq's: `disable`, `prefer` (**default**, every build), `require`; see below |
 | `require_auth`       | `std::string`     | the authentication methods accepted, libpq's list (`password,md5,...` or `!md5`); **empty = any (default)** |
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:171-237 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:172-238 -->
 
 `connect_timeout` is a `qb::duration` (the framework's `std::chrono`-based duration). A non-positive value falls back to
 the 10 s default. It bounds each attempt WHOLE, from its beginning to ready: the transport connect, the wait for the
@@ -193,7 +193,7 @@ connection_options sock = "socket:///tmp/.s.PGSQL.5432[analytics]"_pg;
 auto label = "analytics"_db;
 ```
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:282,676,698 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:283,693,715 -->
 
 For TLS, the example DSNs use a `tcp://` scheme and let the chosen alias (`tcp::ssl::database`) drive the SSLRequest
 negotiation. A plain `tcp://…` string is fine for an SSL client.
@@ -477,7 +477,7 @@ even here; it is the TLS channel itself and any non-SCRAM auth that stay unprote
 > first words alone. libpq's intermediate `verify-ca` (chain without hostname) is intentionally not offered: it accepts a valid
 > certificate issued for a *different* host, leaving an active-MITM window. `disable`/`prefer` map to the transport
 > choice — `tcp::database` never sends an SSLRequest; `tcp::ssl::database` requires TLS.
-<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:127-146,196; qbm/pgsql/src/qbm/pgsql/pgsql.h:1442-1451,1570-1584 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/common.h:128-147,197; qbm/pgsql/src/qbm/pgsql/pgsql.h:1442-1451,1570-1584 -->
 
 ---
 
