@@ -127,7 +127,7 @@ For a blocking drain, pass the discard sentinels and call `await()`. The returne
 `status.results()` returns the result set for that drain (`transaction.h:1310`).
 
 ```cpp
-<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1305-1308,1326 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1309-1312,1330 -->
 #include <qbm/pgsql/pgsql.h>
 
 auto st = db.execute("SELECT 1 AS x", qb::pg::discard_query, qb::pg::discard_error).await();
