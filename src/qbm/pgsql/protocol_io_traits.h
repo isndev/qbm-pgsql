@@ -752,7 +752,12 @@ struct text_reader<std::string> {
         // For TEXT format, we look for a NULL-terminated string
         InputIterator null_terminator = std::find(begin, end, '\0');
 
-        value.assign(begin, null_terminator);
+        // By address: from a vector's iterators, libstdc++ before 14 makes a second string and copies it.
+        if (begin == null_terminator)
+            value.clear();
+        else
+            with_byte_span(begin, static_cast<std::size_t>(std::distance(begin, null_terminator)),
+                           [&value](std::span<const byte> text) { value.assign(text.data(), text.size()); });
 
         if (null_terminator == end)
             return end;

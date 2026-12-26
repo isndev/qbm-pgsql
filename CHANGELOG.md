@@ -103,6 +103,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A text read from a message is copied once with GCC 13 too (Huly QB-1284).** Each text of a message -- an error's fields,
+  a notice's, a command's tag, a column in text format -- was assigned from the buffer's iterators. libstdc++ before 14
+  makes a second string of them and copies it: two allocations and two copies for each text past 15 octets, in 3.3.0 too.
+  It is assigned by address: one of each with every library.
 - **A statement takes the buffers its parameters were written in.** `QueryParams` copied both -- the bytes and the types --
   out of a serializer it then destroyed: two allocations and two copies less for every statement with parameters.
   `ParamSerializer::params_buffer()` and `param_types()` give theirs up on an rvalue, and lend them as before otherwise.

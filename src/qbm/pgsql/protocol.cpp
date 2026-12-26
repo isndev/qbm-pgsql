@@ -317,8 +317,8 @@ message::read(std::string &val) {
 bool
 message::read(std::string &val, size_t n) {
     if (payload.end() - curr_ >= ::std::make_signed<size_t>::type(n)) {
-        // OPTIMIZED: Use iterator range insert instead of byte-by-byte (P0-14 fix)
-        val.append(curr_, curr_ + n);
+        // In one copy, by address: see text_reader<std::string>.
+        io::traits::with_byte_span(curr_, n, [&val](std::span<const byte> octets) { val.append(octets.data(), octets.size()); });
         curr_ += n;
         return true;
     }
