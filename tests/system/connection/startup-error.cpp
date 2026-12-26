@@ -12251,7 +12251,11 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     told       = *t;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
-                    EXPECT_EQ(told, "ok") << "every row delivered";
+                    // Every row delivered: undone by a ROLLBACK the client sees, the stream is told so (Huly QB-1307).
+                    EXPECT_EQ(told, sql == "ROLLBACK AND CHAIN"
+                                        ? "query_stream: the block of this stream's cursor \"qb_stream_cursor_0\" ended before the stream did "
+                                          "-- nothing more of the stream was sent; 0 row(s) delivered"
+                                        : "ok");
                 } break;
                 case Moment::destroyed_waiting:
                 case Moment::destroyed_before_begin: {

@@ -1721,7 +1721,8 @@ TEST_F(AdvancedTransactionTest, TheStreamsSendForTheirBlockOnlyWhileTheClientRea
         const auto at_string = sent.find(row.string);
         ASSERT_NE(at_string, std::string::npos) << sent;
         const std::string between = row.seen ? std::string{} : "FETCH 10 FROM " + cursor + " [FAILED] | ROLLBACK | ";
-        EXPECT_EQ(sent.substr(at_string), std::string{row.string} + " | " + insert.substr(0, 48) + " | " + between + row.then)
+        const std::string string  = std::string{row.string} + (*row.before ? " [FAILED]" : ""); // answered ROLLBACK
+        EXPECT_EQ(sent.substr(at_string), string + " | " + insert.substr(0, 48) + " | " + between + row.then)
             << "what the streams sent after the string";
         EXPECT_EQ(end, "ok");
         EXPECT_FALSE(db_->in_transaction());
