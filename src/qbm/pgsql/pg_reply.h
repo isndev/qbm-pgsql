@@ -81,12 +81,18 @@ struct Reply {
     result() & {
         return _value;
     }
+    /// @copydoc result
+    [[nodiscard]] T const &
+    result() const & {
+        return _value;
+    }
 
     /**
-     * @brief Move the payload out of an rvalue result (does not check `ok()`).
-     * @return Rvalue reference to the stored value.
+     * @brief Take the payload out of an rvalue result (does not check `ok()`).
+     * @return The stored value itself, moved out: `for (auto const &row : (co_await db.execute(sql)).result())` reads rows
+     *         of its own, where a reference would not outlive the statement (Huly QB-1284).
      */
-    [[nodiscard]] T &&
+    [[nodiscard]] T
     result() && {
         return std::move(_value);
     }
@@ -124,9 +130,9 @@ struct Reply {
     operator*() const & noexcept {
         return _value;
     }
-    /// @return Rvalue reference to the value (non-throwing; check `ok()` first).
-    [[nodiscard]] T &&
-    operator*() && noexcept {
+    /// @return The value itself, moved out, as `result()` of an rvalue (check `ok()` first).
+    [[nodiscard]] T
+    operator*() && noexcept(std::is_nothrow_move_constructible_v<T>) {
         return std::move(_value);
     }
     /// @return Pointer to the value for member access (check `ok()` first).
