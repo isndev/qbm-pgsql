@@ -17575,8 +17575,9 @@ struct Ended {
 /// A coroutine that runs from the call that makes it: once that call returns, all it does before its first wait is done.
 struct InPlace {
     struct promise_type {
-        InPlace
-        get_return_object() const noexcept {
+        /// Static: the frame is gone when the call returns, and clang without optimisation reads a member's return there.
+        static InPlace
+        get_return_object() noexcept {
             return {};
         }
         std::suspend_never
