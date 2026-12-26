@@ -12667,7 +12667,7 @@ TEST(PgsqlStartupError, AStreamWaitingForAnAbandonedBlocksEndIsToldTheConnection
         SCOPED_TRACE(end == End::disconnected ? "disconnect() while the second stream waits"
                      : end == End::lost       ? "the link lost under the first stream's BEGIN"
                                               : "a FATAL under the first stream's BEGIN");
-        const auto frames = qb::io::async::coro_scheduler().active_count();
+        const auto frames = quiet_frames();
         {
             auto        held   = std::make_shared<int>(0);
             std::string queued = "<not told>";
@@ -12719,7 +12719,7 @@ TEST(PgsqlStartupError, AStreamDestroyedWhileItWaitsForAnAbandonedBlocksEndLeave
         w.one_row = two_rows_for(text, "QB_STREAM_CURSOR_1", *c); // the third stream's: the second named no cursor
         return w;
     });
-    const auto frames = qb::io::async::coro_scheduler().active_count();
+    const auto frames = quiet_frames();
     auto       go = std::make_shared<bool>(false), go_second = std::make_shared<bool>(false);
     auto       first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
     auto       third = std::make_shared<std::string>("<not told>");
