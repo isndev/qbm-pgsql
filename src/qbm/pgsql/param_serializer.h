@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 #include <qb/io.h>
@@ -61,8 +62,13 @@ public:
      * @return const std::vector<byte>& Buffer containing serialized parameter data
      */
     const std::vector<byte> &
-    params_buffer() const {
+    params_buffer() const & {
         return params_buffer_;
+    }
+    /// The buffer itself, of a serializer that is given up: moved, not copied.
+    [[nodiscard]] std::vector<byte>
+    params_buffer() && noexcept {
+        return std::move(params_buffer_);
     }
 
     /**
@@ -71,8 +77,13 @@ public:
      * @return const std::vector<integer>& Vector of PostgreSQL OIDs for each parameter
      */
     const std::vector<integer> &
-    param_types() const {
+    param_types() const & {
         return param_types_;
+    }
+    /// The types themselves, of a serializer that is given up: moved, not copied.
+    [[nodiscard]] std::vector<integer>
+    param_types() && noexcept {
+        return std::move(param_types_);
     }
 
     /**

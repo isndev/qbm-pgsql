@@ -245,7 +245,7 @@ specializations), and a column whose array can hold NULL elements is read as `st
 same specialisations, for every element type below, on both the result and the parameter side (a `nullopt` element
 binds as the NULL element, has-null flag raised). The TEXT format (a column served by the simple query protocol) is
 parsed and rendered too: `from_text` reads the `{a,"b c",NULL}` literal with its quoting and escapes, `to_text` writes
-it. <!-- src: src/qbm/pgsql/param_serializer.h:579-605; src/qbm/pgsql/type_converter.h:1535-1961 -->
+it. <!-- src: src/qbm/pgsql/param_serializer.h:590-616; src/qbm/pgsql/type_converter.h:1535-1961 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -357,12 +357,12 @@ auto ex = co_await db.execute("ins",
 
 The parameter count and the declared-type count must each fit in a signed 16-bit field (≤ 32767); `prepare` rejects more
 declared types and `params` serialization throws `std::length_error` past 32767 values, because a wrapped `int16` count
-would desynchronize the wire stream. <!-- src: src/qbm/pgsql/queries.h:974-986; src/qbm/pgsql/param_serializer.h:91-106 -->
+would desynchronize the wire stream. <!-- src: src/qbm/pgsql/queries.h:961-973; src/qbm/pgsql/param_serializer.h:102-117 -->
 
 Each individual bind value is also framed as `[int32 byte-length][payload]`, so a **single parameter ≥ 2 GiB** is
 rejected — `checked_param_length` throws `std::length_error` rather than let the signed `int32` length wrap while the
 true bytes are still appended (which would desynchronize the Bind message). This one guard covers every variable-length
-bind write: scalar strings, `bytea`, arrays, and `json`/`jsonb`. <!-- src: src/qbm/pgsql/pg_types.h:63-70; src/qbm/pgsql/param_serializer.cpp:45,149,164,182,194; src/qbm/pgsql/param_serializer.h:603 -->
+bind write: scalar strings, `bytea`, arrays, and `json`/`jsonb`. <!-- src: src/qbm/pgsql/pg_types.h:63-70; src/qbm/pgsql/param_serializer.cpp:45,149,164,182,194; src/qbm/pgsql/param_serializer.h:614 -->
 
 If you omit a type (`type_oid_sequence{}` or fewer entries than parameters), the server infers it. Explicit OIDs are
 safer for overloaded operators and for `NULL` parameters whose type the server cannot infer.
@@ -371,7 +371,7 @@ safer for overloaded operators and for `NULL` parameters whose type the server c
 
 ## Binary versus text on the wire
 
-- **Parameters:** always binary (format code 1, applied uniformly). <!-- src: src/qbm/pgsql/queries.h:1083-1092 -->
+- **Parameters:** always binary (format code 1, applied uniformly). <!-- src: src/qbm/pgsql/queries.h:1070-1079 -->
 - **Result columns:** chosen per column by `type_oid_prefers_binary_result_format(oid)` ([
   `src/qbm/pgsql/common.h`](../src/qbm/pgsql/common.h)). After `Bind`, the client patches each `RowDescription` column's `format_code` to
   match what it requested, via `sync_field_format_codes_with_extended_query_bind` (because `Describe('S')` always

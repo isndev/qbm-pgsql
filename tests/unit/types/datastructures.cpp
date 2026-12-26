@@ -1367,6 +1367,28 @@ TEST(NullBitmapDataStructure, VectorBoolBitmap) {
 // ParamSerializer batch buffer (P0-3) — assert the encoded bytes, not just a count
 // ----------------------------------------------------------------------------
 
+// A statement's parameters are the serializer's own buffers: given up by an rvalue, they are moved, and an lvalue lends them.
+TEST(ParamSerializerBatch, ASerializerGivenUpGivesItsBuffersNotCopies) {
+    ParamSerializer serializer;
+    serializer.serialize_params(std::string(200, 'x'), 7);
+    const auto        bytes = serializer.params_buffer();
+    const auto        types = serializer.param_types();
+    const void *const data  = serializer.params_buffer().data();
+    const void *const oids  = serializer.param_types().data();
+
+    const auto taken       = std::move(serializer).params_buffer();
+    const auto taken_types = std::move(serializer).param_types();
+    EXPECT_EQ(static_cast<const void *>(taken.data()), data) << "the parameters were copied";
+    EXPECT_EQ(static_cast<const void *>(taken_types.data()), oids) << "the types were copied";
+    EXPECT_EQ(taken, bytes);
+    EXPECT_EQ(taken_types, types);
+
+    // What a statement is made of is the same bytes.
+    const qb::pg::detail::QueryParams params(std::string(200, 'x'), 7);
+    EXPECT_EQ(params.get(), bytes);
+    EXPECT_EQ(params.param_types(), types);
+}
+
 TEST(ParamSerializerBatch, StringVectorEncodesExactBytes) {
     ParamSerializer serializer;
 

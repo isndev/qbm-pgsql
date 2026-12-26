@@ -599,7 +599,7 @@ roll back to it, or release it aborts the outer block. The `name` is **quoted as
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
 simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
-<!-- src: src/qbm/pgsql/commands.h:360-397,485-511, src/qbm/pgsql/transaction.cpp:157-172, src/qbm/pgsql/queries.h:757-774,812-815,855-858,898-901 -->
+<!-- src: src/qbm/pgsql/commands.h:360-397,485-511, src/qbm/pgsql/transaction.cpp:157-172, src/qbm/pgsql/queries.h:744-761,799-802,842-845,885-888 -->
 
 **Coroutine — explicit control:**
 
@@ -668,7 +668,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1179-1204, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:633-666 -->
+<!-- src: src/qbm/pgsql/transaction.h:1179-1204, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:620-653 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query

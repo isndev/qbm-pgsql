@@ -103,6 +103,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **A statement takes the buffers its parameters were written in.** `QueryParams` copied both -- the bytes and the types --
+  out of a serializer it then destroyed: two allocations and two copies less for every statement with parameters.
+  `ParamSerializer::params_buffer()` and `param_types()` give theirs up on an rvalue, and lend them as before otherwise.
+  g++ 13's `-Wstringop-overread` on that copy is gone, and with it the `#pragma` that hid g++ 14's `-Warray-bounds`.
 - **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
   `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
   The move constructor and move assignment of `detail::pg_awaiter<T, Operation>` follow `Operation`. The statement
