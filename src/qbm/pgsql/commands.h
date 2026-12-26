@@ -917,11 +917,20 @@ public:
         try {
             const error::db_error why = copy_error(parent()->error()); // the callback may end the connection, whose error() it is
             _on_error(why);
+        } catch (std::exception const &thrown) {
+            contained_(thrown.what());
         } catch (...) {
-            if (parent() && parent()->parent()) {
-                parent()->result(false);
-            }
+            contained_("a non-standard exception");
         }
+    }
+
+private:
+    /// What the callback threw goes no further, and its chain has failed already: the log is where it is told.
+    void
+    contained_([[maybe_unused]] char const *const what) {
+        QB_LOG_WARN("[pgsql] an .error() callback threw: " << what);
+        if (parent() && parent()->parent())
+            parent()->result(false);
     }
 };
 
