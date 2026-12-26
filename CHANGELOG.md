@@ -416,6 +416,31 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   for its type. Not every byte of a malformed value is checked. An `interval` text is read as the entry on text
   intervals says.
 
+- **A binary column is read as a type that holds its values, or refused (Huly QB-1284).** A prepared statement and
+  `query(sql, args...)` receive numbers, times, `uuid`, `jsonb` and arrays in binary. `as<T>()` read their octets whatever the
+  column was: `sum(bigint)` is a `numeric`, and 5 read as an `int64_t` was 281474976710656. It now throws
+  `error::field_type_mismatch`, which names the column and its type; so does an array for the type of its elements. Cast the
+  column in the query (`sum(n)::bigint`), or read it as the type it has. `readme/types.md` lists the columns each type reads.
+  `std::string` and the vectors of octets still read any column's octets, a `qb::uuid` a `bytea` of sixteen, a `qb::json` one
+  that holds its text. `error::field_type_mismatch` is an `error::client_error` now: what 3.3.0 threw for a `float` or a
+  `double` asked of a column that is no number is still caught.
+
+- **A `time` is read as a `qb::time_of_day`, a `timetz` as a `qb::time_of_day_tz`, neither as the other (Huly QB-1284).** From
+  `query()`, 3.3.0 dropped the offset of a `timetz` read as a `time_of_day`, and gave a `time` read as a `time_of_day_tz` the
+  offset 0. From a prepared statement the first was a wrong time, and the second midnight. Both throw now:
+  `error::client_error` from a text, `error::field_type_mismatch` from a binary column. Cast it in the query (`t::time`,
+  `t::timetz`).
+
+- **Every integer type reads every integer column (Huly QB-1284).** `int` alone did. An `int4` read as an `int64_t` threw
+  `Buffer too small for bigint`, and read as a `short` it gave its two high octets. The value is now read whole, and a value
+  the type cannot hold throws `std::runtime_error`. The elements of an array follow, and a `std::vector<double>` or
+  `std::vector<float>` reads an array of any number.
+
+- **`query(sql, args...)` reads its arguments when it is called (Huly QB-1284).** Its task kept references to them and read them
+  when it was first resumed. A task kept, spawned or returned from a function sent the value of an object that had changed or
+  ended. The task now owns the values, as every other form does. A conversion that throws throws from the call. Awaited in the
+  expression that makes it, nothing changes.
+
 - **A time of day reads as PostgreSQL reads it (Huly QB-1284).** In a `time`, `timetz` or timestamp text, a fraction of
   seven to nine digits is rounded to the microsecond (`12:00:00.123456789` was 12:02:03.456789). A negative field, a
   minute past 59, a second past 60 and a time past `24:00:00` throw `error::client_error`: `25:00:00` and `-1:00:00`

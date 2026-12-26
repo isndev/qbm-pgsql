@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:486-623, src/qbm/pgsql/transaction.h:1258-1314 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:486-623, src/qbm/pgsql/transaction.h:1262-1318 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -394,7 +394,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1207-1235, src/qbm/pgsql/commands.h:688-719,893-935 -->
+<!-- src: src/qbm/pgsql/transaction.h:1211-1239, src/qbm/pgsql/commands.h:688-719,893-935 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -423,7 +423,7 @@ failed statement is the handshake's (Huly QB-1283).
 
 ## The coroutine transaction block
 
-<!-- src: src/qbm/pgsql/commands.h:1919-1997, tests/integration/api/coro-api.cpp:250-274 -->
+<!-- src: src/qbm/pgsql/commands.h:1924-2002, tests/integration/api/coro-api.cpp:250-274 -->
 
 The coroutine path is imperative: `begin` / `execute` / `commit` (or `rollback`) are explicit, and you branch on `ok()`.
 
@@ -596,7 +596,7 @@ it has no effect on autocommit statements run outside a block.
 
 ## Savepoints
 
-<!-- src: src/qbm/pgsql/commands.h:1275-1296, src/qbm/pgsql/commands.h:1991-2017, src/qbm/pgsql/commands.h:251-521 -->
+<!-- src: src/qbm/pgsql/commands.h:1275-1296, src/qbm/pgsql/commands.h:1996-2022, src/qbm/pgsql/commands.h:251-521 -->
 
 **Callback — open a savepoint sub-block:**
 
@@ -635,7 +635,7 @@ else
 **Name validation.** The coroutine `savepoint`, `release_savepoint`, and `rollback_savepoint` reject names that are
 empty, longer than 63 characters, or contain anything other than alphanumerics and underscore
 (`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1715-1724`). An invalid name returns a
-pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:1991-2017`).
+pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:1996-2022`).
 This pre-check is defense-in-depth on top of the identifier quoting above: even the callback path, which does *not*
 pre-validate, cannot be made to inject SQL because the name is always quoted into a single literal identifier.
 
@@ -688,7 +688,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1180-1205, src/qbm/pgsql/commands.h:1706-1714, src/qbm/pgsql/queries.h:622-655 -->
+<!-- src: src/qbm/pgsql/transaction.h:1184-1209, src/qbm/pgsql/commands.h:1706-1714, src/qbm/pgsql/queries.h:622-655 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -723,7 +723,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:959-1023; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:402-419,5407-5412,6943-7262 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:963-1027; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:402-419,5407-5412,6943-7262 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -736,7 +736,7 @@ The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local 
 `code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds
 a null byte is refused the same way, by its name and the byte's place; so is the channel of a `listen` or an `unlisten`.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2050-2052 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2055-2057 -->
 
 ```cpp
 // Callback

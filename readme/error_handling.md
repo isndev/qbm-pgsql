@@ -82,7 +82,7 @@ flowchart TD
     DE --> CL["client_error"]
     DE --> VN["value_is_null"]
     VN --> FN["field_is_null"]
-    DE --> FT["field_type_mismatch"]
+    CL --> FT["field_type_mismatch"]
 ```
 
 | Type                             | Role                                                                                                                                       |
@@ -93,7 +93,7 @@ flowchart TD
 | `transaction_closed`             | A `query_error` subclass thrown when you operate on a finished transaction.                                                                |
 | `client_error`                   | A user-supplied callback threw, or the connection dropped. Wraps the original message.                                                     |
 | `value_is_null`, `field_is_null` | Result extraction hit a NULL field with a non-`std::optional` target. Not a server error.                                                  |
-| `field_type_mismatch`            | Result extraction could not convert a field to the requested C++ type. Not a server error.                                                 |
+| `field_type_mismatch`            | Result extraction could not convert a field to the requested C++ type. A `client_error`; not a server error.                               |
 
 `field_is_null` derives from `value_is_null`, which derives from `db_error`; both are field-decode failures, not wire
 failures. See [results.md](./results.md) for how `as<T>()` raises them and how `std::optional<T>` avoids `value_is_null`
