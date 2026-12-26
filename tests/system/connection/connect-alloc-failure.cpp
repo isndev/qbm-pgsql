@@ -25,7 +25,6 @@
 #include <new>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 #include <qb/io/async.h>
@@ -81,9 +80,9 @@ class Backend {
         const auto append = [&out](Octets const &more) {
             out.insert(out.end(), more.begin(), more.end());
         };
-        const auto text = [](Octets &to, std::string_view said) {
-            to.insert(to.end(), said.begin(), said.end());
-            to.push_back(0);
+        // A message's octets from a literal, its last one the text's terminator.
+        const auto text = []<std::size_t N>(char const(&said)[N]) {
+            return Octets(said, said + N);
         };
         Octets authenticated, key;
         put_i32(authenticated, 0);
@@ -100,11 +99,9 @@ class Backend {
                 continue;
             if (ready < 0 || !read_typed(client, 'Q', body))
                 return;
-            Octets tag, notify;
-            text(tag, "LISTEN");
-            put_i32(notify, 1);
-            text(notify, "news");
-            text(notify, "a payload no string holds in place, whatever the library");
+            const Octets tag = text("LISTEN");
+            const Octets notify =
+                text("\0\0\0\1news\0a payload no string holds in place, whatever the library"); // from the backend of process 1
             out.clear();
             append(backend_msg('C', tag));
             append(backend_msg('A', notify));
