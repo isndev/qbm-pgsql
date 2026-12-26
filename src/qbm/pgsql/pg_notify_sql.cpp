@@ -10,6 +10,7 @@
  * @ingroup Pgsql
  */
 #include "./pg_notify_sql.h"
+#include "./protocol.h"
 
 namespace qb::pg::detail {
 
@@ -47,10 +48,23 @@ quote_notify_string_literal(std::string_view s) {
     }
 }
 
+namespace {
+
+/// Refuses a text the statement would quote where it holds a null byte, by what the caller gave it as (Huly QB-1284): the
+/// statement is one text of the protocol, which a null byte ends.
+void
+refuse_null_byte(std::string_view text, std::string_view what) {
+    if (const auto refusal = message::null_byte_in(text, what); !refusal.empty()) [[unlikely]]
+        throw error::client_error{refusal};
+}
+
+} // namespace
+
 std::string
 build_listen_sql(std::string_view channel) {
     if (channel.empty())
         throw error::client_error{"LISTEN channel name cannot be empty"};
+    refuse_null_byte(channel, "the LISTEN channel name");
     return std::string("LISTEN ") + quote_notify_identifier(channel);
 }
 
@@ -58,6 +72,7 @@ std::string
 build_unlisten_sql(std::string_view channel) {
     if (channel.empty())
         throw error::client_error{"UNLISTEN channel name cannot be empty"};
+    refuse_null_byte(channel, "the UNLISTEN channel name");
     return std::string("UNLISTEN ") + quote_notify_identifier(channel);
 }
 
@@ -67,6 +82,8 @@ build_notify_sql(std::string_view channel, std::string_view payload) {
         throw error::client_error{"NOTIFY channel name cannot be empty"};
     if (payload.size() >= notify_payload_max_bytes)
         throw error::client_error{"NOTIFY payload exceeds maximum length"};
+    refuse_null_byte(channel, "the NOTIFY channel name");
+    refuse_null_byte(payload, "the NOTIFY payload");
     std::string sql = std::string("NOTIFY ") + quote_notify_identifier(channel);
     if (!payload.empty())
         sql.append(", ").append(quote_notify_string_literal(payload));

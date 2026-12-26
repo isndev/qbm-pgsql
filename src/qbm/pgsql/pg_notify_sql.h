@@ -54,7 +54,7 @@ inline constexpr std::size_t notify_payload_max_bytes = 8000;
  *
  * @param channel Channel name to listen on; quoted as an identifier.
  * @return The complete `LISTEN "<channel>"` statement.
- * @throws error::client_error if @p channel is empty.
+ * @throws error::client_error if @p channel is empty or holds a null byte.
  */
 [[nodiscard]] std::string build_listen_sql(std::string_view channel);
 
@@ -63,7 +63,7 @@ inline constexpr std::size_t notify_payload_max_bytes = 8000;
  *
  * @param channel Channel name to stop listening on; quoted as an identifier.
  * @return The complete `UNLISTEN "<channel>"` statement.
- * @throws error::client_error if @p channel is empty.
+ * @throws error::client_error if @p channel is empty or holds a null byte.
  */
 [[nodiscard]] std::string build_unlisten_sql(std::string_view channel);
 
@@ -86,8 +86,8 @@ build_unlisten_all_sql() {
  * @param channel Channel name to notify; quoted as an identifier.
  * @param payload Optional payload; omitted from the statement when empty.
  * @return The complete `NOTIFY "<channel>"[, $tag$<payload>$tag$]` statement.
- * @throws error::client_error if @p channel is empty, or if @p payload has
- *         ::notify_payload_max_bytes bytes or more.
+ * @throws error::client_error if @p channel is empty, if @p payload has
+ *         ::notify_payload_max_bytes bytes or more, or if either holds a null byte.
  */
 [[nodiscard]] std::string build_notify_sql(std::string_view channel, std::string_view payload);
 

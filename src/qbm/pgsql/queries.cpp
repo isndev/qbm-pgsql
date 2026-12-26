@@ -205,7 +205,7 @@ close_evicted_statements_before(PreparedStorage &storage, message &&tail, std::s
     const auto               close_of = [](std::string const &name) {
         message close(close_tag);
         close.write('S');
-        close.write(name);
+        close.write(name, "the statement's name");
         return close;
     };
     if (first == nullptr) {
@@ -227,10 +227,20 @@ close_evicted_statements_before(PreparedStorage &storage, message &&tail, std::s
 }
 
 message
+savepoint_message(std::string verb, std::string const &name) {
+    constexpr auto what = "the savepoint's name";
+    if (const auto refusal = message::null_byte_in(name, what); !refusal.empty()) [[unlikely]]
+        throw error::client_error{refusal};
+    message m(query_tag);
+    m.write(std::move(verb) + pg_quote_identifier(name), what);
+    return m;
+}
+
+message
 parse_describe_sync(PreparedQuery const &query) {
     message cmd(parse_tag);
-    cmd.write(query.name);
-    cmd.write(query.expression);
+    cmd.write(query.name, "the statement's name");
+    cmd.write(query.expression, "the statement");
     cmd.write((smallint) query.param_types.size());
     for (auto oid_val : query.param_types) {
         cmd.write(static_cast<integer>(oid_val));
@@ -238,7 +248,7 @@ parse_describe_sync(PreparedQuery const &query) {
 
     message describe(describe_tag);
     describe.write('S');
-    describe.write(query.name);
+    describe.write(query.name, "the statement's name");
     cmd.pack(describe);
     cmd.pack(message(sync_tag));
 
@@ -249,7 +259,7 @@ message
 reprepare_statement(PreparedStorage &storage, PreparedQuery const &query) {
     message close(close_tag);
     close.write('S');
-    close.write(query.name);
+    close.write(query.name, "the statement's name");
     close.pack(parse_describe_sync(query));
     if (storage.has_pending_close())
         return close_evicted_statements_before(storage, std::move(close));

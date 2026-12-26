@@ -26,6 +26,7 @@
 #include <functional>
 #include <iosfwd>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <string_view>
@@ -341,19 +342,33 @@ public:
     void write(integer);
 
     /**
+     * Write a text the protocol ends with a null byte, and that byte (Huly QB-1284).
+     * @param text the text
+     * @param what what it is, for the refusal: "the query", "the statement's name"
+     * @throw error::client_error naming it: `null_byte_in()`, or more bytes than the message's length can say. Nothing is
+     *        written then
+     */
+    void write(std::string_view text, char const *what);
+
+    /**
      * Write a string to the message buffer.
      * Includes terminating '\0'
      * @param s the string
      */
-    void write(std::string const &);
+    void
+    write(std::string const &s) {
+        write(s, "a text of the message");
+    }
 
     /**
      * Write a string view to the message buffer as RAW bytes (no terminating '\0',
      * unlike write(std::string const&)). Use for length-prefixed or opaque payloads
      * such as SASL data and COPY `CopyData`.
      * @param s the bytes to append
+     * @param what what they are, for the refusal
+     * @throw error::client_error naming them, when they are more than the message's length can say; nothing is written then
      */
-    void write_sv(std::string_view const &);
+    void write_sv(std::string_view s, char const *what = "the data");
 
     /**
      * Pack another message into this one.
@@ -373,11 +388,22 @@ public:
      */
     static tag_set_type const &backend_tags();
 
+    /**
+     * @brief Why a message cannot carry @p text where the protocol ends a text with a null byte -- it holds one --, naming it
+     *        by @p what and saying where; empty when it can.
+     */
+    [[nodiscard]] static std::string null_byte_in(std::string_view text, std::string_view what);
+
 private:
     template <typename IO_>
     friend class qb::protocol::pgsql;
 
     static constexpr std::size_t initial_capacity = 256;
+    /// What the length field of a message can say: a signed 32-bit count of the bytes after its tag.
+    static constexpr std::size_t max_length = std::numeric_limits<integer>::max();
+
+    /// Throws when `more` bytes would take the message past `max_length`, naming them.
+    void check_room(std::size_t more, char const *what) const;
 
     // The framer validated the header. Own the available prefix, which may be the whole frame.
     message(const char *first, const char *last)

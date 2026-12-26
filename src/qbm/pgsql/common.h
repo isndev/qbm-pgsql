@@ -271,7 +271,8 @@ struct connection_options {
      * is refused, as a `?` in the host and port or inside the brackets is, and a host with no [database] after it, or a
      * [database] with no `]`. White space before the `]` is stripped, as through 3.3.0. A string has
      * no escaping: the user cannot carry `:`, `@`, `[`; the password `@`, `[`; the database `]`, `=`, `?`; none white
-     * space -- the struct's fields carry any byte.
+     * space -- the struct's fields carry any byte, but a null one in the user, the database, or a password the server asks
+     * for as text: the connection is refused then, naming it, before it is sent (Huly QB-1284).
      *
      * @param connstr The connection string to parse
      * @return A populated connection_options structure

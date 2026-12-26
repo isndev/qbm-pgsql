@@ -599,7 +599,7 @@ roll back to it, or release it aborts the outer block. The `name` is **quoted as
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
 simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
-<!-- src: src/qbm/pgsql/commands.h:360-397,485-511, src/qbm/pgsql/transaction.cpp:157-172, src/qbm/pgsql/queries.h:744-761,799-802,842-845,885-888 -->
+<!-- src: src/qbm/pgsql/commands.h:360-397,485-511, src/qbm/pgsql/transaction.cpp:157-172, src/qbm/pgsql/queries.h:746-763,805-808,846-849,887-890, src/qbm/pgsql/queries.cpp:229-237 -->
 
 **Coroutine — explicit control:**
 
@@ -627,7 +627,7 @@ on the fluent path.
 
 ## Isolation and transaction modes
 
-<!-- src: src/qbm/pgsql/common.h:297-365, src/qbm/pgsql/common.cpp:103-128 -->
+<!-- src: src/qbm/pgsql/common.h:298-366, src/qbm/pgsql/common.cpp:103-128 -->
 
 `qb::pg::transaction_mode` selects the isolation level and access flags rendered into the `BEGIN` statement:
 
@@ -668,7 +668,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1179-1204, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:620-653 -->
+<!-- src: src/qbm/pgsql/transaction.h:1179-1204, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:622-655 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -703,7 +703,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:958-1022; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:401-418,5218-5223,6745-7064 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:958-1022; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:401-418,5247-5252,6779-7098 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -713,9 +713,10 @@ Backslashes and quotes stay literal under either `standard_conforming_strings` s
 connection to publish, not a connection dedicated to consuming. An empty payload omits the payload clause; payloads
 with `notify_payload_max_bytes` (8000) bytes or more are rejected locally with a `client_error` before SQL is queued.
 The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local error uses the existing
-`code == "00000"` and does not publish a notification or make the connection unusable.
+`code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds
+a null byte is refused the same way, by its name and the byte's place; so is the channel of a `listen` or an `unlisten`.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:65-74; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1620-1638,2041-2043 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1620-1638,2041-2043 -->
 
 ```cpp
 // Callback
@@ -798,7 +799,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6478`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6512`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

@@ -20,6 +20,12 @@
 
 namespace qb::pg::detail {
 
+void
+ParamSerializer::throw_too_long() const {
+    throw std::length_error("pgsql: parameter $" + std::to_string(param_types_.size())
+                            + " is longer than a PostgreSQL message can say (2 GiB)");
+}
+
 // checked_param_length(...) is the shared length-prefix guard defined in pg_types.h (qb::pg scope,
 // found here via enclosing-namespace lookup) — used at every var-length write so the invariant holds
 // uniformly across the param serializer AND the TypeConverter binary encoders.

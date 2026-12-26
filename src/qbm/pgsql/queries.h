@@ -511,6 +511,8 @@ public:
      * @brief Gets the PostgreSQL protocol message for the query
      *
      * @return message Message to send to the server
+     * @throw error::client_error when no message can say the query -- a null byte in one of its texts, more bytes than a
+     *        length field counts --: the query fails with it, and nothing is sent (Huly QB-1284)
      */
     virtual message get() const = 0;
 
@@ -766,6 +768,10 @@ pg_quote_identifier(std::string const &ident) {
     return out;
 }
 
+/// The simple query made of @p verb and a savepoint's name.
+/// @throw error::client_error for a name that holds a null byte, which no text of a message can (Huly QB-1284)
+[[nodiscard]] message savepoint_message(std::string verb, std::string const &name);
+
 /**
  * @brief Query for creating a savepoint
  *
@@ -798,9 +804,7 @@ public:
     message
     get() const final {
         QB_LOG_DEBUG("[pgsql] Send SAVEPOINT " << _name);
-        message m(query_tag);
-        m.write("savepoint " + pg_quote_identifier(_name));
-        return m;
+        return savepoint_message("savepoint ", _name);
     }
 
     [[nodiscard]] query_info
@@ -841,9 +845,7 @@ public:
     message
     get() const final {
         QB_LOG_DEBUG("[pgsql] Send RELEASE SAVEPOINT " << _name);
-        message m(query_tag);
-        m.write("release savepoint " + pg_quote_identifier(_name));
-        return m;
+        return savepoint_message("release savepoint ", _name);
     }
 
     [[nodiscard]] query_info
@@ -884,9 +886,7 @@ public:
     message
     get() const final {
         QB_LOG_DEBUG("[pgsql] Send ROLLBACK TO SAVEPOINT " << _name);
-        message m(query_tag);
-        m.write("rollback to savepoint " + pg_quote_identifier(_name));
-        return m;
+        return savepoint_message("rollback to savepoint ", _name);
     }
 
     [[nodiscard]] query_info
@@ -928,7 +928,7 @@ public:
     get() const final {
         QB_LOG_DEBUG("[pgsql] Send QUERY \"" << _expression << "\"");
         message m(query_tag);
-        m.write(_expression);
+        m.write(_expression, "the query");
 
         return m;
     }
@@ -1065,7 +1065,7 @@ private:
         cmd.write("");
 
         // 2. Prepared statement name
-        cmd.write(query.name);
+        cmd.write(query.name, "the statement's name");
 
         // 3. Parameter format codes (PostgreSQL Bind message)
         // 0 = no parameters or all default (text); 1 = single code applies to every
@@ -1093,8 +1093,7 @@ private:
                     QB_LOG_WARN("[pgsql] Bind: param_count=" << param_count << " but serialized payload is empty");
                 }
                 // Copy the raw data
-                auto out = cmd.output();
-                std::copy(data, data + data_size, out);
+                cmd.write_sv({reinterpret_cast<char const *>(data), data_size}, "the parameters");
             } else {
                 QB_LOG_WARN("[pgsql] Bind: param_count=" << param_count << " but parameter buffer missing payload");
             }

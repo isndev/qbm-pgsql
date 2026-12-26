@@ -533,6 +533,65 @@ TEST(ProtocolMessage, BufferEncodesLengthMatchingSize) {
     EXPECT_EQ(static_cast<size_t>(m.length()), m.size());
 }
 
+// A text the protocol ends with a null byte cannot hold one: the refusal names the text and says where, and leaves the message
+// as it was (Huly QB-1284).
+TEST(ProtocolMessage, ATextThatHoldsANullByteIsRefusedByName) {
+    message m(query_tag);
+    for (std::size_t at : {0u, 3u, 7u}) {
+        std::string text = "SELECT 1";
+        text[at]         = '\0';
+        try {
+            m.write(text, "the query");
+            FAIL() << "written, with a null byte at " << at;
+        } catch (error::client_error const &e) {
+            EXPECT_EQ(std::string{e.what()}, "the query holds a null byte, at offset " + std::to_string(at) + ": PostgreSQL ends a text there");
+        }
+        EXPECT_THROW(m.write(text), error::client_error);
+        EXPECT_EQ(m.size(), 4u) << "nothing of it is written";
+    }
+    m.write("SELECT 1", "the query");
+    m.write_sv(std::string_view("\0\1", 2)); // bytes, not a text
+    EXPECT_EQ(m.size(), 4u + 9u + 2u);
+}
+
+// What a message's length cannot say is refused before a byte of it is read: these views claim more than their one byte.
+TEST(ProtocolMessage, MoreBytesThanTheLengthCanSayAreRefusedByName) {
+    static_assert(sizeof(std::size_t) == 8);
+    constexpr std::size_t most = 0x7FFFFFFF;
+    message               m(query_tag); // 4 bytes: the length itself
+    const char            byte    = 'x';
+    const auto            refusal = [&](auto &&write) -> std::string {
+        try {
+            write();
+        } catch (error::client_error const &e) {
+            return e.what();
+        }
+        return "written";
+    };
+    EXPECT_EQ(refusal([&] { m.write(std::string_view(&byte, most - 4), "the query"); }).rfind("the query: ", 0), 0u);
+    EXPECT_EQ(refusal([&] { m.write(std::string_view(&byte, most * 3), "the query"); }).rfind("the query: ", 0), 0u);
+    EXPECT_EQ(refusal([&] { m.write_sv(std::string_view(&byte, most - 3), "the parameters"); }).rfind("the parameters: ", 0), 0u);
+    EXPECT_EQ(m.size(), 4u);
+}
+
+// The value no length field can say is named by the number its statement gives it, whatever comes before and after it.
+TEST(ProtocolMessage, AParameterTooLongForItsLengthIsNamedByItsNumber) {
+    const char             byte = 'x';
+    const std::string_view endless(&byte, std::size_t{1} << 31);
+    const auto             refusal = [](auto &&...values) -> std::string {
+        try {
+            QueryParams params{std::forward<decltype(values)>(values)...};
+        } catch (std::length_error const &e) {
+            return e.what();
+        }
+        return "bound";
+    };
+    EXPECT_NE(refusal(endless).find("parameter $1 "), std::string::npos) << refusal(endless);
+    EXPECT_NE(refusal(1, std::string("two"), endless, 4).find("parameter $3 "), std::string::npos);
+    EXPECT_NE(refusal(std::vector<std::string>{"a", "b"}, endless).find("parameter $3 "), std::string::npos)
+        << "each text of the vector is one";
+}
+
 TEST(ProtocolMessage, DiscardRemainingSkipsRestOfPayload) {
     message m(query_tag);
     m.write(std::string("ab"));

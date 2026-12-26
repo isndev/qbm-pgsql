@@ -2059,12 +2059,22 @@ private:
     }
 
     /// One attempt: the transport, then the handshake on the new link.
-    /// channel_binding, ssl_verify and require_auth, validated before anything is sent: a value libpq does not take, a
-    /// mixed or repeated require_auth list, channel_binding=require or ssl_verify=full on a link that is not TLS -- a
-    /// refusal that names the option and its value, terminal like the server's (Huly QB-1283). Kept for the handshake
-    /// when valid.
+    /// The texts of the StartupMessage, channel_binding, ssl_verify and require_auth, validated before anything is sent: a
+    /// null byte in the user, the database or a startup option (Huly QB-1284), a value libpq does not take, a mixed or
+    /// repeated require_auth list, channel_binding=require or ssl_verify=full on a link that is not TLS -- a refusal that
+    /// names the option and its value, terminal like the server's (Huly QB-1283). Kept for the handshake when valid.
     [[nodiscard]] std::optional<error::db_error>
-    auth_options_refusal_() {
+    options_refusal_() {
+        std::string unsendable = message::null_byte_in(conn_opts_.user, "the user");
+        if (unsendable.empty())
+            unsendable = message::null_byte_in(conn_opts_.database, "the database");
+        for (auto option = client_opts_.begin(); unsendable.empty() && option != client_opts_.end(); ++option) {
+            unsendable = message::null_byte_in(option->first, "the name of a startup option");
+            if (unsendable.empty())
+                unsendable = message::null_byte_in(option->second, "the startup option " + option->first);
+        }
+        if (!unsendable.empty())
+            return error::connection_error{unsendable};
         switch (conn_opts_.channel_binding) {
             case binding_mode::disable:
             case binding_mode::prefer:
@@ -2194,7 +2204,7 @@ private:
 
     qb::io::async::task<attempt_outcome>
     attempt_(qb::duration limit, liveness alive, std::uint64_t epoch) {
-        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
+        if (auto refusal = options_refusal_()) [[unlikely]] {
             QB_LOG_CRIT("[pgsql] " << refusal->what());
             _refusal = *refusal; // nothing is sent: terminal, as the server's refusal (Huly QB-1283)
             co_return attempt_outcome::refused;
@@ -2416,7 +2426,7 @@ private:
                 co_return attempt_outcome::cancelled; // superseded while it waited: the call that did it owns the state
             held = !in_time && !link_installable_();
         }
-        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
+        if (auto refusal = options_refusal_()) [[unlikely]] {
             QB_LOG_CRIT("[pgsql] " << refusal->what());
             _refusal = *refusal; // nothing is sent on the given transport, which its holder closes (Huly QB-1283)
             co_return attempt_outcome::refused;
@@ -2477,7 +2487,7 @@ private:
     void
     create_startup_message(message &m) {
         m.write(PROTOCOL_VERSION);
-        // Startup packet: null-terminated name=value pairs (PostgreSQL wire protocol).
+        // Startup packet: null-terminated name=value pairs (PostgreSQL wire protocol), read by options_refusal_() first.
         // write(std::string) appends the required '\0' terminator; write_sv does not.
         m.write(std::string(options::USER));
         m.write(conn_opts_.user);
@@ -2833,6 +2843,7 @@ private:
                 }
                 // Marked sent once its message is made: what throws there leaves the statement to the call that queued it,
                 // which takes it back (push_threw_()) (Huly QB-1283).
+                std::optional<error::client_error> refusal; // told once out of the handler: its callback may start anything
                 try {
                     const auto msg = _current_query->get();
                     _query_sent_at = clock_now();
@@ -2843,48 +2854,13 @@ private:
                     if (!_query_sent)
                         tell_unsent_end_();
                     throw;
+                } catch (error::client_error const &why) { // no message can say it (Huly QB-1284)
+                    refusal.emplace(why);
                 }
+                return refuse_current_query_(*refusal);
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
-                // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
-                // Made before anything is told: what throws there is memory refused, not the callback.
-                const error::client_error refusal{"query couldn't be processed check logs for more infos"};
-                // A callback that THROWS, called from execute(): the queue goes on as if it had returned, then the
-                // exception reaches the caller -- it left `_ready_for_query` false on a live session, and every later
-                // query waited for a ReadyForQuery no query had asked for. A second refusal reached as the queue goes
-                // on, whose callback throws too: that later exception is the one the caller gets. Under a handler of
-                // the read dispatch of this connection -- whoever called execute() under it -- nothing more is SENT
-                // from here: the exception leaves at once, the session left ready to send (nothing was dispatched).
-                // Where it reaches qb-io it ends the link, whose loss fails the queue; a handler that contains it
-                // (on_notify, on_notice) returns to a session that goes on, and on(message) then gives the queue its
-                // next step, containing what a refusal reached there throws (QB-1283).
-                std::exception_ptr thrown;
-                try {
-                    on_error_query(refusal);
-                } catch (...) {
-                    if (_dispatching != dispatch_state::off) {
-                        _ready_for_query = _session_live;
-                        _dispatching     = dispatch_state::refused;
-                        throw;
-                    }
-                    thrown = std::current_exception();
-                }
-                bool dispatched = false;
-                if (_session_live) {
-                    try {
-                        dispatched = process_query(_current_command);
-                    } catch (...) {
-                        // What it queued could not be sent: told to it (go_on_()), and the callback's exception is the caller's.
-                        if (!thrown || !hook_go_on(hook_key{}))
-                            throw;
-                        dispatched = true; // or the session is ready already
-                    }
-                    if (!dispatched && _session_live)
-                        _ready_for_query = true;
-                }
-                if (thrown) [[unlikely]]
-                    std::rethrow_exception(thrown);
-                return dispatched;
+                return refuse_current_query_(error::client_error{"query couldn't be processed check logs for more infos"});
             }
         } else if (_current_command->_parent) {
             auto next_cmd = _current_command->_parent;
@@ -2917,6 +2893,52 @@ private:
             return process_query(next_cmd);
         }
         return false;
+    }
+
+    /**
+     * @brief The query at hand is not sent: its error callback is told why, and the queue goes on.
+     * @param refusal The reason: a value of the caller's, never error() itself, which a disconnect() the callback makes
+     *        rewrites (QB-1283). Made before anything is told: what throws there is memory refused, not the callback.
+     * @return as process_query()
+     */
+    QB_NOINLINE QB_COLD bool
+    refuse_current_query_(error::client_error const &refusal) {
+        // A callback that THROWS, called from execute(): the queue goes on as if it had returned, then the
+        // exception reaches the caller -- it left `_ready_for_query` false on a live session, and every later
+        // query waited for a ReadyForQuery no query had asked for. A second refusal reached as the queue goes
+        // on, whose callback throws too: that later exception is the one the caller gets. Under a handler of
+        // the read dispatch of this connection -- whoever called execute() under it -- nothing more is SENT
+        // from here: the exception leaves at once, the session left ready to send (nothing was dispatched).
+        // Where it reaches qb-io it ends the link, whose loss fails the queue; a handler that contains it
+        // (on_notify, on_notice) returns to a session that goes on, and on(message) then gives the queue its
+        // next step, containing what a refusal reached there throws (QB-1283).
+        std::exception_ptr thrown;
+        try {
+            on_error_query(refusal);
+        } catch (...) {
+            if (_dispatching != dispatch_state::off) {
+                _ready_for_query = _session_live;
+                _dispatching     = dispatch_state::refused;
+                throw;
+            }
+            thrown = std::current_exception();
+        }
+        bool dispatched = false;
+        if (_session_live) {
+            try {
+                dispatched = process_query(_current_command);
+            } catch (...) {
+                // What it queued could not be sent: told to it (go_on_()), and the callback's exception is the caller's.
+                if (!thrown || !hook_go_on(hook_key{}))
+                    throw;
+                dispatched = true; // or the session is ready already
+            }
+            if (!dispatched && _session_live)
+                _ready_for_query = true;
+        }
+        if (thrown) [[unlikely]]
+            std::rethrow_exception(thrown);
+        return dispatched;
     }
 
     // A closing query whose bytes cannot be made has no caller left. Tell it before the link ends (Huly QB-1284).
@@ -3054,7 +3076,7 @@ private:
         }
     }
 
-    /// channel_binding and require_auth as connect() validated them (auth_options_refusal_()) (Huly QB-1283).
+    /// channel_binding and require_auth as connect() validated them (options_refusal_()) (Huly QB-1283).
     using binding_mode = qb::pg::channel_binding_mode;
     enum auth_method : std::uint8_t {
         method_password = qb::pg::detail::auth_password,
@@ -3323,6 +3345,12 @@ public:
             } break;
             case Cleartext: {
                 QB_LOG_INFO("[pgsql] Clear text authentication requested");
+                // Sent as a text: no attempt can send one that holds a null byte (Huly QB-1284).
+                if (const auto unsendable = message::null_byte_in(conn_opts_.password, "the password"); !unsendable.empty()) {
+                    QB_LOG_CRIT("[pgsql] " << unsendable);
+                    refuse_startup_(error::connection_error{unsendable});
+                    break;
+                }
                 message pm(password_message_tag);
                 pm.write(conn_opts_.password);
 
@@ -5188,7 +5216,8 @@ public:
      * Must be called BEFORE `connect()` — the option set is serialized at handshake time. Only
      * GUCs settable as startup parameters are valid (server-reported read-only parameters such as
      * `server_version` are NOT echoed back; see @ref on_parameter_status). Returns `*this` for
-     * chaining. The value is sent verbatim; the caller is responsible for a valid GUC value.
+     * chaining. The value is sent verbatim; the caller is responsible for a valid GUC value. A name or a value that holds a
+     * null byte, which would end it there, refuses the connection (Huly QB-1284).
      */
     Database &
     set_startup_option(std::string key, std::string value) {
@@ -5756,7 +5785,8 @@ public:
      * @param batch_size Rows per `FETCH` (clamped to ≥ 1).
      * @param on_row     Invoked per row with a `row` view valid only during the call.
      * @return `Reply<void>` — `ok()` once the whole result streamed, else the server error, the client's 34000 when the
-     *         stream's block ended before it, or -- the connection down -- the refusal every statement gets then.
+     *         stream's block ended before it, or -- the connection down -- the refusal every statement gets then. A @p sql
+     *         that holds a null byte is refused with a `client_error`, and nothing is sent (Huly QB-1284).
      *
      * @code
      * std::uint64_t n = 0;
@@ -5768,6 +5798,10 @@ public:
     query_stream(std::string sql, std::size_t batch_size, RowFn on_row) {
         if (batch_size == 0)
             batch_size = 1;
+        // The caller's text, read before a block is opened for it: its DECLARE could not be sent, and would count the
+        // offset from its own first letter (Huly QB-1284).
+        if (const auto unsendable = message::null_byte_in(sql, "the query"); !unsendable.empty()) [[unlikely]]
+            co_return qb::pg::Reply<void>::failure(error::client_error{unsendable});
 
         // What the frame reads after a resumption is held by value: the connection's liveness, the streams' shared state.
         // A frame resumed after its connection's destruction touches nothing of it and is told the refusal every statement

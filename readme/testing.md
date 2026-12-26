@@ -44,7 +44,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-118,120-232 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-118,120-236 -->
 
 ### How a missing server is handled
 
@@ -118,7 +118,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` and `auth-exchange` have `REQUIRES ssl`, and `connection-ssl`
 is registered inside `if (QB_HAS_SSL)` with the same gate. They need what exists only with OpenSSL: the
-`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:124,178,230-231 -->).
+`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:124,182,234-235 -->).
 
 ## Configuring the server
 

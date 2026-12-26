@@ -153,6 +153,7 @@ message::const_range
 message::buffer() const {
     if (!packed_) {
         // Encode length of message
+        check_room(0, "the message"); // the counts and the codes written beside what was checked as it came
         integer len = size();
         // OPTIMIZED: Use endian utility for direct write (P0-14 fix)
         integer network_len = qb::endian::to_big_endian(len);
@@ -469,31 +470,36 @@ message::write(integer v) {
     write_int(payload, v);
 }
 
-/**
- * @brief Write a string to the message buffer
- *
- * Writes the string including terminating '\0'.
- *
- * @param s The string to write
- */
+std::string
+message::null_byte_in(std::string_view text, std::string_view what) {
+    const auto at = text.find('\0');
+    if (at == std::string_view::npos) [[likely]]
+        return {};
+    return std::string{what} + " holds a null byte, at offset " + std::to_string(at) + ": PostgreSQL ends a text there";
+}
+
 void
-message::write(std::string const &s) {
-    // Copy string directly instead of using protocol_write
-    std::copy(s.begin(), s.end(), std::back_inserter(payload));
+message::check_room(std::size_t more, char const *what) const {
+    if (size() > max_length || more > max_length - size()) [[unlikely]]
+        throw error::client_error{
+            std::string{what} + ": " + std::to_string(size() + more) + " bytes, more than a PostgreSQL message can say (2 GiB)"
+        };
+}
+
+void
+message::write(std::string_view text, char const *what) {
+    check_room(text.size() + 1, what);
+    if (const auto refusal = null_byte_in(text, what); !refusal.empty()) [[unlikely]]
+        throw error::client_error{refusal};
+    payload.reserve(payload.size() + text.size() + 1);
+    payload.insert(payload.end(), text.begin(), text.end());
     payload.push_back(0);
 }
 
-/**
- * @brief Write a string view to the message buffer
- *
- * Note: Does not add null terminator.
- *
- * @param s The string view to write
- */
 void
-message::write_sv(std::string_view const &s) {
-    // Copy string view directly instead of using protocol_write
-    std::copy(s.begin(), s.end(), std::back_inserter(payload));
+message::write_sv(std::string_view s, char const *what) {
+    check_room(s.size(), what);
+    payload.insert(payload.end(), s.begin(), s.end());
 }
 
 /**

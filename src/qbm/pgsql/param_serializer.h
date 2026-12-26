@@ -451,7 +451,11 @@ public:
         params_buffer_.resize(sizeof(smallint));
 
         if constexpr (expected_count > 0) {
-            (add_param(std::forward<Args>(args)), ...);
+            try {
+                (add_param(std::forward<Args>(args)), ...);
+            } catch (std::length_error const &) {
+                throw_too_long(); // each parameter's type is recorded before its value: the last one is the one
+            }
         }
 
         // Write the actual parameter count (may differ from expected when
@@ -462,6 +466,9 @@ public:
     }
 
 private:
+    /// The parameter whose value no length field can say, by the number the statement gives it (Huly QB-1284).
+    [[noreturn]] void throw_too_long() const;
+
     std::vector<byte>    params_buffer_;
     std::vector<integer> param_types_;
 

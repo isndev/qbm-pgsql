@@ -256,6 +256,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A text that holds a null byte is refused before it is sent, by its name (Huly QB-1284).** PostgreSQL's protocol ends a
+  text with a null byte: a query, the name of a statement or of a savepoint, a channel, a payload or a text of the startup
+  that holds one cannot be said, and 3.3.0 sent it as it was. It now fails its own operation with a `client_error` that says
+  which text and where (`the statement's name holds a null byte, at offset 3: PostgreSQL ends a text there`); nothing of it
+  is sent, and the session goes on. In the user, the database, a startup option or a password sent as text, it refuses the
+  connection, and a reconnection run ends there. A parameter's value may hold null bytes, as before. A message longer than its
+  length can say (2 GiB) is refused the same way, and the `std::length_error` of a value too long for its own names it:
+  `parameter $3 is longer than ...`.
+
 - **A coroutine type of the program may be destroyed at any moment of a query or of a `connect()`, its wake queued too (Huly
   QB-1292).** The module wakes the coroutine that waits by queuing it, and the loop resumes it later. Destroyed in between,
   a `qb::io::async::task` leaves the queue; a coroutine of another type stayed there and the loop resumed freed memory; in

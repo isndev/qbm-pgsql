@@ -591,7 +591,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 8,000 or more fail locally before SQL is queued. The failure is `error::client_error`
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
-(`src/qbm/pgsql/pg_notify_sql.cpp:65-74`, `src/qbm/pgsql/error.cpp:145-156`,
+(`src/qbm/pgsql/pg_notify_sql.cpp:80-91`, `src/qbm/pgsql/error.cpp:145-156`,
 `src/qbm/pgsql/commands.h:1620-1638,2041-2043`).
 
 For a queue-based consumer use the dedicated client:
@@ -674,7 +674,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3070-3109,3117-3134,4514-4530,5674-5682)_
+_(src/qbm/pgsql/pgsql.h:3092-3131,3139-3156,4542-4558,5703-5711)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -747,7 +747,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6089-6100`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6123-6134`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -1041,8 +1041,13 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
 - Prepared-statement parameters are always **binary**; `params` serialization
   must match the declared OID's binary input. Each bind value is length-prefixed
   by a signed int32, so a single parameter ≥ 2 GiB is **rejected** (throws
-  `std::length_error`) rather than truncated — the wire length would otherwise
-  wrap and desynchronize the stream.
+  `std::length_error`, naming it: `parameter $3 is longer than ...`) rather than
+  truncated — the wire length would otherwise wrap and desynchronize the stream.
+- A bound value may hold null bytes: its length goes with it. A **text of the
+  protocol** may not -- a query, a statement or its name, a savepoint's name, a
+  channel, a `notify` payload, the user, the database, a startup option, a password
+  sent as text: the operation fails with a `client_error` that names it, nothing is
+  sent, and the session goes on (a connection is refused, and not retried).
 - `set_timeout` only affects the **next** `begin()`; it's transaction-scoped.
 - **No nested transactions.** `with_transaction` on a connection already inside a
   block fails fast with a `client_error` (PostgreSQL has one transaction per
