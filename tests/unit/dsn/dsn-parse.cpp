@@ -499,7 +499,7 @@ TEST(DbAliasLiteral, ProducesDbaliasFromStringLiteral) {
 }
 
 // ---------------------------------------------------------------------------
-// DSN parser rare default branches (common.cpp:337/352/372/391).
+// DSN parser rare default branches (common.cpp:333/348/368/387).
 // ---------------------------------------------------------------------------
 
 /// A ']' encountered outside the database state is treated as a literal token byte
@@ -526,7 +526,7 @@ TEST(DsnParse, AtSignInUrlIsLiteral) {
 // ---------------------------------------------------------------------------
 
 /// A ':' seen while parsing the host (state == url, after `user@`) is a literal token
-/// byte (common.cpp:334 `case url:` push_back), not a user/password split.
+/// byte (common.cpp:330 `case url:` push_back), not a user/password split.
 TEST(DsnParse, ColonInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a:b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -535,7 +535,7 @@ TEST(DsnParse, ColonInUrlStateIsLiteral) {
 }
 
 /// A second '@' (the first already split user/url, so state == url) hits the '@' default
-/// arm (common.cpp:352) and is kept verbatim in the uri token.
+/// arm (common.cpp:348) and is kept verbatim in the uri token.
 TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
     const auto opts = parse("tcp://user@a@b[db]");
     EXPECT_EQ(opts.user, "user");
@@ -544,7 +544,7 @@ TEST(DsnParse, SecondAtSignInUrlStateIsLiteral) {
 }
 
 /// A '[' seen while already parsing the database (state == database, after the first '['
-/// opened it) hits the '[' default arm (common.cpp:372) and is a literal byte.
+/// opened it) hits the '[' default arm (common.cpp:368) and is a literal byte.
 TEST(DsnParse, OpenBracketInDatabaseStateIsLiteral) {
     const auto opts = parse("tcp://u@host[d[b]");
     EXPECT_EQ(opts.uri, "host");
