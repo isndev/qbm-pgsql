@@ -855,14 +855,6 @@ struct TypeConverter<qb::uuid> {
      * @throws error::client_error If the text is not a valid UUID format
      */
     static qb::uuid from_text(const std::string &text);
-
-private:
-    static void
-    write_integer(std::vector<byte> &buffer, integer value) {
-        integer     nbo   = qb::endian::to_big_endian(value);
-        const byte *bytes = reinterpret_cast<const byte *>(&nbo);
-        buffer.insert(buffer.end(), bytes, bytes + sizeof(integer));
-    }
 };
 
 // Specialization for the canonical UTC instant (qb::wall_time == system_clock).
@@ -947,14 +939,6 @@ struct TypeConverter<qb::wall_time> {
      * @throws error::client_error If the text is not a valid timestamp format
      */
     static qb::wall_time from_text(const std::string &text);
-
-private:
-    static void
-    write_integer(std::vector<byte> &buffer, integer value) {
-        integer     nbo   = qb::endian::to_big_endian(value);
-        const byte *bytes = reinterpret_cast<const byte *>(&nbo);
-        buffer.insert(buffer.end(), bytes, bytes + sizeof(integer));
-    }
 };
 
 // Specialization for qb::json (nlohmann::json)
@@ -1021,15 +1005,6 @@ struct TypeConverter<qb::json> {
      * @throws error::db_error If the text contains invalid or malformed JSON
      */
     static value_type from_text(const std::string &text);
-
-private:
-    static void
-    write_integer(std::vector<byte> &buffer, integer value) {
-        buffer.resize(buffer.size() + sizeof(integer));
-        byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-        integer nbo  = qb::endian::to_big_endian(value);
-        memcpy(dest, &nbo, sizeof(integer));
-    }
 };
 
 // Specialization for qb::jsonb
@@ -1100,15 +1075,6 @@ struct TypeConverter<qb::jsonb> {
      * @throws error::db_error For malformed JSON; error::client_error for numeric value loss
      */
     static value_type from_text(const std::string &text);
-
-private:
-    static void
-    write_integer(std::vector<byte> &buffer, integer value) {
-        buffer.resize(buffer.size() + sizeof(integer));
-        byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-        integer nbo  = qb::endian::to_big_endian(value);
-        memcpy(dest, &nbo, sizeof(integer));
-    }
 };
 
 // ============================================================================

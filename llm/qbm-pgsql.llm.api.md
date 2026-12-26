@@ -772,9 +772,9 @@ public:
     static void write_integer(std::vector<byte>& buffer, integer value); // public — TypeConverter<T>'s only access specifier is `public:` (type_converter.h:405, :766-767)
 };
 // Specializations: qb::uuid, qb::wall_time (timestamptz/timestamp), qb::json, qb::jsonb,
-// std::chrono::duration (type_converter.h:1146), std::string (:1256), numeric (:1351),
-// qb::date (type_converter.h:1392), qb::time_of_day (:1415), qb::time_of_day_tz (:1435),
-// qb::calendar_interval (type_converter.h:1455), std::vector<std::byte> (:1478)
+// std::chrono::duration (type_converter.h:1112), std::string (:1222), numeric (:1317),
+// qb::date (type_converter.h:1358), qb::time_of_day (:1381), qb::time_of_day_tz (:1401),
+// qb::calendar_interval (type_converter.h:1421), std::vector<std::byte> (:1444)
 // (the retired qb::Timestamp / qb::UtcTimestamp / qb::LocalTimestamp are NOT specialized).
 } // namespace qb::pg::detail
 ```
@@ -785,7 +785,7 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 `smallint`, `integer`, `bigint`, `float`, `double`, `std::string`, `qb::uuid`, `qb::wall_time`,
 `qb::pg::detail::numeric`, `qb::json` and `qb::jsonb`. The last five map to `uuid[]` (2951),
 `timestamptz[]` (1185), `numeric[]` (1231), `json[]` (199) and `jsonb[]` (3807).
-<!-- src: src/qbm/pgsql/type_converter.h:2105-2109 -->
+<!-- src: src/qbm/pgsql/type_converter.h:2071-2075 -->
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
@@ -803,7 +803,7 @@ The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.h:1962-2006,2015-2056 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.h:1928-1972,1981-2022 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw
