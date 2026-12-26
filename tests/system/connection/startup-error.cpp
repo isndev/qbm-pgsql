@@ -109,6 +109,8 @@
  *  - a connect form given options owns them from its call to its attempt (Huly QB-1284): two calls made on an idle
  *    connection each connect under their own, one that is never awaited leaves the connection's, and a string refused
  *    while a connection is in progress leaves error() to that attempt.
+ *  - connect_with_retry(dsn, policy) owns its string from the call on: a task made from a temporary string and awaited
+ *    in a later statement reads its own copy.
  */
 
 #include <algorithm>
@@ -9646,6 +9648,48 @@ TEST(PgsqlStartupError, AConnectFormAnswersFalseForAStringItRefuses) {
         EXPECT_TRUE(static_cast<bool>(qb::io::async::run_sync(s.db.execute(insert(1))))) << "the session no longer answers";
     }
     EXPECT_THROW((void) qb::pg::connection_options::parse("tcp://u:p@h:5432[db]" + bad_tail), std::runtime_error) << "parse() says why";
+}
+
+// connect_with_retry(dsn, policy) owns its string from the call on. The task was a coroutine that kept the reference it
+// was given and read the string at its first resumption: made from a temporary and awaited in a later statement, it
+// read a string that had ended -- here, whatever took the place of its octets. It reads a copy of its own, and judges
+// it as before: a string it refuses answers false, error() naming what that string held (Huly QB-1284).
+TEST(PgsqlStartupError, ARunOwnsTheStringItWasGiven) {
+    const std::string tail = "?channel_binding=prefer&require_auth=none,password,md5,scram-sha-256&ssl_verify=none";
+    const auto        once = qb::pg::RetryPolicy{}.with_max_attempts(1).with_connect_timeout(5s);
+    // What takes the place of a string that ended: strings of every size its octets may have been kept in.
+    const auto overwrite = [](std::size_t size) {
+        std::vector<std::string> others;
+        for (std::size_t more = 0; more <= 3 * size; more += 8)
+            for (int twice = 0; twice < 2; ++twice)
+                others.emplace_back(size + more, '#');
+        return others;
+    };
+    {
+        SCOPED_TRACE("a string it accepts");
+        Backend backend({kHeldSession}, 500ms);
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        auto                  run    = db.connect_with_retry(backend.dsn() + tail, once); // the temporary ends with this statement
+        const auto            others = overwrite(backend.dsn().size() + tail.size());
+        EXPECT_TRUE(qb::io::async::run_sync(std::move(run))) << "the run did not read the string it was given: " << db.error().what();
+        EXPECT_EQ(backend.startups(), 1);
+        EXPECT_FALSE(others.empty());
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a string it refuses");
+        qb::pg::tcp::database db;
+        auto                  run    = db.connect_with_retry(dsn_of(1) + tail + "&bogus=1", once);
+        const auto            others = overwrite(dsn_of(1).size() + tail.size() + 8);
+        EXPECT_EQ(std::string{db.error().what()}.find("bogus"), std::string::npos) << "the string was judged before the task ran";
+        EXPECT_FALSE(qb::io::async::run_sync(std::move(run)));
+        EXPECT_NE(std::string{db.error().what()}.find("unknown parameter \"bogus\""), std::string::npos) << db.error().what();
+        EXPECT_EQ(db.state(), qb::io::connection_state::idle);
+        EXPECT_FALSE(others.empty());
+    }
 }
 
 // connect() with options decides at its call what its awaiter answers: called while another connect's handshake is in
