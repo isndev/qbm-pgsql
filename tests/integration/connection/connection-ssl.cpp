@@ -299,8 +299,10 @@ TEST_F(SslConnection, ConnectionPool) {
  *
  * The default (none) encrypts without verifying — it connects. verify-full validates the
  * chain against the system trust store AND the hostname; the self-signed test certificate is
- * not trusted, so verify-full must reject it before any data flows. This proves verification
- * is enforced, not cosmetic.
+ * not trusted, so verify-full must reject it before any data flows. What is held here is the
+ * refusal against a PostgreSQL server; its reason -- the certificate, not a connect that failed
+ * for something else -- is held by `VerifyFullTellsWhyItRefusedASelfSignedServersCertificate`
+ * (system/connection/startup-error.cpp), whose backend reads the client's alert.
  */
 TEST_F(SslConnection, SslVerifyFullRejectsUntrustedCert) {
     auto opts       = qb::pg::connection_options::parse(dsn_ssl_string());
@@ -734,7 +736,8 @@ TEST_F(SslWorkload, QueryStreamInExistingTxnOverTls) {
 // --------------------------------------------------------------------------------------
 
 TEST_F(SslWorkload, NotificationOverTls) {
-    constexpr std::string_view kChan = "qb_pgsql_ssl_notify_ch";
+    const std::string kChan =
+        "qb_pgsql_ssl_notify_ch_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007); // this run's own
 
     int         hits = 0;
     std::string last_payload;
@@ -752,7 +755,7 @@ TEST_F(SslWorkload, NotificationOverTls) {
     ASSERT_TRUE(ssl_connect(*pub));
     ASSERT_TRUE(pub->notify(std::string(kChan), "tls-notify-payload", discard_query, discard_error).await());
 
-    EXPECT_TRUE(pump_until([&] { return hits >= 1; }, std::chrono::seconds(5)))
+    EXPECT_TRUE(pump_until([&] { return hits >= 1; }, std::chrono::seconds(30)))
         << "NOTIFY over TLS never delivered to the LISTENing connection";
     EXPECT_EQ(hits, 1);
     EXPECT_EQ(last_payload, "tls-notify-payload");

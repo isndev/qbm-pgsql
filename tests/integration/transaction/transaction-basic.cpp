@@ -25,6 +25,7 @@
  * Skip-not-fail: derives from the shared fixture; cases skip when no live PG is reachable.
  */
 
+#include <chrono>
 #include <gtest/gtest.h>
 #include <stdexcept>
 #include <string>
@@ -563,10 +564,11 @@ TEST_F(TransactionBasicTest, AbortedTransactionRequiresRollback) {
  */
 TEST_F(TransactionBasicTest, ReadCommittedIsolationAcrossConnections) {
     // The temp table lives on db_'s session; use a shared, committed table instead so the
-    // observer connection can see it. Create + truncate up front.
+    // observer connection can see it, under a name of this run's own: another run on the server commits rows too.
+    const std::string shared = "test_iso_shared_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
     ASSERT_TRUE(
-        db_->execute("CREATE TABLE IF NOT EXISTS test_iso_shared (id SERIAL PRIMARY KEY, value TEXT)", discard_query, discard_error).await());
-    ASSERT_TRUE(db_->execute("DELETE FROM test_iso_shared", discard_query, discard_error).await());
+        db_->execute("CREATE TABLE IF NOT EXISTS " + shared + " (id SERIAL PRIMARY KEY, value TEXT)", discard_query, discard_error).await());
+    ASSERT_TRUE(db_->execute("DELETE FROM " + shared, discard_query, discard_error).await());
 
     // db_ connected in the fixture: an observer that does not is a failure, never the binary's daemon-unreachable skip
     qb::pg::tcp::database observer;
@@ -577,7 +579,7 @@ TEST_F(TransactionBasicTest, ReadCommittedIsolationAcrossConnections) {
         int n = -1;
         (void) observer
             .execute(
-                "SELECT COUNT(*) FROM test_iso_shared WHERE value = 'iso'",
+                "SELECT COUNT(*) FROM " + shared + " WHERE value = 'iso'",
                 [&](Transaction &, results r) {
                     ASSERT_EQ(r.size(), 1u);
                     n = r[0][0].as<int>();
@@ -589,7 +591,7 @@ TEST_F(TransactionBasicTest, ReadCommittedIsolationAcrossConnections) {
 
     // Writer: open a transaction, insert, but do not commit yet.
     ASSERT_TRUE(db_->execute("BEGIN", discard_query, discard_error).await());
-    ASSERT_TRUE(db_->execute("INSERT INTO test_iso_shared (value) VALUES ('iso')", discard_query, discard_error).await());
+    ASSERT_TRUE(db_->execute("INSERT INTO " + shared + " (value) VALUES ('iso')", discard_query, discard_error).await());
 
     // Observer must NOT see the uncommitted row.
     EXPECT_EQ(observer_count(), 0) << "uncommitted write leaked to a second connection";
@@ -599,7 +601,7 @@ TEST_F(TransactionBasicTest, ReadCommittedIsolationAcrossConnections) {
     EXPECT_EQ(observer_count(), 1) << "committed write not visible to a second connection";
 
     // Cleanup the shared (non-temp) table.
-    (void) db_->execute("DROP TABLE IF EXISTS test_iso_shared", discard_query, discard_error).await();
+    (void) db_->execute("DROP TABLE IF EXISTS " + shared, discard_query, discard_error).await();
     observer.disconnect();
 }
 

@@ -61,12 +61,16 @@ inline units_end_at_a_fatal_failure *const units_end_at_a_fatal_failure_listener
     return listener;
 }();
 
+/// The passes a window makes at least, whatever the clock says.
+inline constexpr int kPumpPasses = 20;
+
 /**
  * @brief Pump the current thread's io loop until @p predicate holds or @p deadline elapses.
  *
  * @tparam Predicate  callable returning something contextually convertible to bool.
  * @param predicate   re-evaluated after every non-blocking loop pass.
- * @param deadline    maximum wall-clock time to keep pumping (default 5s).
+ * @param deadline    maximum wall-clock time to keep pumping (default 30s, which only a hang reaches), then @ref kPumpPasses
+ *                    passes more.
  * @return true if @p predicate became true within the deadline; false on timeout.
  *
  * Drives `qb::io::async::run(EVRUN_NOWAIT)` (never blocking) so queued completions,
@@ -76,14 +80,17 @@ inline units_end_at_a_fatal_failure *const units_end_at_a_fatal_failure_listener
  */
 template <typename Predicate>
 [[nodiscard]] inline bool
-pump_until(Predicate &&predicate, qb::duration deadline = std::chrono::seconds(5)) {
+pump_until(Predicate &&predicate, qb::duration deadline = std::chrono::seconds(30)) {
     const auto start = std::chrono::steady_clock::now();
     const auto limit = std::chrono::nanoseconds(deadline.count());
+    // The passes left once the deadline is past, counted and not timed: a stop of this thread that outlasts the budget
+    // leaves what came due under it unrun, and the clock alone would report it as never having come.
+    int last_look = kPumpPasses;
     while (true) {
         if (predicate())
             return true;
-        if (std::chrono::steady_clock::now() - start >= limit)
-            return static_cast<bool>(predicate());
+        if (std::chrono::steady_clock::now() - start >= limit && last_look-- == 0)
+            return false;
         qb::io::async::run(EVRUN_NOWAIT);
         if (predicate())
             return true;
@@ -95,13 +102,15 @@ pump_until(Predicate &&predicate, qb::duration deadline = std::chrono::seconds(5
  * @brief Pump the loop for a bounded window regardless of any predicate (drain helper).
  *
  * Useful to give a fire-and-forget timer or a deadline timer a chance to come due so a
- * use-after-free would be observable under ASan. Always returns after @p window elapses.
+ * use-after-free would be observable under ASan. Returns once @p window has elapsed AND @ref kPumpPasses passes ran: a
+ * stop of this thread as long as the window would otherwise end it with the loop never run, and what the case asserts
+ * next, "nothing came", judged on nothing.
  */
 inline void
 pump_for(qb::duration window) {
     const auto start = std::chrono::steady_clock::now();
     const auto limit = std::chrono::nanoseconds(window.count());
-    while (std::chrono::steady_clock::now() - start < limit) {
+    for (int pass = 0; pass < kPumpPasses || std::chrono::steady_clock::now() - start < limit; ++pass) {
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }

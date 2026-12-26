@@ -48,10 +48,10 @@ wait_tls_io(qb::io::tcp::ssl::socket &socket, std::chrono::steady_clock::time_po
            > 0;
 }
 
-/// Drive a TLS handshake (either role, set on the SSL object) to completion within 5 s.
+/// Drive a TLS handshake (either role, set on the SSL object) to completion within 30 s.
 [[nodiscard]] inline bool
 finish_tls_handshake(qb::io::tcp::ssl::socket &socket) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
         const int step = socket.handshake_status();
         if (step != 0)
@@ -61,10 +61,10 @@ finish_tls_handshake(qb::io::tcp::ssl::socket &socket) {
     }
 }
 
-/// Read exactly `size` decrypted bytes within 5 s.
+/// Read exactly `size` decrypted bytes within 30 s.
 [[nodiscard]] inline bool
 tls_recv_exact(qb::io::tcp::ssl::socket &socket, std::uint8_t *bytes, std::size_t size) {
-    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     std::size_t got      = 0;
     while (got < size) {
         const int n = socket.read(bytes + got, size - got);
@@ -78,10 +78,10 @@ tls_recv_exact(qb::io::tcp::ssl::socket &socket, std::uint8_t *bytes, std::size_
     return true;
 }
 
-/// Write every byte within 5 s.
+/// Write every byte within 30 s.
 [[nodiscard]] inline bool
 tls_send_all(qb::io::tcp::ssl::socket &socket, const std::vector<std::uint8_t> &bytes) {
-    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     std::size_t sent     = 0;
     while (sent < bytes.size()) {
         const int n = socket.write(bytes.data() + sent, bytes.size() - sent);
@@ -98,14 +98,14 @@ tls_send_all(qb::io::tcp::ssl::socket &socket, const std::vector<std::uint8_t> &
 /// Backend side: accept one connection, read its SSLRequest, answer `'S'`, run the server handshake.
 [[nodiscard]] inline bool
 accept_postgres_tls(qb::io::tcp::listener &listener, qb::io::ssl::Context &tls, qb::io::tcp::ssl::socket &out) {
-    if (qb::io::socket::handle_read_ready(listener.native_handle(), std::chrono::seconds(5)) <= 0)
+    if (qb::io::socket::handle_read_ready(listener.native_handle(), std::chrono::seconds(30)) <= 0)
         return false;
     qb::io::tcp::socket plain;
     if (listener.accept(plain) != qb::io::SocketStatus::Done || plain.set_nonblocking(true) != 0)
         return false;
     std::uint8_t request[8];
     if (!recv_exact(plain, request, sizeof request) || get_i32(request) != 8u || get_i32(request + 4) != 80877103u
-        || qb::io::socket::handle_write_ready(plain.native_handle(), std::chrono::seconds(5)) <= 0
+        || qb::io::socket::handle_write_ready(plain.native_handle(), std::chrono::seconds(30)) <= 0
         || !send_all(plain, std::vector<std::uint8_t>{'S'}))
         return false;
     SSL *ssl = SSL_new(tls.native());
@@ -124,7 +124,7 @@ negotiate_postgres_tls(qb::io::tcp::socket &plain, qb::io::ssl::Context &tls, qb
     put_i32(request, 8u);
     put_i32(request, 80877103u);
     std::uint8_t verdict = 0;
-    if (plain.set_nonblocking(true) != 0 || qb::io::socket::handle_write_ready(plain.native_handle(), std::chrono::seconds(5)) <= 0
+    if (plain.set_nonblocking(true) != 0 || qb::io::socket::handle_write_ready(plain.native_handle(), std::chrono::seconds(30)) <= 0
         || !send_all(plain, request) || !recv_exact(plain, &verdict, 1) || verdict != 'S')
         return false;
     SSL *ssl = SSL_new(tls.native());

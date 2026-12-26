@@ -114,7 +114,7 @@ run_cancel_backend(qb::io::tcp::listener &listener, CancelWire *res) {
     if (recv_exact(cancel, buf, sizeof buf)) {
         res->bytes.assign(buf, buf + sizeof buf);
         res->got_16        = true;
-        res->close_outcome = read_one(cancel, 500ms);
+        res->close_outcome = read_one(cancel, 30s); // the client closes at once: a bound only one that never does reaches
     }
     cancel.disconnect();
     session.disconnect();

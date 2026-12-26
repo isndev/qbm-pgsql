@@ -35,7 +35,7 @@
  *      turn. That is the hazard, and this case arms it deliberately: it recycles the frame
  *      under a second, innocent coroutine and requires that one to keep its own schedule.
  *      Negative control: delete `if (!s || !*s->alive) return;` from `pg_awaiter.h` and the
- *      recycled coroutine resumes ~6 s early.
+ *      recycled coroutine resumes while its own query is held on the server.
  *
  *   2. **A server-side drop mid-transaction.** Every "connection loss" case in this suite is a
  *      client-initiated `disconnect()`, which takes a synchronous path (`disconnect()` fails the
@@ -69,8 +69,9 @@ using qb::pg::test::dsn_tcp_string;
 
 namespace {
 
-/// Per-TU table name; integration binaries are serialized by the CTest resource lock.
-constexpr std::string_view kTable = "qb_pgsql_resilience_t";
+/// This run's own table: the CTest resource lock serializes the binaries of one run, and another run on the same server
+/// would drop a table of a fixed name under this one.
+const std::string kTable = "qb_pgsql_resilience_t_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
 
 /**
  * @brief Pump the loop until @p pred or the watchdog expires; returns pred's final value.
@@ -157,63 +158,79 @@ protected:
 /**
  * @brief A destroyed coroutine's late reply must not resume whoever inherited its frame.
  *
- * Timeline, all against the live server (t = 0 is the cancel):
+ * Each query waits on the live server for an advisory lock that a second session holds, so the case decides when each reply
+ * comes, however long the client or the server is held up:
  *
- *   t≈0    `SELECT pg_sleep(2)` is confirmed active on the backend, its coroutine parked inside
- *          `pg_awaiter::await_suspend`; `cancel_spawned()` destroys that frame and `~pg_awaiter`
- *          retracts the shared `alive` flag. The block goes back to the coroutine frame pool.
- *   t≈0    a second coroutine is spawned — same coroutine function, therefore the same frame size
- *          class, therefore (LIFO freelist) the same block. It parks on `SELECT pg_sleep(8)`,
- *          which the server queues behind the first query.
- *   t≈2    the ORPHANED reply arrives. The completion hook must drop it. If it does not, it
- *          schedules a resume on its remembered handle — now the second coroutine — and that
- *          coroutine wakes six seconds early, with a `Reply` that was never its own.
- *   t≈4    checkpoint: the second coroutine must still be parked.
- *   t≈10   it resumes on its own reply, successfully, on a connection that is still in sync.
+ *   - the first query is seen waiting for its lock, its coroutine parked inside `pg_awaiter::await_suspend`;
+ *     `cancel_spawned()` destroys that frame and `~pg_awaiter` retracts the shared `alive` flag. The block goes back to the
+ *     coroutine frame pool;
+ *   - a second coroutine is spawned -- same coroutine function, therefore the same frame size class, therefore (LIFO
+ *     freelist) the same block. It parks on the second query, which the client sends once the first is answered;
+ *   - the first lock is let go: the ORPHANED reply arrives. The completion hook must drop it. If it does not, it schedules a
+ *     resume on its remembered handle -- now the second coroutine -- and that coroutine wakes with a `Reply` that was never
+ *     its own;
+ *   - the second query is seen waiting for its lock: the orphaned reply has been read, and the second coroutine must still be
+ *     parked;
+ *   - the second lock is let go: it resumes on its own reply, successfully, on a connection that is still in sync.
  *
  * The frame-identity check is an instrument check, not decoration: if the pool did not hand the
- * block back, the recycled-frame hazard is not armed and the t≈4 assertion below proves nothing.
+ * block back, the recycled-frame hazard is not armed and the "still parked" assertion below proves nothing.
  * It reports that rather than passing quietly.
  */
 TEST_F(PgsqlResilienceTest, CoroutineDestroyedWhileParkedOnLiveQuery) {
-    auto orphan =
-        qb::io::async::coro_scheduler().spawn_tracked(park_on_query(db_.get(), "SELECT pg_sleep(2)", &orphan_resumed_, &orphan_reply_ok_));
+    const long long own  = std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007;
+    const auto      lock = [own](int which) {
+        return std::to_string(own + which);
+    };
+    const auto waits = [&lock](int which) {
+        return "SELECT pg_advisory_xact_lock_shared(" + lock(which) + ")";
+    };
+    auto probe = std::make_unique<qb::pg::tcp::database>();
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(*probe));
+    for (int which : {0, 1})
+        ASSERT_TRUE(qb::io::async::run_sync(probe->query("SELECT pg_advisory_lock(" + lock(which) + ")")).ok());
+
+    auto orphan = qb::io::async::coro_scheduler().spawn_tracked(park_on_query(db_.get(), waits(0), &orphan_resumed_, &orphan_reply_ok_));
     ASSERT_TRUE(orphan) << "spawn_tracked returned an empty handle — nothing was parked";
     void *const orphan_frame = orphan.address();
 
-    // Wait for the backend itself to report the statement active. Positive evidence that the
+    // Wait for the server itself to hold the backend at the lock. Positive evidence that the
     // coroutine is parked on real in-flight work, rather than a sleep-and-hope.
-    auto probe = std::make_unique<qb::pg::tcp::database>();
-    ASSERT_TRUE(qb::pg::test::pg_try_connect(*probe));
     const int target = db_->backend_pid();
     ASSERT_GT(target, 0);
-    ASSERT_TRUE(pump_until([&] {
-        auto r = qb::io::async::run_sync(
-            probe->query("SELECT count(*) FROM pg_stat_activity WHERE pid = " + std::to_string(target) + " AND state = 'active'"));
-        return r.ok() && r.result().size() == 1 && r.result()[0][0].as<std::int64_t>() == 1;
-    })) << "the query never became active on the backend; the coroutine was not parked on real work";
+    const auto held_at = [&](int which) {
+        return pump_until(
+            [&] {
+                auto r =
+                    qb::io::async::run_sync(probe->query("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid = "
+                                                         + std::to_string(target) + " AND objid = " + lock(which)));
+                return r.ok() && r.result().size() == 1 && r.result()[0][0].as<std::int64_t>() == 1;
+            },
+            std::chrono::seconds(30));
+    };
+    ASSERT_TRUE(held_at(0)) << "the query never ran on the backend; the coroutine was not parked on real work";
 
     // Destroy the parked frame; ~pg_awaiter retracts the alive flag and the block is pooled.
     qb::io::async::coro_scheduler().cancel_spawned(orphan);
 
     // Recycle it under an innocent coroutine.
-    auto heir = qb::io::async::coro_scheduler().spawn_tracked(park_on_query(db_.get(), "SELECT pg_sleep(8)", &heir_resumed_, &heir_reply_ok_));
+    auto heir = qb::io::async::coro_scheduler().spawn_tracked(park_on_query(db_.get(), waits(1), &heir_resumed_, &heir_reply_ok_));
     ASSERT_TRUE(heir);
     EXPECT_EQ(heir.address(), orphan_frame)
         << "the coroutine frame pool did not hand the cancelled frame back to the next spawn, so the recycled-frame hazard is NOT "
            "armed and the early-resume check below cannot observe it";
 
-    // Run past the orphaned reply (t≈2) and stop well before the heir's own (t≈8).
-    const auto checkpoint = std::chrono::steady_clock::now() + std::chrono::seconds(4);
-    while (std::chrono::steady_clock::now() < checkpoint)
-        qb::io::async::run(EVRUN_NOWAIT);
+    // Let the orphaned reply come. The next query leaves once that reply has been read: the server holds it at its own lock.
+    ASSERT_TRUE(qb::io::async::run_sync(probe->query("SELECT pg_advisory_unlock(" + lock(0) + ")")).ok());
+    ASSERT_TRUE(held_at(1)) << "the surviving coroutine's query never ran: swallowing the orphaned reply desynced the protocol stream";
 
     EXPECT_FALSE(orphan_resumed_) << "the destroyed coroutine was resumed";
     EXPECT_FALSE(heir_resumed_) << "a reply belonging to a coroutine that no longer exists resumed the coroutine that inherited its "
-                                   "frame — six seconds before its own query could possibly have answered";
+                                   "frame — while its own query is still held on the server";
 
     // The heir must still get its own, correct completion, on a connection still in sync.
-    ASSERT_TRUE(pump_until([&] { return heir_resumed_; }, std::chrono::milliseconds(20000)))
+    ASSERT_TRUE(qb::io::async::run_sync(probe->query("SELECT pg_advisory_unlock(" + lock(1) + ")")).ok());
+    ASSERT_TRUE(pump_until([&] { return heir_resumed_; }, std::chrono::milliseconds(30000)))
         << "the surviving coroutine never resumed: swallowing the orphaned reply desynced the protocol stream";
     EXPECT_TRUE(heir_reply_ok_) << "the surviving coroutine resumed with a failure";
     EXPECT_FALSE(orphan_resumed_);

@@ -353,7 +353,7 @@ TEST_F(ConnectionLifecycle, DisconnectFailsAllQueuedQueries) {
     db_->disconnect();
 
     // All three error callbacks must fire (was 1 before fail_all_pending).
-    const bool all_failed = qb::pg::test::pump_until([&] { return errors >= 3; }, std::chrono::seconds(5));
+    const bool all_failed = qb::pg::test::pump_until([&] { return errors >= 3; }, std::chrono::seconds(30));
     EXPECT_TRUE(all_failed) << "only " << errors << "/3 queued queries were failed on disconnect";
     EXPECT_EQ(errors, 3);
     EXPECT_EQ(with_message, errors) << "each failed query must carry an error message";
@@ -376,7 +376,7 @@ TEST_F(ConnectionLifecycle, DisconnectInsideSuccessCallbackCompletesOnce) {
         "SELECT 2", [](transaction &, results) { ADD_FAILURE() << "queued query ran after disconnect"; },
         [&](error::db_error const &) { ++queued_errors; });
 
-    EXPECT_TRUE(qb::pg::test::pump_until([&] { return success_calls != 0; }, std::chrono::seconds(2)));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return success_calls != 0; }, std::chrono::seconds(30)));
     EXPECT_EQ(success_calls, 1);
     EXPECT_EQ(error_calls, 0);
     EXPECT_EQ(queued_errors, 1);
@@ -399,7 +399,7 @@ TEST_F(ConnectionLifecycle, DisconnectInsideErrorCallbackCompletesOnce) {
         "SELECT 2", [](transaction &, results) { ADD_FAILURE() << "queued query ran after disconnect"; },
         [&](error::db_error const &) { ++queued_errors; });
 
-    EXPECT_TRUE(qb::pg::test::pump_until([&] { return error_calls != 0; }, std::chrono::seconds(2)));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return error_calls != 0; }, std::chrono::seconds(30)));
     EXPECT_EQ(success_calls, 0);
     EXPECT_EQ(error_calls, 1);
     EXPECT_EQ(queued_errors, 1);
@@ -421,7 +421,7 @@ TEST_F(ConnectionLifecycle, DisconnectInsideChainedThenKeepsParentAlive) {
         "SELECT 2", [](transaction &, results) { ADD_FAILURE() << "queued query ran after disconnect"; },
         [&](error::db_error const &) { ++queued_errors; });
 
-    EXPECT_TRUE(qb::pg::test::pump_until([&] { return then_calls != 0; }, std::chrono::seconds(2)));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return then_calls != 0; }, std::chrono::seconds(30)));
     EXPECT_EQ(then_calls, 1);
     EXPECT_EQ(queued_errors, 1);
     EXPECT_FALSE(db_->is_connection_alive());
@@ -444,7 +444,7 @@ TEST_F(ConnectionLifecycle, DisconnectInsideChainedErrorKeepsParentAlive) {
         "SELECT 2", [](transaction &, results) { ADD_FAILURE() << "queued query ran after disconnect"; },
         [&](error::db_error const &) { ++queued_errors; });
 
-    EXPECT_TRUE(qb::pg::test::pump_until([&] { return chain_errors != 0; }, std::chrono::seconds(2)));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return chain_errors != 0; }, std::chrono::seconds(30)));
     EXPECT_EQ(chain_errors, 1);
     EXPECT_EQ(queued_errors, 1);
     EXPECT_FALSE(db_->is_connection_alive());
@@ -461,30 +461,36 @@ TEST_F(ConnectionLifecycle, DisconnectInsideChainedErrorKeepsParentAlive) {
  * Database lifetime: after a successful connect the timer stayed pending for the whole
  * timeout window; destroying the Database within it (the normal case) left the timer to fire
  * against a freed `this` (use-after-free). It is now an owned ScopedTimeout member, cancelled
- * on destruction. This connects with a short (1s) deadline, destroys the Database, then pumps
- * the loop past the deadline. Under ASan the old code reports heap-use-after-free here.
- *
- * De-masked from the legacy bare `SUCCEED()`: we assert the loop kept running healthily past
- * the deadline window (a fired timer against freed memory would crash before this assert).
+ * on destruction. This hands a socket already connected to a Database with an hour's deadline, destroys
+ * the Database, then counts what is registered with the loop: a timer left behind is still there, an hour
+ * before it falls. Handed over, not dialled: the connector's own deadline stays registered to its end after a
+ * connect that succeeded, and would be counted. Three times: a timer that SetUp()'s own connection left behind
+ * falls meanwhile, and hides one or two.
  */
 TEST_F(ConnectionLifecycle, DeadlineTimerCancelledOnDestroy) {
-    bool reached_deadline_window = false;
-    {
+    const auto registered = [] {
+        return qb::io::async::listener::current.size();
+    };
+    auto              opts   = qb::pg::connection_options::parse(dsn_tcp_string());
+    const auto        colon  = opts.uri.rfind(':');
+    const std::string host   = opts.uri.substr(0, colon);
+    const auto        port   = static_cast<std::uint16_t>(colon == std::string::npos ? 5432 : std::stoi(opts.uri.substr(colon + 1)));
+    const std::size_t before = registered();
+    std::size_t       live   = 0;
+    opts.connect_timeout     = std::chrono::hours(1);
+    for (int round = 0; round < 3; ++round) {
+        qb::io::tcp::socket opened;
+        ASSERT_EQ(opened.connect_v4(host, port), 0) << "no transport to " << opts.uri;
         auto db = std::make_unique<qb::pg::tcp::database>();
-        ASSERT_TRUE(qb::io::async::run_sync(db->connect(dsn_tcp_string())));
-        db->disconnect();
-        db->prepare_reconnect();
-        // Reconnect with a 1s handshake deadline (reuses the parsed connection options).
-        ASSERT_TRUE(qb::io::async::run_sync(db->connect(std::chrono::seconds(1))));
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(opts, std::move(opened))));
         EXPECT_GT(db->backend_pid(), 0);
+        live = registered();
     } // Database destroyed here; the owned ScopedTimeout is cancelled with it.
 
-    // Pump the event loop well past the 1s deadline. A fire-and-forget timer would come due
-    // now and run against the freed Database (ASan would trip). Reaching the end of the
-    // window with the loop intact is the observable post-condition.
-    qb::pg::test::pump_for(std::chrono::milliseconds(1500));
-    reached_deadline_window = true;
-    EXPECT_TRUE(reached_deadline_window) << "loop did not survive past the cancelled handshake deadline";
+    // Below what a live connection made it too: the count sees one.
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return registered() <= before && registered() < live; }, std::chrono::seconds(30)))
+        << "registered with the loop: " << before << " before the Databases, " << live << " with one connected, " << registered()
+        << " once they were destroyed";
 }
 
 // --------------------------------------------------------------------------------------

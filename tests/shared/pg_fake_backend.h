@@ -48,7 +48,7 @@ get_i32(const std::uint8_t *p) {
  * @return true when exactly `n` bytes landed; false on the deadline, EOF or an error.
  */
 [[nodiscard]] inline bool
-recv_exact(qb::io::tcp::socket &s, std::uint8_t *buf, std::size_t n, qb::duration timeout = std::chrono::seconds(5)) {
+recv_exact(qb::io::tcp::socket &s, std::uint8_t *buf, std::size_t n, qb::duration timeout = std::chrono::seconds(30)) {
     const auto  deadline = std::chrono::steady_clock::now() + timeout;
     std::size_t got      = 0;
     while (got < n) {

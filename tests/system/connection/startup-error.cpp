@@ -346,8 +346,9 @@ const std::string kTeardownHeld = "connection timeout: the last link's teardown 
 const std::string kDeadlineFell = "connection timeout: the attempt's deadline fell while it waited for the last link's teardown or for a "
                                   "completion callback of this connection";
 
-/// The deadline the cases that wait one out give their attempts (`connect_timeout`).
-constexpr auto kShortDeadline = 300ms;
+/// The deadline of the attempts that must expire: long enough for their transport to be made, which the cases read. The
+/// sessions that must come up keep the default deadline (10 s).
+constexpr auto kShortDeadline = 500ms;
 /// The deadline of the two cases whose attempt is let go as its deadline falls: far above any stall of the loop they run
 /// before the thread sleeps past it.
 constexpr auto kLastLookDeadline = 2s;
@@ -460,6 +461,12 @@ public:
     release() noexcept {
         _released = true;
     }
+    /// No connection is expected any more: the wait for the next one ends -- one made before this call is taken first, and
+    /// counted.
+    void
+    no_more_connections() noexcept {
+        _no_more = true;
+    }
     /// The play is over: every script ran or one stopped (a client's close the backend waits for needs the client's
     /// loop to pass -- pump until this holds before join()).
     [[nodiscard]] bool
@@ -468,13 +475,27 @@ public:
     }
 
 private:
+    /// Whether a connection came within `wait`, or before no_more_connections().
+    [[nodiscard]] bool
+    next_connection(qb::duration wait) {
+        const auto until = std::chrono::steady_clock::now() + wait;
+        for (;;) {
+            const bool last = _no_more.load() || std::chrono::steady_clock::now() >= until; // read before the last look
+            if (qb::io::socket::handle_read_ready(_listener.native_handle(), last ? 0ms : 10ms) > 0)
+                return true;
+            if (last)
+                return false;
+        }
+    }
+
     void
     serve() {
         bool first = true;
         for (auto const &script : _scripts) {
             const qb::duration wait = std::exchange(first, false) ? qb::duration{kFirstAcceptWait} : _accept_wait;
-            if (qb::io::socket::handle_read_ready(_listener.native_handle(), wait) <= 0) {
-                _scripted = false;
+            if (!next_connection(wait)) {
+                if (!_no_more.load())
+                    _scripted = false;
                 return;
             }
             qb::io::tcp::socket peer;
@@ -571,6 +592,7 @@ private:
     std::atomic<int>         _queries{0};
     std::atomic<bool>        _scripted{true};
     std::atomic<bool>        _released{false};
+    std::atomic<bool>        _no_more{false};
     std::atomic<bool>        _ended{false};
     std::string              _last;
     mutable std::mutex       _users_mutex;
@@ -882,15 +904,10 @@ answer_of(qb::pg::tcp::database &db, std::string *why = nullptr) {
     return *outcome;
 }
 
-/// A port nobody listens on -- one that was free a moment ago --, 0 when none could be had; and its DSN.
+/// A port nobody listens on -- 1, below every ephemeral range: no other program of the machine is given it --; and its DSN.
 std::uint16_t
 a_port_nobody_listens_on() {
-    qb::io::tcp::listener gone;
-    if (gone.listen_v4(0, "127.0.0.1") != qb::io::SocketStatus::Done)
-        return 0;
-    const std::uint16_t port = gone.local_endpoint().port();
-    gone.disconnect();
-    return port;
+    return 1;
 }
 
 std::string
@@ -1174,14 +1191,16 @@ then_after_a_drain(int how) {
     second.push_back(read_until_closed());
     Backend               backend({first, second});
     qb::pg::tcp::database db;
-    int                   connected = 0;
+    int                   connected = 0, hook_answered = 0;
     ThenAfterADrain       out;
     db.on_connected([&] {
         ++connected;
         if (how == 1)
-            db.execute("SELECT 0", qb::pg::discard_query, qb::pg::discard_error);
+            db.execute("SELECT 0", [&hook_answered](qb::pg::transaction &, qb::pg::results) { ++hook_answered; }, qb::pg::discard_error);
         else if (how == 2)
-            (void) db.execute("SELECT 0", qb::pg::discard_query, qb::pg::discard_error).await();
+            (void) db.execute(
+                         "SELECT 0", [&hook_answered](qb::pg::transaction &, qb::pg::results) { ++hook_answered; }, qb::pg::discard_error)
+                .await();
     });
     if (how != 3)
         db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_initial_delay(10ms).with_jitter(false));
@@ -1196,7 +1215,9 @@ then_after_a_drain(int how) {
     } else if (!qb::pg::test::pump_until([&] { return connected == 2 && db.state() == qb::io::connection_state::ready; }, 10s)) {
         return out;
     }
-    qb::pg::test::pump_for(20ms); // what the hook queued is answered
+    if (hook && !qb::pg::test::pump_until([&hook_answered] { return hook_answered == 2; }, 30s))
+        return out; // what the hook queued on each session is answered
+    qb::pg::test::pump_for(20ms);
     out.reached = true;
     db.execute("SELECT 2", qb::pg::discard_query, qb::pg::discard_error)
         .then([&out](qb::pg::transaction &) { out.then_ran = true; })
@@ -3343,7 +3364,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderTheRefusalsCallbackAfterItsDisconnec
     Backend backend({kHeldSession, may_not_start(kHeldSession), kAnsweringSession});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     int          marker = 0, startups_under = 0;
     bool         called = false, up = true;
     std::string  under;
@@ -3353,7 +3374,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderTheRefusalsCallbackAfterItsDisconnec
                    called = true;
                    db.disconnect();
                    const auto before = std::chrono::steady_clock::now();
-                   up                = static_cast<bool>(qb::io::async::run_sync(db.connect()));
+                   up                = static_cast<bool>(qb::io::async::run_sync(db.connect(kShortDeadline)));
                    waited            = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - before);
                    under             = db.error().what();
                    startups_under    = backend.startups();
@@ -3386,6 +3407,8 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderTheRefusalsCallbackAfterItsDisconnec
 TEST(PgsqlStartupError, AConnectBegunUnderTheRefusalsCallbackAfterItsDisconnectCompletesOnceItReturned) {
     Backend backend({kHeldSession, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     qb::pg::tcp::database db;
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     auto said           = std::make_shared<Said>();
@@ -3394,11 +3417,13 @@ TEST(PgsqlStartupError, AConnectBegunUnderTheRefusalsCallbackAfterItsDisconnectC
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         db.disconnect();
         qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
-        (void) qb::pg::test::pump_until([&said] { return said->answered; }, kShortDeadline); // the loop turns under the callback
-        answered_under = said->answered;
+        // The loop turns under the callback until the attempt waits for its return, then for a while.
+        (void) qb::pg::test::pump_until([&said] { return said->answered || a_frame_waits_for_a_link(); }, 5s);
+        qb::pg::test::pump_for(20ms);
+        answered_under = said->answered || !a_frame_waits_for_a_link();
         startups_under = backend.startups();
     });
-    EXPECT_FALSE(answered_under) << "connect() answered under the callback: " << said->ok;
+    EXPECT_FALSE(answered_under) << "connect() answered under the callback, or did not wait for its return: " << said->ok;
     EXPECT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
     // Half the attempt's deadline: an attempt that nothing let go when the callback returned would answer only then.
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "the callback's return did not let the attempt go";
@@ -3458,6 +3483,8 @@ TEST(PgsqlStartupError, AnAdoptionAwaitedUnderTheRefusalsCallbackAfterItsDisconn
 TEST(PgsqlStartupError, ARunsAttemptWaitsForTheCallbackItsLinkWasLostUnder) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), until_released()}, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     qb::pg::tcp::database db;
     Watched               seen;
     seen.watch(db);
@@ -3465,16 +3492,19 @@ TEST(PgsqlStartupError, ARunsAttemptWaitsForTheCallbackItsLinkWasLostUnder) {
     db.on_connected([&connected] { ++connected; });
     db.enable_auto_reconnect(qb::pg::RetryPolicy{}.with_max_attempts(3).with_initial_delay(10ms).with_jitter(false).with_connect_timeout(5s));
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-    bool lost_under      = false;
+    bool lost_under = false, waited_under = false;
     int  connected_under = 0, startups_under = 0;
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         backend.release(); // the backend closes the link now: lost under this callback, the run starts under it
         lost_under = qb::pg::test::pump_until([&seen] { return !seen.disconnects.empty(); }, 10s);
-        (void) qb::pg::test::pump_until([&connected] { return connected == 2; }, kShortDeadline);
+        (void) qb::pg::test::pump_until([&connected] { return connected == 2 || a_frame_waits_for_a_link(); }, 4s);
+        qb::pg::test::pump_for(20ms);
+        waited_under    = a_frame_waits_for_a_link();
         connected_under = connected;
         startups_under  = backend.startups();
     });
     ASSERT_TRUE(lost_under) << "the link's loss was not read under the callback: the case tests nothing";
+    EXPECT_TRUE(waited_under) << "the run's attempt did not wait for the callback's return";
     EXPECT_EQ(connected_under, 1) << "the run's attempt became ready under the callback";
     EXPECT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
     ASSERT_TRUE(qb::pg::test::pump_until([&connected] { return connected == 2; }, 10s)) << "the run never reconnected: " << db.error().what();
@@ -3513,7 +3543,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderTheErrorCallbackOfADisconnectInstall
     EXPECT_EQ(startups_under, 0) << "a StartupMessage left under the callback";
     EXPECT_EQ(under, kCallbackHeld);
     EXPECT_EQ(db.state(), qb::io::connection_state::down);
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(10s))) << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after disconnect() answers nothing";
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend, &next] { return backend.ended() && next.ended(); }, 10s))
@@ -3547,7 +3577,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderADrainedCallbackOfADisconnectInstall
     EXPECT_FALSE(up) << "a link was installed under the drained callback, over the link disconnect() was ending";
     EXPECT_EQ(under, kCallbackHeld);
     EXPECT_EQ(db.state(), qb::io::connection_state::down) << "the connection reads ready with no link";
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(10s))) << db.error().what();
     EXPECT_EQ(answer_of(db), 1) << "the session connected after disconnect() answers nothing";
     db.disconnect();
     EXPECT_TRUE(qb::pg::test::pump_until([&backend, &next] { return backend.ended() && next.ended(); }, 10s))
@@ -3566,6 +3596,8 @@ TEST(PgsqlStartupError, AnAttemptLetGoByOneCallbackWaitsForTheNext) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
     Backend next({kAnsweringSession});
     ASSERT_TRUE(backend.listening() && next.listening());
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     qb::pg::tcp::database db;
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     auto said                 = std::make_shared<Said>();
@@ -3573,12 +3605,13 @@ TEST(PgsqlStartupError, AnAttemptLetGoByOneCallbackWaitsForTheNext) {
     int  startups_under_second = -1;
     db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, next.dsn(), said));
-        (void) qb::pg::test::pump_until([&said] { return said->answered; }, kShortDeadline);
-        answered_under_first = said->answered;
+        (void) qb::pg::test::pump_until([&said] { return said->answered || a_frame_waits_for_a_link(); }, 5s);
+        qb::pg::test::pump_for(20ms);
+        answered_under_first = said->answered || !a_frame_waits_for_a_link();
     });
     db.execute("SELECT 2", qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
-        (void) qb::pg::test::pump_until([&said] { return said->answered; }, kShortDeadline);
-        answered_under_second = said->answered;
+        qb::pg::test::pump_for(50ms); // let go by the first callback's return, the attempt runs here and waits again
+        answered_under_second = said->answered || !a_frame_waits_for_a_link();
         startups_under_second = next.startups();
     });
     ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the first query never reached the backend";
@@ -3607,13 +3640,13 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderADrainedCallbackOfTheRefusalsDisconn
     Backend backend({kHeldSession, may_not_start(kHeldSession), kAnsweringSession});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     std::string drained_with, under;
     bool        up = true;
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         db.execute("SELECT 1", qb::pg::discard_query, [&](qb::pg::error::db_error const &e) {
             drained_with = e.what();
-            up           = static_cast<bool>(qb::io::async::run_sync(db.connect()));
+            up           = static_cast<bool>(qb::io::async::run_sync(db.connect(kShortDeadline)));
             under        = db.error().what();
         });
         db.disconnect();
@@ -3664,7 +3697,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderAQueryCallbackOfTheReadDispatchAnswe
     qb::pg::tcp::database db;
     Watched               seen;
     seen.watch(db);
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     auto        said   = std::make_shared<Said>();
     bool        called = false, answered_under = false;
     std::string under;
@@ -3673,7 +3706,7 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderAQueryCallbackOfTheReadDispatchAnswe
         [&](qb::pg::transaction &, qb::pg::results) {
             called = true;
             db.disconnect();
-            qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
+            qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(kShortDeadline), said));
             // Ten times the deadline, never run_sync(): without the bound this case would hang instead of failing.
             answered_under = qb::pg::test::pump_until([&said] { return said->answered; }, 10 * kShortDeadline);
             under          = db.error().what();
@@ -3706,7 +3739,9 @@ TEST(PgsqlStartupError, AConnectAwaitedUnderAQueryCallbackOfTheReadDispatchAnswe
 TEST(PgsqlStartupError, AConnectBegunUnderAQueryCallbackOfTheReadDispatchCompletesOnceItsTeardownIsOver) {
     Backend backend({kAnsweringSession, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
-    qb::pg::tcp::database db;
+    qb::pg::tcp::database   db;
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     auto said   = std::make_shared<Said>();
     bool called = false, answered_under = true;
@@ -3716,12 +3751,13 @@ TEST(PgsqlStartupError, AConnectBegunUnderAQueryCallbackOfTheReadDispatchComplet
             called = true;
             db.disconnect();
             qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
-            qb::pg::test::pump_for(50ms); // the transport is made: the attempt waits for the teardown of the old link
-            answered_under = said->answered;
+            // The transport is made: the attempt waits for the teardown of the old link.
+            (void) qb::pg::test::pump_until([&said] { return said->answered || a_frame_waits_for_a_link(); }, 5s);
+            answered_under = said->answered || !a_frame_waits_for_a_link();
         },
         qb::pg::discard_error);
     ASSERT_TRUE(qb::pg::test::pump_until([&called] { return called; }, 10s)) << "the query was never answered";
-    EXPECT_FALSE(answered_under) << "connect() answered under the callback";
+    EXPECT_FALSE(answered_under) << "connect() answered under the callback, or never waited for the old link";
     EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 2s))
         << "the attempt was not let go when the old link's teardown ended: it waits for its deadline";
     EXPECT_TRUE(said->ok) << "the connect() begun under the callback did not come up: " << db.error().what();
@@ -3740,13 +3776,7 @@ TEST(PgsqlStartupError, AConnectBegunUnderAQueryCallbackOfTheReadDispatchComplet
 TEST(PgsqlStartupError, ADisconnectKeepsItsCauseThroughAnAttemptThatFailsBeforeItsTeardown) {
     Backend backend({kAnsweringSession});
     ASSERT_TRUE(backend.listening());
-    std::uint16_t dead_port = 0;
-    {
-        qb::io::tcp::listener gone; // a port that was free a moment ago: nobody listens on it
-        ASSERT_EQ(gone.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
-        dead_port = gone.local_endpoint().port();
-        gone.disconnect();
-    }
+    const auto            dead_port = a_port_nobody_listens_on();
     qb::pg::tcp::database db;
     Watched               seen;
     seen.watch(db);
@@ -4239,7 +4269,7 @@ TEST(PgsqlStartupError, ADumpSaysARunBetweenTwoAttemptsWaitsOnItsBackOff) {
 // at once, and no attempt is made once the back-off is over -- the run saw that it was superseded when it woke. What
 // was not: its coroutine stayed parked on the back-off until then.
 TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsOfAReconnectionRunLeavesNoRunBehind) {
-    Backend backend({{say(authentication_ok()), say(ready_for_query())}, kTooManyForRole}, 5s);
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), until_released()}, kTooManyForRole, may_not_start(kHeldSession)}, 30s);
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     Watched               seen;
@@ -4247,7 +4277,8 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsOfAReconnectionRunLeavesNoR
     std::vector<std::string> between;
     db.enable_auto_reconnect(two_attempts(db, between, 3).with_initial_delay(1s));
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-    const auto frames = quiet_frames();
+    const auto frames = quiet_frames(); // taken while the backend holds the link: no run has begun
+    backend.release();
     // The backend closes the ready link; the run's first attempt is failed by the server; the run waits.
     ASSERT_TRUE(qb::pg::test::pump_until([&between] { return between.size() == 1; }, 10s)) << "the run's first attempt never failed";
     ASSERT_TRUE(db.is_reconnecting()) << "no reconnection run is in progress: the case tests nothing";
@@ -4258,8 +4289,10 @@ TEST(PgsqlStartupError, ADisconnectBetweenTwoAttemptsOfAReconnectionRunLeavesNoR
     qb::io::async::run(EVRUN_NOWAIT);
     EXPECT_EQ(qb::io::async::coro_scheduler().active_count(), frames) << "the run's coroutine is still parked on its back-off";
     qb::pg::test::pump_for(1300ms); // past the end of the back-off, 1 s: no attempt is made then
+    backend.no_more_connections();  // one that was made is taken first
     const auto o = outcome_of(backend, db, false);
     EXPECT_EQ(o.startups, 2) << "an attempt was made after the disconnect()";
+    EXPECT_EQ(backend.unstarted(), 0) << "an attempt was begun after the disconnect()";
     EXPECT_EQ(between.size(), 1u);
     EXPECT_EQ(o.code, "53300") << "error() after disconnect() between two attempts: " << o.what;
     EXPECT_EQ(o.reason, qb::io::down_reason::user);
@@ -4321,7 +4354,7 @@ TEST(PgsqlStartupError, ARunDestroyedBetweenTwoAttemptsLeavesTheConnectionByItse
 // there: a link the peer closed under that callback was read as the PEER's. on_disconnected(peer), and, a policy
 // being armed, a reconnection run after a disconnect(); `down_reason()` `peer` without one.
 TEST(PgsqlStartupError, ALinkLostUnderAFailureCallbackOfADisconnectIsTheClients) {
-    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), until_released()}}, 300ms);
+    Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), until_released()}, may_not_start(kHeldSession)}, 30s);
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     Watched               seen;
@@ -4351,9 +4384,11 @@ TEST(PgsqlStartupError, ALinkLostUnderAFailureCallbackOfADisconnectIsTheClients)
     EXPECT_EQ(db.down_reason(), qb::io::down_reason::user);
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::user})) << "on_down";
     EXPECT_EQ(std::string{db.error().what()}, "database disconnected by client");
+    backend.no_more_connections(); // one that was made is taken first
     backend.join();
     EXPECT_TRUE(backend.scripted());
     EXPECT_EQ(backend.startups(), 1) << "an attempt was made after the disconnect()";
+    EXPECT_EQ(backend.unstarted(), 0) << "an attempt was begun after the disconnect()";
 }
 
 // The same window, a connect() begun in it -- which disconnect() allows -- and whose transport is made under the
@@ -4672,7 +4707,9 @@ TEST(PgsqlStartupError, AnArmedRunOfZeroAttemptsThatEndsUnderACallbackKeepsItsWo
 TEST(PgsqlStartupError, AnAdoptionBegunUnderTheRefusalsCallbackAfterItsDisconnectCompletesOnceItReturned) {
     Backend backend({kHeldSession, kAnsweringSession});
     ASSERT_TRUE(backend.listening());
-    qb::pg::tcp::database db;
+    qb::pg::tcp::database   db;
+    const ThreadSuspensions recorded;
+    ASSERT_TRUE(recorded.on) << "the thread's suspensions cannot be recorded: the case tests nothing";
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     auto said   = std::make_shared<Said>();
     bool called = false, opened = false, answered_under = true;
@@ -4684,13 +4721,14 @@ TEST(PgsqlStartupError, AnAdoptionBegunUnderTheRefusalsCallbackAfterItsDisconnec
         db.disconnect(); // first: an adoption made on a ready connection is refused at its call
         auto adoption = db.connect(backend.dsn(), std::move(fresh));
         qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(std::move(adoption), said));
-        qb::pg::test::pump_for(50ms); // the adoption begins under the callback, and waits for its return
-        answered_under = said->answered;
+        // The adoption begins under the callback, and waits for its return.
+        (void) qb::pg::test::pump_until([&said] { return said->answered || a_frame_waits_for_a_link(); }, 5s);
+        answered_under = said->answered || !a_frame_waits_for_a_link();
         startups_under = backend.startups();
     });
     ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
     ASSERT_TRUE(opened) << "no transport to the backend: the case tests nothing";
-    EXPECT_FALSE(answered_under) << "the adoption answered under the callback";
+    EXPECT_FALSE(answered_under) << "the adoption answered under the callback, or never waited for the old link";
     EXPECT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
     ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s)) << "the adoption never answered";
     EXPECT_TRUE(said->ok) << "the adoption did not come up once the callback returned: " << db.error().what();
@@ -4724,7 +4762,7 @@ TEST(PgsqlStartupError, AnAttemptWhoseDeadlineFellAsItsCallbackReturnedIsOver) {
         db.disconnect();
         qb::io::async::coro_scheduler().spawn(connect_again_in_a_coroutine(db, said));
         // The transport is made, and the attempt waits for this callback.
-        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
+        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, 10s);
         std::this_thread::sleep_for(kLastLookDeadline + 100ms);                                       // its deadline passes with nothing run
         ev_run(static_cast<struct ev_loop *>(qb::io::async::listener::current.loop()), EVRUN_NOWAIT); // the timers alone
         queued_under   = qb::io::async::coro_scheduler().pending_count() > 0;
@@ -4769,7 +4807,7 @@ TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedIsOver) 
         auto adoption = db.connect(with_deadline(backend, kLastLookDeadline), std::move(fresh));
         qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(std::move(adoption), said));
         // The adoption begins, and waits for this callback.
-        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
+        waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, 10s);
         std::this_thread::sleep_for(kLastLookDeadline + 100ms);                                       // its deadline passes with nothing run
         ev_run(static_cast<struct ev_loop *>(qb::io::async::listener::current.loop()), EVRUN_NOWAIT); // the timers alone
         queued_under   = qb::io::async::coro_scheduler().pending_count() > 0;
@@ -5099,7 +5137,7 @@ TEST(PgsqlStartupError, TheErrorOfAConnectAwaitedUnderACallbackOutlivesTheDrainO
     Backend backend({kHeldSession, may_not_start(kHeldSession)});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
     bool        up = true;
     std::string refused, under;
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
@@ -5107,7 +5145,7 @@ TEST(PgsqlStartupError, TheErrorOfAConnectAwaitedUnderACallbackOutlivesTheDrainO
             db.execute("SELECT 3", qb::pg::discard_query, [&refused](qb::pg::error::db_error const &e) { refused = e.what(); });
         });
         db.disconnect();
-        up    = static_cast<bool>(qb::io::async::run_sync(db.connect()));
+        up    = static_cast<bool>(qb::io::async::run_sync(db.connect(kShortDeadline)));
         under = db.error().what();
     });
     EXPECT_FALSE(up) << "a link was installed under the callback";
@@ -5489,17 +5527,18 @@ TEST(PgsqlStartupError, AHookThatWaitsElsewhereIsEndedByItsAttemptsDeadline) {
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
     auto                  hook = std::make_shared<HookTrace>();
-    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 3s); });
+    db.set_handshake([hook](qb::pg::handshake_session &) { return sleeping_hook(hook, 60s); });
     auto said = std::make_shared<Said>();
-    qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(with_deadline(backend, kShortDeadline)), said));
+    // The session must come up as far as its hook within that deadline.
+    qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(db.connect(with_deadline(backend, 2s)), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&hook] { return hook->began; }, 10s)) << "the hook never ran";
-    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5 * kShortDeadline))
+    EXPECT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 30s))
         << "connect() was not answered at its attempt's deadline: it waits for the hook";
     EXPECT_FALSE(said->ok);
     EXPECT_NE(db.state(), qb::io::connection_state::handshaking) << "the connection still reads `handshaking` on a link long gone";
     EXPECT_EQ(std::string{db.error().what()}, "connection timeout");
-    // Destroyed from the loop, well before the hook's 3 s are over: `destroyed` is what holds the case.
-    EXPECT_TRUE(qb::pg::test::pump_until([&hook] { return hook->destroyed; }, 2s)) << "the cancelled hook's frame was not destroyed";
+    // Destroyed from the loop, well before the hook's minute is over: `destroyed` is what holds the case.
+    EXPECT_TRUE(qb::pg::test::pump_until([&hook] { return hook->destroyed; }, 20s)) << "the cancelled hook's frame was not destroyed";
     EXPECT_FALSE(hook->resumed) << "the cancelled hook went on";
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the client's close";
     backend.join();
@@ -8467,7 +8506,7 @@ TEST(PgsqlStartupError, WithTransactionRollsBackAFailedCommitThatLeftItsBlockOpe
             fin = true;
         }(s, reported, done));
         ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
-        qb::pg::test::pump_for(20ms);
+        ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.db.stats().errors >= 1; }, 30s)) << "the ERROR was never read";
         s.backend.release(); // the ReadyForQuery of a split answer
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
         const bool failed_block = s.db.in_failed_transaction();
@@ -8568,6 +8607,7 @@ TEST(PgsqlStartupError, AFailedCommitThatEndedItsBlockEndsNoOtherUnitsBlock) {
             qb::io::async::coro_scheduler().spawn(other_unit(s.db, insert(2), insert(3), body_ran, retries, b, b_done, &refusals));
             if (split) {
                 ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, kAnswerWait));
+                ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.db.stats().errors >= 1; }, 30s)) << "the ERROR was never read";
                 qb::pg::test::pump_for(20ms);
                 s.backend.release(); // the failed COMMIT's ReadyForQuery
             }
@@ -8610,7 +8650,7 @@ TEST(PgsqlStartupError, ABodysOwnCommitThatFailedIsTheFailure) {
         }(s, out, done));
         if (split) {
             ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
-            qb::pg::test::pump_for(20ms);
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.db.stats().errors >= 1; }, 30s)) << "the ERROR was never read";
             s.backend.release();
         }
         ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, 5s));
@@ -8863,11 +8903,19 @@ TEST(PgsqlStartupError, AnAbandonedBlockSurvivesEveryTeardownOrder) {
             if (o == order::abandoned_then_destroyed)
                 db.reset();
             backend.release(); // abandoned_then_lost: the server closes the link instead of answering
+            if (o == order::abandoned_then_lost) {
+                ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db->state() == qb::io::connection_state::down; }, 30s))
+                    << "the loss was never read";
+            }
         } else {
             if (o == order::connection_destroyed)
                 db.reset();
             else if (o == order::disconnected)
                 db->disconnect();
+            else { // link_lost: read before the frame goes
+                ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db->state() == qb::io::connection_state::down; }, 30s))
+                    << "the loss was never read";
+            }
             destroy = true; // the frame goes after the connection's end
             ASSERT_TRUE(qb::pg::test::pump_until([&done] { return done; }, kAnswerWait));
         }
@@ -12214,6 +12262,16 @@ queue_after(qb::pg::tcp::database &db, int turns, std::vector<std::string> then,
         db.execute(sql, [](qb::pg::detail::Transaction &, qb::pg::results) {}, qb::pg::discard_error);
     *queued = true;
 }
+/// Queues "SELECT 'last'" on the connection and waits for its answer: every statement queued before it was then sent and
+/// answered, and the client read those answers. That SELECT is the last statement the server read.
+bool
+answered_up_to_a_last_statement(TxSession &s) {
+    auto told = std::make_shared<bool>(false);
+    s.db.execute(
+        "SELECT 'last'", [told](qb::pg::detail::Transaction &, qb::pg::results) { *told = true; },
+        [told](qb::pg::error::db_error const &) { *told = true; });
+    return qb::pg::test::pump_until([&told] { return *told; }, 30s);
+}
 /// The first word of each statement the server read from the first one that is `sql` on.
 std::string
 read_from(std::string const &reads, std::string const &sql) {
@@ -12254,12 +12312,6 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
     auto first_word = [](std::string const &sql) {
         return sql.substr(0, sql.find(' '));
     };
-    // What must not come has 20 ms to; the ROLLBACK or COMMIT that ends the chained block, the time its answer takes.
-    auto settle = [](TxSession &s, Form const &form) {
-        qb::pg::test::pump_for(20ms);
-        if (!form.seen)
-            (void) qb::pg::test::pump_until([&s] { return !s.db.in_transaction(); }, 5s);
-    };
     for (auto const &[moment, said] : moments) {
         for (auto const &form : forms) {
             SCOPED_TRACE(std::string{said} + " | " + form.sql);
@@ -12280,7 +12332,8 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     ASSERT_TRUE(qb::pg::test::pump_until([&rows] { return *rows >= 1; }, kAnswerWait));
                     queue(s, sql);
                     ASSERT_TRUE(qb::pg::test::pump_until([&t] { return *t != "<not told>"; }, kAnswerWait)) << s.backend.read();
-                    settle(s, form);
+                    ASSERT_TRUE(answered_up_to_a_last_statement(s)) << s.backend.read(); // the block's end was queued before it
+                    qb::pg::test::pump_for(20ms);
                     told       = *t;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
@@ -12310,7 +12363,8 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     ASSERT_TRUE(qb::pg::test::pump_until([&queued] { return *queued; }, 5s));
                     s.backend.release(); // the held statement answered: the sync point's turn, then the string's
                     ASSERT_TRUE(qb::pg::test::pump_until([&t] { return *t != "<not told>"; }, 5s)) << s.backend.read();
-                    settle(s, form);
+                    ASSERT_TRUE(answered_up_to_a_last_statement(s)) << s.backend.read();
+                    qb::pg::test::pump_for(20ms);
                     told       = *t;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
@@ -12349,9 +12403,8 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
                     ASSERT_TRUE(qb::pg::test::pump_until([&first] { return *first != "<not told>"; }, 5s));
                     EXPECT_EQ(*first, "destroyed where it waited") << "the stream ended before its frame was destroyed";
                     s.backend.release(); // the held statement answered: the string, then what the streams queued
-                    ASSERT_TRUE(qb::pg::test::pump_until([&s, &sql] { return s.backend.read().find(sql) != std::string::npos; }, 5s))
-                        << s.backend.read();
-                    settle(s, form);
+                    ASSERT_TRUE(answered_up_to_a_last_statement(s)) << s.backend.read();
+                    qb::pg::test::pump_for(20ms);
                     told       = *first;
                     reads      = s.backend.read();
                     open_after = s.db.in_transaction();
@@ -12360,6 +12413,7 @@ TEST(PgsqlStartupError, TheStreamsSendForTheirBlockOnlyWhileTheClientReadsItAsTh
             std::string after = first_word(sql);
             if (!form.seen)
                 after += moment == Moment::fetching ? " FETCH ROLLBACK" : moment == Moment::decided_before ? " COMMIT" : " ROLLBACK";
+            after += " SELECT"; // the last statement each cell waits for
             EXPECT_EQ(read_from(reads, sql), after) << reads;
             EXPECT_EQ(open_after, form.seen) << (form.seen ? "the block the string opened or chained, its owner's, was ended"
                                                            : "pinned: the "
@@ -12751,17 +12805,6 @@ raced_then_an_insert(qb::pg::tcp::database &db, std::shared_ptr<bool> go, std::s
     auto i = co_await db.execute(insert(7));
     *told  = i.ok() ? std::string{"ok"} : std::string{i.error().what()};
 }
-/// Sends a last statement and waits for its answer -- 10 s, which only a hang reaches --: the connection sends one query at
-/// a time, in order, so everything queued before it has been read by the server and answered. That statement is then the
-/// last the server read.
-inline bool
-a_last_statement_is_answered(TxSession &s) {
-    auto answered = std::make_shared<bool>(false);
-    s.db.execute(
-        "SELECT 'last'", [answered](qb::pg::detail::Transaction &, qb::pg::results) { *answered = true; },
-        [answered](qb::pg::error::db_error const &) { *answered = true; });
-    return qb::pg::test::pump_until([answered] { return *answered; }, 10s);
-}
 } // namespace startup_error_test
 
 // Nothing a program queues after a stream's frame was destroyed runs inside that stream's block. The same coroutine
@@ -12809,8 +12852,9 @@ TEST(PgsqlStartupError, AStatementQueuedAfterAStreamWasDestroyedRunsOutsideItsBl
         EXPECT_EQ(*first, "destroyed where it waited");
         // The coroutine that wrote `first` queued its INSERT in the same step: nothing is left to wait for before the release.
         s.backend.release();
-        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 10s)) << s.backend.read();
-        ASSERT_TRUE(a_last_statement_is_answered(s)) << s.backend.read();
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 30s)) << s.backend.read();
+        // The other coroutine's INSERT is told before the ROLLBACK queued behind it is sent: wait for that one's answer too.
+        ASSERT_TRUE(answered_up_to_a_last_statement(s)) << s.backend.read();
         EXPECT_EQ(*told, "ok");
         EXPECT_FALSE(s.db.in_transaction());
         EXPECT_EQ(first_words(s.backend.read()), at == At::begin_not_at_its_turn ? "SELECT INSERT SELECT"
@@ -13606,10 +13650,10 @@ TEST(PgsqlStartupError, AnAbandonedBlockItsRecordStillNamesIsEndedAndTheGateFall
         qb::pg::test::pump_for(10ms);
         sched.cancel_spawned(u); // its block open: the rule queues its ROLLBACK and a hold of the gate behind it
         s.backend.release();
-        (void) qb::pg::test::pump_until([&s] { return s.backend.read().find("ROLLBACK", s.backend.read().find("(1)")) != std::string::npos; },
-                                        5s);
+        EXPECT_TRUE(answered_up_to_a_last_statement(s)) << s.backend.read(); // the ROLLBACK's answer was read before that one's
         qb::pg::test::pump_for(20ms);
-        const std::string abandoned = row.first.empty() ? "BEGIN INSERT ROLLBACK" : "BEGIN " + first_words(row.first) + " INSERT ROLLBACK";
+        const std::string abandoned =
+            row.first.empty() ? "BEGIN INSERT ROLLBACK SELECT" : "BEGIN " + first_words(row.first) + " INSERT ROLLBACK SELECT";
         EXPECT_EQ(first_words(s.backend.read()), abandoned) << s.backend.read();
         EXPECT_EQ(s.db.in_transaction(), row.refused) << "the block ended by its ROLLBACK, or left failed by its refusal";
 
@@ -14438,7 +14482,8 @@ TEST(PgsqlStartupError, AUnitResumedAfterItsConnectionsDestructionIsToldItsLostP
         auto go   = std::make_shared<bool>(false);
         auto told = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_whose_plain_block_waits(*db, go, told));
-        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.saw("VALUES (3)"); }, 5s)) << backend.read();
+        // Its four statements answered -- BEGIN, COMMIT, BEGIN, INSERT 3 --: nothing of it is in flight.
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db->stats().queries >= 4; }, 30s)) << backend.read();
         qb::pg::test::pump_for(10ms);
         ASSERT_EQ(*told, "<not told>") << "the premise: the body does other work, its plain block open";
         db.reset(); // the session ends with the destruction
@@ -15505,7 +15550,8 @@ TEST(PgsqlStartupError, AUnitsLostPlainBlockIsToldWhateverFollowsBeforeTheUnitEn
         auto go   = std::make_shared<bool>(false);
         auto told = std::make_shared<std::string>("<not told>");
         qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_whose_plain_block_then(db, go, then, told));
-        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.saw("VALUES (3)"); }, 5s)) << first.read();
+        // Its four statements answered -- BEGIN, COMMIT, BEGIN, INSERT 3 --: nothing of it is in flight.
+        ASSERT_TRUE(qb::pg::test::pump_until([&db] { return db.stats().queries >= 4; }, 30s)) << first.read();
         qb::pg::test::pump_for(10ms);
         db.disconnect(); // the link lost while the body does other work
         ASSERT_TRUE(qb::io::async::run_sync(db.connect(second.dsn())));

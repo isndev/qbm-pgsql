@@ -30,6 +30,7 @@
  *
  * @ingroup Pgsql
  */
+#include <chrono>
 #include <gtest/gtest.h>
 #include <optional>
 #include <stdexcept>
@@ -46,10 +47,16 @@
 using namespace qb::pg;
 using namespace qb::pg::detail;
 
+namespace errors_sqlstate_test {
+/// This run's own table: another run on the same server drops and fills one of a fixed name.
+const std::string kErrors = "test_errors_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
+} // namespace errors_sqlstate_test
+using errors_sqlstate_test::kErrors;
+
 /**
  * @brief Error-handling fixture: connect-or-skip, then provision a constrained table.
  *
- * `test_errors` carries a NOT NULL column and a UNIQUE column so constraint violations can
+ * `kErrors` carries a NOT NULL column and a UNIQUE column so constraint violations can
  * be triggered deterministically. Built on the shared skip-not-fail base.
  */
 class PostgreSQLErrorHandlingTest : public qb::pg::test::PgIntegrationTest {
@@ -59,16 +66,17 @@ protected:
         qb::pg::test::PgIntegrationTest::SetUp(); // connect-or-skip
         if (IsSkipped() || HasFatalFailure())
             return;
-        (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();
-        ASSERT_TRUE(db_->execute("CREATE TABLE test_errors ("
-                                 "  id SERIAL PRIMARY KEY,"
-                                 "  value TEXT NOT NULL,"
-                                 "  unique_value TEXT UNIQUE"
-                                 ")",
+        (void) db_->execute("DROP TABLE IF EXISTS " + kErrors, discard_query, discard_error).await();
+        ASSERT_TRUE(db_->execute("CREATE TABLE " + kErrors
+                                     + " ("
+                                       "  id SERIAL PRIMARY KEY,"
+                                       "  value TEXT NOT NULL,"
+                                       "  unique_value TEXT UNIQUE"
+                                       ")",
                                  discard_query, discard_error)
                         .await());
-        ASSERT_TRUE(
-            db_->execute("INSERT INTO test_errors (value, unique_value) VALUES ('test1', 'unique1')", discard_query, discard_error).await());
+        ASSERT_TRUE(db_->execute("INSERT INTO " + kErrors + " (value, unique_value) VALUES ('test1', 'unique1')", discard_query, discard_error)
+                        .await());
     }
 
     void
@@ -80,7 +88,7 @@ protected:
         // statement here. A test body's fatal failure skips the DROP too: the
         // next SetUp drops the table first.
         if (db_ && !IsSkipped() && !HasFatalFailure()) {
-            (void) db_->execute("DROP TABLE IF EXISTS test_errors", discard_query, discard_error).await();
+            (void) db_->execute("DROP TABLE IF EXISTS " + kErrors, discard_query, discard_error).await();
             db_->disconnect();
         }
         db_.reset();
@@ -168,7 +176,7 @@ TEST_F(PostgreSQLErrorHandlingTest, ColumnNotFound) {
     std::string    code;
     (void) db_
         ->execute(
-            "SELECT non_existent_column FROM test_errors", [](Transaction &, results) { FAIL() << "Query should have failed"; },
+            "SELECT non_existent_column FROM " + kErrors, [](Transaction &, results) { FAIL() << "Query should have failed"; },
             [&](error::db_error err) {
                 error_caught = true;
                 state        = err.sqlstate;
@@ -314,7 +322,7 @@ TEST_F(PostgreSQLErrorHandlingTest, InFailedTransactionRejectsFurtherStatements)
  * the exact enum/code rather than a "parameter" message substring.
  */
 TEST_F(PostgreSQLErrorHandlingTest, PreparedStatementParameterError) {
-    ASSERT_TRUE(db_->prepare("test_prepare", "INSERT INTO test_errors (value, unique_value) VALUES ($1, $2)",
+    ASSERT_TRUE(db_->prepare("test_prepare", "INSERT INTO " + kErrors + " (value, unique_value) VALUES ($1, $2)",
                              type_oid_sequence{oid::text, oid::text}, discard_prepare, discard_error)
                     .await());
 
@@ -366,11 +374,11 @@ struct seen_notice {
  */
 TEST_F(PostgreSQLErrorHandlingTest, UniqueViolationCarriesTheConstraintTableAndSchema) {
     std::optional<error::db_error> err;
-    ASSERT_TRUE(errors_sqlstate_test::execute_error(*db_, "INSERT INTO test_errors (value, unique_value) VALUES ('x', 'unique1')", err));
+    ASSERT_TRUE(errors_sqlstate_test::execute_error(*db_, "INSERT INTO " + kErrors + " (value, unique_value) VALUES ('x', 'unique1')", err));
     EXPECT_EQ(err->sqlstate, sqlstate::unique_violation);
     ASSERT_NE(err->server_fields(), nullptr);
-    EXPECT_EQ(err->constraint_name(), "test_errors_unique_value_key");
-    EXPECT_EQ(err->table_name(), "test_errors");
+    EXPECT_EQ(err->constraint_name(), kErrors + "_unique_value_key");
+    EXPECT_EQ(err->table_name(), kErrors);
     EXPECT_FALSE(err->schema_name().empty());
     EXPECT_EQ(err->severity_nonlocalized(), "ERROR");
     EXPECT_NE(err->detail.find("unique1"), std::string::npos) << err->detail;
@@ -388,14 +396,14 @@ TEST_F(PostgreSQLErrorHandlingTest, UniqueViolationCarriesTheConstraintTableAndS
 TEST_F(PostgreSQLErrorHandlingTest, NotNullViolationCarriesTheColumn_Coroutine) {
     std::optional<error::db_error> err;
     qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
-        auto reply = co_await db_->query("INSERT INTO test_errors (value) VALUES (NULL)");
+        auto reply = co_await db_->query("INSERT INTO " + kErrors + " (value) VALUES (NULL)");
         if (!reply.ok())
             err = reply.error();
     }());
     ASSERT_TRUE(err.has_value());
     EXPECT_EQ(err->sqlstate, sqlstate::not_null_violation);
     EXPECT_EQ(err->column_name(), "value");
-    EXPECT_EQ(err->table_name(), "test_errors");
+    EXPECT_EQ(err->table_name(), kErrors);
 }
 
 /// A syntax error says where in the query; an undefined column says what the server suggests.
@@ -406,7 +414,7 @@ TEST_F(PostgreSQLErrorHandlingTest, SyntaxErrorCarriesThePositionAndUndefinedCol
     EXPECT_EQ(syntax->position(), "1");
 
     std::optional<error::db_error> column;
-    ASSERT_TRUE(errors_sqlstate_test::execute_error(*db_, "SELECT valuee FROM test_errors", column));
+    ASSERT_TRUE(errors_sqlstate_test::execute_error(*db_, "SELECT valuee FROM " + kErrors, column));
     EXPECT_EQ(column->sqlstate, sqlstate::undefined_column);
     EXPECT_NE(column->hint().find("value"), std::string_view::npos) << "hint: " << column->hint();
     EXPECT_EQ(column->position(), "8");

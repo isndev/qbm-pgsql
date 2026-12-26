@@ -144,7 +144,7 @@ TEST(ConnectTimeout, SilentLoopbackBackendExhaustsHandshakeDeadline) {
 
     qb::pg::tcp::database db;
     auto                  opts = connection_options::parse("tcp://test:test@127.0.0.1:" + std::to_string(port) + "[test]");
-    opts.connect_timeout       = 250ms;
+    opts.connect_timeout       = 2s; // the StartupMessage must leave within it; the default is 10 s
     const auto started         = std::chrono::steady_clock::now();
     const bool connected       = qb::io::async::run_sync(db.connect(opts));
     const auto elapsed         = std::chrono::steady_clock::now() - started;
@@ -155,8 +155,8 @@ TEST(ConnectTimeout, SilentLoopbackBackendExhaustsHandshakeDeadline) {
     EXPECT_FALSE(connected) << "silent backend never sent AuthenticationOk or ReadyForQuery";
     EXPECT_TRUE(accepted.load()) << "the TCP phase did not complete, so this did not test the PostgreSQL handshake timer";
     EXPECT_TRUE(startup_received.load()) << "the fake backend did not receive a complete StartupMessage";
-    EXPECT_GE(elapsed, 150ms) << "failure preceded the configured handshake deadline";
-    EXPECT_LT(elapsed, 5s) << "configured handshake deadline did not bound the attempt";
+    EXPECT_GE(elapsed, 1900ms) << "failure preceded the configured handshake deadline";
+    EXPECT_LT(elapsed, 9s) << "configured handshake deadline did not bound the attempt";
 }
 
 int

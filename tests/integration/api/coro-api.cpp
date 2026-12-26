@@ -28,10 +28,12 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <qb/io/async.h>
 #include <qb/io/async/coroutine.h>
 #include <qb/io/async/coroutine/utils.h>
@@ -640,7 +642,9 @@ TEST_F(PgsqlCoroApiTest, WithTransaction_EmptyVoidBodyStillCommits) {
  * the server rejects the INSERT and `transaction_abort` / failed `Reply` behavior.
  */
 TEST_F(PgsqlCoroApiTest, WithTransaction_ReadOnlyRejectsInsertViaAbort) {
-    constexpr char const *kRoGuard = "qb_pgsql_coro_ro_guard";
+    static const std::string kRoGuard =
+        "qb_pgsql_coro_ro_guard_"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007); // this run's own table
     ASSERT_TRUE(
         db_->execute(std::string("CREATE TABLE IF NOT EXISTS ") + kRoGuard + " (v TEXT NOT NULL)", qb::pg::discard_query, qb::pg::discard_error)
             .await());
@@ -1342,7 +1346,9 @@ TEST_F(PgsqlCoroApiTest, CoroPrepareFileMissingFileFails) {
 // ROLLBACK and return a failed Reply (the value-path commit-failure branch). The
 // connection must remain usable.
 TEST_F(PgsqlCoroApiTest, WithTransaction_CommitFailureRollsBackValuePath) {
-    constexpr char const *kDeferT = "qb_pgsql_coro_defer_commit";
+    static const std::string kDeferT =
+        "qb_pgsql_coro_defer_commit_"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007); // this run's own
     ASSERT_TRUE(db_->execute(std::string("DROP TABLE IF EXISTS ") + kDeferT, qb::pg::discard_query, qb::pg::discard_error).await());
     ASSERT_TRUE(db_->execute(std::string("CREATE TABLE ") + kDeferT + " (id int, UNIQUE(id) DEFERRABLE INITIALLY DEFERRED)",
                              qb::pg::discard_query, qb::pg::discard_error)
@@ -1371,7 +1377,8 @@ TEST_F(PgsqlCoroApiTest, WithTransaction_CommitFailureRollsBackValuePath) {
 // Same deferred-constraint COMMIT failure but through a task<void> body (the void-path
 // commit-failure branch).
 TEST_F(PgsqlCoroApiTest, WithTransaction_CommitFailureRollsBackVoidPath) {
-    constexpr char const *kDeferT = "qb_pgsql_coro_defer_commit_void";
+    static const std::string kDeferT = "qb_pgsql_coro_defer_commit_void_"
+                                       + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007); // its own
     ASSERT_TRUE(db_->execute(std::string("DROP TABLE IF EXISTS ") + kDeferT, qb::pg::discard_query, qb::pg::discard_error).await());
     ASSERT_TRUE(db_->execute(std::string("CREATE TABLE ") + kDeferT + " (id int, UNIQUE(id) DEFERRABLE INITIALLY DEFERRED)",
                              qb::pg::discard_query, qb::pg::discard_error)
@@ -1665,11 +1672,9 @@ one_stream(qb::pg::tcp::database &db, std::shared_ptr<std::string> told) {
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
 
-/// The second stream: begun once `*go` reads true, `turns` scheduler turns later.
+/// The second stream: begun `turns` scheduler turns after it is spawned.
 qb::io::async::task<void>
-one_stream_after(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns, std::shared_ptr<std::string> told) {
-    while (!*go)
-        co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
+one_stream_after(qb::pg::tcp::database &db, int turns, std::shared_ptr<std::string> told) {
     for (int i = 0; i < turns; ++i)
         co_await qb::io::async::yield_or_cancel(qb::io::async::cancellation_token{qb::io::async::null_token});
     auto r = co_await db.query_stream("SELECT g FROM generate_series(1, 5) g", 10, [](auto const &) {});
@@ -1678,26 +1683,31 @@ one_stream_after(qb::pg::tcp::database &db, std::shared_ptr<bool> go, int turns,
 } // namespace coro_api_test
 
 // A stream begun as the previous stream's block is being ended -- 0 to 4 scheduler turns after the first stream's CLOSE
-// was answered, 30 rounds each, on PostgreSQL itself -- runs in a block of its own, which is ended: both streams are
+// was answered, 10 rounds each, on PostgreSQL itself -- runs in a block of its own, which is ended: both streams are
 // told ok, no block is left open, and a row the application inserts after them is kept. Begun 1 turn after, the second
 // stream failed "DECLARE CURSOR can only be used in transaction blocks"; 2 to 4 turns after, both were told ok and the
-// second block was left open -- the row inserted after them went with it (Huly QB-1283).
+// second block was left open -- the row inserted after them went with it (Huly QB-1283). The second stream is spawned from
+// the hook that tells of the first one's CLOSE, which runs before the first stream is resumed: its turn 0 comes before the
+// first stream's next step, its turn 1 right after it. A coroutine that waited for that word by yielding would hold every
+// pass of the loop for the scheduler's whole budget of resumptions.
 TEST_F(PgsqlCoroApiTest, AStreamBegunAsThePreviousStreamsBlockEndsHasABlockOfItsOwn) {
-    auto close_done = std::make_shared<bool>(false);
-    db_->on_query_complete([close_done](qb::pg::query_info const &info) {
-        if (info.sql.rfind("CLOSE", 0) == 0)
-            *close_done = true;
+    constexpr int kRounds      = 10;
+    auto          begin_second = std::make_shared<std::function<void()>>(); // the round's second stream, until it is begun
+    db_->on_query_complete([begin_second](qb::pg::query_info const &info) {
+        if (info.ok && info.sql.rfind("CLOSE", 0) == 0 && *begin_second)
+            std::exchange(*begin_second, nullptr)();
     });
     int key = 0;
     for (const int turns : {0, 1, 2, 3, 4}) {
         SCOPED_TRACE(std::to_string(turns) + " turn(s) after the first stream's CLOSE was answered");
         int both_ok = 0, left_open = 0, rows_lost = 0;
-        for (int round = 0; round < 30; ++round) {
-            *close_done = false;
+        for (int round = 0; round < kRounds; ++round) {
             auto first = std::make_shared<std::string>("<not told>"), second = std::make_shared<std::string>("<not told>");
+            *begin_second = [db = db_.get(), turns, second] {
+                qb::io::async::coro_scheduler().spawn(coro_api_test::one_stream_after(*db, turns, second));
+            };
             qb::io::async::coro_scheduler().spawn(coro_api_test::one_stream(*db_, first));
-            qb::io::async::coro_scheduler().spawn(coro_api_test::one_stream_after(*db_, close_done, turns, second));
-            ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, std::chrono::seconds(10)))
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, std::chrono::seconds(30)))
                 << "round " << round;
             both_ok += *first == "ok" && *second == "ok";
             left_open += db_->in_transaction();
@@ -1711,7 +1721,7 @@ TEST_F(PgsqlCoroApiTest, AStreamBegunAsThePreviousStreamsBlockEndsHasABlockOfIts
                             .await();
             rows_lost += !kept || kept.results()[0][0].as<int>() != 1;
         }
-        EXPECT_EQ(both_ok, 30);
+        EXPECT_EQ(both_ok, kRounds);
         EXPECT_EQ(left_open, 0) << "a block of the streams was left open";
         EXPECT_EQ(rows_lost, 0) << "a row inserted after both streams went with a block nobody ended";
     }

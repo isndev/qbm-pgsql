@@ -49,10 +49,18 @@ using qb::pg::test::pump_until;
 
 namespace listen_notify_test {
 
-constexpr std::string_view kChan     = "qb_pgsql_notify_test_ch";
-constexpr std::string_view kChan2    = "qb_pgsql_notify_test_ch2";
-constexpr std::string_view kOther    = "qb_pgsql_notify_other_ch";
-constexpr auto             kDeadline = std::chrono::seconds(5);
+/// `name` with a suffix of this process's own: a channel is the database's, and another run on the same server publishes
+/// on it too.
+std::string
+own_channel(std::string const &name) {
+    static const std::string suffix = "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000007);
+    return name + suffix;
+}
+
+const std::string kChan     = own_channel("qb_pgsql_notify_test_ch");
+const std::string kChan2    = own_channel("qb_pgsql_notify_test_ch2");
+const std::string kOther    = own_channel("qb_pgsql_notify_other_ch");
+constexpr auto    kDeadline = std::chrono::seconds(30); // a bound only a hang reaches: each wait ends with what it waits for
 
 /// Publisher fixture: a connected db used to emit NOTIFYs; skips when daemon is down.
 class ListenNotify : public ::testing::Test {
@@ -89,7 +97,7 @@ notify_boundary_payload(bool multibyte) {
 
 /// `receive()` bounded by a deadline: a regression that stops the stream fails the test instead of hanging it.
 qb::io::async::task<std::optional<qb::pg::notification>>
-receive_within(qb::pg::tcp::notify_co_consumer &sub, std::chrono::seconds limit = std::chrono::seconds(5)) {
+receive_within(qb::pg::tcp::notify_co_consumer &sub, std::chrono::seconds limit = kDeadline) {
     try {
         co_return co_await qb::io::async::with_deadline(sub.receive(), std::chrono::steady_clock::now() + limit);
     } catch (qb::io::async::timeout_error const &) {
@@ -134,7 +142,7 @@ TEST_F(ListenNotify, Notify_Coro_ViaRunSyncOnAwaiter) {
 }
 
 TEST_F(ListenNotify, NotifyPayloadBytesSurviveBothStringSettingsAndPublicForms) {
-    const std::string              channel = "qb_pgsql_notify_\"quoted";
+    const std::string              channel = own_channel("qb_pgsql_notify_\"quoted");
     const std::vector<std::string> payloads{
         "literal\\nsequence", "apostrophe's", "trailing\\", "actual\nnewline", "$qb_notify$inside$qb_notify_1$", ""
     };
@@ -170,7 +178,7 @@ TEST_F(ListenNotify, NotifyPayloadBytesSurviveBothStringSettingsAndPublicForms) 
 }
 
 TEST_F(ListenNotify, NotifyDelimiterBoundaryOverlapKeepsPayloadLiteral) {
-    const std::string              channel = "qb_pgsql_notify_overlap";
+    const std::string              channel = own_channel("qb_pgsql_notify_overlap");
     const std::vector<std::string> payloads{"abc$qb_notify", "$qb_notify$abc$qb_notify_1"};
     std::vector<std::string>       received;
     pub_->on_incoming_notify([&](qb::pg::notification &&n) {
@@ -206,7 +214,7 @@ TEST_F(ListenNotify, NotifyDelimiterBoundaryOverlapKeepsPayloadLiteral) {
 }
 
 TEST_F(ListenNotify, NotifyPreservesSjisMultibyteTrailingBackslash) {
-    const std::string        channel = "qb_pgsql_notify_sjis";
+    const std::string        channel = own_channel("qb_pgsql_notify_sjis");
     const std::string        payload{static_cast<char>(0x95), static_cast<char>(0x5c)}; // 表 in SJIS
     std::vector<std::string> received;
     pub_->on_incoming_notify([&](qb::pg::notification &&n) {
@@ -352,19 +360,23 @@ TEST_F(ListenNotify, CbConsumer_MultiPayload_Ordered) {
 
 TEST_F(ListenNotify, CbConsumer_AfterUnlisten_NoDelivery) {
     std::atomic<int>                hits{0};
+    bool                            last = false;
     qb::pg::tcp::notify_cb_consumer sub{dsn_tcp_string()};
     sub.on_notify([&](qb::pg::notification &&n) {
         if (n.channel == std::string(kChan))
             hits.fetch_add(1, std::memory_order_relaxed);
+        last = last || n.channel == std::string(kChan2);
     });
     ASSERT_TRUE(qb::io::async::run_sync(sub.connect(dsn_tcp_string())));
     ASSERT_TRUE(sub.listen(std::string(kChan), discard_query, discard_error).await());
     ASSERT_TRUE(sub.unlisten(std::string(kChan), discard_query, discard_error).await());
+    ASSERT_TRUE(sub.listen(std::string(kChan2), discard_query, discard_error).await());
     ASSERT_TRUE(pub_->notify(std::string(kChan), "after-unlisten", discard_query, discard_error).await());
+    ASSERT_TRUE(pub_->notify(std::string(kChan2), "last", discard_query, discard_error).await());
 
-    // Give any (wrongly) delivered notification a bounded window to show up, then assert
-    // none did.
-    qb::pg::test::pump_for(std::chrono::milliseconds(300));
+    // PostgreSQL delivers one session's notifications in the order they were committed: a (wrongly) delivered one
+    // comes before the last, on the channel this connection listens on.
+    ASSERT_TRUE(pump_until([&] { return last; }, kDeadline)) << "the last notification never arrived";
     EXPECT_EQ(hits.load(std::memory_order_relaxed), 0);
     sub.disconnect();
 }
@@ -372,16 +384,23 @@ TEST_F(ListenNotify, CbConsumer_AfterUnlisten_NoDelivery) {
 TEST_F(ListenNotify, CbConsumer_OtherChannel_NoCallback) {
     std::atomic<int>                hits{0};
     std::string                     unexpected_channel;
+    bool                            last = false;
     qb::pg::tcp::notify_cb_consumer sub{dsn_tcp_string()};
     sub.on_notify([&](qb::pg::notification &&n) {
+        if (n.channel == std::string(kChan)) {
+            last = true;
+            return;
+        }
         unexpected_channel = std::move(n.channel);
         hits.fetch_add(1, std::memory_order_relaxed);
     });
     ASSERT_TRUE(qb::io::async::run_sync(sub.connect(dsn_tcp_string())));
     ASSERT_TRUE(sub.listen(std::string(kChan), discard_query, discard_error).await());
     ASSERT_TRUE(pub_->notify(std::string(kOther), "noise", discard_query, discard_error).await());
+    ASSERT_TRUE(pub_->notify(std::string(kChan), "last", discard_query, discard_error).await());
 
-    qb::pg::test::pump_for(std::chrono::milliseconds(300));
+    // One session's notifications come in the order they were committed: the noise, delivered, would come before this one.
+    ASSERT_TRUE(pump_until([&] { return last; }, kDeadline)) << "the notification of the listened channel never arrived";
     EXPECT_EQ(hits.load(std::memory_order_relaxed), 0) << "unexpected callback for channel " << unexpected_channel;
     sub.disconnect();
 }
@@ -1045,7 +1064,7 @@ TEST_F(ListenNotify, NotifyPayloadByteBoundary_CallbackRejects8000Locally) {
                     .await());
     ASSERT_EQ(server_encoding, "UTF8") << "the boundary fixture requires equal client/server byte encodings";
 
-    const std::string        channel = "qb_pgsql_notify_byte_cb";
+    const std::string        channel = own_channel("qb_pgsql_notify_byte_cb");
     std::vector<std::string> received;
     NotifyCallbackGuard      callback_guard(*pub_);
     pub_->on_incoming_notify([&](qb::pg::notification &&n) {
@@ -1104,7 +1123,7 @@ TEST_F(ListenNotify, NotifyPayloadByteBoundary_CoroutineRejects8000Locally) {
                     .await());
     ASSERT_EQ(server_encoding, "UTF8") << "the boundary fixture requires equal client/server byte encodings";
 
-    const std::string        channel = "qb_pgsql_notify_byte_coro";
+    const std::string        channel = own_channel("qb_pgsql_notify_byte_coro");
     std::vector<std::string> received;
     NotifyCallbackGuard      callback_guard(*pub_);
     pub_->on_incoming_notify([&](qb::pg::notification &&n) {

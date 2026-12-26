@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,26 @@ adopt_again(qb::pg::tcp::database *db, std::string dsn, qb::io::tcp::socket sock
     *done = true;
 }
 
+/// Runs the loop until `done`, or until a coroutine of this thread is parked in the wait for a link it may install; true for
+/// the second: the transport of the attempt is made, and what is on the stack holds it. The 10 s bound a hang.
+bool
+waits_for_the_old_link(bool const &done) {
+    auto      &sched   = qb::io::async::coro_scheduler();
+    const bool tracked = qb::io::async::CoroutineScheduler::suspension_tracking();
+    (void) sched.set_suspension_tracking(true);
+    bool parked = false;
+    (void) pump_until(
+        [&] {
+            for (auto const &frame : sched.dump())
+                parked = parked || (frame.kind != nullptr && std::string_view{frame.kind} == "pgsql link wait");
+            return parked || done;
+        },
+        10s);
+    pump_for(20ms); // parked, it stays so
+    (void) sched.set_suspension_tracking(tracked);
+    return parked;
+}
+
 class PgLifecycleInQueryCallback : public PgIntegrationTest {};
 
 } // namespace lifecycle_in_query_callback_test
@@ -73,14 +94,14 @@ using namespace lifecycle_in_query_callback_test;
 
 TEST_F(PgLifecycleInQueryCallback, AConnectMadeInAQueryCallbackThatThenRunsTheLoopWaitsForTheOldLinkToEnd) {
     int  callbacks = 0, errors = 0;
-    bool connect_ok = false, connect_done = false, done_under_the_callback = false;
+    bool connect_ok = false, connect_done = false, waited = false, done_under_the_callback = false;
     db_->execute(
         "SELECT 1",
         [&](qb::pg::transaction &, qb::pg::results) {
             ++callbacks;
             db_->disconnect();
             qb::io::async::coro_scheduler().spawn(connect_again(db_.get(), dsn_tcp_string(), &connect_ok, &connect_done));
-            (void) pump_until([&] { return connect_done; }, 500ms); // the callback waits, the loop turns under it
+            waited                  = waits_for_the_old_link(connect_done); // the callback waits, the loop turns under it
             done_under_the_callback = connect_done;
         },
         [&](qb::pg::error::db_error const &) { ++errors; });
@@ -88,6 +109,7 @@ TEST_F(PgLifecycleInQueryCallback, AConnectMadeInAQueryCallbackThatThenRunsTheLo
     ASSERT_TRUE(pump_until([&] { return connect_done; }, 10s)) << "the connect() made in the callback never completed";
     EXPECT_EQ(callbacks, 1);
     EXPECT_FALSE(done_under_the_callback) << "the new link came up under the callback of the link it replaces";
+    EXPECT_TRUE(waited) << "the attempt did not wait for the old link under the callback";
     EXPECT_TRUE(connect_ok);
     EXPECT_EQ(db_->state(), qb::io::connection_state::ready);
 
@@ -108,7 +130,7 @@ TEST_F(PgLifecycleInQueryCallback, AnAdoptionMadeInAQueryCallbackThatThenRunsThe
     const auto        port  = static_cast<std::uint16_t>(colon == std::string::npos ? 5432 : std::stoi(opts.uri.substr(colon + 1)));
 
     int  callbacks = 0, errors = 0;
-    bool opened = false, adopt_ok = false, adopt_done = false, done_under_the_callback = false;
+    bool opened = false, adopt_ok = false, adopt_done = false, waited = false, done_under_the_callback = false;
     db_->execute(
         "SELECT 1",
         [&](qb::pg::transaction &, qb::pg::results) {
@@ -117,7 +139,7 @@ TEST_F(PgLifecycleInQueryCallback, AnAdoptionMadeInAQueryCallbackThatThenRunsThe
             qb::io::tcp::socket fresh;
             opened = fresh.connect_v4(host, port) == 0;
             qb::io::async::coro_scheduler().spawn(adopt_again(db_.get(), dsn_tcp_string(), std::move(fresh), &adopt_ok, &adopt_done));
-            (void) pump_until([&] { return adopt_done; }, 500ms);
+            waited                  = waits_for_the_old_link(adopt_done);
             done_under_the_callback = adopt_done;
         },
         [&](qb::pg::error::db_error const &) { ++errors; });
@@ -126,6 +148,7 @@ TEST_F(PgLifecycleInQueryCallback, AnAdoptionMadeInAQueryCallbackThatThenRunsThe
     ASSERT_TRUE(opened) << "no transport to " << opts.uri << ": the case would test nothing";
     EXPECT_EQ(callbacks, 1);
     EXPECT_FALSE(done_under_the_callback) << "the adopted link came up under the callback of the link it replaces";
+    EXPECT_TRUE(waited) << "the adoption did not wait for the old link under the callback";
     EXPECT_TRUE(adopt_ok);
     EXPECT_EQ(db_->state(), qb::io::connection_state::ready);
 
@@ -143,7 +166,7 @@ TEST_F(PgLifecycleInQueryCallback, AConnectMadeWhenTheLinkIsLostThatThenRunsTheL
     // callback connects again and runs the loop: the new transport completes while that teardown is still running --
     // the old link's watcher is stopped, and its transport ended, only after the callback returns.
     int  answered = 0, failures = 0, errors = 0;
-    bool connect_ok = false, connect_done = false, done_under_the_teardown = false;
+    bool connect_ok = false, connect_done = false, waited = false, done_under_the_teardown = false;
     db_->execute("SELECT pg_terminate_backend(pg_backend_pid())", qb::pg::discard_query, qb::pg::discard_error);
     db_->execute(
         "SELECT 1", [&](qb::pg::transaction &, qb::pg::results) { ++answered; },
@@ -151,7 +174,7 @@ TEST_F(PgLifecycleInQueryCallback, AConnectMadeWhenTheLinkIsLostThatThenRunsTheL
             if (failures++ != 0)
                 return;
             qb::io::async::coro_scheduler().spawn(connect_again(db_.get(), dsn_tcp_string(), &connect_ok, &connect_done));
-            (void) pump_until([&] { return connect_done; }, 500ms);
+            waited                  = waits_for_the_old_link(connect_done);
             done_under_the_teardown = connect_done;
         });
 
@@ -159,6 +182,7 @@ TEST_F(PgLifecycleInQueryCallback, AConnectMadeWhenTheLinkIsLostThatThenRunsTheL
     EXPECT_EQ(answered, 0);
     EXPECT_EQ(failures, 1) << "the query queued behind the terminated session fails once";
     EXPECT_FALSE(done_under_the_teardown) << "the new link came up inside the teardown of the link it replaces";
+    EXPECT_TRUE(waited) << "the attempt did not wait for the teardown";
     EXPECT_TRUE(connect_ok);
     EXPECT_EQ(db_->state(), qb::io::connection_state::ready);
 
@@ -219,18 +243,19 @@ TEST_F(PgLifecycleInQueryCallback, ADisconnectThenAConnectFromAQueryCallbackEnds
 TEST_F(PgLifecycleInQueryCallback, AConnectMadeFromTheOnDisconnectedHookThatThenRunsTheLoopWaitsForTheTeardownToEnd) {
     // The hook runs inside the teardown, after the failure callbacks: a connect() made there, whose transport
     // completes while the hook runs the loop, is installed once the teardown is over.
-    bool hooked = false, connect_ok = false, connect_done = false, done_under_the_hook = false;
+    bool hooked = false, connect_ok = false, connect_done = false, waited = false, done_under_the_hook = false;
     db_->on_disconnected([&](qb::io::down_reason) {
         if (hooked)
             return;
         hooked = true;
         qb::io::async::coro_scheduler().spawn(connect_again(db_.get(), dsn_tcp_string(), &connect_ok, &connect_done));
-        (void) pump_until([&] { return connect_done; }, 500ms);
+        waited              = waits_for_the_old_link(connect_done);
         done_under_the_hook = connect_done;
     });
     db_->execute("SELECT pg_terminate_backend(pg_backend_pid())", qb::pg::discard_query, qb::pg::discard_error);
     ASSERT_TRUE(pump_until([&] { return connect_done; }, 10s)) << "the connect() made in the hook never completed";
     EXPECT_FALSE(done_under_the_hook) << "the new link came up inside the teardown of the link it replaces";
+    EXPECT_TRUE(waited) << "the attempt did not wait for the teardown";
     EXPECT_TRUE(connect_ok);
     EXPECT_EQ(db_->state(), qb::io::connection_state::ready);
 }
