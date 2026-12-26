@@ -248,6 +248,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A coroutine type of the program may be destroyed at any moment of a query or of a `connect()`, its wake queued too (Huly
+  QB-1292).** The module wakes the coroutine that waits by queuing it, and the loop resumes it later. Destroyed in between,
+  a `qb::io::async::task` leaves the queue; a coroutine of another type stayed there and the loop resumed freed memory; in
+  3.3.0 too. The wait now takes back the wake it queued, and only that one: a coroutine that goes on after it and queues
+  itself keeps its own. Witnessed in `qbm-pgsql-test-system-queued-wake-teardown`.
+
 - **A connection that is refused memory answers (Huly QB-1284).** An allocation refused while a connection was being
   made ended the coroutine that made it, which nobody awaits: `connect()` never answered, the connection stayed
   `connecting` for good, a reconnection run stopped where it was, and an adopted transport stayed open; in 3.3.0 too. It
@@ -1276,7 +1282,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** An exception that
   leaves an `await_suspend` returning `void` makes `cl` (14.51, `/O1` and `/O2`) destroy objects of the awaiting coroutine
   declared after that `co_await`, which nothing had constructed: an allocation refused as a statement was queued ended in
-  an access violation. The five awaiters of this module whose `await_suspend` may throw return `bool`.
+  an access violation. Awaiters whose `await_suspend` may throw return `bool`.
 - **A unit of work takes its frame from the frame pool under MSVC too (Huly QB-1284).** `cl` keeps in a coroutine's frame
   the temporaries of the functions it inlines there: `with_transaction`'s was 4,240 octets in 3.3.0, past the 4,096 the
   pool keeps, so each unit paid an aligned `operator new` and its delete. With `cl` 14.51 it is 1,920 octets for a body

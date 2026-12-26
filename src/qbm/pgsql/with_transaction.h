@@ -144,8 +144,9 @@ struct unit_wait {
     await_ready() const noexcept {
         return statement.await_ready();
     }
+    template <typename Promise>
     bool
-    await_suspend(std::coroutine_handle<> h) { // awaiter-tracking: recorded by the statement's own awaiter
+    await_suspend(std::coroutine_handle<Promise> h) { // awaiter-tracking: recorded by the statement's own awaiter
         return statement.await_suspend(h);
     }
     QBM_PGSQL_OUT_OF_FRAME bool

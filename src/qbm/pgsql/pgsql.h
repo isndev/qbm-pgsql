@@ -4708,8 +4708,9 @@ public:
         qb::duration                                      timeout{};
         std::shared_ptr<connect_completion>               done{};
         std::optional<typename QB_IO_::transport_io_type> adopted{}; ///< the transport to run the handshake on, if any
-        std::optional<bool> decided{};      ///< what the call decided -- a ready session, a refused string --: answered as is
-        bool                begins = false; ///< made with options on a connection idle or down: answered by its own attempt
+        std::optional<bool>                 decided{};      ///< what the call decided -- a ready session, a refused string --: answered as is
+        bool                                begins = false; ///< made with options on a connection idle or down: answered by its own attempt
+        qb::io::async::detail::foreign_wait wake{};         ///< of a coroutine type of the program: its wake's place, and its wake
 
         explicit connect_awaiter(Database<QB_IO_, NotifyDerived> &d, qb::duration t = qb::duration::zero()) noexcept
             : db(d)
@@ -4736,20 +4737,23 @@ public:
             return decided.has_value() || (!adopted && !begins && db._state == qb::io::connection_state::ready);
         }
 
+        template <typename Promise>
         bool
-        await_suspend(std::coroutine_handle<> h) {
+        await_suspend(std::coroutine_handle<Promise> h) {
             qb::io::async::track_suspension(h, "pgsql connect");
-            done         = std::make_shared<connect_completion>();
-            done->waiter = h;
-            if (adopted ? db.begin_adopt_(std::move(*adopted), timeout, done) : db.begin_connect_(timeout, done))
+            wake.prepare(h);
+            done = std::make_shared<connect_completion>();
+            if (adopted ? db.begin_adopt_(std::move(*adopted), timeout, done) : db.begin_connect_(timeout, done)) {
+                done->waiter = h; // now that it began, and from the loop: a throw above leaves no handle behind
                 return true;
+            }
             adopted.reset(); // busy or ready: the transport was not adopted, and closes here
-            done->waiter = {};
-            return false; // resolves false at once
+            return false;    // resolves false at once
         }
 
         [[nodiscard]] bool
-        await_resume() const noexcept {
+        await_resume() noexcept {
+            wake.resumed();
             if (decided)
                 return *decided;
             return done ? done->ok : db._state == qb::io::connection_state::ready;

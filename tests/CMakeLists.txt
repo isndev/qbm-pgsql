@@ -147,6 +147,12 @@ endif ()
 # delivered after the thread's loop is destroyed is dropped (Huly QB-1246); a loopback listener that never accepts
 # holds the connections mid-handshake. No daemon.
 qpg_test(system handshake-slot-teardown system/connection/handshake-slot-teardown.cpp EXTRA_LABELS connection coroutine)
+# SYSTEM -- a coroutine of the program's own type destroyed at any step of a query or of a connect(), its wake queued included
+# (Huly QB-1292). The steps are driven by qb's qb_test_queued_wake.h. No daemon.
+qpg_test(system queued-wake-teardown system/connection/queued-wake-teardown.cpp EXTRA_LABELS connection coroutine)
+if (TARGET qbm-pgsql-test-system-queued-wake-teardown)
+    target_include_directories(qbm-pgsql-test-system-queued-wake-teardown PRIVATE "${QB_ROOT_DIR}/tests/shared")
+endif ()
 # The server's error that ended a session (a FATAL after AuthenticationOk, of a handshake or of a ready session, a failed
 # LISTEN replay) is the connection's error through the link's loss and in a spent run's; any other loss reads as the
 # loss, and every attempt ends with an error of its own (an authentication the client does not implement: a refusal)

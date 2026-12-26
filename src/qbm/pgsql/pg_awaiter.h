@@ -66,8 +66,9 @@ public:
     };
 
 private:
-    std::shared_ptr<Shared> shared_;
-    Operation               operation_;
+    std::shared_ptr<Shared>             shared_;
+    qb::io::async::detail::foreign_wait wake_{}; ///< of a coroutine type of the program: its wake's place, and its wake
+    Operation                           operation_;
 
 public:
     /**
@@ -111,9 +112,11 @@ public:
      * @return `true`: suspended. Not `void`: what the operation throws leaves here, and cl then destroys, as it unwinds
      *         the awaiting coroutine, objects declared after its `co_await`, which nothing has constructed.
      */
+    template <typename Promise>
     bool
-    await_suspend(std::coroutine_handle<> handle) {
+    await_suspend(std::coroutine_handle<Promise> handle) {
         qb::io::async::track_suspension(handle, "pgsql");
+        wake_.prepare(handle);
         shared_->h = handle;
         auto s     = shared_;
         auto done  = [s](::qb::pg::Reply<T> &&r) {
@@ -134,6 +137,7 @@ public:
      */
     [[nodiscard]] ::qb::pg::Reply<T>
     await_resume() {
+        wake_.resumed();
         if (!shared_ || !shared_->out.has_value()) {
             return ::qb::pg::Reply<T>::failure(error::db_error{"pgsql coroutine awaiter resumed without result (cancelled or "
                                                                "internal error)"});
