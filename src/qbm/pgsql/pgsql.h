@@ -5034,15 +5034,28 @@ public:
 
     /** @brief Parse connection string then `connect_with_retry(policy)`: the string defines the run's options (they
      *         change only while idle or down; on a ready connection, `true` only under equal options). A string it
-     *         refuses: `false`, as connect(dsn) answers it (Huly QB-1283). */
+     *         refuses: `false`, as connect(dsn) answers it (Huly QB-1283). The task owns a copy of the string from the
+     *         call on: made from a temporary and awaited in a later statement, it reads its own -- the string is still
+     *         read when the task first runs, and judged there as connect(dsn) judges it. The copy is made by the call,
+     *         which is refused its memory there (`std::bad_alloc`), the connection untouched (Huly QB-1284). */
     qb::io::async::task<bool>
     connect_with_retry(std::string const &conn_opts, RetryPolicy policy = RetryPolicy{}) {
+        // Not a coroutine: one that takes `conn_opts` by reference keeps the reference, and reads at its first
+        // resumption a string that may have ended with the statement that made the task.
+        return run_under_string_(std::string{conn_opts}, std::move(policy));
+    }
+
+private:
+    /// connect_with_retry(dsn, policy) on a string of its own: read when the task first runs.
+    qb::io::async::task<bool>
+    run_under_string_(std::string conn_opts, RetryPolicy policy) {
         auto opts = parse_or_refuse_(conn_opts);
         if (!opts)
             co_return false;
         co_return co_await connect_with_retry(std::move(*opts), std::move(policy));
     }
 
+public:
     /** @brief `connect_with_retry(policy)` under `opts`: the struct defines the run's options, as a string does --
      *         a run can be required to bind, or restricted to a method, without a DSN. They change
      *         only while idle or down; on a ready connection, `true` only when the session was made under equal options,
