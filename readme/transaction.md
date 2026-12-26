@@ -47,7 +47,7 @@ stateDiagram-v2
 
 ### One object, two queues
 
-<!-- src: src/qbm/pgsql/transaction.h:174-179, src/qbm/pgsql/transaction.cpp:270-301,357-380 -->
+<!-- src: src/qbm/pgsql/transaction.h:175-180, src/qbm/pgsql/transaction.cpp:270-301,357-380 -->
 
 `Transaction` holds:
 
@@ -66,7 +66,7 @@ flowchart TB
 ```
 
 A command (lifecycle unit) pushes one or more queries (wire units). `Transaction` is **non-copyable and non-movable** —
-the default, copy, and move constructors and assignment operators are all deleted (`src/qbm/pgsql/transaction.h:394-402`). Hold it
+the default, copy, and move constructors and assignment operators are all deleted (`src/qbm/pgsql/transaction.h:395-403`). Hold it
 by reference or pointer; never by value.
 
 ### The loop drives completion
@@ -78,7 +78,7 @@ normal case inside an actor), you do **not** call `await` after every statement.
 
 ### Status and `await`
 
-<!-- src: src/qbm/pgsql/transaction.cpp:484-621, src/qbm/pgsql/transaction.h:1257-1313 -->
+<!-- src: src/qbm/pgsql/transaction.cpp:484-621, src/qbm/pgsql/transaction.h:1258-1314 -->
 
 `Transaction::await()` is a **blocking drain on the current thread**: it pumps
 `qb::io::async::listener::current.run(EVRUN_ONCE)` until both queues are empty, then returns a `status` snapshot. It is
@@ -374,7 +374,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1206-1234, src/qbm/pgsql/commands.h:688-719,893-926 -->
+<!-- src: src/qbm/pgsql/transaction.h:1207-1235, src/qbm/pgsql/commands.h:688-719,893-926 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -492,9 +492,9 @@ stream out is told its loss itself (Huly QB-1283).
 <!-- src: src/qbm/pgsql/with_transaction.h:270-336, tests/integration/api/coro-api.cpp:315-352 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
-`body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. On `begin` failure, `commit` failure, a thrown
-`qb::pg::transaction_abort`, or any other C++ exception after `begin`, it issues a best-effort `ROLLBACK` and returns a
-failed `Reply<T>` (or rethrows non-`transaction_abort` exceptions).
+`body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. It sends `ROLLBACK` when the body throws, when
+one of its statements failed the block, and after a `BEGIN` or a `COMMIT` that failed only if the server left the block
+open. It then returns a failed `Reply<T>`, or rethrows what the body threw, `qb::pg::transaction_abort` apart.
 
 The unit is lazy -- nothing of it runs before it is awaited -- and it owns its body (Huly QB-1284), so a unit kept
 (`auto unit = qb::pg::with_transaction(db, body);`) and awaited later is as safe as one awaited in its own expression.
@@ -570,7 +570,7 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:273-280,290-292, src/qbm/pgsql/transaction.h:491-494 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:273-280,290-292, src/qbm/pgsql/transaction.h:492-495 -->
 
 ---
 
@@ -668,7 +668,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1179-1204, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:622-655 -->
+<!-- src: src/qbm/pgsql/transaction.h:1180-1205, src/qbm/pgsql/commands.h:1697-1705, src/qbm/pgsql/queries.h:622-655 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -703,7 +703,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:958-1022; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:401-418,5247-5252,6779-7098 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:959-1023; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:401-418,5249-5254,6785-7104 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -799,7 +799,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6512`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6518`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

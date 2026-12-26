@@ -3889,7 +3889,9 @@ public:
             if (end != txn_end::none) {
                 keep_sent_in_();
                 ++_block_ends; // AND CHAIN too: the block ends, another begins (its cursors go with it)
-                _txn_status      = end == txn_end::commit_chain || end == txn_end::rollback_chain ? 'T' : 'I';
+                _txn_status = end == txn_end::commit_chain || end == txn_end::rollback_chain ? 'T' : 'I';
+                if (_block && _txn_status == 'T' && _block->chained == detail::block_watch::end_type::none)
+                    _block->chained = _block->noted; // by the tag: a COMMIT answered ROLLBACK undid the block (Huly QB-1284)
                 _last_txn_failed = is_tag_(cmpl.command_tag, "ROLLBACK") && end != txn_end::rollback && end != txn_end::rollback_chain;
                 if (_last_txn_failed) {
                     if (_session_live) // the string is told here, and the server goes on with it: what the rest of it leaves
@@ -5976,7 +5978,11 @@ public:
                     auto c = co_await statement("COMMIT", block);
                     if (!c.ok()) {
                         err    = std::move(c).error();
-                        failed = !not_sent();   // not sent: the client read the block as ended before its turn
+                        failed = !not_sent(); // not sent: the client read the block as ended before its turn
+                        if (!failed && block->chained == detail::block_watch::end_type::rolled_back) {
+                            failed = true; // undone, another chained to it: the rows were read, their block is gone (Huly QB-1284)
+                            err    = told_block_end();
+                        }
                         (void) co_await sync(); // the COMMIT's ReadyForQuery decides: E, ROLLBACK; I, the server ended it: nothing
                         if (block->live())
                             (void) co_await statement("ROLLBACK", block);

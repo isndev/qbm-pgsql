@@ -492,9 +492,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   QB-1283).** Another coroutine's string can end the streams' block and leave another one open: `COMMIT AND CHAIN`,
   `SELECT 1; COMMIT; BEGIN`, `SELECT 1; ROLLBACK; BEGIN`. The streams now send nothing after such a string, neither a
   FETCH, nor a CLOSE, nor their COMMIT or ROLLBACK. A stream that still has a DECLARE or a FETCH to send is told `34000`
-  (see Changed). One that had only its CLOSE or the end of the block left may still answer ok. The block the string
-  opened or chained is its sender's to end. In 3.3.0 the streams' statements went into that block and undid what it
-  held.
+  (see Changed). The last stream out, its rows all delivered, answers ok where the string committed the block they were
+  read in, and `34000` where it undid it: `ROLLBACK AND CHAIN`, or a `COMMIT AND CHAIN` that the server answers
+  ROLLBACK. The block the string opened or chained is its sender's to end. In 3.3.0 the streams' statements went into
+  that block and undid what it held.
 
 - **Two strings mislead the streams: a later `ROLLBACK AND CHAIN`, and `ROLLBACK TO SAVEPOINT` then `BEGIN` (Huly
   QB-1283).** `ROLLBACK AND CHAIN` is not seen when it comes later in a string (`SELECT 1; ROLLBACK AND CHAIN`): the
