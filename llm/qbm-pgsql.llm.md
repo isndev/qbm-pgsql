@@ -245,8 +245,8 @@ slice it): keep it alive until its last call, or move it in. A callable moved in
 taken by the type it is named with, as in 3.3.0: `std::move` of a reference to a base
 class moves the base alone. The success callback of `listen`, `unlisten` and
 `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given
-by name it is always copied, as the type named, and one that cannot be copied does not
-compile -- move it in.
+by name it is always copied, as the type named without its const, and one that cannot be
+copied does not compile -- move it in.
 
 ### 3.3 Prepared statements
 
@@ -715,8 +715,9 @@ co_await db.query_stream("SELECT * FROM huge", 1000, [&](auto row){ ++n; });
 > COMMIT ended it —
 > while the client reads that block as theirs (never a block another coroutine's
 > string opened or chained). An earlier stream's `ok`: its rows delivered (its cursor
-> closed, or gone with its session), never the block committed -- that is told to the
-> last one out. A
+> closed, or gone with its session), never the block committed -- a COMMIT that fails is
+> told to the last one out; after another stream's failure its `ok` says its own rows
+> alone: test every stream's reply. A
 > server error in one stream therefore aborts the block for the others that overlap
 > it. Who enters a block -- your own `begin()`'s included --, what an abandoned block
 > (a unit's, or the LAST stream's) leaves, and what a `begin()` meets in a block the

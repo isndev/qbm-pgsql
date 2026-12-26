@@ -9,20 +9,23 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Added
 
-- **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).**
-  `std::move(reply).error()` moves out an `error::db_error`. Its strings move and its server fields stay shared.
-  libstdc++ and libc++ share the exception text. MSVC may copy it with `malloc` even on a move. A failed copy
-  can leave a client error saying `Unknown exception`. A server message still comes from the shared fields.
-  `auto const &e = (co_await db.execute(sql)).error();` now keeps the error alive.
-  `reply.error()` is the `const &` it was. `&Reply<T>::error` names two functions now: name the type of the pointer.
+- **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).** On a reply
+  that is not const and is a temporary or given by `std::move`, `error()` now returns an `error::db_error` by value:
+  `auto const &e = (co_await db.execute(sql)).error();` keeps the error alive, where 3.3.0 left a dangling reference. On
+  any other reply, a const temporary included, it is the `const &` it was: copy the error to keep it. The strings move
+  and the server's fields stay shared. With MSVC the exception's text may be copied with `malloc` even on a move. If
+  that copy fails, a client error reads `Unknown exception`, and a server's message still comes from the shared fields.
+  `&Reply<T>::error` names two functions now: name the type of the pointer.
 
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** Two new fields say how
   the client may authenticate. `channel_binding` is an enumeration, `channel_binding_mode`, `prefer` by default.
-  `require_auth` is a string, empty by default: any method is accepted, as in 3.3.0. An invalid value (one cast into the
-  enumeration, an unknown method, a mixed or repeated list) is refused at `connect()`, before anything is sent. A
-  request of the server that a field forbids is refused before the client answers it. In both situations the connection
-  is `down` with `handshake_refused`, it is not retried, and `error()` names the option, its value and, for a request,
-  what the server asked. The next entries and `readme/connection.md` give the details.
+  `require_auth` is a string, empty by default: any method is accepted, as in 3.3.0. When a connection is attempted, an
+  invalid value (one cast into the enumeration, an unknown method, a mixed or repeated list) ends the attempt before
+  anything is sent, and a request of the server that a field forbids ends it before the client answers. The connection
+  is then `down` with `handshake_refused`, it is not retried, and `error()` names the option, its value and, for a
+  request, what the server asked. In a connection string, an invalid value makes the connect form answer `false` and
+  changes no state (see Changed). Test what `connect()` answers. The next entries and `readme/connection.md` give the
+  details.
 
 - **`channel_binding` is `disable`, `prefer` or `require` (Huly QB-1283).** `disable` never binds: the client uses
   SCRAM-SHA-256. It is the way to authenticate with SCRAM over TLS where the server's certificate gives no end-point
@@ -35,14 +38,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`require_auth` is a list of the methods the client accepts (Huly QB-1283).** The list is comma-separated, with
   libpq's names: `password` (cleartext), `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth` and `none` (the server asks for
   no authentication). `!md5` accepts every method but that one. The two forms do not mix, no method appears twice, and
-  spaces around the commas are ignored. A SASL request counts as the mechanism the client would run: SCRAM when the
-  server offers it, else OAUTHBEARER. `gss`, `sspi` and `oauth` may be listed, but this client does not implement them
-  and refuses them all the same. 3.3.0 has no option that forbids a cleartext or an MD5 password request.
+  spaces around the commas are ignored. A SASL request counts as `scram-sha-256` when the server offers a SCRAM
+  mechanism, else as `oauth` when it offers OAUTHBEARER. One that offers neither is refused as a method the client does
+  not implement, whatever the list says. `gss`, `sspi` and `oauth` may be listed, but this client does not implement
+  them and refuses them all the same. 3.3.0 has no option that forbids a cleartext or an MD5 password request.
 
 - **`connection_options` has two more fields, at its end (Huly QB-1283).** `channel_binding` and `require_auth` come
   after `keepalive_idle`. No field of 3.3.0 moves, and a positional aggregate initialisation of its fields compiles as
-  it did. A structured binding names every field, so `auto const &[alias, ..., keepalive_idle] = options;`, written for
-  the fourteen fields of 3.3.0, no longer compiles. Name `channel_binding` and `require_auth` after them.
+  it did. A structured binding must name every field, so one written for the fourteen fields of 3.3.0 no longer
+  compiles: add a name for `channel_binding` and one for `require_auth` at its end.
 
 - **A connection string carries `channel_binding`, `require_auth` and `ssl_verify` (Huly QB-1283).** They follow the
   database, as libpq's URI parameters do: `...[database]?channel_binding=require&require_auth=scram-sha-256`.
@@ -52,15 +56,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the struct.
 
 - **An adoption and a retry run take their options as a struct (Huly QB-1283).** `connect(connection_options, raw_io)`
-  and `connect_with_retry(connection_options, policy)` need no connection string. The argument of a connect form defines
-  the options of that connection: `connect(dsn)` after `connect(options)` does not keep the earlier options.
-
-- **A `Database` kept in static storage is witnessed through process exit, and what it does there is written down (Huly
-  QB-1246).** `exit()` destroys the main thread's event loop before the objects with static storage, so a `static`
-  database is destroyed after the loop it ran on. Its destructor asks nothing of that loop, whatever the state of the
-  connection. This entry changes no code: it states the contract. A database destroyed is not disconnected. The queries
-  in flight and queued are discarded with it, and none of their callbacks runs. Call `disconnect()` first when they must
-  hear. See `readme/connection.md`.
+  and `connect_with_retry(connection_options, policy)` need no connection string. A connect form given options, as a
+  string or a struct, replaces the options of the `Database`, but for the keepalive that `enable_keepalive()` set (see
+  Fixed): `connect(dsn)` after `connect(options)` keeps nothing of the earlier ones. The options live in the `Database`,
+  not in what the call returns. With the connection idle or down, `auto a = db.connect(x);` followed by `db.connect(y)`
+  makes `co_await a` connect with `y`. Await each connect before you give the `Database` other options.
 
 - **A prepared statement whose cached plan went stale is re-prepared, and the execution whose Bind it refused retried
   once outside a transaction block (Huly QB-114).** A DDL that changes the result columns of a statement (a column added
@@ -78,10 +78,22 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `readme/queries.md`.
 
 - **`stats().prepared_replans` counts the re-preparations (Huly QB-114).** `<qbm/pgsql/metrics.h>` exports it as
-  `qb_pgsql_prepared_replans_total`. An execution that was retried is one query, counted and reported once. The field is
-  the last of `qb::pg::stats`, and a positional initialiser of 3.3.0's twelve members gives each what it gave. A
-  structured binding names every member, so `auto [queries, ..., last_query_duration] = db.stats();` no longer compiles:
-  name `prepared_replans` after them.
+  `qb_pgsql_prepared_replans_total`. It counts each re-preparation sent, one that fails included. An execution that was
+  retried is one query, counted and reported once. The field is the last of `qb::pg::stats`, and a positional
+  initialiser of 3.3.0's twelve members gives each what it gave. A structured binding must name every member, so one
+  written for those twelve no longer compiles: add a name for `prepared_replans` at its end.
+
+- **`in_failed_transaction()` and `last_transaction_failed()` say what became of a block (Huly QB-1283).** Both are new.
+  The first is true while the connection's block is failed: PostgreSQL then refuses with 25P02 every statement but the
+  end of the block and a ROLLBACK TO SAVEPOINT, which can recover it. The second is true when the last block ended
+  against the statement meant to commit it: a COMMIT answered with ROLLBACK, or a COMMIT that failed. A ROLLBACK that
+  the program sends and the server accepts is no failure. A BEGIN and a session's end clear it.
+
+- **`long` and `long long` both bind and read, on every platform (Huly QB-1284).** 3.3.0 mapped only the one that is
+  `int64_t`: a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the
+  reverse. Both now work on every platform, alone, in an optional and in an array: `integer` for the four octets of a
+  `long` on Windows, `bigint` for eight. What was mapped is unchanged, and no other type is added: `signed char` still
+  does not compile.
 
 ### Changed
 
@@ -91,9 +103,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   It is assigned by address: one of each with every library.
 
 - **A statement takes the buffers its parameters were written in.** A statement with parameters makes two allocations
-  and two copies fewer: it takes the bytes and the types from the serializer instead of a copy of them.
-  `ParamSerializer::params_buffer()` and `param_types()` give theirs up on an rvalue, and lend them as before otherwise.
-  The `-Wstringop-overread` that g++ 13 reported on that copy is gone.
+  and two copies fewer: it takes the bytes and the types from the serializer instead of a copy of them. On a
+  `ParamSerializer` that is not const and is a temporary or given by `std::move`, `params_buffer()` and `param_types()`
+  now return the vector itself and leave the serializer without it. On any other they return a `const &`, as before. The
+  `-Wstringop-overread` that g++ 13 reported on that copy is gone.
 
 - **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
   `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
@@ -110,10 +123,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
   `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and `with_transaction` copy a
   callable given by name, as `std::thread` and `std::bind` do, and move in one given as a temporary or by `std::move`.
-  3.3.0 keeps a reference to a named one, and `with_transaction` to a temporary too. The copy has the type the name has,
-  const included. The call makes it, throws what it throws, and then queues nothing. The success callable of `listen`,
-  `unlisten` and `unlisten_all` is copied as it was in 3.3.0. A copy whose own destructor throws ends the program when
-  its statement is destroyed. The rules are in `readme/queries.md` and `readme/transaction.md`.
+  3.3.0 kept a reference to a named one, and `with_transaction` to a temporary too. A callable given as const is called
+  as const. The exception is the success callable of `listen`, `unlisten` and `unlisten_all`: 3.3.0 copied it already,
+  and its copy is not const. The call makes the copy, throws what it throws, and then queues nothing. A copy whose own
+  destructor throws ends the program when its statement is destroyed. The rules are in `readme/queries.md` and
+  `readme/transaction.md`.
 
 - **A callable with state of its own no longer shares it with the caller's object (Huly QB-1284).** The statement calls
   its copy. A hand-written functor given by name, or a `mutable` lambda given twice, no longer changes the caller's
@@ -125,13 +139,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `db.execute(sql, cb)` no longer compiles for it. Write `db.execute(sql, std::move(cb))` or
   `db.execute(sql, std::ref(cb))`.
 
-- **Some callables are still kept by reference, as in 3.3.0 (Huly QB-1284).** They are a named callable whose type has
-  no usable copy, a function, and a named object of a polymorphic class that is not final. Keep it alive until its last
-  call, or move it in. `with_transaction` also keeps by reference, named or temporary, a body its coroutine frame cannot
-  take by value: a copy or a move that is `explicit` or deleted, a const object that only moves, a type that copies and
-  does not move. It does the same for a polymorphic class that is not final, even moved in, and for a body aligned past
-  a cache line. Such a body, and what it reads, lives until the unit has ended: await the unit in its own expression, or
-  keep the body alive.
+- **Some callables are still kept by reference, as in 3.3.0 (Huly QB-1284).** For a statement they are a named callable
+  whose type has no usable copy, a function, and a named object of a polymorphic class that is not final. Keep it alive
+  until its last call, or move it in. The success callable of `listen`, `unlisten` and `unlisten_all` is always copied.
+  `with_transaction` also keeps by reference, named or temporary, a body that its coroutine frame cannot own: one it
+  cannot build implicitly from what it is given and from a temporary (an `explicit` copy, a deleted move, a const object
+  that only moves), one of a polymorphic class that is not final, even moved in, and one aligned past a cache line. Such
+  a body, and what it reads, lives until the unit has ended: await the unit in its own expression, or keep the body
+  alive.
 
 - **A file form and a notification report the file or the channel, nothing else (Huly QB-1284).** `execute_file`,
   `prepare_file`, `notify`, `listen` and `unlisten` call their error callback, and throw their own error, for a file
@@ -146,10 +161,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   message whose tag is not assigned is an unknown message, whatever the value of the tag.
 
 - **Rebuild users of the PostgreSQL client (Huly QB-1283).** The layout of its classes changes, so everything compiled
-  against the headers of 3.3.0 is compiled again. With TLS and logging enabled in x86-64 Release builds,
-  `sizeof(qb::pg::connection_options)` grew from 320 to 352 bytes since 3.3.0. `sizeof(qb::pg::tcp::database)` grew from
-  2328 to 2888 bytes on Linux (GCC 14) and from 2488 to 3064 bytes on Windows (MSVC). These sizes depend on the
-  toolchain and build configuration.
+  against the headers of 3.3.0 must be compiled again. `qb::pg::connection_options` has two more fields, and
+  `qb::pg::tcp::database` is larger. Both sizes depend on the compiler, its library and the build options: a program
+  that reserves room for one uses `sizeof`, not a number written for 3.3.0.
 
 - **`with_transaction`'s refusal at its entry has words true wherever it is given (Huly QB-1283).** Its `client_error`
   now reads `with_transaction: a transaction block is open, being begun or being rolled back on this connection; units
@@ -181,8 +195,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **An IPv6 address in a connection string is written without brackets, its port last (Huly QB-1283).**
   `tcp://u:p@::1:5432[db]` is the form that connects, in 3.3.0 and now. `[::1]:5432[db]` and `[::1][db]` are refused,
-  and the refusal names that form. 3.3.0 read `::1` as the database and connected nowhere. An address with no port
-  (`::1[db]`) is refused too: its last group would be read as the port.
+  and the refusal names that form. 3.3.0 read `::1` as the database and connected nowhere. Always write the port, from 1
+  to 65535: what follows the last `:` is read as the port. `::1[db]` is refused, because what is left is no address. An
+  address whose last group is a decimal number is not refused when what is left is an address too:
+  `2001:db8::1:5432[db]` is read as `2001:db8::1`, port 5432.
 
 - **`ssl_verify=full` on a type that makes no TLS is refused before any link (Huly QB-1283).** This covers
   `tcp::database` and a Unix socket, for the string's parameter and the struct's field alike, as
@@ -197,23 +213,28 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **`connect()` with options decides at its call what it answers (Huly QB-1283).** One made while another connection,
   handshake or run is in progress answers `false`, even when it is awaited after that handshake made the session ready.
-  3.3.0 answered `true` there, under the other call's options.
+  3.3.0 answered `true` there, under the other call's options. One made on a ready connection has compared its options
+  at the call (see below). One made while the connection is idle or down starts its attempt when it is awaited: await it
+  at once. An adoption (a form given a `raw_io`) and `connect_with_retry()` still read the connection's state when they
+  are awaited.
 
 - **A connection string, `connect()` on a ready connection, and SCRAM-SHA-256-PLUS on a link that is not TLS: three
   behaviours that differ from 3.3.0 (Huly QB-1283).** Any text after the database in a connection string is refused, and
   named, but for white space and the parameters `channel_binding`, `require_auth` and `ssl_verify`. 3.3.0 accepted and
   ignored every character there. `connect()` with options on a ready connection no longer answers `true` whatever the
   options are: see the next entry. SCRAM-SHA-256-PLUS offered on a link that is not TLS is refused, whatever else the
-  server offers, as libpq does. The text begins with
-  `the server offers SCRAM-SHA-256-PLUS on a connection that is not TLS`. 3.3.0 used SCRAM-SHA-256 when it was offered
-  beside it.
+  server offers, as libpq does. The text begins with `the server offers SCRAM-SHA-256-PLUS on a connection that is not
+  TLS`, unless `require_auth` does not accept SCRAM or the build has no OpenSSL: the refusal then says that. 3.3.0 used
+  SCRAM-SHA-256 when it was offered beside it.
 
 - **`connect()` on a ready connection answers `true` only under equal options (Huly QB-1283).** This is for the forms
-  that carry options, a struct or a string. Under other options they answer `false` at once, the session is left as it
-  is, and the field that differs is logged. 3.3.0 answered `true` and kept the session's options, `ssl_verify` included.
-  The options compared are those the session's connect was given, whatever `enable_keepalive()` set or a reconnection
-  did since. The alias does not count, and `require_auth` is compared as the list it parses to. To change the options,
-  call `disconnect()` first. The forms without options still answer `true`.
+  that carry options, a struct or a string, `connect_with_retry()` included. Under other options they answer `false`,
+  the session is left as it is, and the field that differs is logged. 3.3.0 answered `true` and kept the session's
+  options, `ssl_verify` included. The options compared are those the session's connect was given; the keepalive may also
+  be the one that `enable_keepalive()` set since. The alias does not count, `socket` and `unix` are one, and
+  `require_auth` is compared as the list it parses to. To change the options, call `disconnect()` first. The forms
+  without options still answer `true`. A form given a transport (`raw_io`) answers `false` on a ready connection and
+  closes that transport, as in 3.3.0.
 
 - **A `Database` that ends its connection keeps no half-closed descriptor (qb-io, Huly QB-1270).** In 3.3.0 a
   `disconnect()` shut the sending side down, and the object kept the descriptor until it was destroyed or connected
@@ -227,8 +248,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   read `false` when there is no link. Each authentication message is accepted only where that exchange expects it. A
   request that has no place where it comes fails the attempt, and nothing is sent for it. `AuthenticationOk` is accepted
   once the exchange begun on the link has finished. The server-first message is read as RFC 5802 writes it. A final
-  message that carries `e=` is refused with the server's value in the text. What `require_auth` and `channel_binding`
-  say is read first, for every request. See `readme/connection.md`.
+  message that carries `e=` is refused with the server's value in the text. Before `AuthenticationOk`, what
+  `require_auth` says is read first: a method it does not accept is a refusal, which no attempt follows, even where the
+  request has no place. After `AuthenticationOk`, any request is a protocol violation. See `readme/connection.md`.
 
 - **A connection's start-up reads the start-up's messages, and no other (Huly QB-1286).** As in libpq, any other message
   fails the attempt, and nothing of it is applied. `error()` names its type:
@@ -246,12 +268,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
-- **A text that holds a null byte is refused before it is sent, by its name (Huly QB-1284).** PostgreSQL's protocol ends
-  a text with a null byte. A query, the name of a statement or of a savepoint, a channel, a payload or a text of the
-  startup that holds one is refused; 3.3.0 sent it as it was. The operation fails with a `client_error` that says which
-  text and where: `the statement's name holds a null byte, at offset 3: PostgreSQL ends a text there`. Nothing of it is
-  sent, and the session goes on. In the user, the database, a startup option or a password sent as text, a null byte
-  refuses the connection, and a reconnection run ends there. A parameter's value may hold null bytes, as before.
+- **A text that holds a null byte is refused before it is sent, by its name (Huly QB-1284).** A null byte ends a text in
+  PostgreSQL's protocol. A query, a statement's or a savepoint's name, a channel or a payload that holds one is not
+  sent, and the session goes on; 3.3.0 sent most of them as they were. The operation fails with a `client_error` that
+  says which text and where: `the statement's name holds a null byte, at offset 3: PostgreSQL ends a text there`. Two
+  keep the refusal they had: a savepoint's name in the awaited forms (`invalid savepoint name`), and a name that no
+  prepared statement has. In the user, the database, a startup option or a password sent as text, it refuses the
+  connection, with a `connection_error`, and a reconnection run ends there. A parameter's value may hold null bytes, as
+  before.
 
 - **A message longer than its length can say is refused before it is sent (Huly QB-1284).** A message past 2 GiB fails
   its own operation, and the session goes on. The `std::length_error` of a parameter too long for its own length names
@@ -288,15 +312,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **The keepalive `enable_keepalive()` asks for holds over a `connect()` given a string or options (Huly QB-1283).** Set
   before `connect(dsn)`, `connect(options)`, `connect_with_retry()` or an adoption given either, it was lost in 3.3.0:
-  the options taken put their own keepalive in its place, none for a string. The keepalive asked for last is now that of
-  every later link. A string, or options whose `keepalive_interval` is 0, leave it as it is. Options that carry a
-  keepalive replace it, as in 3.3.0. `enable_keepalive(0)` is how to have none.
+  the options taken put their own keepalive in its place, none for a string. What `enable_keepalive()` set now holds for
+  every later link, through a string and through options whose `keepalive_interval` is 0. Options with an interval above
+  0 replace it, as in 3.3.0. An interval that came from options is not kept that way: the next string, or options
+  without one, drop it. `enable_keepalive(0)` asks for none on later links; it does not turn off the keepalive of a live
+  link.
 
-- **A callable given by name is alive when its statement calls it (Huly QB-1284).** 3.3.0 keeps a reference to it.
-  `auto cb = [...] {...}; db.execute(sql, cb);` in a function that returns before the answer (in an actor, almost every
-  call) then calls a dead object. This holds for every callable of the callback API but the success callable of
-  `listen`, `unlisten` and `unlisten_all`. `with_transaction` keeps a reference to its body, a temporary included:
-  `auto unit = with_transaction(db, [...] {...});` awaited a statement later runs a closure that has ended. The
+- **A callable given by name is alive when its statement calls it (Huly QB-1284).** 3.3.0 kept a reference to it. A
+  lambda `cb` declared in a function and given as `db.execute(sql, cb)` was dead when the answer came, if that function
+  had returned by then (in an actor, almost every call). This was so for every callable of the callback API but the
+  success callable of `listen`, `unlisten` and `unlisten_all`. `with_transaction` kept a reference to its body, a
+  temporary included: a unit stored in a variable and awaited a statement later ran a closure that had ended. The
   statement and the unit now own what they are given, but for what Changed lists as kept by reference.
 
 - **Floating-point text uses PostgreSQL's default notation.** Binary `results.json()` cells and text parameters,
@@ -316,7 +342,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   A program that parsed the always-quoted form now reads a bare element where PostgreSQL omits the quotes.
 
 - **`results.json()` quotes binary `text[]` and `varchar[]` elements only where PostgreSQL does.** For example,
-  `{apple,banana}` replaces 3.3.0's `{"apple","banana"}`. The literal keeps array dimensions, bounds and SQL NULLs.
+  `{apple,banana}` replaces 3.3.0's `{"apple","banana"}`. The literal keeps array dimensions, bounds and SQL NULLs. This
+  changes `text[]`, which comes in binary from a prepared statement and from `query(sql, args...)`. The client asks for
+  `varchar[]` in text, in both versions: its column reads as the server writes it, as before.
 
 - **`results.json()` writes binary intervals in PostgreSQL's default `postgres` style.** It splits months into
   years and months, marks sign changes and omits a zero clock after calendar fields. A day reads as `1 day`
@@ -333,46 +361,47 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   calendar fold and range checks as binary. In 3.3.0 it takes only the leading number as seconds or returns zero.
   For other styles with calendar fields, use `SET IntervalStyle = postgres` or a prepared statement.
 
-- **A timestamp or a date is itself or an error, never another one (Huly QB-1284).** A `qb::wall_time` does not hold every
-  timestamp PostgreSQL does: on Linux `'9999-12-31'::timestamptz` was read as the year 1816, and written back as it;
-  `infinity` was a date in the past everywhere. Both now throw `error::client_error`, which names the value and the way
+- **A timestamp or a date is itself or an error, never another one (Huly QB-1284).** A `qb::wall_time` does not hold
+  every timestamp PostgreSQL does: on Linux 3.3.0 read `'9999-12-31'::timestamptz` as the year 1816, and wrote it back
+  as that. It read `infinity` as some finite date or threw a `std::runtime_error`, by the type and the format of the
+  column. A value that the C++ type does not hold now throws `error::client_error`, which names the value and the way
   out (`column::text`, or `column::date` read as a `qb::date`, which holds the year 9999 on every platform), for a
-  column, an array's element and an optional, and so does a parameter PostgreSQL has no value for. Years before the
-  year 1 are written and read as PostgreSQL's (`0044-03-15 BC`).
+  column, an array's element and an optional. So does a parameter that the wire format cannot carry. One past
+  PostgreSQL's own range is still refused by the server. Years before the year 1 are written and read as PostgreSQL's
+  (`0044-03-15 BC`).
 
-- **A column reads the same from `query()` as from a prepared statement (Huly QB-1284).** `query()` returns text, whose
-  converters answered a default for what they could not read: `'infinity'::date` was 1970-01-01, `'0044-03-15 BC'` the
-  year 44, `time '14:30:45.5'` five microseconds past the second, an `interval` its first number as seconds. Each now
-  gives the binary form's value or throws `error::client_error`. A `date`, `time`, `timetz`, `interval` or `numeric`
-  binary value of another width throws too, and so does a `bool`, `uuid` or `bytea` text that is not one. An `interval`
-  text is read as the entry on text intervals says.
+- **A column reads the same from `query()` as from a prepared statement (Huly QB-1284).** `query(sql)` without arguments
+  returns text; a prepared statement, and `query(sql, args...)`, return many types in binary. For what they could not
+  read, 3.3.0's text converters answered a default or another value: `'infinity'::date` was 1970-01-01,
+  `'0044-03-15 BC'` the year 44, `time '14:30:45.5'` five microseconds past the second, an `interval` its first number
+  as seconds. Each now gives the binary form's value or throws `error::client_error`. A `bool`, a `uuid` or a hex
+  `bytea` text that is not one throws it too, and so does a `date`, `time`, `timetz` or `numeric` binary value too short
+  for its type. Not every byte of a malformed value is checked. An `interval` text is read as the entry on text
+  intervals says.
 
 - **A time of day reads as PostgreSQL reads it (Huly QB-1284).** In a `time`, `timetz` or timestamp text, a fraction of
-  seven to nine digits is rounded to the microsecond (`12:00:00.123456789` was 12:02:03.456789), and a time past
-  `24:00:00`, a minute or a second past its last and a negative field throw `error::client_error`: `25:00:00` and
-  `-1:00:00` were read as times.
+  seven to nine digits is rounded to the microsecond (`12:00:00.123456789` was 12:02:03.456789). A negative field, a
+  minute past 59, a second past 60 and a time past `24:00:00` throw `error::client_error`: `25:00:00` and `-1:00:00`
+  were read as times. A second of 60 is the next minute's first, as PostgreSQL reads it.
 
-- **`results.json()` writes every date PostgreSQL holds, as PostgreSQL does (Huly QB-1284).** It went through
-  `qb::wall_time`: on Linux `9999-12-31` was exported as 1816. The text is made from the value itself: the same octets as
-  before for a date the clock holds from the year 1 on, the real year past it, `infinity` and `-infinity`, and before the
-  year 1 the text of a text column (`0044-03-15 BC`, which was `-043-03-15` from a prepared statement alone).
-
-- **`long` and `long long` both bind and read, on every platform (Huly QB-1284).** Only the one that is `int64_t` was mapped:
-  a program that wrote `long long` compiled on macOS and Windows and not on Linux, one that wrote `long` the reverse. A
-  signed integer is now mapped by its width, whatever its name -- `integer` for the four octets of a `long` on Windows,
-  `bigint` for eight --, on its own, in an optional and in an array. What was mapped is unchanged.
+- **`results.json()` writes every date PostgreSQL holds, as PostgreSQL does (Huly QB-1284).** This is for a column in
+  binary format, a prepared statement's. 3.3.0 took a timestamp through `qb::wall_time`: on Linux one of `9999-12-31`
+  was exported as one of 1816. The text is now made from the value itself: the real year past the clock's range,
+  `infinity` and `-infinity`, and PostgreSQL's notation before the year 1. A `date` did not go through that clock, but
+  its infinities and its years before 1 were wrong too: `0044-03-15 BC` was `-043-03-15`. Where 3.3.0 wrote the right
+  date, the text is the same, but for the zeros that the entry on trailing zeros drops.
 
 - **A SQL file is read octet for octet on every platform (Huly QB-1284).** The four commands that take a path opened it
   in text mode: Windows ended it at the first 0x1A octet and dropped the CR of each CRLF inside a string.
 
 - **`execute(...).await()` reports the failure of the statement it covers, whatever that statement's callback queues
-  after it (Huly QB-1283).** A statement may be refused inside `execute()`, before anything of it is sent: an
-  unregistered prepared statement, the COMMIT of a block lost with its session. When its error callback queued more
-  work, the `await()` chained on that call answered ok, in 3.3.0 too. It now reports the refusal. The rest is 3.3.0's
-  rule: an `await()` reports its own work, never an earlier operation's. `execute(a).execute(b).await()` is two calls,
-  so a refusal of `a` that its callback followed with more work is told to that callback only. So is a failure written
-  while the loop runs, by a coroutine, a timer, a deferred call or a callback. A failure found with nothing queued is
-  reported, as in 3.3.0.
+  after it (Huly QB-1283).** An execution of a prepared statement that the client does not know is refused inside
+  `execute()`, nothing sent. When its error callback queued more work, the `await()` chained on that call answered ok in
+  3.3.0. It now reports the refusal, as it does for the COMMIT of a block lost with its session, a refusal new in this
+  version. The rest is as before: an `await()` reports its own work, never an earlier operation's.
+  `db.execute(a, cb).execute(b, cb).await()` is two calls, so a refusal of `a` that its callback followed with more work
+  is told to that callback only. So is a failure written while the loop runs, by a coroutine, a timer, a deferred call
+  or a callback. A failure found with nothing queued is reported, as in 3.3.0.
 
 - **A coroutine of the module resumed after its connection's destruction reads nothing of it (Huly QB-1283).** This is a
   coroutine that an answer or the session's end had handed to the scheduler before the connection was destroyed.
@@ -383,33 +412,35 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   resumed, as in 3.3.0: call `disconnect()` first when it must answer. See `readme/connection.md`.
 
 - **A stream whose block ends before the streams end it is told how it ended, never ok for a block the streams did not
-  see committed (Huly QB-1283).** The last stream out of the streams' own block sends its COMMIT. If the block ended
-  before that, the stream is told how. By a COMMIT: ok. By its session's end:
-  `connection is not established; query rejected (the handle is disconnected)`, as in 3.3.0. With that block's COMMIT in
-  flight when the session ended: SQLSTATE 08007, its outcome is unknown. By a ROLLBACK or a failed end of another
-  coroutine: SQLSTATE 34000, `the block of this stream's cursor ... ended before the stream did`. 3.3.0 sent its COMMIT
-  on an idle session there, and answered ok.
+  see committed (Huly QB-1283).** The last stream out of the streams' own block sends its COMMIT, or a ROLLBACK when a
+  stream of the block failed (see the next entry). Another coroutine may end that block first. While a stream has rows
+  to fetch, any end the client sees, a COMMIT too, fails it with SQLSTATE 34000 at its next FETCH. After the last FETCH,
+  the last stream out answers ok for a COMMIT, 34000 for a plain `ROLLBACK` or a failed end. For its session's end it
+  answers `connection is not established; query rejected (the handle is disconnected)`, as in 3.3.0, or 08007 (outcome
+  unknown) when that COMMIT was in flight. 3.3.0 sent its COMMIT on an idle session there, and answered ok.
 
 - **The ok of a stream that is not the last one out says its rows were delivered (Huly QB-1283).** It does not say that
-  the block was committed, as in 3.3.0. Streams that overlap on one connection share one block, and its fate is told to
-  the last one out. See `readme/queries.md`.
+  the block was committed, as in 3.3.0. Streams that overlap on one connection share one block, which the last one out
+  ends: that one is told a COMMIT that fails. When another stream of the block failed, the last one out sends ROLLBACK
+  and may still answer ok for its own rows, as in 3.3.0. Test the reply of every stream. See `readme/queries.md`.
 
 - **A COMMIT in flight when its session ends is told that its outcome is unknown (Huly QB-1283).** A COMMIT, END or
-  PREPARE TRANSACTION whose answer was lost with the link or by a `disconnect()` may have run on the server. The
-  statement, the unit or the last stream is told SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`):
-  `... the transaction may have been committed (its outcome is unknown)`, or
-  `... the prepared transaction may exist on the server (its outcome is unknown)`. 3.3.0 said `database disconnected`. A
-  program that must know reads its data, or ends the transaction it prepared with COMMIT PREPARED or ROLLBACK PREPARED.
-  A string that the server's FATAL answered is told that FATAL, as in 3.3.0, and the next COMMIT is told the doubt.
-  `readme/transaction.md` says how a string of several statements is read.
+  PREPARE TRANSACTION whose answer was lost with the link or by a `disconnect()` may have run. Its own reply or error
+  callback, the unit or the last stream is told SQLSTATE 08007 (`sqlstate::transaction_resolution_unknown`): `... the
+  transaction may have been committed (its outcome is unknown)`, or `... the prepared transaction may exist on the
+  server (its outcome is unknown)`. 3.3.0 said `database disconnected`. A blocking `await()` still reports that loss:
+  read the statement's own reply. A COMMIT that had nothing to commit is told the loss alone. A program that must know
+  reads its data, or ends the prepared transaction with COMMIT PREPARED or ROLLBACK PREPARED. A string that the server's
+  FATAL answered is told that FATAL, and the next COMMIT is told the doubt. See `readme/transaction.md`.
 
 - **The end of a block lost with its session is refused, never told ok (Huly QB-1283).** This is a block opened by
-  `begin()` or by plain SQL. 3.3.0 sent the program's `commit()` on the next session, where it ended nothing, and
-  answered ok for rows that were never committed. The first string that would end a block before it opens one is now
-  refused, once, and not sent: a `connection_error`, `transaction block lost with its session; query rejected (nothing
-  done in that block, the last one of the session, was committed)`. A ROLLBACK is sent and told ok. If the end of the
-  lost block was in flight, both are refused with SQLSTATE 08007. A BEGIN answered first clears this. After a
-  reconnection, begin the transaction again. `readme/transaction.md` says which strings are refused.
+  `begin()` or by plain SQL. 3.3.0 sent the program's `commit()` on the next session and answered ok for rows never
+  committed. The first string that would end a block before it opens one is now refused, once, and not sent. After a
+  plain loss, a COMMIT is refused with a `connection_error`: `transaction block lost with its session; query rejected
+  (nothing done in that block, the last one of the session, was committed)`. A ROLLBACK is sent and told ok. If a COMMIT
+  or a PREPARE TRANSACTION of that block was in flight, the next end, a ROLLBACK included, is refused with SQLSTATE
+  08007. A BEGIN answered first clears this. After a reconnection, begin the transaction again. `readme/transaction.md`
+  says which strings are refused.
 
 - **A unit of work acts on its own transaction, on the server's word: a failed COMMIT no longer ends another unit's
   transaction (Huly QB-1283).** 3.3.0 sent ROLLBACK after any failed COMMIT of `with_transaction`. A COMMIT that ran and
@@ -432,10 +463,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   a block open when it starts is that block's guest: it sends no BEGIN and never ends the block.
 
 - **A COMMIT that fails in a unit's body is the unit's failure, and nothing the body did after it is committed (Huly
-  QB-1283).** In 3.3.0 a body whose own `COMMIT` failed (a deferred constraint, 23503) was told success, and its rows
-  were not committed. The unit now answers the server's error. When the body ended the block itself with a COMMIT, a
-  ROLLBACK or a PREPARE TRANSACTION that the server accepted, the unit answers the body's value and sends nothing for
-  that block. 3.3.0 sent a COMMIT of its own after it. A COMMIT the body sent itself stands, whatever the unit answers.
+  QB-1283).** Check the reply of a `COMMIT` that the body sends, and stop when it fails (a deferred constraint, 23503).
+  In 3.3.0 the unit answered success when the body ignored that reply. The unit now answers the server's error when the
+  body returns normally, and rolls back a block that plain SQL left open on the same session. A statement that the body
+  sends outside a block commits at once, and a COMMIT the body sent itself stands, whatever the unit answers. When the
+  body ended the block itself with a COMMIT, a ROLLBACK or a PREPARE TRANSACTION that the server accepted, the unit
+  answers the body's value and sends nothing for that block. 3.3.0 sent a COMMIT of its own after it.
 
 - **A block the body opens by plain SQL after its own is ended by what the unit answers (Huly QB-1283).** This is a body
   that sends `COMMIT; BEGIN; ...`. The unit sends COMMIT when it answers success, as in 3.3.0, and a failure of that
@@ -443,12 +476,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   failure: the failed end of its own block, an exception, a `transaction_abort`. To commit and go on inside the unit,
   send `COMMIT AND CHAIN`: the block stays the unit's.
 
-- **A unit whose session ended answers the loss, whatever its body does after it (Huly QB-1283).** For a block that
-  plain SQL left open, the answer is `connection is not established; query rejected (the handle is disconnected)`, as in
-  3.3.0, or SQLSTATE 08007 when its COMMIT was in flight. The unit ends nothing on a session it did not begin in. Its
-  body holds the connection's own handle: a statement it sends after the loss goes on the next session, outside the
-  unit. It is committed alone, or runs inside whatever block is open there. The first statement sent on the lost link
-  was answered with the loss, so a body that reads its replies stops there.
+- **A unit whose session ended answers the loss, whatever its body does after it (Huly QB-1283).** When the body returns
+  normally, the unit answers `connection is not established; query rejected (the handle is disconnected)`, as in 3.3.0,
+  or SQLSTATE 08007 when its COMMIT was in flight. An exception of the body still propagates, and a `transaction_abort`
+  gives its own error. The unit ends nothing on a session it did not begin in. A statement that the body sends after the
+  loss is refused until the connection is ready again. It then runs on the next session, outside the unit: committed
+  alone, or inside whatever block is open there. The first statement on the lost link was answered with the loss, so a
+  body that reads its replies stops there.
 
 - **A unit of work no longer ends a stream's transaction (Huly QB-1283).** In 3.3.0 a unit whose body ended its block,
   then began a `query_stream` it did not wait for, committed at its end the block that stream had opened, and the stream
@@ -457,7 +491,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **What the streams send for their own block goes out only while the client reads that block as theirs (Huly
   QB-1283).** Another coroutine's string can end the streams' block and leave another one open: `COMMIT AND CHAIN`,
   `SELECT 1; COMMIT; BEGIN`, `SELECT 1; ROLLBACK; BEGIN`. The streams now send nothing after such a string, neither a
-  FETCH, nor a CLOSE, nor their COMMIT or ROLLBACK. The stream is told `34000` (see Changed), and the block the string
+  FETCH, nor a CLOSE, nor their COMMIT or ROLLBACK. A stream that still has a DECLARE or a FETCH to send is told `34000`
+  (see Changed). One that had only its CLOSE or the end of the block left may still answer ok. The block the string
   opened or chained is its sender's to end. In 3.3.0 the streams' statements went into that block and undid what it
   held.
 
@@ -471,10 +506,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **An abandoned block is ended where the queue places its end, a unit's as the last stream's: a retry delivers its
   rows, the same coroutine's next write stays (Huly QB-1283).** A deadline or a lost `when_any` may destroy the frame of
   a unit, or of the last stream of the streams' block. In 3.3.0 its block stayed open: a later write ran in it and was
-  never committed, and a later unit was refused. The connection now queues the block's ROLLBACK at the destruction. What
-  was queued before it is undone with the block. What is queued after it runs outside. A stream begun meanwhile waits
-  for that ROLLBACK, and a unit is refused while the block is open. The rule is in `readme/transaction.md` ("One
-  connection, one block").
+  never committed. The connection now queues the block's ROLLBACK at the destruction: what ran in the block is undone,
+  what is queued after it runs outside. A BEGIN not sent yet is never sent: what was queued behind it runs outside any
+  transaction, each statement committed alone. A stream begun meanwhile waits for that ROLLBACK, and a unit is refused
+  while the block is open. If the server refuses the ROLLBACK, the block stays open and failed until its session ends.
+  See `readme/transaction.md`.
 
 - **A connection whose session ended is in no transaction (Huly QB-1283).** `in_transaction()` kept the state of a
   session that had ended with a block open, until the next link was installed, and a `with_transaction` begun then was
@@ -509,17 +545,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `the client could not answer the server's authentication: <what>`.
 
 - **An authentication method the client does not implement is a refusal, not one more attempt (Huly QB-1283).** This is
-  for Kerberos V5, an SCM credential, GSSAPI, SSPI and a SASL mechanism other than SCRAM-SHA-256. The connection is
-  `down` with `handshake_refused`, and `error()` reads `the server asks for <it> authentication (code <n>), which this
-  client does not implement`. In 3.3.0 a run tried again. A build without OpenSSL that is asked for SCRAM is refused
-  too, and names the mechanisms the server offered.
+  for Kerberos V5, an SCM credential, GSSAPI, SSPI and a SASL offer without SCRAM-SHA-256. The connection is `down` with
+  `handshake_refused`, and `error()` reads `the server asks for <it> authentication (code <n>), which this client does
+  not implement`. In 3.3.0 a run tried again after such a request. With OpenSSL, 3.3.0 also answered a SASL offer
+  without SCRAM as if SCRAM were in it, and tried again unless the server's own error (class 28) ended the run. A build
+  without OpenSSL that is asked for SCRAM is refused, as in 3.3.0, and now names the mechanisms the server offered.
 
 - **SCRAM-SHA-256-PLUS on a TLS link that gives no end-point hash is refused by name (Huly QB-1283).** The usual cause
   is a server that presents an Ed25519 certificate. The text begins with `the server offers SCRAM-SHA-256-PLUS, which
-  needs the TLS end-point hash, and this link gives none`. It is refused with SCRAM-SHA-256 offered beside it too. 3.3.0
-  did not authenticate there either: the server ended the exchange with an error of its own (28000, or XX000
-  `could not find digest for NID UNDEF`). To connect to such a server over TLS with SCRAM, set
-  `channel_binding=disable`. See `readme/connection.md`.
+  needs the TLS end-point hash, and this link gives none`, after `channel_binding=require: ` where that is set. It is
+  refused with SCRAM-SHA-256 offered beside it too. 3.3.0 did not authenticate there either: the server ended the
+  exchange with an error of its own (28000, or XX000 `could not find digest for NID UNDEF`). To connect to such a server
+  over TLS with SCRAM, set `channel_binding=disable`: the server must offer SCRAM-SHA-256 too. See
+  `readme/connection.md`.
 
 - **An authentication request that comes once the start-up is settled ends the link, unanswered (Huly QB-1283).** This
   is a request read under the handshake hook or on a ready session. It is a protocol violation: `down_reason()` is
@@ -534,9 +572,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **What a callback submits or throws at a session's end does not replace the connection's error (Huly QB-1283).**
   `error()` is written by the connection's own events: a query's failure, a loss, a `disconnect()`, the end of an
   attempt or of a run. At a session's end, `error()`, `on_disconnected` and `on_down` read that event. In 3.3.0 a
-  failure callback that submitted its query again left them reading
-  `connection is not established; query rejected (the handle is disconnected)`. On a live session, what a fluent
-  callback threw stays in `error()`, as the failure that `await()` reports.
+  failure callback that submitted its query again left them reading `connection is not established; query rejected (the
+  handle is disconnected)`. On a live session, what a fluent `.then()` threw stays in `error()`, as the failure that
+  `await()` reports. What a fluent `.error()` threw is dropped, and the first failure stays, as in 3.3.0.
 
 - **The error an error callback receives is its own copy (Huly QB-1283).** In 3.3.0 the client's own refusal, and a
   fluent `.error()` chained on the connection, handed the connection's `error()` by reference. A `disconnect()` or a new
@@ -571,12 +609,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **No link is installed, and no session started, while a completion callback of the connection runs: a `connect()`
   awaited under one freed that callback's owner under it -- a use-after-free, the same in 3.3.0 (Huly QB-1283).** Such a
-  callback is the success or error callback of a query, a fluent `.then()` or `.error()`, or the failure callback of a
-  statement that a session's end fails. It may begin a `connect()` with a spawn: the connection comes up once the
-  callback has returned. If it awaits the `connect()` to its end, it gets `false` at `connect_timeout`, and `error()`
-  reads `connection timeout: a completion callback of this connection had not returned at the attempt's deadline`, or
-  `connection timeout: the last link's teardown was not over at the attempt's deadline`. The error callback of a query
-  refused because the connection is not ready is not concerned: a `connect()` awaited there goes through.
+  callback is that of a query, a fluent `.then()` or `.error()`, or one told of its session's end. It may spawn a
+  `connect()`: the connection comes up once the callback has returned. If it awaits one that needs a new link, it gets
+  `false` at `connect_timeout`, and `error()` reads `connection timeout: a completion callback of this connection had
+  not returned at the attempt's deadline`, or `connection timeout: the last link's teardown was not over at the
+  attempt's deadline`. A `connect()` on a session still ready is answered at once. In the error callback of a query
+  refused because the connection is not ready, an awaited `connect()` goes through.
 
 - **The queue does not advance while a completion callback of the connection runs (Huly QB-1283).** A callback that runs
   the loop itself does not see the next statement sent under it, whatever is read meanwhile. What is queued leaves when
@@ -610,17 +648,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A session's end tells every statement whatever allocation is refused meanwhile (Huly QB-1283).** In 3.3.0 a
   `std::bad_alloc` at a session's end left the statements untold, and the connection's next session sent them. Under a
   completion callback it ended the process. Every statement is now told. An error whose copy is refused keeps its
-  message, its SQLSTATE and the server's fields. In that situation, an `await()` made under one of those callbacks is
-  refused while a statement is still to be told.
+  `sqlstate` and the server's fields (`server_fields()`), a server's message with them. Its `code`, `severity` and
+  `detail` strings may be empty, and with MSVC the text of a client error may read `Unknown exception`: read `sqlstate`.
+  In that situation, an `await()` made under one of those callbacks is refused while a statement is still to be told.
 
 - **A transaction begins in the mode it was asked for, or does not begin (Huly QB-1284).** If the memory for the text of
   a `transaction_mode` is refused, the caller of `begin()` or `with_transaction()` gets the refusal, and the statement
   is not sent. In 3.3.0, with MSVC's library, the `BEGIN` was sent without its mode: a block asked SERIALIZABLE, READ
-  ONLY ran READ COMMITTED, READ WRITE. With the other libraries the text was cut short, and the server refused it. The
-  alias that a connection string gives itself follows the same rule.
+  ONLY ran READ COMMITTED, READ WRITE. With the other libraries the text was cut short, and the server refused it.
+  `connection_options::generate_alias()` throws too, where 3.3.0 could leave a text cut short.
 
 - **The PostgreSQL framer ends the link if it cannot keep a message (Huly QB-1284).** When the memory for a message is
-  refused, the statement in flight and those behind it hear `database disconnected`. In 3.3.0 the process ended.
+  refused, the statement in flight and those behind it hear `database disconnected`. A COMMIT or a PREPARE TRANSACTION
+  in flight is told that its outcome is unknown (SQLSTATE 08007). In 3.3.0 the process ended.
 
 - **Block and savepoint cleanup reports allocation failures (Huly QB-1284).** If the client cannot build the command
   that closes a block or a savepoint, it tells the owner before the link ends. The statements that wait on a failed
@@ -640,7 +680,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A reply of success makes no error (Huly QB-1284).** In 3.3.0 each `Reply` made an error of its own, a success too:
   an allocation for every answer on Linux and macOS. The `error()` of a success is now one object that every reply
-  shares, with the same text, `unknown error`.
+  shares, with the same text, `unknown error`; a temporary reply gives a copy of it (see Added).
 
 - **A `begin()` or a `savepoint()` that throws leaves nothing of its block (Huly QB-1283).** The command that opens the
   block and the one that ends it are queued as one, before anything is sent. If memory is refused in the call, the call
@@ -649,21 +689,22 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   statement, refused in that call, queues goes behind the block and not into it. When qb-io's output buffer has to grow
   and cannot, the process ends, as before.
 
-- **A call that throws leaves the session as it was before the call (Huly QB-1283).** It has queued nothing, holds
-  nothing of the connection and has evicted no prepared statement, and none of its callbacks is called. This is for
-  every call that queues something, awaited or not. In 3.3.0 an `execute()` or a `prepare()` that threw `std::bad_alloc`
-  stopped the session, a `copy_in()` or `copy_out()` left every later one answered
-  `another COPY is active on this connection`, and a `prepare()` on a full cache had evicted another statement. A
-  `prepared_cache_capacity()` that throws has evicted nothing. A file that cannot be read is still told to `on_error`
-  during the call, then thrown. See `readme/queries.md`.
+- **A call that throws leaves the session as it was before the call (Huly QB-1283).** This is for a call that fails to
+  build or queue its statement, awaited or not, such as one that throws `std::bad_alloc`. It has queued nothing, holds
+  nothing of the connection, has evicted no prepared statement, and none of its callbacks is called. In 3.3.0 an
+  `execute()` or `prepare()` that threw `std::bad_alloc` stopped the session, a `copy_in()` or `copy_out()` left every
+  later one answered `another COPY is active on this connection`, and a `prepare()` on a full cache had evicted another
+  statement. A `prepared_cache_capacity()` that throws has evicted nothing. Two other exceptions can leave a call: the
+  refusal of a file or a channel, told to the error callback first, and what an error callback throws when the client
+  refuses a statement. Look at the exception before you send again. See `readme/queries.md`.
 
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The attempt's deadline, the loss of the link,
   a `disconnect()` and the destruction of the connection now end a hook that waits on something else than its own
   session, such as a timer or another connection. Its coroutine is destroyed where it waits, and `connect()` answers at
   the caller's next loop pass. In 3.3.0 `connect()` was unanswered, and `state()` read `handshaking`, until the hook
-  returned. The destructors of what the hook's frame holds undo what it had begun elsewhere. A hook that waits on a
-  query of its own session is still resumed by that query's failure first. A hook that had not begun is not started. See
-  `readme/connection.md`.
+  returned. What the hook had begun elsewhere goes on, unless an object that its frame holds stops it when it is
+  destroyed: hold such work that way. A hook that waits on a query of its own session is still resumed by that query's
+  failure first. A hook that had not begun is not started. See `readme/connection.md`.
 
 - **A cancelled handshake hook may still be alive while the next attempt's hook runs (Huly QB-1283).** It is destroyed
   from the loop, once no coroutine of the thread is executing. Until then, two hooks of one connection can exist at
@@ -693,22 +734,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   result, as in 3.3.0. If the session ended while it waited, `error()` holds the connection's last word: the loss, the
   FATAL or the client's end, until a new attempt's link is installed. 3.3.0 left `unknown error`. An `await()` made
   while the connection is not `ready`, in a hook or between two attempts, leaves `error()` as it found it. A block's
-  `await()` never changes the block's own result: a block that failed is rolled back, awaited or not. After
-  `prepare_reconnect()`, the next `await()` owes nothing of the old session, and reads ok.
+  `await()` never changes the block's own result: a block that failed is rolled back, awaited or not. A
+  `prepare_reconnect()` that takes effect, made with the connection idle or down, its last link gone and no callback of
+  it running, clears what the old session left: the next `await()` reads ok.
 
 - **A COMMIT that PostgreSQL answers with ROLLBACK is a failure, SQLSTATE 25P02 (Huly QB-1283).** The transaction had
   failed, and nothing of it was committed. 3.3.0 answered ok. This is for `co_await db.commit()` after a failed
   statement, for COMMIT, END and PREPARE TRANSACTION by `execute()` or by a prepared statement's name, for a block's own
-  COMMIT and for the streams' shared block. It is also for a `with_transaction` whose body did not look at a failed
-  `Reply`: the unit sends ROLLBACK and answers `with_transaction: the transaction had failed (a statement of the body
-  failed and the body went on): it was rolled back, nothing of it committed`. A program that relied on the ok tests each
-  reply, or handles the 25P02.
+  COMMIT and for the streams' shared block. A `with_transaction` whose body returns normally with its transaction still
+  failed on the server sends ROLLBACK, and answers 25P02: `with_transaction: the transaction had failed (a statement of
+  the body failed and the body went on): it was rolled back, nothing of it committed`. A program that relied on the ok
+  handles the 25P02. Test every reply of a body all the same: after a statement that the client itself refused, or an
+  error undone by a ROLLBACK TO SAVEPOINT, the transaction still commits.
 
-- **Which COMMIT the client reads in a string (Huly QB-1283).** For the failure above, a string is known by its first
-  statement, past blanks, comments and empty statements. A string of several statements reports that first statement's
-  answer. An inline `query("COMMIT", args...)` commits a good transaction. In a failed one, PostgreSQL refuses it with
-  its own 25P02, which does not end the transaction: the block is still open, and needs a ROLLBACK. See
-  `readme/transaction.md`.
+- **Which COMMIT the client reads in a string (Huly QB-1283).** For the failure above, the client looks at the first
+  statement of a string, past blanks, comments and empty statements. A COMMIT that comes later in a string and is
+  answered with ROLLBACK is not told as a failure: send COMMIT as a statement of its own, and test its reply. An error
+  of any statement of the string still fails it. An inline `query("COMMIT", args...)` commits a good transaction. In a
+  failed one, PostgreSQL refuses it with its own 25P02, which does not end the transaction: the block is still open, and
+  needs a ROLLBACK. See `readme/transaction.md`.
 
 - **Every statement has one outcome: a statement queued on a failed block is told that it was not sent (Huly QB-1283).**
   3.3.0 dropped it, called neither of its callbacks and never resumed a coroutine that awaited it. Its error callback
@@ -718,14 +762,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `not sent: the savepoint it was queued in was rolled back -- `. The cause follows. A callback that queues again on the
   same failed handle is told again.
 
-- **A statement that must run after a failure is queued on the connection (Huly QB-1283).** Write `db.execute(...)` in
-  the error callback, not `execute(...)` on the failed block's handle. It runs after the block's ROLLBACK. A database
-  destroyed while a failed block waits for its end runs none of the callbacks queued on it.
+- **A statement that must run after a failure is queued on the connection (Huly QB-1283).** In the error callback, write
+  `db.execute(sql, cb)` on the connection, not on the failed block's handle. It runs after the block's ROLLBACK. Give it
+  a callback: `db.execute(sql)` alone returns an awaiter, and queues nothing until it is awaited. A database destroyed
+  while a failed block waits for its end runs none of the callbacks queued on it.
 
 - **A callback that throws sends nothing of what it had queued (Huly QB-1283).** This is for the callback of a
-  statement, of a `begin()` and of a `savepoint()`. 3.3.0 sent the first statement that such a callback had queued. When
-  a block awaited from outside its callbacks had failed that way, 3.3.0 sent its COMMIT. A block whose callback threw is
-  now rolled back, and the `status` of the `await()` carries what was thrown.
+  statement, of a `begin()` and of a `savepoint()`, and for what it queued through the handle it was given: each of
+  those statements is told that it was not sent. What it queued on the connection itself still runs. 3.3.0 sent the
+  first statement that such a callback had queued. When a block awaited from outside its callbacks had failed that way,
+  3.3.0 sent its COMMIT. A block whose callback threw is now rolled back, and the `status` of the `await()` carries what
+  was thrown. A savepoint whose callback threw is rolled back to, and the enclosing block goes on. Throw an exception
+  derived from `std::exception`: no other is caught there.
 
 - **A savepoint reports its own outcome (Huly QB-1283).** When a savepoint is rolled back to, its `await()` says why,
   and a fluent `.error()` chained in it runs, not its `.then()`. The enclosing block goes on and may commit. 3.3.0 ran
@@ -733,10 +781,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   link goes on. 3.3.0 ended the link.
 
 - **An `await()` that could never return is refused (Huly QB-1283).** This is an `await()` made with work queued, under
-  a completion callback of its own connection or under `on_notify` or `on_notice`. 3.3.0 hung there. Its `status` now
-  says why at once: `await() under a completion callback of its own connection would never return: ...`. The refusal
-  cancels nothing. The work stays queued and runs, so do not submit it again. An `await()` made in `on_connected` is not
-  concerned.
+  a completion callback of its own connection, under a failure callback of its session's end, or under `on_notify` or
+  `on_notice`. 3.3.0 hung there. Its `status` is now false at once and names the situation, for example `await() under a
+  completion callback of its own connection would never return: ...`. The refusal cancels nothing: the work stays queued
+  and runs, or is told its failure if the session has ended. Do not submit it again. An `await()` made in `on_connected`
+  is not concerned.
 
 - **An `await()` whose connection or block is destroyed while it waits returns at once (Huly QB-1283).** 3.3.0 read the
   freed connection or block. For a connection that a hook destroys, the status is false, with
@@ -745,18 +794,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   COMMIT or ROLLBACK still queued. To know the outcome of the COMMIT, await on the connection.
 
 - **A block's reference is valid until the block completes (Huly QB-1283).** This is the `Transaction &` that the
-  callback of `begin()` or `savepoint()` is handed. Neither use it nor await it after that. A block or a savepoint that
-  has failed stays valid until its ROLLBACK, or its ROLLBACK TO, is answered.
+  callback of `begin()` or `savepoint()` is handed. A block that succeeds completes when the statements and callbacks
+  queued in it are done, before its COMMIT or its RELEASE is answered. Neither use the reference nor await it after
+  that: to know the outcome of the COMMIT, await on the connection. A block or a savepoint that has failed stays valid
+  until its ROLLBACK, or its ROLLBACK TO, is answered.
 
 - **`in_transaction()` follows the server's answer to a statement (Huly QB-1283).** For the first statement of a string,
   the status is known when its answer is read; 3.3.0 waited for the ReadyForQuery. START TRANSACTION starts a block as
   BEGIN does. After an ERROR that answers a COMMIT, an END, a ROLLBACK or a PREPARE TRANSACTION, the status stays as it
   was until the ReadyForQuery tells whether the block ended.
-
-- **`in_failed_transaction()` and `last_transaction_failed()` say what became of a block (Huly QB-1283).** Both are new.
-  The first is true while the connection's block is failed, when PostgreSQL answers every statement with 25P02 until the
-  block ends. The second is true when the last block that a statement ended had failed: a COMMIT answered with ROLLBACK,
-  or a COMMIT that failed. A BEGIN and a session's end clear it.
 
 - **A class derived from one of the module's `detail` classes keeps its own members (Huly QB-1283).** The virtual
   functions that `detail::Transaction`, `detail::ISqlQuery` and `detail::drained_query_observer` gained since 3.3.0 each
@@ -767,6 +813,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A database destroyed with queued work runs none of its callbacks, a fluent `.then()` included (Huly QB-1283).** In
   3.3.0 a `.then()` queued on a live session ran its success callback during the destruction of the `Database`. Call
   `disconnect()` first when the callbacks must hear.
+
+- **A `Database` kept in static storage is witnessed through process exit, and what it does there is written down (Huly
+  QB-1246).** `exit()` destroys the main thread's event loop before the objects with static storage, so a `static`
+  database is destroyed after the loop it ran on. Its destructor asks nothing of that loop, whatever the state of the
+  connection. A database destroyed is not disconnected: the queries in flight and queued are discarded with it, and none
+  of their callbacks runs, a fluent `.then()` included, which 3.3.0 could run. Call `disconnect()` first, while the loop
+  lives, when they must hear. See `readme/connection.md`.
 
 - **A callback of a lost link that connects or disconnects owns the connection from then on (Huly QB-1278).** This is
   for an error callback of the work in flight, as for the `on_disconnected` hook. In 3.3.0 a `connect()` begun in such
@@ -792,7 +845,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   release train.
 
 - **`field_handler.h` compiles when it is the only include (Huly QB-1283).** It did not in 3.3.0.
-  `qb::pg::get<T>(field)`, `get(field, value)` and `convert_to(row, tuple)` convert as `field.as<T>()` does, and its
+  `qb::pg::get<T>(field)`, `get(field, value)` and `convert_to(row, tuple)` convert a value as `field.as<T>()` does. On
+  NULL, `get<T>(field)` throws `error::field_is_null` for a type that is not optional, and the other two leave a
+  variable that is not optional as it was. They empty an optional on NULL, and when the conversion throws. The header's
   second definition of `resultset::row::to()` is gone. The file is still kept out of the install, as since 3.0.
 
 - **`execute_file` and `prepare_file` send a file whole or not at all (Huly QB-1284).** In 3.3.0, when the reading
@@ -810,24 +865,25 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `with_transaction` was 4,240 bytes in 3.3.0, past the 4,096 the pool keeps, so each unit paid an allocation of its
   own. With `cl` 14.51 it is 1,920 bytes for a body that answers nothing, and 2,128 for one that answers 32 bytes.
 
-- **A unit of work ends its block before it copies anything of an answer (Huly QB-1284).** When memory was refused as
-  the error of a failed COMMIT was copied, a block that the body had opened by plain SQL (`COMMIT; BEGIN`) stayed open
-  on the connection, and later statements ran inside it. The unit now ends that block first, and then tells the COMMIT's
-  own error.
+- **A unit of work ends its block before it copies anything of an answer (Huly QB-1284).** In 3.3.0, when memory was
+  refused as the error of a `transaction_abort` was copied, the unit sent no ROLLBACK: its block stayed open on the
+  connection, and later statements ran inside it. The unit now ends the block first, and then lets the exception out.
+  When a COMMIT fails, the unit's or one the body sent, a block still open is ended too before the error is told.
 
-- **A unit of work calls its own functions, whatever the body's namespace declares (Huly QB-1284).** In 3.3.0 a body
-  whose class lives beside a function template with the name of one of the unit's own functions was handed to that
-  template.
+- **A unit of work calls its own functions, whatever the body's namespace declares (Huly QB-1284).** Nothing changes for
+  a program of 3.3.0, whose unit already named its own functions in full. Those the unit gained since are named in full
+  too: a function template of the same name, declared beside the class of a body, is never called in their place.
 
 ### Security
 
 - **A connection string's `?ssl_verify=full` was not read by 3.3.0 (Huly QB-1283).** 3.3.0 dropped everything after the
   `[database]` of a connection string. A `tcp::ssl::database` connected from such a string encrypted its link and did
   not verify the server. 3.4.0 applies each parameter it knows (`channel_binding`, `require_auth`, `ssl_verify`) or
-  refuses the string and names it. On 3.3.0, set `connection_options::ssl_verify = ssl_verify_mode::full` on the options
-  of a TLS type instead, and check every connection string that was written to verify the server. 3.3.0 also ignored
-  that field on a type that makes no TLS: a `tcp::database` given it connected in cleartext. 3.4.0 refuses it before any
-  link, and names the TLS type.
+  refuses the string and names it. On 3.3.0, set the field on the options, and connect a `tcp::ssl::database` that is
+  idle or down with them: `auto o = qb::pg::connection_options::parse(dsn); o.ssl_verify =
+  qb::pg::ssl_verify_mode::full; bool ok = co_await db.connect(o);`. Test `ok` before use. Check every connection string
+  that was written to verify the server. 3.3.0 also ignored that field on a type that makes no TLS: a `tcp::database`
+  given it connected in cleartext. 3.4.0 refuses it before any link, and names the TLS type.
 
 ## [3.3.0] - 2026-10-26
 
