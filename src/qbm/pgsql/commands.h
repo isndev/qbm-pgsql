@@ -1915,6 +1915,11 @@ Transaction::query_inline(std::string sql, QueryParams params) {
     }};
 }
 
+inline qb::io::async::task<qb::pg::Reply<resultset>>
+Transaction::query_bound(std::string sql, QueryParams params) {
+    co_return co_await query_inline(std::move(sql), std::move(params));
+}
+
 inline pg_reply_awaiter<resultset>
 Transaction::begin(transaction_mode mode) {
     std::string sql = "BEGIN ";

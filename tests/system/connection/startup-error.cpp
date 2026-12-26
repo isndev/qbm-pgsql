@@ -18465,13 +18465,18 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
         };
     };
     static const StatementFile file("SELECT WRONG_COL FROM a_file");
-    static const std::string   value = "a value"; // the task of query() keeps a reference to it
+    const std::string          value = "a value";
     const std::vector<Row>     rows{
         {"execute(), a row", whole([](Db &db) { return db.execute("SELECT wrong_col"); }), true, {0}, false, false},
         {"execute(), no row", whole([](Db &db) { return db.execute("INSERT INTO t (wrong_col) VALUES (99)"); }), true, {0}, false, false},
-        {"query() with a parameter", whole([](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }), false, {1}, false, true},
+        {"query() with a parameter",
+         whole([value](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }),
+         false,
+         {1},
+         false,
+         true},
         {"query() with a parameter, prepared",
-         whole([](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }),
+         whole([value](Db &db) { return db.query("SELECT wrong_col WHERE $1 = ''", value); }),
          false,
          {1},
          true,
@@ -19011,10 +19016,9 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
             return db.prepare("startup_error_another_statement", "SELECT 8", {});
         };
     });
-    static constexpr int seven = 7; // the task query() returns starts once awaited and refers to its parameters until then
     each("query() with its parameters", [](Db &db) {
         return [&db] {
-            return db.query("SELECT $1", seven);
+            return db.query("SELECT $1", 7);
         };
     });
     each("begin()", [](Db &db) {
