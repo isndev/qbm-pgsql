@@ -5924,7 +5924,10 @@ public:
      *
      * Cursors require a transaction: in the caller's, only the cursor is declared and closed; else `query_stream` opens
      * its own (`BEGIN` … `COMMIT`, `ROLLBACK` on failure), shared by overlapping streams, ended by the last one out; a
-     * *server* error in one aborts it for all. If @p on_row throws, the cursor is closed and the exception rethrown.
+     * *server* error in one aborts it for all. If @p on_row throws, that stream stops, its cursor is closed and the
+     * exception is rethrown -- after the block's `ROLLBACK` was answered when the stream is the last one out of the
+     * streams' block, BEFORE it when other streams are still in that block: it is marked failed, and the last one to
+     * leave rolls it back. What @p on_row returns is ignored.
      *
      * Rules of one connection (readme/transaction.md, "One connection, one block"): (1) one session, one block -- while
      * it is open EVERY statement of the connection runs in it, whoever queued it; a write that must not share a
