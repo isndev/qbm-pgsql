@@ -147,7 +147,7 @@ if (!qb::io::async::run_sync(db.connect("tcp://user:secret@localhost:5432[mydb]"
 ```
 
 Overloads (all return `connect_awaiter`): `connect()` (stored options),
-`connect(qb::duration timeout)` (override handshake deadline),
+`connect(qb::duration timeout)` (override the deadline of the whole attempt),
 `connect(std::string const& dsn)` (the string defines this connection's options, its
 `?channel_binding=...&require_auth=...&ssl_verify=...` parameters included, then connect),
 `connect(connection_options opts)` (fully-specified options — the only way to set
@@ -160,8 +160,16 @@ connect was given, whatever `enable_keepalive()` set since -- (else `false`),
 `connect(dsn, transport_io_type&& raw_io)` (adopt an already-connected transport for the
 first connection: the handshake runs on it, a reconnection dials the DSN; on
 `tcp::ssl::database` the caller must have run the SSLRequest and the TLS handshake on it;
-on a busy or ready connection it resolves `false` and closes the transport unused —
-Huly QB-1096).
+made on a busy or ready connection it is refused at the call -- the transport closed
+there, `false` whenever it is awaited — Huly QB-1096, QB-1284).
+
+A call given options (a DSN or a struct, with or without a transport) is judged when it
+is MADE and owns what it was given until it is awaited: on an idle or down connection
+the options -- and an adoption's transport -- are installed when its attempt begins, at
+the `co_await`, so two calls made first and awaited later each connect under their own,
+and a call that is never awaited leaves the connection's options as they were (through
+3.3.0 they were written at the call). Do not make a `connect(dsn)` only to store options:
+give them to the constructor, or to the call you await (Huly QB-1284).
 
 `connection_options` fields (parsed from the DSN or set by hand):
 `alias`, `schema`, `uri` (`host:port` or `/path` for a Unix socket), `database`,
@@ -227,6 +235,12 @@ db.execute("SELECT 1",
     [](error::db_error const& e)        { /* failure */ })
   .await();                                              // synchronous drain
 ```
+
+`await()` returns its `status` by value, and the failure is read on it:
+`auto st = db.await(); if (!st) { auto const &why = st.error(); }`. Do not read `db.error()` after
+it instead -- outside the connection's callbacks, on a ready connection, `await()`
+resets it as it returns, so a failed statement is missed -- and do not bind `db.await().error()`: `status::error()` is a
+reference into a temporary that ends with the statement (Huly QB-1284).
 
 `query(sql)` is just `execute(sql)` exposed for `co_await` ergonomics inside
 `with_transaction` bodies. `discard_query` / `discard_error` are the no-op
@@ -541,8 +555,8 @@ co_await db.begin();
 
 - **Coroutine:** each awaited statement yields `Reply<T>`. Test with `if (reply)` /
   `reply.ok()`; read payload with `reply.result()`, failure with
-  `reply.error()` (an `error::db_error`). `std::move(reply)` gives either away:
-  `result()` a `T &&`, `error()` an `error::db_error &&`, no copy.
+  `reply.error()` (an `error::db_error`). `std::move(reply)`, and a temporary
+  reply, give either away by value: `result()` a `T`, `error()` an `error::db_error`.
 - **Callback:** pass an `error::db_error`-taking lambda; or after `await()`
   inspect the returned `status` (`if (st)`, `st.results()`, `st.error()`).
 - **Exceptions** come from result decoding: `error::value_is_null` /
@@ -592,7 +606,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:80-91`, `src/qbm/pgsql/error.cpp:145-156`,
-`src/qbm/pgsql/commands.h:1620-1638,2041-2043`).
+`src/qbm/pgsql/commands.h:1629-1647,2050-2052`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -674,7 +688,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3092-3131,3139-3156,4544-4560,5705-5713)_
+_(src/qbm/pgsql/pgsql.h:3179-3218,3226-3243,4631-4647,5864-5872)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -698,8 +712,14 @@ SAVEPOINT) is the server's `34000`; no CLOSE follows. Not seen: `ROLLBACK AND CH
 ends it. `ROLLBACK TO SAVEPOINT s; BEGIN` in one string inside the streams' block reads as its end: nothing more of
 the streams is sent.
 An
-`on_row` exception is rethrown after the cursor is closed (and any self-opened
-transaction rolled back). `batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.
+`on_row` exception stops that stream and is rethrown once its cursor is closed; what
+`on_row` returns is ignored (throw to stop). Alone in the streams' self-opened block
+the stream is the last one out: the `ROLLBACK` is answered before the rethrow. With
+other streams still in that block it is only marked failed, and the exception is
+rethrown BEFORE the `ROLLBACK`, which the last stream to leave sends: in the `catch`
+the block may still be open -- wait for every overlapping stream before relying on
+its end (Huly QB-1284). In the caller's own transaction nothing is rolled back.
+`batch_size` is clamped to ≥ 1. `-> task<Reply<void>>`.
 
 ```cpp
 std::uint64_t n = 0;
@@ -748,7 +768,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6129-6140`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6291-6302`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -902,7 +922,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   callback, a fluent `.error()` included, and around each hook; by `disconnect()` only
   where it ends something: idle or `down`, a refused statement keeps its refusal), its
   `connect()` / `disconnect()` count. An error callback that throws never leaves a
-  session half ended: `disconnect()` completes then rethrows, a loss contains it; a
+  session half ended, and nothing it throws leaves `disconnect()`: `disconnect()` and a
+  loss both contain it and log it (3.4, Huly QB-1284: no `try` around `disconnect()` sees
+  a callback's exception); a
   refusal's callback that throws under a handler of the read dispatch sends nothing
   more: the link ends where the exception reaches qb-io, and under `on_notify` /
   `on_notice`, which contain it, the session goes on and its queue leaves when the
@@ -989,7 +1011,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `handshaking`) until a `disconnect()`.
 - **Per-session state dies with the backend** — prepared statements, `SET`s, temp
   tables: re-create what every session needs in the hook.
-- `connect_with_retry(policy)` makes the policy's attempts up front;
+- `connect_with_retry(policy)` makes the policy's attempts up front (its DSN-first form
+  copies the string at the call: `auto run = db.connect_with_retry(host + tail, policy);`
+  awaited later is well defined -- Huly QB-1284);
   `qb::pg::RetryPolicy` is `qb::io::reconnect_policy` (`max_attempts`, `initial_delay`,
   `max_delay`, `multiplier`, `jitter`, `connect_timeout`, `on_retry`). A `disconnect()`
   (or the connection's destruction) while a run waits between two attempts ends that
@@ -1025,8 +1049,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   connect there (spawn it), never AWAIT it to its end (`run_sync(db.connect())`): the
   wait is bounded by the attempt's `connect_timeout`, at which it answers `false`
   (`connection timeout: a completion callback of this connection had not returned at
-  the attempt's deadline`), no StartupMessage sent. That deadline bounds each stage of
-  an attempt (transport, wait, handshake), the wait's counted from the transport's end;
+  the attempt's deadline`), no StartupMessage sent. That deadline is ONE deadline for
+  the whole attempt -- transport, wait and handshake, counted from the moment the
+  attempt is accepted, never started again for a step (3.4, Huly QB-1284) --;
   an expired wait is a failed attempt -- `down(peer)` for a `connect()` or an adoption,
   one more attempt for a run --, and the transport it held idle may have been closed by
   the server meanwhile. A completion callback must not destroy its `Database`. The queue

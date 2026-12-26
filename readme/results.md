@@ -15,9 +15,9 @@ mismatches), [transaction.md](./transaction.md) (the `status` / `await()` path).
 
 ## Summary
 
-A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:7134-7140`) for the result-set class, which
+A query returns a `qb::pg::results` object. `results` is a public alias (`pgsql.h:7292-7298`) for the result-set class, which
 is defined as `qb::pg::resultset` (`resultset.h:104`). The form `detail::resultset` resolves to the same type via a
-`using namespace qb::pg;` directive (`pgsql.h:422`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
+`using namespace qb::pg;` directive (`pgsql.h:423`). Either spelling (`qb::pg::results`, `qb::pg::resultset`) is valid;
 `results` is the recommended public name. You reach a result set through three paths:
 
 - **Callback** — the success callback's second parameter, `(qb::pg::transaction&, qb::pg::results)`.
@@ -55,7 +55,7 @@ qb::pg::results owned = borrowed.deep_snapshot();   // safe to keep after the ca
 
 The coroutine path does this for you: a successful `co_await` delivers `rs.deep_snapshot()`, so the `Reply<resultset>`
 owns a deep copy and stays valid after the transaction's transient buffers are reused
-(`src/qbm/pgsql/commands.h:1143-1149`).
+(`src/qbm/pgsql/commands.h:1152-1158`).
 
 ### `operator bool` reflects rows, not DML success
 
@@ -79,8 +79,8 @@ do not choose the format — `as<T>()` reads it and dispatches correctly.
 ### From a coroutine
 
 `co_await` returns a `Reply<resultset>`. Check `reply.ok()` (or `if (reply)`), then take the rows with `reply.result()`.
-The `&&` overload (`std::move(reply).result()`) moves the value out; the `&` overload returns an lvalue reference (
-`pg_reply.h:81,90`).
+The `&&` overload (`std::move(reply).result()`, or that of a temporary reply) moves the value out and returns it; the `&`
+overloads return an lvalue reference (`pg_reply.h:81,86,96`).
 
 ```cpp
 <!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:106-107, :146-147 (co_await query: ok(), then result()) -->
