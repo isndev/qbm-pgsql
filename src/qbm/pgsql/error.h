@@ -551,7 +551,8 @@ public:
  * @brief Field type cannot be converted to the requested type
  *
  * Thrown when attempting to convert a field to an incompatible C++ type.
- * This exception helps catch type mismatch errors during data extraction.
+ * This exception helps catch type mismatch errors during data extraction. A
+ * `client_error` (since 3.4): what a conversion throws is caught as one or the other.
  *
  * Common scenarios:
  * - Attempting to convert a string field to an integer when it contains non-numeric data
@@ -568,7 +569,7 @@ public:
  * }
  * ```
  */
-class field_type_mismatch : public db_error {
+class field_type_mismatch : public client_error {
 public:
     /**
      * @brief Constructs a field type mismatch error
@@ -576,7 +577,7 @@ public:
      * @param message Description of the type conversion error
      */
     explicit field_type_mismatch(const std::string &message)
-        : db_error("Type conversion error: " + message) {}
+        : client_error("Type conversion error: " + message) {}
 };
 
 } // namespace error

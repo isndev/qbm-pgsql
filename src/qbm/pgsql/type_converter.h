@@ -546,6 +546,15 @@ public:
             // begins with a NUL (e.g. a bytea read as a string).
             return unserializer.read_text_string(buffer);
         } else if constexpr (std::is_same_v<value_type, smallint>) {
+            // int4 and int8 are read whole, then held to the range of a smallint.
+            if (buffer.size() == sizeof(integer) || buffer.size() == sizeof(bigint)) {
+                const bigint wide =
+                    buffer.size() == sizeof(integer) ? bigint{unserializer.read_integer(buffer)} : unserializer.read_bigint(buffer);
+                if (wide > bigint{std::numeric_limits<smallint>::max()} || wide < bigint{std::numeric_limits<smallint>::min()}) {
+                    throw std::runtime_error("Integer value out of range for int16");
+                }
+                return static_cast<smallint>(wide);
+            }
             return unserializer.read_smallint(buffer);
         } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
             // int2: 2-byte BE; int4: 4-byte BE; COUNT(*) and other aggregates: int8 (8-byte).
@@ -562,6 +571,10 @@ public:
             }
             return unserializer.read_integer(buffer);
         } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
+            if (buffer.size() == sizeof(integer))
+                return unserializer.read_integer(buffer);
+            if (buffer.size() == sizeof(smallint))
+                return unserializer.read_smallint(buffer);
             return unserializer.read_bigint(buffer);
         } else if constexpr (std::is_same_v<value_type, float>) {
             return unserializer.read_float(buffer);
@@ -580,8 +593,8 @@ public:
             result.assign(buffer.begin(), buffer.end());
             return result;
         } else if constexpr (std::is_same_v<value_type, qb::uuid>) {
-            // Assuming buffer contains the raw 16 bytes of a UUID
-            if (buffer.size() < 16) {
+            // Its sixteen octets, from a uuid or a bytea.
+            if (buffer.size() != 16) {
                 throw std::runtime_error("Invalid UUID binary data size");
             }
 
@@ -1511,6 +1524,113 @@ struct pg_array_elem<std::optional<T>> {
     static constexpr bool nullable = true;
 };
 
+/// True for the vectors the module reads an array column into: `std::vector<T>` and `std::vector<std::optional<T>>`, T one of
+/// the element types below. A vector of octets is a bytea.
+template <typename T>
+inline constexpr bool is_pg_array_v = false;
+template <typename Elem>
+inline constexpr bool is_pg_array_v<std::vector<Elem>> = [] {
+    using inner = typename pg_array_elem<Elem>::inner;
+    return std::is_same_v<inner, bool> || std::is_same_v<inner, smallint> || std::is_same_v<inner, integer> || std::is_same_v<inner, bigint>
+           || std::is_same_v<inner, other_long> || std::is_floating_point_v<inner> || std::is_same_v<inner, std::string>
+           || std::is_same_v<inner, qb::uuid> || std::is_same_v<inner, qb::wall_time> || std::is_same_v<inner, numeric>
+           || std::is_same_v<inner, qb::json> || std::is_same_v<inner, qb::jsonb>;
+}();
+
+template <typename T>
+inline constexpr bool is_duration_v = false;
+template <typename Rep, typename Period>
+inline constexpr bool is_duration_v<std::chrono::duration<Rep, Period>> = true;
+
+/**
+ * @brief The types of column whose binary value a @p T is read from; empty when a T reads any column.
+ *
+ * The one place that says it, for a column and for the elements of an array (Huly QB-1284). An integer is read from every
+ * integer, within its range, and a floating-point type from every number; any other type from the columns that hold its
+ * values. A `qb::uuid` is also read from a bytea of sixteen octets, a `qb::json` from a bytea that is its text.
+ * `std::string` and the vectors of octets read any column's octets, as the text says in readme/results.md.
+ */
+template <typename T>
+[[nodiscard]] constexpr auto
+binary_columns_of() noexcept {
+    if constexpr (std::is_same_v<T, smallint> || std::is_same_v<T, integer> || std::is_same_v<T, bigint> || std::is_same_v<T, other_long>)
+        return std::array{oid::int4, oid::int8, oid::int2};
+    else if constexpr (std::is_floating_point_v<T>)
+        return std::array{oid::float8, oid::float4, oid::numeric, oid::int4, oid::int8, oid::int2};
+    else if constexpr (std::is_same_v<T, bool>)
+        return std::array{oid::boolean};
+    else if constexpr (std::is_same_v<T, qb::uuid>)
+        return std::array{oid::uuid, oid::bytea};
+    else if constexpr (std::is_same_v<T, numeric>)
+        return std::array{oid::numeric};
+    else if constexpr (std::is_same_v<T, qb::json>)
+        return std::array{oid::json, oid::bytea};
+    else if constexpr (std::is_same_v<T, qb::jsonb>)
+        return std::array{oid::jsonb};
+    else if constexpr (std::is_same_v<T, qb::wall_time>)
+        return std::array{oid::timestamptz, oid::timestamp};
+    else if constexpr (std::is_same_v<T, qb::date>)
+        return std::array{oid::date};
+    else if constexpr (std::is_same_v<T, qb::time_of_day>)
+        return std::array{oid::time};
+    else if constexpr (std::is_same_v<T, qb::time_of_day_tz>)
+        return std::array{oid::timetz};
+    else if constexpr (std::is_same_v<T, qb::calendar_interval> || is_duration_v<T>)
+        return std::array{oid::interval};
+    else if constexpr (is_pg_array_v<T>)
+        return std::array{oid::int4_array,   oid::int8_array, oid::text_array,    oid::boolean_array,     oid::int2_array, oid::float4_array,
+                          oid::float8_array, oid::uuid_array, oid::numeric_array, oid::timestamptz_array, oid::json_array, oid::jsonb_array};
+    else
+        return std::array<oid, 0>{};
+}
+
+/// Throws `error::field_type_mismatch` for a value of type @p column that is not read as the type asked for, which reads
+/// @p accepted. Returns for a type the module never asks for in binary, which is read as it came; @p element: the type is that
+/// of an array's elements.
+void refuse_binary_column(std::string_view what, oid column, std::span<const oid> accepted, bool element);
+
+/// Refuses the binary value of a column, or of an array's elements, of a type a @p T is not read from.
+template <typename T, bool Element = false>
+void
+check_binary_column(std::string_view const what, oid const column) {
+    static constexpr auto accepted = binary_columns_of<T>();
+    if constexpr (accepted.size() != 0) {
+        if (!std::apply([column](auto const... type) { return ((type == column) || ...); }, accepted)) [[unlikely]]
+            refuse_binary_column(what, column, accepted, Element);
+    }
+}
+
+/// A floating-point value from the binary value of any numeric column, or of an array's element, by the type it has.
+template <typename T>
+T
+read_floating(std::string_view const what, oid const column, std::span<const byte> const value) {
+    static ParamUnserializer unserializer;
+    switch (column) {
+        case oid::float4:
+            return static_cast<T>(unserializer.read_float(value));
+        case oid::float8:
+            return static_cast<T>(unserializer.read_double(value));
+        case oid::int2:
+            return static_cast<T>(unserializer.read_smallint(value));
+        case oid::int4:
+            return static_cast<T>(unserializer.read_integer(value));
+        case oid::int8:
+            return static_cast<T>(unserializer.read_bigint(value));
+        case oid::numeric: {
+            // The decoder writes one canonical number ("NaN" and "Infinity" included): parsed whole, or not at all.
+            const std::string number = decode_pg_numeric(value.data(), value.size());
+            const auto        parsed = qb::to_number<double>(number);
+            if (!parsed)
+                throw error::client_error(std::string(what) + ": NUMERIC value '" + number
+                                          + "' could not be decoded as a floating-point number");
+            return static_cast<T>(*parsed);
+        }
+        default:
+            throw error::field_type_mismatch(std::string(what) + " is of type OID " + std::to_string(static_cast<int>(column))
+                                             + ", which is no number");
+    }
+}
+
 /**
  * @brief Decode a PostgreSQL binary array (value bytes, no length prefix) into a
  *        flat std::vector<Elem>.
@@ -1528,6 +1648,8 @@ struct pg_array_elem<std::optional<T>> {
  *     its shape lost without a word); it now throws `error::field_type_mismatch`;
  *   - a malformed value (a truncated header, a negative dimension, an element running past
  *     the buffer) returned an EMPTY or PARTIAL vector; it now throws `error::client_error`.
+ * An element is read by the type the header gives it, under the rule of a column (binary_columns_of): any number as a
+ * floating-point `Elem`, any integer as an integer one within its range, `error::field_type_mismatch` for another type.
  * An empty array (`'{}'`, sent as ndim = 0) is the one empty result.
  */
 template <typename Elem>
@@ -1550,7 +1672,9 @@ decode_pg_array(std::span<const byte> buffer) {
         malformed("header shorter than 12 bytes");
     const byte        *p    = buffer.data();
     const std::int32_t ndim = rd32(p + 0);
-    // p+4 = has-null flags, p+8 = element OID -- both implied by Elem here.
+    // p+4 = has-null flags, implied by Elem; p+8 = the type of every element.
+    const oid element = static_cast<oid>(rd32(p + 8));
+    check_binary_column<inner, true>("an array's element", element);
     if (ndim < 0)
         malformed("negative dimension count");
     if (ndim == 0)
@@ -1594,6 +1718,9 @@ decode_pg_array(std::span<const byte> buffer) {
         if constexpr (std::is_same_v<inner, std::string> || std::is_same_v<inner, std::string_view>) {
             // The view form borrows the input buffer for synchronous text projection.
             result.emplace_back(inner(reinterpret_cast<const char *>(ev), static_cast<std::size_t>(elem_len)));
+        } else if constexpr (std::is_floating_point_v<inner>) {
+            result.emplace_back(
+                read_floating<inner>("an array's element", element, std::span<const byte>(ev, static_cast<std::size_t>(elem_len))));
         } else {
             // Element value carries no length prefix -- exactly the contract the
             // scalar from_binary decoders expect.

@@ -578,27 +578,27 @@ TEST(TypeConverterScalarFromBinary, IntegerSizeDispatch) {
     EXPECT_THROW(TypeConverter<integer>::from_binary(hex_to_bytes("ffffffff7fffffff")), std::runtime_error);
 }
 
-// ADD: from_binary<bigint> / from_binary<smallint> — NATIVE-WIDTH reads.
-//
-// Unlike <integer> (which size-dispatches 2/4/8 and overflow-checks the 8-byte case),
-// <bigint> and <smallint> read their native width directly: a too-short buffer throws,
-// and there is no widening/overflow dispatch. (The legacy file covered neither.)
-TEST(TypeConverterScalarFromBinary, BigintNativeWidth) {
-    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("000000000000002a")), static_cast<bigint>(42));
+// The two others read the three widths as <integer> does, each value whole and held to the range of the type asked for.
+TEST(TypeConverterScalarFromBinary, BigintReadsEveryWidth) {
+    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("000000000000002a")), bigint{42});
     EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("7fffffffffffffff")), std::numeric_limits<bigint>::max());
     EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("8000000000000000")), std::numeric_limits<bigint>::min());
-    // No 2/4-byte dispatch: a sub-8-byte buffer throws (it is not widened).
-    EXPECT_THROW(TypeConverter<bigint>::from_binary(hex_to_bytes("0064")), std::runtime_error);
-    EXPECT_THROW(TypeConverter<bigint>::from_binary(hex_to_bytes("0000002a")), std::runtime_error);
+    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("0064")), bigint{100});
+    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("8000")), bigint{-32768});
+    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("0000002a")), bigint{42});
+    EXPECT_EQ(TypeConverter<bigint>::from_binary(hex_to_bytes("80000000")), bigint{std::numeric_limits<integer>::min()});
+    EXPECT_THROW(TypeConverter<bigint>::from_binary(hex_to_bytes("01")), std::runtime_error);
 }
 
-TEST(TypeConverterScalarFromBinary, SmallintNativeWidth) {
-    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("0064")), static_cast<smallint>(100));
+TEST(TypeConverterScalarFromBinary, SmallintReadsEveryWidthWithinItsRange) {
+    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("0064")), smallint{100});
     EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("8000")), std::numeric_limits<smallint>::min());
-    // No narrowing dispatch: a 4-byte buffer reads only the leading 2 bytes
-    // (0x0000_002a -> 0x0000 == 0), it is NOT interpreted as int4 42.
-    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("0000002a")), static_cast<smallint>(0));
-    // A 1-byte buffer is too short -> throw.
+    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("0000002a")), smallint{42});
+    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("00007fff")), std::numeric_limits<smallint>::max());
+    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("ffff8000")), std::numeric_limits<smallint>::min());
+    EXPECT_EQ(TypeConverter<smallint>::from_binary(hex_to_bytes("ffffffffffffffd6")), smallint{-42});
+    for (const char *past : {"00008000", "ffff7fff", "0000000000008000", "ffffffffffff7fff", "0000000100000001"})
+        EXPECT_THROW(TypeConverter<smallint>::from_binary(hex_to_bytes(past)), std::runtime_error) << past;
     EXPECT_THROW(TypeConverter<smallint>::from_binary(hex_to_bytes("01")), std::runtime_error);
 }
 
