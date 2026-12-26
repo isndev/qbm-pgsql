@@ -276,7 +276,7 @@ together(std::initializer_list<std::vector<std::uint8_t>> parts) {
 /// (`Backend::release()`). The backend closes the link after the last step. `may_not_start`, a script's first step,
 /// is no step of the session: it says the client may close this connection before any StartupMessage.
 struct Step {
-    enum class Kind { send, query, until_closed, until_released, may_not_start } kind;
+    enum class Kind { send, query, cancel, until_closed, until_released, may_not_start } kind;
     std::vector<std::uint8_t> bytes{};
     char                      tag = 'Q';
 };
@@ -486,10 +486,22 @@ private:
                         break;
                     case Step::Kind::query: {
                         std::vector<std::uint8_t> body;
-                        done = read_typed(peer, step.tag, body);
+                        done = read_typed(peer, step.tag, body) && (step.bytes.empty() || body == step.bytes);
                         if (done) {
                             _last.assign(body.begin(), body.end());
                             ++_queries;
+                        }
+                        break;
+                    }
+                    case Step::Kind::cancel: {
+                        qb::io::tcp::socket       other;
+                        std::vector<std::uint8_t> body;
+                        done = qb::io::socket::handle_read_ready(_listener.native_handle(), 5s) > 0
+                               && _listener.accept(other) == qb::io::SocketStatus::Done && read_startup(other, body) && body == step.bytes;
+                        if (done) {
+                            linger reset{1, 0};
+                            ::setsockopt(other.native_handle(), SOL_SOCKET, SO_LINGER, reinterpret_cast<char const *>(&reset), sizeof(reset));
+                            other.close(QB_SD_NONE);
                         }
                         break;
                     }
@@ -987,6 +999,10 @@ public:
     }
     /// OpenSSL's reason (SSL_R_...) for the handshake that did not complete, and its words.
     [[nodiscard]] int
+    tls_library() const noexcept {
+        return _tls_library;
+    }
+    [[nodiscard]] int
     tls_reason() const noexcept {
         return _tls_reason;
     }
@@ -1000,9 +1016,11 @@ private:
     serve(qb::io::tcp::ssl::socket &session) {
         _handshake_completed = accept_postgres_tls(_listener, _tls, session);
         if (!_handshake_completed) {
-            _link_reset = qb::io::socket::get_last_errno() == ECONNRESET && !session.tls_failure();
-            _tls_reason = ERR_GET_REASON(static_cast<unsigned long>(static_cast<unsigned int>(session.tls_failure().value())));
-            _tls_words  = session.tls_failure_message();
+            _link_reset      = qb::io::socket::get_last_errno() == ECONNRESET && !session.tls_failure();
+            const auto error = static_cast<unsigned long>(static_cast<unsigned int>(session.tls_failure().value()));
+            _tls_library     = ERR_GET_LIB(error);
+            _tls_reason      = ERR_GET_REASON(error);
+            _tls_words       = session.tls_failure_message();
             return;
         }
         std::uint8_t length[4];
@@ -1036,6 +1054,7 @@ private:
     qb::io::tcp::listener    _listener;
     bool                     _handshake_completed = false;
     bool                     _link_reset          = false;
+    int                      _tls_library         = 0;
     int                      _tls_reason          = 0;
     std::string              _tls_words;
     bool                     _listening        = false;
@@ -1925,8 +1944,12 @@ private:
                 (void) send_all(peer, fatal("57P01", "terminating connection due to administrator command"));
                 break;
             }
-            if (w.close)
-                break;
+            if (w.close) {
+                linger reset{1, 0};
+                ::setsockopt(peer.native_handle(), SOL_SOCKET, SO_LINGER, reinterpret_cast<char const *>(&reset), sizeof(reset));
+                peer.close(QB_SD_NONE);
+                return;
+            }
             // One answer per statement of the string -- a simple query may hold several --, stopping at the first ERROR, as
             // PostgreSQL does; a statement's keywords are read past its leading blanks and comments.
             std::vector<std::uint8_t> answers;
@@ -2145,7 +2168,7 @@ struct TxSession {
 inline void
 a_throw_failed_block_drained(TxSession &s, std::string const &what) {
     bool rolled_back = false;
-    s.db.begin([what](qb::pg::detail::Transaction &) { throw std::runtime_error(what); },
+    s.db.begin([what = what](qb::pg::detail::Transaction &) { throw std::runtime_error(what); },
                [&rolled_back](qb::pg::error::db_error const &e) {
                    if (std::string_view{e.what()} == "rollback processed due to a query failure")
                        rolled_back = true;
@@ -11134,6 +11157,7 @@ TEST(PgsqlStartupError, VerifyFullTellsWhyItRefusedASelfSignedServersCertificate
 #else
             constexpr bool alert_dropped = false;
 #endif
+            EXPECT_TRUE(alert_dropped || backend.tls_library() == ERR_LIB_SSL);
             EXPECT_TRUE(alert_dropped || backend.tls_reason() == SSL_R_TLSV1_ALERT_UNKNOWN_CA)
                 << "ended for something else than the certificate: " << (backend.link_reset() ? "the link's reset" : backend.tls_words());
             EXPECT_EQ(told.rfind(base + ": certificate verify failed: ", 0), 0u) << told;
@@ -14470,7 +14494,7 @@ TEST(PgsqlStartupError, ABlocksEndInFlightWhenItsSessionEndsIsToldItsOutcomeIsUn
           Row{"PREPARE TRANSACTION, then a ROLLBACK", "PREPARE TRANSACTION 'g'", "PREPARE TRANSACTION 'G'", false,
               "prepared transaction may exist on the server", "ROLLBACK"}}) {
         SCOPED_TRACE(row.name);
-        startup_error_test::TxResponder first([row](std::string const &text, int) {
+        startup_error_test::TxResponder first([row = row](std::string const &text, int) {
             startup_error_test::Wish w;
             w.hold  = !row.close && text == row.read;
             w.close = row.close && text == row.read;
@@ -16523,15 +16547,13 @@ units_of_work(qb::pg::tcp::database &db, int units, std::string statement) {
     co_return ok;
 }
 
-/// Below CRIT, no log line is written while the answer lives. A line asks for memory of its own when its text is long, and
-/// is cut when that is refused: it is not the memory of the call that writes it, and who made the call is told nothing
-/// (ALogLineRefusedItsMemoryFailsNoCall). Every case that counts or refuses holds one: what it reads is the call's alone,
-/// whatever the build type and the level of the log.
+/// Keep even a critical line out of a refusal. Nested scopes restore the exact threshold (Huly QB-1284).
 #ifdef QB_WITH_LOGGING
+inline constexpr auto silent = static_cast<qb::io::log::Level>(255);
 [[nodiscard]] inline auto
 log_level(qb::io::log::Level const wanted) {
     auto level = static_cast<int>(nanolog::log_level_debug); // the one in force: the lowest that is logged
-    while (level < static_cast<int>(qb::io::log::Level::CRIT) && !nanolog::is_logged(static_cast<qb::io::log::Level>(level)))
+    while (level < static_cast<int>(silent) && !nanolog::is_logged(static_cast<qb::io::log::Level>(level)))
         ++level;
     qb::io::log::setLevel(wanted);
     return qb::scope_guard([level] { qb::io::log::setLevel(static_cast<qb::io::log::Level>(level)); });
@@ -16540,7 +16562,7 @@ log_level(qb::io::log::Level const wanted) {
 [[nodiscard]] inline auto
 no_log_lines() {
 #ifdef QB_WITH_LOGGING
-    return log_level(qb::io::log::Level::CRIT);
+    return log_level(silent);
 #else
     return 0;
 #endif
@@ -16608,7 +16630,7 @@ TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
     };
     // What a unit sends, statement by statement.
     const auto statements = [&s](std::string const &body, std::string const &end) {
-        return [&s, body, end](int n) {
+        return [&s, body = body, end = end](int n) {
             return qb::io::async::run_sync(
                 [](qb::pg::tcp::database &db, int count, std::string one, std::string last) -> qb::io::async::task<int> {
                     int ok = 0;
@@ -16627,7 +16649,14 @@ TEST(PgsqlStartupError, AUnitOfWorkTakesItsFramesFromTheFramePool) {
         const auto [sent, bound] = past_the_pool(alone);
         ASSERT_EQ(sent, units);
         ASSERT_EQ(run(2), 2 * each) << "the premise: the two units that fill the pool's lists";
+        const auto before      = s.backend.statements().size();
         const auto [ok, sizes] = past_the_pool(run);
+        if (!each) {
+            const auto sent_after = s.backend.statements();
+            ASSERT_EQ(sent_after.size() - before, 3u * units);
+            for (auto at = before + 2; at < sent_after.size(); at += 3)
+                EXPECT_EQ(sent_after[at], std::string("QROLLBACK\0", 10));
+        }
         EXPECT_EQ(ok, units * each) << "the premise: every unit ended as its body did";
         for (auto const &[size, count] : sizes) {
             const auto found = bound.find(size);
@@ -17100,17 +17129,77 @@ struct Waiting : qb::pg::detail::Transaction {
     }
 };
 
+// An inner play suspends the outer counter even if the call throws (Huly QB-1284).
+struct Refusal {
+    bool  active  = std::exchange(counting, false);
+    Asked prior   = asked;
+    int   granted = spare, denied = refuse;
+
+    void
+    arm(int nth) const noexcept {
+        asked       = {};
+        asked.below = ~std::size_t{0};
+        spare       = nth;
+        refuse      = 1;
+        counting    = true;
+    }
+    ~Refusal() {
+        counting = false;
+        refuse = spare = 0;
+        if (active) {
+            asked    = prior;
+            spare    = granted;
+            refuse   = denied;
+            counting = true;
+        }
+    }
+};
+
+// A play has its own scheduler. Hold the frames used by setup until the play ends (Huly QB-1284).
+struct EmptyPool {
+    using Pool = qb::io::async::detail::CoroutineFrameAllocator;
+    std::vector<std::pair<void *, std::size_t>> held;
+    EmptyPool() {
+        for (std::size_t bucket = 1; bucket <= Pool::kMaxBucket; ++bucket) {
+            const auto bytes = bucket * Pool::kAlign;
+            do {
+                asked       = {};
+                counting    = true;
+                auto *block = Pool::allocate(bytes);
+                counting    = false;
+                held.emplace_back(block, bytes);
+            } while (asked.calls == 0);
+        }
+    }
+    ~EmptyPool() {
+        for (auto [block, bytes] : held)
+            Pool::deallocate(block, bytes);
+    }
+};
+template <typename Play>
+void
+on_empty_thread(Play &&play) {
+    std::exception_ptr thrown;
+    std::thread([&] {
+        try {
+            qb::io::async::init();
+            play();
+        } catch (...) {
+            thrown = std::current_exception();
+        }
+    }).join();
+    if (thrown)
+        std::rethrow_exception(thrown);
+}
+
 /// `call` with its allocation number `nth` (from 0) refused: whether it was asked for. std::bad_alloc then leaves the call,
 /// noted in `*left` if given.
 template <typename F>
 bool
 refused_with_its_log(int nth, F &&call, bool *left = nullptr) {
-    asked       = {};
-    asked.below = ~std::size_t{0};
-    spare       = nth;
-    refuse      = 1;
-    bool threw  = false;
-    counting    = true;
+    Refusal window;
+    bool    threw = false;
+    window.arm(nth);
     try {
         call();
     } catch (std::bad_alloc const &) {
@@ -17528,13 +17617,15 @@ awaited(Call call, Ended &ended) {
 template <typename Call>
 bool
 refused_in_place(int nth, Call const &call, Ended &ended) {
-    bool       left      = false;
-    const bool asked_for = refused_at(nth, [&] { awaited(call, ended); }, &left);
-    if (left) { // the frame of awaited() itself
-        ++ended.ends;
-        ended.threw = true;
-    }
-    return asked_for;
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    Refusal                     window;
+    awaited(
+        [&] {
+            window.arm(nth);
+            return call();
+        },
+        ended);
+    return refuse == 0;
 }
 
 /// A unit's body that sends one statement, and one that sends none. with_transaction() keeps a reference to its body: a
@@ -17611,20 +17702,27 @@ inline int called = 0;
 struct Answer {
     int n = 0;
 };
+template <int Which>
 struct Body {
     int *runs;
+    using Result = std::conditional_t<Which == 1, Answer, std::conditional_t<Which == 3, void, int>>;
 
-    qb::io::async::task<Answer>
+    qb::io::async::task<Result>
     operator()(qb::pg::detail::Transaction &tr) const {
         ++*runs;
         (void) co_await tr.execute(insert(1));
-        co_return Answer{7};
+        if constexpr (Which == 3)
+            co_return;
+        else
+            co_return Result{7};
     }
 };
-inline qb::io::async::task<Answer>
-unit_body(Body &&, qb::pg::detail::Transaction &) {
+
+// Only one namesake matches each body (Huly QB-1284).
+inline qb::io::async::task<int>
+unit_body(Body<0> &&, qb::pg::detail::Transaction &) {
     ++called;
-    co_return Answer{-1};
+    co_return -1;
 }
 template <typename T>
 qb::pg::Reply<T>
@@ -17634,9 +17732,32 @@ unit_answer(qb::pg::detail::liveness const &, std::optional<qb::pg::error::db_er
 }
 template <typename T>
 qb::io::async::task<qb::pg::Reply<T>>
-with_transaction_impl(qb::pg::detail::Transaction &, Body &&, qb::pg::transaction_mode) {
+with_transaction_impl(qb::pg::detail::Transaction &, Body<2> &&, qb::pg::transaction_mode) {
     ++called;
-    co_return qb::pg::Reply<T>::success(Answer{-3});
+    co_return qb::pg::Reply<T>::success(-3);
+}
+inline qb::io::async::task<void>
+unit_body(Body<3> &&, qb::pg::detail::Transaction &) {
+    ++called;
+    co_return;
+}
+
+template <int Which>
+void
+qualified_call() {
+    int       runs = 0;
+    TxSession s;
+    called           = 0;
+    const auto reply = qb::io::async::run_sync(qb::pg::with_transaction(s.db, Body<Which>{&runs}));
+    ASSERT_TRUE(reply.ok()) << reply.error().what();
+    if constexpr (Which == 1) {
+        EXPECT_EQ((*reply).n, 7);
+    } else if constexpr (Which != 3) {
+        EXPECT_EQ(*reply, 7);
+    }
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(called, 0);
+    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT");
 }
 
 } // namespace programs_own
@@ -17873,12 +17994,19 @@ struct Window {
     bool opened = false, refused = false, link_lost = false;
 };
 
+inline qb::io::async::task<void>
+nothing() {
+    co_return;
+}
+
 /// `form` on a connection of its own, the allocation number `nth` refused behind the answer number `at`: from that answer
 /// taken off the connection's queue to its coroutine ready in the scheduler, or to the scheduler's next turn if none is.
 /// `ends_the_link`: what is refused there may be the memory of the statement's next message, which its answer sends.
+/// `room`: the scheduler's queue has grown before, so that a wake asks it for nothing.
 template <typename Form>
 Window
-refused_behind(int at, int nth, Form const &form, TxResponder &backend, bool ends_the_link, Ended &ended, qb::pg::error::db_error &told) {
+refused_behind(int at, int nth, bool room, Form const &form, TxResponder &backend, bool ends_the_link, Ended &ended,
+               qb::pg::error::db_error &told) {
     Window                window;
     qb::pg::tcp::database db;
     const auto            close = [&window] {
@@ -17888,6 +18016,12 @@ refused_behind(int at, int nth, Form const &form, TxResponder &backend, bool end
     };
     EXPECT_TRUE(backend.listening());
     EXPECT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    if (room) {
+        for (int i = 0; i < 4; ++i)
+            qb::io::async::coro_scheduler().spawn(nothing());
+        EXPECT_EQ(qb::io::async::coro_scheduler().run_ready(), 4u);
+    }
+    const EmptyPool pool;
     db.on_query_complete([&](qb::pg::query_info const &) {
         if (window.answers++ != at)
             return;
@@ -17932,6 +18066,8 @@ past_a_savepoint(qb::pg::detail::Transaction &tr, Member statement) {
 // behind each answer of the form: one resumption, and the connection goes on -- but where it is the statement's next message
 // that is refused its memory, which ends the link, told all the same. A failure tells the server's own words, whatever was
 // refused; an answer that brings no row, no count and no name asks for nothing: a COMMIT accepted is a success (Huly QB-1284).
+// On a thread whose scheduler never held the coroutine, the wake is one allocation more, which the scheduler can do without:
+// refused, it changes nothing (Huly QB-1292).
 TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefused) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
@@ -17980,6 +18116,12 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
         {"unlisten()", whole([](Db &db) { return db.unlisten("a_wrong_channel_longer_than_a_string_holds"); }), true, {}, false, false},
         {"notify()", whole([](Db &db) { return db.notify("a_wrong_channel_longer_than_a_string_holds"); }), true, {}, false, false},
         {"copy_out()", whole([](Db &db) { return db.copy_out("COPY wrong_col TO STDOUT", [](std::string_view) {}); }), true, {0}, false, false},
+        {"copy_in(source)",
+         whole([](Db &db) { return db.copy_in("COPY wrong_col FROM STDIN", []() -> std::optional<std::string> { return {}; }); }),
+         true,
+         {0},
+         false,
+         false},
         {"copy_in()", whole([](Db &db) { return db.copy_in("COPY wrong_col FROM STDIN", std::string("1\n")); }), true, {0}, false, false},
         {"with_transaction()", in_a_unit([](Tx &tr) { return tr.execute("SELECT wrong_col"); }), false, {1}, false, false},
         {"savepoint()", in_a_unit([](Tx &tr) { return tr.savepoint("wrong"); }), false, {}, false, false},
@@ -17994,8 +18136,8 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
          false,
          false}
     };
-    const auto behind_each_answer = [](Row const &row, bool fails) {
-        SCOPED_TRACE(std::string{row.name} + (fails ? ", failed" : ", answered"));
+    const auto behind_each_answer = [](Row const &row, bool fails, bool room) {
+        SCOPED_TRACE(std::string{row.name} + (fails ? ", failed" : ", answered") + (room ? "" : ", its wake the scheduler's first"));
         const auto refused_by_the_server = [fails](Wish &w, std::string const &text) {
             const bool is_wrong = text.find("WRONG") != std::string::npos || text.find("wrong") != std::string::npos;
             if (fails && is_wrong && text.rfind("SAVEPOINT \"WRONG_ONCE_KEPT", 0) != 0) {
@@ -18006,6 +18148,7 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
         };
         for (int at = 0;; ++at) {
             bool opened = true;
+            int  wakes  = 0; // refused and nothing told of it: the wake's own allocation
             for (int nth = 0;; ++nth) {
                 SCOPED_TRACE("answer " + std::to_string(at) + ", allocation " + std::to_string(nth));
                 Ended       ended;
@@ -18024,8 +18167,9 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
                             refused_by_the_server(w, text);
                         return w;
                     });
-                const Window window = refused_behind(at, nth, row.form, backend, row.two_steps && at == 0, ended, told);
-                opened              = window.opened;
+                Window window;
+                on_empty_thread([&] { window = refused_behind(at, nth, room, row.form, backend, row.two_steps && at == 0, ended, told); });
+                opened = window.opened;
                 ASSERT_EQ(ended.ends, 1);
                 EXPECT_FALSE(ended.threw);
                 if (window.link_lost) {
@@ -18038,6 +18182,8 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
                     EXPECT_EQ(told.code, "42703");
                     ASSERT_NE(told.server_fields(), nullptr);
                     EXPECT_EQ(told.server_fields()->detail, std::string(300, 'd'));
+                } else if (window.refused && ended.ok) {
+                    ++wakes;
                 } else if (row.one && window.refused) {
                     EXPECT_FALSE(ended.ok);
                     EXPECT_STREQ(told.what(), std::bad_alloc{}.what());
@@ -18046,7 +18192,10 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
                 }
                 if (!window.refused) {
                     if (!fails && row.brings.count(at) == 0 && !(row.two_steps && at == 0)) {
-                        EXPECT_EQ(nth, 0) << "an answer that brings nothing asked for memory";
+                        EXPECT_EQ(nth, wakes) << "an answer that brings nothing asked for memory";
+                    }
+                    if (row.one) {
+                        EXPECT_LE(wakes, room || fails ? 0 : 1) << "refused, and nobody was told";
                     }
                     break;
                 }
@@ -18060,7 +18209,8 @@ TEST(PgsqlStartupError, AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefu
     };
     for (Row const &row : rows)
         for (bool const fails : {false, true})
-            behind_each_answer(row, fails);
+            for (bool const room : {true, false})
+                behind_each_answer(row, fails, room);
 }
 
 // The count of the rows a statement changed is what its answer brings a coroutine, with no row beside it: it reaches it.
@@ -18094,20 +18244,21 @@ TEST(PgsqlStartupError, WhatACallbackThrewIsToldWhateverIsRefused) {
         bool                                                     ends_the_link;
     };
     const std::vector<Row> rows{
-        {"begin()", [](Db &db, Throws const &throws, Tells const &tells) { db.begin([throws](Tx &) { throws(); }, tells); }, false},
+        {"begin()", [](Db &db, Throws const &throws, Tells const &tells) { db.begin([throws = throws](Tx &) { throws(); }, tells); }, false},
         {"savepoint()",
          [](Db &db, Throws const &throws, Tells const &tells) {
-             db.begin([throws, tells](Tx &tr) { tr.savepoint("a_savepoint", [throws](Tx &) { throws(); }, tells); }, qb::pg::discard_error);
+             db.begin([throws = throws, tells = tells](Tx &tr) { tr.savepoint("a_savepoint", [throws = throws](Tx &) { throws(); }, tells); },
+                      qb::pg::discard_error);
          },
          true},
         {"execute()",
          [](Db &db, Throws const &throws, Tells const &tells) {
-             db.execute("SELECT 1", [throws](Tx &, qb::pg::resultset) { throws(); }, tells);
+             db.execute("SELECT 1", [throws = throws](Tx &, qb::pg::resultset) { throws(); }, tells);
          },
          false},
         {"prepare()",
          [](Db &db, Throws const &throws, Tells const &tells) {
-             db.prepare(kPrepared, "SELECT 1", {}, [throws](Tx &, qb::pg::detail::PreparedQuery const &) { throws(); }, tells);
+             db.prepare(kPrepared, "SELECT 1", {}, [throws = throws](Tx &, qb::pg::detail::PreparedQuery const &) { throws(); }, tells);
          },
          false}
     };
@@ -18116,42 +18267,46 @@ TEST(PgsqlStartupError, WhatACallbackThrewIsToldWhateverIsRefused) {
         for (int nth = 0;; ++nth) {
             SCOPED_TRACE(std::string{row.name} + ", allocation " + std::to_string(nth));
             ASSERT_LT(nth, 60);
-            bool                     refused = false;
-            std::vector<std::string> told;
-            TxResponder              backend;
-            Db                       db;
-            const auto               close = [&refused] {
-                if (std::exchange(counting, false))
-                    refused = std::exchange(refuse, 0) == 0;
-                spare = 0;
-            };
-            ASSERT_TRUE(backend.listening());
-            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-            row.form(
-                db,
-                [&thrown, nth] {
-                    asked       = {};
-                    asked.below = ~std::size_t{0};
-                    spare       = nth;
-                    refuse      = 1;
-                    counting    = true;
-                    throw thrown;
-                },
-                [&](qb::pg::error::db_error const &why) {
-                    close();
-                    told.emplace_back(why.what());
-                });
-            (void) qb::pg::test::pump_until([&] { return !told.empty() || !db.is_connected(); }, 2s);
-            close();
-            const bool link_lost = refused && !db.is_connected();
-            EXPECT_TRUE(row.ends_the_link || !link_lost);
-            if (!link_lost) {
-                ASSERT_FALSE(told.empty()) << "told nothing";
-                EXPECT_TRUE(told.front() == thrown.what() || (refused && told.front() == std::bad_alloc{}.what())) << told.front();
-                std::list<Ended> others;
-                EXPECT_TRUE(goes_on(db, others));
-            }
-            db.disconnect();
+            bool refused = false;
+            on_empty_thread([&] {
+                SCOPED_TRACE(std::string{row.name} + ", allocation " + std::to_string(nth));
+                std::vector<std::string> told;
+                TxResponder              backend;
+                Db                       db;
+                const auto               close = [&refused] {
+                    if (std::exchange(counting, false))
+                        refused = std::exchange(refuse, 0) == 0;
+                    spare = 0;
+                };
+                ASSERT_TRUE(backend.listening());
+                ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+                const EmptyPool pool;
+                row.form(
+                    db,
+                    [&thrown, nth] {
+                        asked       = {};
+                        asked.below = ~std::size_t{0};
+                        spare       = nth;
+                        refuse      = 1;
+                        counting    = true;
+                        throw thrown;
+                    },
+                    [&](qb::pg::error::db_error const &why) {
+                        close();
+                        told.emplace_back(why.what());
+                    });
+                (void) qb::pg::test::pump_until([&] { return !told.empty() || !db.is_connected(); }, 2s);
+                close();
+                const bool link_lost = refused && !db.is_connected();
+                EXPECT_TRUE(row.ends_the_link || !link_lost);
+                if (!link_lost) {
+                    ASSERT_FALSE(told.empty()) << "told nothing";
+                    EXPECT_TRUE(told.front() == thrown.what() || (refused && told.front() == std::bad_alloc{}.what())) << told.front();
+                    std::list<Ended> others;
+                    EXPECT_TRUE(goes_on(db, others));
+                }
+                db.disconnect();
+            });
             if (!refused || HasFailure()) {
                 EXPECT_GT(nth, 0) << "the premise: the texts of a failure ask for memory";
                 break;
@@ -18170,47 +18325,65 @@ TEST(PgsqlStartupError, AMessageThereIsNoMemoryForEndsTheLink) {
     for (int nth = 0;; ++nth) {
         SCOPED_TRACE("allocation " + std::to_string(nth));
         ASSERT_LT(nth, 60);
-        bool                       refused = false;
-        int                        told    = 0;
-        TxResponder                backend{[](std::string const &text, int) {
-            Wish wish;
-            if (text.find("A_LONG_ANSWER") != std::string::npos) {
-                wish.force_error_code   = "23505";
-                wish.force_error_detail = std::string(20000, 'd');
+        bool refused = false;
+        on_empty_thread([&] {
+            SCOPED_TRACE("allocation " + std::to_string(nth));
+            int                        told = 0;
+            TxResponder                backend{[](std::string const &text, int) {
+                Wish wish;
+                if (text.find("A_LONG_ANSWER") != std::string::npos) {
+                    wish.force_error_code   = "23505";
+                    wish.force_error_detail = std::string(20000, 'd');
+                }
+                return wish;
+            }};
+            std::optional<TxResponder> again; // where the link ends: a responder serves one session
+            qb::pg::tcp::database      db;
+            const auto                 close = [&refused] {
+                if (std::exchange(counting, false))
+                    refused = std::exchange(refuse, 0) == 0;
+                spare = 0;
+            };
+            ASSERT_TRUE(backend.listening());
+            ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+            // A split reply needs room for another socket read. Reserve it before refusing PostgreSQL's allocations (Huly QB-1284).
+            constexpr auto room = 2 * QB_DEFAULT_READ_BUFFER_SIZE;
+            db.in().allocate_back(room);
+            db.in().free_back(room);
+            const EmptyPool pool;
+            db.execute(
+                "SELECT a_long_answer", [](qb::pg::detail::Transaction &, qb::pg::resultset) { ADD_FAILURE() << "it was answered an error"; },
+                [&](qb::pg::error::db_error const &) {
+                    close();
+                    ++told;
+                });
+            Heard second, third;
+            db.execute("SELECT 2", second.ok(), second.failed());
+            db.execute("SELECT 3", third.ok(), third.failed());
+            asked       = {};
+            asked.below = ~std::size_t{0};
+            spare       = nth;
+            refuse      = 1;
+            counting    = true;
+            EXPECT_TRUE(qb::pg::test::pump_until([&] { return told != 0; }, 2s)) << "told nothing";
+            close();
+            EXPECT_EQ(told, 1);
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return second.ran + second.told && third.ran + third.told; }, 2s));
+            for (auto *waiter : {&second, &third}) {
+                EXPECT_EQ(waiter->ran + waiter->told, 1);
+                EXPECT_EQ(waiter->told, db.is_connected() ? 0 : 1);
+                if (waiter->told)
+                    EXPECT_EQ(waiter->what, "database disconnected");
             }
-            return wish;
-        }};
-        std::optional<TxResponder> again; // where the link ends: a responder serves one session
-        qb::pg::tcp::database      db;
-        const auto                 close = [&refused] {
-            if (std::exchange(counting, false))
-                refused = std::exchange(refuse, 0) == 0;
-            spare = 0;
-        };
-        ASSERT_TRUE(backend.listening());
-        ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-        db.execute(
-            "SELECT a_long_answer", [](qb::pg::detail::Transaction &, qb::pg::resultset) { ADD_FAILURE() << "it was answered an error"; },
-            [&](qb::pg::error::db_error const &) {
-                close();
-                ++told;
-            });
-        asked       = {};
-        asked.below = ~std::size_t{0};
-        spare       = nth;
-        refuse      = 1;
-        counting    = true;
-        EXPECT_TRUE(qb::pg::test::pump_until([&] { return told != 0; }, 2s)) << "told nothing";
-        close();
-        EXPECT_EQ(told, 1);
-        if (refused && !db.is_connected()) {
-            ++ended;
-            again.emplace();
-            ASSERT_TRUE(qb::io::async::run_sync(db.connect(again->dsn())));
-        }
-        std::list<Ended> others;
-        EXPECT_TRUE(goes_on(db, others));
-        db.disconnect();
+            if (refused && !db.is_connected()) {
+                ++ended;
+                again.emplace();
+                ASSERT_TRUE(qb::io::async::run_sync(db.connect(again->dsn())));
+            }
+            std::list<Ended> others;
+            EXPECT_TRUE(goes_on(db, others));
+            db.disconnect();
+        });
         if (!refused || HasFailure()) {
             EXPECT_GT(ended, 1) << "the premise: a long message asks for memory more than once";
             break;
@@ -18275,16 +18448,17 @@ TEST(PgsqlStartupError, AUnitsWaitTakesItsAnswerWithoutAnAllocation) {
 
 // The unit calls its own functions, whatever the program's namespace declares: a body whose class lives beside functions of
 // the same names was given to those (Huly QB-1284).
-TEST(PgsqlStartupError, AUnitCallsItsOwnFunctionsNotTheProgramsNamesakes) {
-    int       runs = 0;
-    TxSession s;
-    programs_own::called = 0;
-    const auto reply     = qb::io::async::run_sync(qb::pg::with_transaction(s.db, programs_own::Body{&runs}));
-    ASSERT_TRUE(reply.ok()) << reply.error().what();
-    EXPECT_EQ((*reply).n, 7);
-    EXPECT_EQ(runs, 1);
-    EXPECT_EQ(programs_own::called, 0) << "functions of the program's called by the unit";
-    EXPECT_EQ(s.backend.read(), "BEGIN | INSERT INTO T VALUES (1) | COMMIT");
+TEST(PgsqlStartupError, AUnitCallsItsOwnBody) {
+    programs_own::qualified_call<0>();
+}
+TEST(PgsqlStartupError, AUnitCallsItsOwnAnswer) {
+    programs_own::qualified_call<1>();
+}
+TEST(PgsqlStartupError, AUnitCallsItsOwnImplementation) {
+    programs_own::qualified_call<2>();
+}
+TEST(PgsqlStartupError, AUnitCallsItsOwnVoidBody) {
+    programs_own::qualified_call<3>();
 }
 
 // The statement of a file is the file, whole, or nothing is sent. What its reading threw was kept by the stream that read
@@ -18363,6 +18537,19 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             received(s, {row.message(row.name_awaited, text)});
         }
 #endif
+        // A failed status lookup leaves the path to the open (Huly QB-1284).
+        for (auto const &path : {Path{"missing_sql_QB1284.sql"}, Path{std::string(400, 'x')}}) {
+            Heard           heard;
+            TxSession       s;
+            std::error_code ec;
+            ASSERT_FALSE(std::filesystem::exists(path, ec));
+            const auto cannot = (ec ? "Cannot open SQL file: " : "SQL file not found: ") + path.string();
+            EXPECT_THROW(row.call(s.db, path, heard), QueryFail);
+            EXPECT_EQ(heard.told, 1);
+            EXPECT_EQ(heard.what, "Error reading SQL file: " + cannot);
+            EXPECT_EQ(row.awaited(s.db, path), cannot);
+            received(s, {});
+        }
         // A directory, which holds no statement: Windows refuses to open it, the others to read it.
         {
             Heard      heard;
@@ -18384,31 +18571,19 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
         // Every allocation of the call refused in turn.
         const StatementFile file(large());
         Heard               heard;
-        int                 told_of_the_file = 0;
         TxSession           s;
         for (int nth = 0;; ++nth) {
-            heard.told         = 0;
-            bool       refused = false; // the call threw the file's error
-            bool       left    = false; // or what the statement's own memory threw
-            const bool on      = refused_at(
-                nth,
-                [&] {
-                    try {
-                        row.call(s.db, file.path, heard);
-                    } catch (QueryFail const &) {
-                        refused = true;
-                    }
-                },
-                &left);
-            if (!on)
+            bool       left = false;
+            const bool on   = refused_at(nth, [&] { row.call(s.db, file.path, heard); }, &left);
+            if (!on) {
+                EXPECT_GT(nth, 0);
                 break;
-            ASSERT_TRUE(refused || left) << "allocation " << nth << " was refused in the call and nobody was told";
-            ASSERT_EQ(heard.told, refused ? 1 : 0) << "allocation " << nth;
+            }
+            ASSERT_TRUE(left) << "allocation " << nth;
+            ASSERT_EQ(heard.told, 0) << "allocation " << nth;
             ASSERT_EQ(heard.ran, 0) << "allocation " << nth;
-            ASSERT_EQ(Waiting::on(s.db), 0u) << "allocation " << nth << ": the call threw, and its statement is queued";
-            told_of_the_file += refused;
+            ASSERT_EQ(Waiting::on(s.db), 0u) << "allocation " << nth;
         }
-        EXPECT_GT(told_of_the_file, 0) << "the premise: the reading asks for memory";
         ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.ran + heard.told == 1; }, 5s));
         EXPECT_EQ(heard.ran, 1) << heard.what;
         received(s, {row.message(row.name_sent, large())});
@@ -18425,30 +18600,32 @@ TEST(PgsqlStartupError, AnAwaitedCallThatThrowsHoldsNothingOfTheConnection) {
     const StatementFile the_file(large()); // read in more memory than a string holds in place
     const auto          each = [&](char const *name, auto &&call_on) {
         SCOPED_TRACE(name);
-        std::list<Ended> ended;
-        int              refused = 0;
-        TxSession        s;
-        auto            &db   = s.db;
-        const auto       call = call_on(db);
-        ASSERT_TRUE(db.prepare(kPrepared, "SELECT 9", qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error).await());
         for (int nth = 0;; ++nth) {
-            auto &one = ended.emplace_back();
-            if (!refused_in_place(nth, call, one)) {
-                EXPECT_TRUE(qb::pg::test::pump_until([&one] { return one.ends == 1; }, 5s));
-                EXPECT_TRUE(one.ok) << one.what;
+            bool refused = false;
+            on_empty_thread([&] {
+                SCOPED_TRACE(std::string(name) + " allocation " + std::to_string(nth));
+                std::list<Ended> ended;
+                auto            &one = ended.emplace_back();
+                TxSession        s;
+                auto            &db   = s.db;
+                const auto       call = call_on(db);
+                ASSERT_TRUE(
+                    db.prepare(kPrepared, "SELECT 9", qb::pg::type_oid_sequence{}, qb::pg::discard_prepare, qb::pg::discard_error).await());
+                const EmptyPool pool;
+                refused = refused_in_place(nth, call, one);
+                ASSERT_TRUE(qb::pg::test::pump_until([&one] { return one.ends == 1; }, 5s));
+                if (!refused) {
+                    EXPECT_TRUE(one.ok) << one.what;
+                    EXPECT_GT(nth, 3);
+                    return;
+                }
+                ASSERT_TRUE(one.threw) << one.what;
+                ASSERT_EQ(Waiting::on(db), 0u);
+                ASSERT_TRUE(goes_on(db, ended));
+                ASSERT_EQ(one.ends + one.resumed_after, 1);
+            });
+            if (!refused || HasFailure())
                 break;
-            }
-            ++refused;
-            // It threw -- or, a file's, it is told a failure that names what was refused.
-            ASSERT_TRUE(qb::pg::test::pump_until([&one] { return one.ends == 1; }, 5s)) << "allocation " << nth << ": never answered";
-            ASSERT_FALSE(one.ok) << "allocation " << nth;
-            ASSERT_EQ(Waiting::on(db), 0u) << "allocation " << nth << ": the call threw, and its statement is queued";
-            ASSERT_TRUE(goes_on(db, ended)) << "allocation " << nth;
-            ASSERT_EQ(one.ends + one.resumed_after, 1) << "allocation " << nth << ": the call threw, and its frame was resumed";
-        }
-        EXPECT_GT(refused, 3) << "the premise: the call asks for something";
-        if (db.in_transaction()) {
-            EXPECT_TRUE(db.execute("ROLLBACK", qb::pg::discard_query, qb::pg::discard_error).await());
         }
     };
     each("execute()", [](Db &db) {
@@ -18575,7 +18752,7 @@ TEST(PgsqlStartupError, ALogLineRefusedItsMemoryFailsNoCall) {
         int               threw_for = 0; // with no line written
         for (bool const logged : {false, true}) {
             SCOPED_TRACE(logged ? "its lines written" : "no line written");
-            const auto level = log_level(logged ? nanolog::log_level_debug : qb::io::log::Level::CRIT);
+            const auto level = log_level(logged ? nanolog::log_level_debug : silent);
             Heard      heard;
             int        passed = 0, threw = 0;
             TxSession  s;
@@ -18831,7 +19008,7 @@ TEST(PgsqlStartupError, AStatementQueuedByARefusedOnesCallbackThatCannotBeSentIs
                 const std::string what = copy ? awaits.what : behind.what;
                 EXPECT_EQ(copy ? awaits.ends : behind.ran + behind.told, 1);
                 EXPECT_EQ(copy ? awaits.ok : behind.ran == 1, sent) << what;
-                EXPECT_EQ(what, sent ? "" : "query not sent: the memory its message needs was refused");
+                EXPECT_EQ(what, sent ? "" : std::bad_alloc{}.what());
                 EXPECT_EQ(s.backend.read(), sent ? text + " | SELECT 2" : "SELECT 2");
                 EXPECT_TRUE(goes_on(db, ended));
             }
@@ -19084,10 +19261,11 @@ fill_queue(qb::pg::tcp::database &db, int left) {
 }
 } // namespace startup_error_test
 
-// The end of an abandoned block is queued by its frame's destruction, which throws nothing: refused its memory, the block
-// stays open, and what is begun next runs in it. The streams' gate, raised behind that end, falls whichever allocation is
-// refused -- the end's, the point's behind it, the queue's as it grows for either --: a stream begun then is answered, or
-// told that its block ended before it did, where the end is queued and nothing holds the stream back (Huly QB-1283).
+// The end of an abandoned block is queued by its frame's destruction, which throws nothing: refused its memory, the link
+// ends, and the block with it -- what is begun next would run in a block nobody commits. The streams' gate, raised behind
+// that end, falls whichever allocation is refused -- the end's, the point's behind it, the queue's as it grows for either
+// --: a stream begun then is told the loss, or that its block ended before it did, where the end is queued and nothing
+// holds the stream back (Huly QB-1283).
 TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "the sanitizer's runtime owns the global allocation functions: nothing can be refused";
@@ -19095,7 +19273,7 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
     for (int const left : {-1, 0, 1}) { // nothing in flight, the end sent at once; else what fits in the queue still
         SCOPED_TRACE(left < 0 ? "nothing in flight" : left == 0 ? "the queue grows for the block's end" : "for the point behind it");
         bool asked_for = true;
-        int  ended = 0, nth = 0;
+        int  ended = 0, links = 0, nth = 0;
         for (; asked_for; ++nth) {
             SCOPED_TRACE("allocation " + std::to_string(nth));
             std::list<Ended> others;
@@ -19120,12 +19298,16 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
             sched.spawn(a_stream_to_cancel(s.db, told));
             ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << "the gate never fell";
             const bool rolled_back = s.backend.read().find("ROLLBACK") != std::string::npos;
-            if (asked_for && rolled_back) {
+            if (!asked_for) {
+                EXPECT_EQ(*told, "ok");
+            } else if (rolled_back) {
                 EXPECT_NE(told->find("ended before the stream did"), std::string::npos) << *told;
             } else {
-                EXPECT_EQ(*told, "ok");
+                EXPECT_NE(told->find("connection"), std::string::npos) << *told;
+                EXPECT_FALSE(s.db.is_connected()) << "the block is open, and nobody ends it";
+                ++links;
             }
-            EXPECT_EQ(s.db.in_transaction(), !rolled_back);
+            EXPECT_FALSE(s.db.in_transaction());
             ended += rolled_back;
             if (rolled_back) {
                 ASSERT_TRUE(goes_on(s.db, others));
@@ -19133,6 +19315,7 @@ TEST(PgsqlStartupError, AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream) {
             ASSERT_LT(nth, 100);
         }
         EXPECT_GT(ended, left == 1 ? 1 : 0) << "the premise: the block's end queued, the point behind it refused";
+        EXPECT_GT(links, 0) << "the premise: the block's end refused";
         EXPECT_GT(nth, 3) << "the premise: the end's node and message are asked for";
     }
 }
@@ -19327,4 +19510,693 @@ TEST(PgsqlStartupError, ABeginTagBeforeAnyAuthenticationIsAProtocolViolationAndN
         (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
         backend.join();
     }
+}
+
+namespace startup_error_test {
+
+struct QueueRoot : qb::pg::detail::Transaction {
+    explicit QueueRoot(qb::pg::detail::PreparedStorage &storage)
+        : Transaction(storage) {}
+    explicit QueueRoot(Transaction *parent)
+        : Transaction(parent) {}
+};
+
+// Work queued on a failed block while its end is in flight still gets an answer (Huly QB-1284).
+inline void
+refuse_kept(bool savepoint) {
+    using namespace qb::pg::detail;
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    const auto      quiet = no_log_lines();
+    PreparedStorage storage;
+    QueueRoot       root(storage);
+    auto            kept = std::make_unique<QueueRoot>(&root);
+    Heard           heard;
+    kept->execute("SELECT 1", heard.ok(), heard.failed());
+    auto close = [&](auto end) {
+        end->hook_keep(std::move(kept), hook_key{});
+        root.push_transaction(std::move(end));
+    };
+    if (savepoint)
+        close(std::make_unique<EndSavePoint<discard_error_t>>(&root, "sp", discard_error_t{}));
+    else
+        close(std::make_unique<End<discard_error_t>>(&root, discard_error_t{}));
+    bool       threw   = false;
+    const bool refused = refused_at(0, [&] { (void) root.pop_transaction(); }, &threw);
+    EXPECT_FALSE(threw);
+    EXPECT_EQ(heard.told, 1);
+    EXPECT_EQ(heard.ran, 0);
+    if (refused)
+        EXPECT_EQ(heard.what, std::bad_alloc{}.what());
+    else
+        EXPECT_NE(heard.what.find("not sent"), std::string::npos);
+}
+
+} // namespace startup_error_test
+
+// The failure of a fluent callback survives the refusal of every allocation after it (Huly QB-1284).
+TEST(PgsqlStartupError, AThrowingThenNeedsNoMemoryToKeepTheOwnersError) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    [[maybe_unused]] const auto     quiet = no_log_lines();
+    qb::pg::detail::PreparedStorage storage;
+    QueueRoot                       root(storage);
+    const std::runtime_error        exception(std::string(200, 't'));
+    root.then([&](auto &) {
+        asked       = {};
+        asked.below = ~std::size_t{0};
+        refuse      = 100;
+        counting    = true;
+        throw exception;
+    });
+    (void) root.pop_transaction();
+    counting = false;
+    refuse   = 0;
+    EXPECT_FALSE(root.result());
+    EXPECT_STREQ(root.error().what(), asked.calls ? std::bad_alloc{}.what() : exception.what());
+}
+
+TEST(PgsqlStartupError, AKeptBlocksEndTellsItsStatementsWhateverIsRefused) {
+    refuse_kept(false);
+}
+
+TEST(PgsqlStartupError, AKeptSavepointsEndTellsItsStatementsWhateverIsRefused) {
+    refuse_kept(true);
+}
+
+// An opening node discarded with its connection makes no closing statement (Huly QB-1284).
+TEST(PgsqlStartupError, ABlockDiscardedWithItsConnectionAsksForNothing) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    qb::pg::detail::PreparedStorage storage;
+    auto                            root = std::make_unique<QueueRoot>(storage);
+    root->begin([](auto &) {}, qb::pg::discard_error);
+    asked    = {};
+    counting = true;
+    root.reset();
+    counting = false;
+    EXPECT_EQ(asked.calls, 0u);
+}
+
+namespace startup_error_test {
+
+// Refuse the closing query itself, then what its success must do before the owner hears it (Huly QB-1284).
+enum class Finish { commit, rollback, release, undo, release_after_undo, rollback_reply, release_reply, snapshot };
+
+inline void
+refuse_finish(Finish step) {
+    using namespace qb::pg::detail;
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    PreparedStorage                                storage;
+    QueueRoot                                      root(storage);
+    Heard                                          heard;
+    auto                                           error = heard.failed();
+    End<decltype(error) &>                         end(&root, error);
+    EndSavePoint<decltype(error) &>                point(&root, "savepoint", error);
+    auto                                           body = heard.ok();
+    SavePoint<decltype(body) &, decltype(error) &> start(&root, &point, body);
+    root.fail(qb::pg::error::db_error{"prior failure", "ERROR", "42703", std::string(500, 'd')});
+    end.result(step == Finish::commit);
+    point.result(step == Finish::release);
+    std::unique_ptr<ISqlQuery> taken;
+    if (step == Finish::rollback_reply) {
+        end.on_end_transaction();
+        taken = end.pop_query();
+    } else if (step == Finish::release_after_undo || step == Finish::release_reply) {
+        point.capture_prior_errors();
+        point.on_end_savepoint();
+        taken = point.pop_query();
+        if (step == Finish::release_reply) {
+            taken->on_success();
+            taken = point.pop_query();
+        }
+    } else if (step == Finish::snapshot)
+        taken = start.pop_query();
+    bool       threw   = false;
+    const bool refused = refused_at(
+        0,
+        [&] {
+            if (taken)
+                taken->on_success();
+            else if (step == Finish::commit || step == Finish::rollback)
+                end.on_end_transaction();
+            else
+                point.on_end_savepoint();
+        },
+        &threw);
+    const bool final_reply = step == Finish::rollback_reply || step == Finish::release_reply;
+    if (!final_reply)
+        EXPECT_TRUE(refused);
+    EXPECT_EQ(threw, !final_reply);
+    EXPECT_EQ(heard.told, 1);
+    EXPECT_EQ(heard.ran, 0);
+    if (refused)
+        EXPECT_EQ(heard.what, std::bad_alloc{}.what());
+    else
+        EXPECT_NE(heard.what.find("rollback processed"), std::string::npos);
+    EXPECT_EQ(end.next_query(), nullptr);
+    EXPECT_EQ(point.next_query(), nullptr);
+}
+
+} // namespace startup_error_test
+
+TEST(PgsqlStartupError, ARefusedCommitTellsItsBlock) {
+    refuse_finish(Finish::commit);
+}
+TEST(PgsqlStartupError, ARefusedRollbackTellsItsBlock) {
+    refuse_finish(Finish::rollback);
+}
+TEST(PgsqlStartupError, ARefusedReleaseTellsItsSavepoint) {
+    refuse_finish(Finish::release);
+}
+TEST(PgsqlStartupError, ARefusedRollbackToTellsItsSavepoint) {
+    refuse_finish(Finish::undo);
+}
+TEST(PgsqlStartupError, ARefusedReleaseAfterRollbackToTellsItsSavepoint) {
+    refuse_finish(Finish::release_after_undo);
+}
+TEST(PgsqlStartupError, ARefusedSnapshotTellsItsSavepoint) {
+    refuse_finish(Finish::snapshot);
+}
+TEST(PgsqlStartupError, ARefusedRollbackReplyTellsItsBlock) {
+    refuse_finish(Finish::rollback_reply);
+}
+TEST(PgsqlStartupError, ARefusedReleaseReplyTellsItsSavepoint) {
+    refuse_finish(Finish::release_reply);
+}
+
+// Between statements, with one outstanding, or with the end outstanding, who hears the loss (Huly QB-1284).
+TEST(PgsqlStartupError, ABlockOwnerHearsOnlyTheLossOfItsOwnStatement) {
+    using Tx = qb::pg::detail::Transaction;
+    for (bool point : {false, true})
+        for (int at = 0; at != 4; ++at) {
+            SCOPED_TRACE((point ? "savepoint " : "block ") + std::to_string(at));
+            Heard     owner, statement, next;
+            TxSession s([at](std::string const &sql, int) {
+                Wish w;
+                w.close = (at == 1 && sql == "SELECT 1") || (at == 2 && (sql == "COMMIT" || sql.starts_with("RELEASE")))
+                          || (at == 3 && sql.starts_with("ROLLBACK"));
+                return w;
+            });
+            auto      run = [&](Tx &tx) {
+                tx.execute(
+                    at == 3 ? kBad : "SELECT 1",
+                    [&](Tx &) {
+                        ++statement.ran;
+                        if (at == 0)
+                            s.db.disconnect();
+                    },
+                    statement.failed());
+                if (at < 2)
+                    tx.execute("SELECT 2", next.ok(), next.failed());
+            };
+            if (point)
+                s.db.begin([&](Tx &tx) { tx.savepoint("sp", run, owner.failed()); }, qb::pg::discard_error);
+            else
+                s.db.begin(run, owner.failed());
+            ASSERT_TRUE(qb::pg::test::pump_until([&] { return !s.db.is_connected() && !owner.alive(); }, 5s)) << s.backend.read();
+            EXPECT_EQ(owner.told, at >= 2 ? 1 : 0);
+            EXPECT_EQ(statement.told, at == 1 || at == 3 ? 1 : 0);
+            EXPECT_EQ(next.told, at < 2 ? 1 : 0);
+            if (at >= 2)
+                EXPECT_EQ(
+                    owner.what,
+                    at == 2 && !point
+                        ? qb::pg::detail::pg_end_in_doubt_error("database disconnected", qb::pg::detail::plain_end::commit_in_doubt).what()
+                        : std::string{"database disconnected"});
+        }
+}
+
+// Grant the wire field and the public string of the parsed error. Refuse every later copy of that size (Huly QB-1284).
+TEST(PgsqlStartupError, AParsedServerErrorKeepsItsFieldsAndItsLink) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    const std::string           detail(2701, 'd');
+    for (bool unit : {false, true}) {
+        SCOPED_TRACE(unit ? "in a unit" : "one statement");
+        TxSession               s([&](std::string const &sql, int) {
+            Wish w;
+            if (sql == "SELECT WRONG") {
+                w.force_error_code   = "42703";
+                w.force_error_detail = detail;
+            }
+            return w;
+        });
+        Ended                   ended;
+        qb::pg::error::db_error told{"none"};
+        auto                    start = [&] {
+            asked       = {};
+            asked.from  = detail.size();
+            asked.below = detail.size() + 32;
+            spare       = 2;
+            refuse      = 100;
+            counting    = true;
+        };
+        auto statement = [&](qb::pg::detail::Transaction &tx) -> qb::io::async::task<void> {
+            start();
+            auto answer = co_await tx.execute("SELECT wrong");
+            counting    = false;
+            if (!answer.ok())
+                told = std::move(answer).error();
+        };
+        if (unit)
+            awaited([&] { return qb::pg::with_transaction(s.db, statement); }, ended);
+        else {
+            unit_ended([&] { return s.db.execute("SELECT wrong"); }, ended, told);
+            start();
+        }
+        const bool resumed = qb::pg::test::pump_until([&] { return ended.ends == 1; }, 3s);
+        counting           = false;
+        refuse = spare = 0;
+        ASSERT_TRUE(resumed);
+        EXPECT_GE(asked.between, 2u);
+        EXPECT_EQ(ended.ends, 1);
+        EXPECT_TRUE(s.db.is_connected());
+        EXPECT_EQ(told.code, "42703");
+        EXPECT_EQ(told.sqlstate, qb::pg::sqlstate::undefined_column);
+        EXPECT_STREQ(told.what(), "forced by the case");
+        ASSERT_NE(told.server_fields(), nullptr);
+        EXPECT_EQ(told.server_fields()->detail, detail);
+        if (!unit)
+            EXPECT_EQ(s.db.error().server_fields(), told.server_fields());
+    }
+}
+
+// The unit's own BEGIN has a separate error callback. Its reply keeps the record even if no string fits (Huly QB-1284).
+TEST(PgsqlStartupError, AUnitsRefusedBeginKeepsTheServersError) {
+    using namespace qb::pg::detail;
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    PreparedStorage storage;
+    QueueRoot       root(storage);
+    auto            fields = std::make_shared<qb::pg::server_error_fields>();
+    fields->sqlstate       = "40001";
+    fields->severity       = "ERROR";
+    fields->message        = "could not serialize access";
+    fields->detail.assign(3000, 'd');
+    const qb::pg::error::query_error        why{fields};
+    auto                                    watch = std::make_shared<block_watch>();
+    std::optional<qb::pg::Reply<resultset>> reply;
+    int                                     calls = 0;
+    BlockBegin                              begin(&root, "BEGIN", watch, [&](auto &&answer) {
+        ++calls;
+        reply.emplace(std::move(answer));
+    });
+    auto                                    query   = begin.pop_query();
+    bool                                    threw   = false;
+    const bool                              refused = refused_at(0, [&] { query->on_error(why); }, &threw);
+    EXPECT_TRUE(refused);
+    EXPECT_FALSE(threw);
+    EXPECT_EQ(calls, 1);
+    ASSERT_TRUE(reply);
+    EXPECT_FALSE(reply->ok());
+    EXPECT_EQ(reply->error().server_fields(), fields.get());
+    EXPECT_EQ(reply->error().code, "40001");
+    EXPECT_STREQ(reply->error().what(), fields->message.c_str());
+    EXPECT_EQ(watch->root, nullptr);
+}
+
+namespace startup_error_test {
+
+// Refuse a copy of the server's detail once the statement has its answer (Huly QB-1284).
+void
+refuse_detail(qb::pg::tcp::database &db, int skip = 0) {
+    db.on_query_complete([skip](qb::pg::query_info const &) mutable {
+        if (skip-- > 0)
+            return;
+        asked       = {};
+        asked.from  = 2701;
+        asked.below = 2733;
+        spare       = 0;
+        refuse      = 1;
+        counting    = true;
+    });
+}
+
+void
+check_answer(Ended const &ended, qb::pg::error::db_error const &error) {
+    counting = false;
+    refuse = spare = 0;
+    EXPECT_EQ(ended.ends, 1);
+    EXPECT_FALSE(ended.ok);
+    EXPECT_FALSE(ended.threw);
+    EXPECT_EQ(error.code, "57014");
+    ASSERT_NE(error.server_fields(), nullptr);
+    EXPECT_EQ(error.server_fields()->detail, std::string(2701, 'd'));
+}
+
+enum class Form { cancel, async, source, sink };
+
+void
+answered_form(Form form) {
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    std::vector<std::uint8_t>   key, request;
+    put_i32(key, 4242);
+    put_i32(key, 77);
+    put_i32(request, 80877102);
+    request.insert(request.end(), key.begin(), key.end());
+    Script script{say(together({authentication_ok(), backend_msg('K', key), ready_for_query()})), read_query()};
+    if (form == Form::source) {
+        script.push_back(say(backend_msg('G', {0, 0, 1, 0, 0})));
+        script.push_back(Step{Step::Kind::query, {'1', '\n'}, 'd'});
+        script.push_back(read_message('c'));
+    } else if (form == Form::sink)
+        script.push_back(say(together({backend_msg('H', {0, 0, 1, 0, 0}), backend_msg('d', {'1', '\n'}), backend_msg('c', {})})));
+    else
+        script.push_back(Step{Step::Kind::cancel, request});
+    script.push_back(say(together({error_response("ERROR", "57014", "cancelled", std::string(2701, 'd')), ready_for_query()})));
+    script.push_back(read_until_closed());
+    Backend                 backend({script});
+    Ended                   ended;
+    qb::pg::error::db_error told{"none"};
+    int                     calls = 0;
+    qb::pg::tcp::database   db;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    refuse_detail(db);
+    if (form == Form::source)
+        unit_ended(
+            [&] {
+                return db.copy_in("COPY t FROM STDIN", [&]() -> std::optional<std::string> {
+                    if (++calls == 1)
+                        return "1\n";
+                    return {};
+                });
+            },
+            ended, told);
+    else if (form == Form::sink)
+        unit_ended(
+            [&] {
+                return db.copy_out("COPY t TO STDOUT", [&](std::string_view line) {
+                    EXPECT_EQ(line, "1\n");
+                    ++calls;
+                });
+            },
+            ended, told);
+    else {
+        unit_ended([&] { return db.execute("SELECT 1"); }, ended, told);
+        EXPECT_TRUE(form == Form::cancel ? db.cancel() : qb::io::async::run_sync(db.cancel_async()));
+    }
+    const bool done = qb::pg::test::pump_until([&] { return ended.ends != 0; }, 5s);
+    check_answer(ended, told);
+    EXPECT_TRUE(done);
+    EXPECT_TRUE(db.is_connected());
+    EXPECT_EQ(calls, form == Form::source ? 2 : form == Form::sink ? 1 : 0);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.ended(); }, 5s));
+    EXPECT_TRUE(backend.scripted());
+}
+
+enum class HookForm { execute, query, prepare, prepared };
+
+void
+answered_hook(HookForm form) {
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    const auto                  fail  = [](std::string const &, int) {
+        Wish w;
+        w.force_error_code = "57014";
+        w.force_error_detail.assign(2701, 'd');
+        return w;
+    };
+    TxResponder             backend(fail, form == HookForm::prepare ? TxResponder::Rule{fail} : TxResponder::Rule{});
+    Ended                   ended;
+    qb::pg::error::db_error told{"none"};
+    qb::pg::tcp::database   db;
+    refuse_detail(db, form == HookForm::prepared ? 1 : 0);
+    db.set_handshake([&](qb::pg::handshake_session &hs) -> qb::io::async::task<bool> {
+        const auto take = [&](auto reply) {
+            counting = false;
+            ++ended.ends;
+            ended.ok = reply.ok();
+            if (!ended.ok)
+                told = std::move(reply).error();
+        };
+        switch (form) {
+            case HookForm::execute:
+                take(co_await hs.execute("SELECT 1"));
+                break;
+            case HookForm::query:
+                take(co_await hs.query("SELECT 1"));
+                break;
+            case HookForm::prepare:
+                take(co_await hs.prepare("p", "SELECT 1"));
+                break;
+            case HookForm::prepared:
+                if (!(co_await hs.prepare("p", "SELECT 1")).ok())
+                    co_return false;
+                take(co_await hs.execute("p", qb::pg::params{}));
+                break;
+        }
+        co_return true;
+    });
+    const bool connected = qb::io::async::run_sync(db.connect(backend.dsn()));
+    check_answer(ended, told);
+    EXPECT_TRUE(connected);
+    db.disconnect();
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.ended(); }, 5s));
+}
+} // namespace startup_error_test
+
+// The request goes over a second link. The statement receives its own answer (Huly QB-1284).
+TEST(PgsqlStartupError, CancelKeepsTheStatementsAnswer) {
+    answered_form(Form::cancel);
+}
+TEST(PgsqlStartupError, CancelAsyncKeepsTheStatementsAnswer) {
+    answered_form(Form::async);
+}
+
+// COPY calls the program before its statement receives the error (Huly QB-1284).
+TEST(PgsqlStartupError, CopySourceKeepsTheStatementsAnswer) {
+    answered_form(Form::source);
+}
+TEST(PgsqlStartupError, CopySinkKeepsTheStatementsAnswer) {
+    answered_form(Form::sink);
+}
+
+// Every statement of the handshake handle keeps its server error (Huly QB-1284).
+TEST(PgsqlStartupError, HandshakeExecuteKeepsTheStatementsAnswer) {
+    answered_hook(HookForm::execute);
+}
+TEST(PgsqlStartupError, HandshakeQueryKeepsTheStatementsAnswer) {
+    answered_hook(HookForm::query);
+}
+TEST(PgsqlStartupError, HandshakePrepareKeepsTheStatementsAnswer) {
+    answered_hook(HookForm::prepare);
+}
+TEST(PgsqlStartupError, HandshakePreparedExecuteKeepsTheStatementsAnswer) {
+    answered_hook(HookForm::prepared);
+}
+
+// Nested waits on a node end together. Its last error outlives the node (Huly QB-1284).
+TEST(PgsqlStartupError, ANodeEndsAllItsWaitsWithoutCopyingItsError) {
+    using namespace qb::pg::detail;
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    struct Frames : QueueRoot {
+        using QueueRoot::QueueRoot;
+        await_frame *head = nullptr;
+        await_frame **
+        hook_await_frames(hook_key) noexcept override {
+            return &head;
+        }
+        void
+        finish(qb::pg::error::db_error error) {
+            _awaited = true;
+            _result  = false;
+            _error   = std::move(error);
+        }
+    };
+    PreparedStorage storage;
+    Frames          root(storage);
+    auto            node   = std::make_unique<Frames>(&root);
+    auto            fields = std::make_shared<qb::pg::server_error_fields>();
+    fields->sqlstate       = "40001";
+    fields->message        = "could not serialize access";
+    fields->detail.assign(3000, 'd');
+    node->finish(qb::pg::error::query_error{fields});
+    await_frame outer, inner;
+    outer.node = inner.node = node.get();
+    root.head               = &inner;
+    inner.prev              = &outer;
+    EXPECT_FALSE(refused_at(0, [&] { node.reset(); }));
+    EXPECT_EQ(root.head, nullptr);
+    for (auto *frame : {&inner, &outer}) {
+        EXPECT_TRUE(frame->failed);
+        EXPECT_EQ(frame->gone, await_frame::gone_t::node_completed);
+        auto why = frame->take_failure();
+        EXPECT_EQ(why.server_fields(), fields.get());
+        EXPECT_EQ(why.detail, fields->detail);
+    }
+}
+
+// The unit's own block has ended. Plain SQL left another open on the same connection (Huly QB-1284).
+TEST(PgsqlStartupError, AUnitRefusedItsFirstAllocationToEndAPlainBlock) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    TxSession                   s;
+    Ended                       ended;
+    bool                        refused = false;
+    const auto                  body    = [&](qb::pg::detail::Transaction &tx) -> qb::io::async::task<void> {
+        (void) co_await tx.execute("COMMIT; BEGIN");
+        refuses_until_the_next_wait(0, refused);
+    };
+    awaited([&] { return qb::pg::with_transaction(s.db, body); }, ended);
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return ended.ends && !counting; }, 5s));
+    EXPECT_TRUE(refused);
+    EXPECT_TRUE(ended.threw);
+    EXPECT_EQ(ended.ends, 1);
+    EXPECT_EQ(s.backend.read(), "BEGIN | COMMIT; BEGIN");
+    EXPECT_TRUE(s.db.is_connected());
+    EXPECT_TRUE(s.db.in_transaction());
+    EXPECT_FALSE(s.db.block_owned());
+    EXPECT_EQ(Waiting::on(s.db), 0u);
+    EXPECT_TRUE(qb::io::async::run_sync(s.db.execute("SELECT 1")).ok());
+    EXPECT_TRUE(s.db.in_transaction());
+    EXPECT_TRUE(qb::io::async::run_sync(s.db.rollback()).ok());
+    EXPECT_FALSE(s.db.in_transaction());
+}
+
+// An error callback can itself throw when the server accepts the rollback (Huly QB-1284).
+TEST(PgsqlStartupError, AnOwnerThrowsAsItsRollbackSucceeds) {
+    TxSession                s;
+    std::vector<std::string> told;
+    s.db.begin([](qb::pg::detail::Transaction &) { throw std::runtime_error("body failed"); },
+               [&](qb::pg::error::db_error const &error) {
+                   told.emplace_back(error.what());
+                   if (told.size() == 2)
+                       throw std::bad_alloc{};
+               });
+    ASSERT_TRUE(qb::pg::test::pump_until([&] { return !s.db.is_connected(); }, 5s));
+    EXPECT_EQ(s.backend.read(), "BEGIN | ROLLBACK");
+    EXPECT_EQ(told, (std::vector<std::string>{"body failed", "rollback processed due to a query failure"}));
+}
+
+namespace startup_error_test {
+struct ReadyAnswer {
+    bool
+    await_ready() const noexcept {
+        return true;
+    }
+    void
+    await_suspend(std::coroutine_handle<>) const noexcept {}
+    qb::pg::Reply<void>
+    await_resume() const {
+        return qb::pg::Reply<void>::success();
+    }
+};
+} // namespace startup_error_test
+
+// The frame that measures a call is outside the call. A nested refusal leaves the outer one armed (Huly QB-1284).
+TEST(PgsqlStartupError, TheRefusalCountsOnlyItsOwnCall) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    Ended ended;
+    EXPECT_FALSE(refused_in_place(0, [] { return ReadyAnswer{}; }, ended));
+    EXPECT_TRUE(ended.ok);
+    bool       inner = false, outer = false;
+    const bool refused = refused_at(
+        0,
+        [&] {
+            refused_at(
+                0,
+                [] {
+                    std::string text(400, 'i');
+                    (void) text;
+                },
+                &inner);
+            std::string text(400, 'o');
+            (void) text;
+        },
+        &outer);
+    EXPECT_TRUE(refused);
+    EXPECT_TRUE(inner);
+    EXPECT_TRUE(outer);
+    try {
+        refused_with_its_log(0, [] { throw 7; });
+    } catch (int) {
+    }
+    const bool armed = counting || refuse || spare;
+    counting         = false;
+    refuse = spare = 0;
+    EXPECT_FALSE(armed);
+#ifdef QB_WITH_LOGGING
+    const auto high    = static_cast<qb::io::log::Level>(17);
+    const auto restore = log_level(high);
+    {
+        const auto quiet       = no_log_lines();
+        const auto inner_quiet = no_log_lines();
+        EXPECT_FALSE(nanolog::is_logged(qb::io::log::Level::CRIT));
+    }
+    EXPECT_FALSE(nanolog::is_logged(static_cast<qb::io::log::Level>(16)));
+    EXPECT_TRUE(nanolog::is_logged(high));
+#endif
+}
+
+// With no future session, destruction only records how the last plain block ended (Huly QB-1284).
+TEST(PgsqlStartupError, DestructionNeedsNoSuccessorForAPlainBlock) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    TxResponder                          backend;
+    std::optional<qb::pg::tcp::database> db{std::in_place};
+    ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+    ASSERT_TRUE(qb::io::async::run_sync(db->execute("BEGIN")).ok());
+    EXPECT_FALSE(refused_at(0, [&] { db.reset(); }));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return backend.ended(); }, 5s));
+}
+
+// A refused end leaves no waiter behind when the connection drops (Huly QB-1284).
+TEST(PgsqlStartupError, ABlockWhoseEndCannotBeMadeIsToldBeforeTheLinkEnds) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP();
+    using Tx                          = qb::pg::detail::Transaction;
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    for (bool point : {false, true})
+        for (bool rollback : {false, true}) {
+            TxSession  s;
+            Heard      owner;
+            bool       shared = false;
+            const auto body   = [&](Tx &tx) {
+                if (rollback)
+                    tx.result(false);
+                asked       = {};
+                asked.below = ~std::size_t{0};
+                refuse      = 1;
+                spare       = 0;
+                counting    = true;
+            };
+            const auto failed = [&](qb::pg::error::db_error const &error) {
+                counting = false;
+                ++owner.told;
+                shared     = &error == &qb::pg::detail::refused_memory();
+                owner.what = error.what();
+            };
+            if (point)
+                s.db.begin([&](Tx &tx) { tx.savepoint("sp", body, failed); }, qb::pg::discard_error);
+            else
+                s.db.begin(body, failed);
+            const bool down = qb::pg::test::pump_until([&] { return !s.db.is_connected(); }, 3s);
+            counting        = false;
+            spare = refuse = 0;
+            EXPECT_TRUE(down) << s.backend.read();
+            EXPECT_EQ(owner.told, 1);
+            EXPECT_TRUE(shared) << owner.what;
+            EXPECT_STREQ(owner.what.c_str(), std::bad_alloc{}.what());
+        }
+}
+
+// The move of a supplied operation is part of the call (Huly QB-1284).
+TEST(PgsqlStartupError, AnAwaiterAllowsItsOperationsMoveToThrow) {
+    struct Operation {
+        Operation() = default;
+        Operation(Operation &&) noexcept(false) {}
+        Operation &
+        operator=(Operation &&) noexcept(false) {
+            return *this;
+        }
+    };
+    using Awaiter = qb::pg::detail::pg_awaiter<void, Operation>;
+    EXPECT_FALSE(std::is_nothrow_move_constructible_v<Awaiter>);
+    EXPECT_FALSE(std::is_nothrow_move_assignable_v<Awaiter>);
 }

@@ -10,8 +10,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 ### Added
 
 - **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).**
-  `std::move(reply).error()` is an `error::db_error`, moved out: taking it allocates nothing, where a copy copies its
-  texts, and `auto const &e = (co_await db.execute(sql)).error();`, which named an object already destroyed, keeps it.
+  `std::move(reply).error()` moves out an `error::db_error`. Its strings move and its server fields stay shared.
+  libstdc++ and libc++ share the exception text. MSVC may copy it with `malloc` even on a move. A failed copy
+  can leave a client error saying `Unknown exception`. A server message still comes from the shared fields.
+  `auto const &e = (co_await db.execute(sql)).error();` now keeps the error alive.
   `reply.error()` is the `const &` it was. `&Reply<T>::error` names two functions now: name the type of the pointer.
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** `channel_binding` is an
   enumeration, `channel_binding_mode`, as `ssl_verify` is `ssl_verify_mode`: `disable` never binds (SCRAM-SHA-256, gs2
@@ -100,6 +102,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `prepared_statement()` -- additive growth in qbm classes; consumers recompile with the train.
 
 ### Changed
+
+- **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
+  `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
+  The move constructor and move assignment of `detail::pg_awaiter<T, Operation>` follow `Operation`. The statement
+  awaiters that hold `std::function` still move without throwing.
+
+- **`error::db_error::what()` now overrides `std::runtime_error::what()` (Huly QB-1284).** For a server error
+  it reads the message in the shared server fields. Copies keep that message even when copying the exception
+  text fails. Client errors still use the base exception's text and the exception specification is unchanged.
 
 - **`Reply::_err` holds an error only where there is one (Huly QB-1284).** The member a program could read beside
   `error()` is a `std::optional<error::db_error>`: `r._err.code` no longer compiles. `r.error().code` reads what it did.
@@ -929,20 +940,27 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   say so; with the others it was cut short, which the server refuses. The refusal now goes to the caller of `begin()` or
   `with_transaction()`, in place of the statement. The alias a connection string gives itself is made the same way.
   Case: `BeginTextAllocFailure.ATransactionModeIsWholeOrRefused`.
-- **A message of the server there is no memory for ends the connection, not the program (Huly QB-1284).** Keeping what
-  arrived of a message asked for memory in a function that throws nothing: refused, `std::terminate`, in 3.3.0 too. The
-  link ends as on a message that is not valid, and each statement waiting is told `database disconnected`. Case
-  (`tests/system/connection/startup-error.cpp`): `AMessageThereIsNoMemoryForEndsTheLink`.
-- **A statement answered resumes the coroutine that awaits it, whatever allocation is refused (Huly QB-1284).** The answer
+- **The PostgreSQL framer ends the link if it cannot keep a message (Huly QB-1284).** Refusal used to stop
+  the process, in 3.3.0 too. Now the statement in flight and the statements behind it hear `database disconnected`.
+  `AMessageThereIsNoMemoryForEndsTheLink` in `tests/system/connection/startup-error.cpp` checks all three callbacks.
+- **Block and savepoint cleanup reports allocation failures (Huly QB-1284).** If the client cannot build its closing
+  command it tells the owner before the link ends. A rollback reply uses text prepared in advance. When a failed
+  block still has statements waiting, the closing node tells them at its turn. The connection reserves space for
+  its own error when constructed. The `ROLLBACK` of an abandoned block has no owner to tell: refused its memory, the link
+  ends in its place, and the server ends the block with it, where what was begun next would have run in that block and
+  never been committed (`AnAbandonedBlockWhoseEndCannotBeQueuedHoldsNoStream`).
+- **A statement reports a failed result copy to its awaiting coroutine (Huly QB-1284).** The answer
   was off the connection's queue, and what tells it to the coroutine asked for memory: a copy of the error's texts, an
   empty result set for a unit's BEGIN. Refused there, nobody told that coroutine, which waited for ever, the statements
   behind it answered. 3.3.0 reads the same (not run there). A server's error handed on keeps its message, its SQLSTATE
   and its fields whatever is refused; the rows, the count of the rows changed, the prepared query are still copied, and a
   copy refused is the statement's failure, `std::bad_alloc` its text; an answer that brings none of these -- a BEGIN, a
-  COMMIT, a SAVEPOINT, a NOTIFY -- asks for nothing, so that a COMMIT accepted is never told as a failure. A
-  default-constructed `resultset` allocates nothing either. Case (`tests/system/connection/startup-error.cpp`):
-  `AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefused`, every form of statement, answered and failed, each
-  allocation refused in turn.
+  COMMIT, a SAVEPOINT, a NOTIFY -- needs no copy of a result, so that a COMMIT accepted is never told as a failure. A
+  default-constructed `resultset` allocates nothing either.
+  Case (`tests/system/connection/startup-error.cpp`):
+  `AnAnsweredStatementResumesItsCoroutineOnceWhateverIsRefused` covers simple and prepared statements, file calls,
+  COPY, block and savepoint commands, notifications and streams. The `KeepsTheStatementsAnswer` cases exercise the
+  handshake handle, COPY sources and sinks, and the reply to a statement cancelled by `cancel()` or `cancel_async()`.
 - **An error made at namespace scope has its SQLSTATE (Huly QB-1284).** An `error::client_error`, or any `db_error` given a
   code, looked its code up in a table the module makes as it loads. Made by a program before that table was, `sqlstate`
   read `unknown_code` with libstdc++, and the process ended on an invalid read with MSVC. The table is a constant now.
@@ -968,8 +986,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   same. In 3.3.0 too. Now a call that throws -- any that queues something, awaited or not -- has queued nothing, holds
   nothing of the connection and has evicted no prepared statement, and none of its callbacks is called; a
   `prepared_cache_capacity()` that throws has evicted nothing. What the error callback of a statement refused in the call
-  had queued is tried again, then told it was not sent. Ten cases of `tests/system/connection/startup-error.cpp` hold it,
-  most of them with each allocation of the call refused in turn.
+  had queued is tried again. A repeated refusal is reported with the shared allocation error. File errors other than
+  memory are synchronous in callback forms. They call `on_error` during the call, then throw the same `query_error`.
 - **The handshake hook is ended by what ends its attempt (Huly QB-1283).** The handshake awaited its hook, and nothing
   but the hook's return ended that wait: a hook that waits on anything but its own session -- a timer, another
   connection, an actor's answer -- outlived the attempt's deadline (which drops the link), a `disconnect()` and the
@@ -1241,8 +1259,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   that failed, while the file was copied into the statement was kept by the stream: the server ran the part that had been
   read, or an empty statement, and the reply told a success; so was a directory, under Linux and macOS. The file is read
   to its end, and what stops the reading before is an error: nothing is sent. A reading that fails is `Cannot read SQL
-  file: <path>: <why>`, after `Error reading SQL file: ` in the callback forms; a refused allocation is `Error reading SQL
-  file: <what>` in every form.
+  file: <path>: <why>`, after `Error reading SQL file: ` in the callback forms. A refused allocation throws
+  `std::bad_alloc` to the caller in both forms. Only a confirmed missing path gets `SQL file not found`. Other lookup
+  failures leave the path to the open, which reports `Cannot open SQL file: <path>` if it fails.
 - **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** An exception that
   leaves an `await_suspend` returning `void` makes `cl` (14.51, `/O1` and `/O2`) destroy objects of the awaiting coroutine
   declared after that `co_await`, which nothing had constructed: an allocation refused as a statement was queued ended in

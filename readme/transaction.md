@@ -154,6 +154,19 @@ ROLLBACK. A callback told "not sent" that queues again on the same failed handle
 it does (the module logs one warning past 1000 times). A database destroyed while a failed block is kept runs none of
 its callbacks, nor resumes a coroutine awaiting a statement queued on it. A session that ends while a failed block's
 ROLLBACK is in flight tells what was queued on that block the connection's word, as every other statement of that drain.
+
+What the error callback passed to `begin` or `savepoint` hears when the session ends (Huly QB-1284)
+
+| When the session ends | Block owner | Savepoint owner | Body statements |
+| --- | --- | --- | --- |
+| The client disconnects between statements, in the first success callback | No call | No call | The next statement gets `database disconnected by client` |
+| The peer drops the link with a body statement in flight | No call | No call | That statement and the next get `database disconnected` |
+| COMMIT or RELEASE is in flight | SQLSTATE `08007`, COMMIT outcome unknown | `database disconnected` | Already answered |
+| ROLLBACK or ROLLBACK TO is in flight | `database disconnected` | `database disconnected` | The failed statement keeps its server error |
+
+The closing node waits behind the body from the start. Only when it holds a closing query does the loss reach its
+callback. If the client cannot build that query, it calls the owner once with the allocation failure and ends the link.
+
 A savepoint's `await()` likewise reports its own outcome: rolled back to -- its callback threw, a statement in it failed
 --, it reports why, and a fluent `.error()` chained in it runs and a `.then()` does not, though the enclosing block goes
 on and may commit; its error callback that throws is contained: the enclosing block is rolled back, the throw its cause,
@@ -258,8 +271,8 @@ nothing queued made during a later handshake reports the earlier drain's failure
    `connection is not established; query rejected (the handle is disconnected)`, as a statement queued after that end
    is); a unit begun is refused while that block is open or its `BEGIN` in flight (rule 4). Limits: a `ROLLBACK` the
    server refuses leaves the block open and failed until the session ends or the program sends its own `ROLLBACK` --
-   the waiting streams go all the same and are its guests (`25P02`); an allocation failure of that `ROLLBACK` leaves the
-   block open, with no wait; a block the unit's body opened by plain SQL after ending its own (`COMMIT; BEGIN`) is no
+   the waiting streams go all the same and are its guests (`25P02`); with no memory for that `ROLLBACK`, the
+   connection ends in its place, and the server ends the block with it; a block the unit's body opened by plain SQL after ending its own (`COMMIT; BEGIN`) is no
    record's -- the unit left it, and a frame destroyed then leaves it open until the program or the session ends it.
 4. **Entered.** Nothing enters a managed block by a `BEGIN` of its own when the client knows the block: a unit begun
    while a unit's or the streams' `BEGIN` is queued, or a block is open, is refused -- "a transaction block is open, being

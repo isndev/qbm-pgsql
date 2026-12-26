@@ -58,11 +58,8 @@
  * - **`Transaction&` vs `database&`:** `tcp::database` *is-a* `Transaction`; `with_transaction` and
  *   `co_await tr.query` use the same connection. Prefer passing `Transaction&` in helpers so code
  * works with any concrete client type.
- * - **Avoid nesting `with_transaction`:** It issues a second `BEGIN` on the same connection;
- * behavior depends on the server (some configurations reject it and abort the block — use
- *   `transaction_abort{inner.error()}` and never `COMMIT` an aborted transaction; others may accept
- *   the pattern). Prefer a single scope plus `savepoint` / `release_savepoint` /
- * `rollback_savepoint` for nested units of work.
+ * - **Nested work:** `with_transaction` refuses a nested unit before sending BEGIN. Use `savepoint`,
+ *   `release_savepoint` and `rollback_savepoint` within the outer unit.
  * - **READ ONLY:** PostgreSQL still allows writes to **temporary** tables in a read-only
  *   transaction; only non-temporary relations are restricted.
  * - **Errors:** For coroutine bodies, treat `Reply::ok()` as mandatory; on failure either throw
@@ -718,6 +715,8 @@ public:
     using pg_protocol = qb::protocol::pgsql<Database<QB_IO_, NotifyDerived>>;
 
 private:
+    using transport_client = qb::io::async::tcp::client<Database<QB_IO_, NotifyDerived>, QB_IO_, void>;
+
     connection_options   conn_opts_;      ///< The options, as the last connect (or the constructor) was given them
     client_options_type  client_opts_;    ///< Client-supplied startup options (sent in the StartupMessage)
     client_options_type  server_params_;  ///< Server-reported ParameterStatus cache (NOT echoed back at connect)
@@ -768,6 +767,7 @@ private:
     /// The LISTEN replay queued at AuthenticationOk, awaited by the handshake once its hook returned.
     struct replay_slot {
         bool                           done = false;
+        error::connection_error        destroyed{"database destroyed"};
         std::optional<error::db_error> error{};
         std::coroutine_handle<>        waiter{};
 
@@ -1745,7 +1745,7 @@ private:
         // error() was reset above: the connection's own word. The kept cause stays: this install keeps the result, false
         // while a loss is still owed, and the cause lives as long as that result (hook_keep_found_cause()). And this link
         // belongs to the lifecycle that installs it.
-        _error_kept.reset();
+        _error_kept->reset();
         _link_lifecycle = _lifecycle;
         this->template switch_protocol<pg_protocol>(*this);
         this->start();
@@ -1819,7 +1819,7 @@ private:
         _recovering    = false;
         _ever_ready    = true;
         _gate->live    = 0;
-        _error_kept.reset(); // nor a word kept beside error(): the session begins with none
+        _error_kept->reset(); // nor a word kept beside error(): the session begins with none
         _found_cause.reset();
         _startup.reset();
         _replay.reset();
@@ -2192,9 +2192,9 @@ private:
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             if (replay->error) {
                 QB_LOG_WARN("[pgsql] LISTEN replay failed: " << replay->error->what());
-                own_error_(*replay->error);
+                own_error_(std::move(*replay->error));
                 _server_failed = true; // the link's loss that finish_attempt_() causes keeps it (QB-1283)
-                _server_error  = _error;
+                _server_error  = copy_error(_error);
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             }
         }
@@ -2701,11 +2701,17 @@ private:
                 }
                 // Marked sent once its message is made: what throws there leaves the statement to the call that queued it,
                 // which takes it back (push_threw_()) (Huly QB-1283).
-                const auto msg = _current_query->get();
-                _query_sent_at = clock_now();
-                _query_sent    = true;
-                send_message(msg);
-                return true;
+                try {
+                    const auto msg = _current_query->get();
+                    _query_sent_at = clock_now();
+                    _query_sent    = true;
+                    send_message(msg);
+                    return true;
+                } catch (std::bad_alloc const &) {
+                    if (!_query_sent)
+                        tell_unsent_end_();
+                    throw;
+                }
             } else {
                 QB_LOG_DEBUG("[pgsql] error processing query not valid");
                 // A value of its own, never error() itself: a disconnect() its callback makes rewrites error() (QB-1283).
@@ -2751,7 +2757,7 @@ private:
         } else if (_current_command->_parent) {
             auto next_cmd = _current_command->_parent;
             do {
-                // pop_transaction() may invoke on_before_pop(), then a Then/Error destructor callback. A callback can
+                // pop_transaction() runs fluent callbacks in on_before_pop(). A callback can
                 // disconnect: defer draining the parent until no code below still reads next_cmd.
                 ++_completion_callback_depth;
                 auto callback_guard = qb::scope_guard([this] { finish_query_callback(); });
@@ -2779,6 +2785,21 @@ private:
             return process_query(next_cmd);
         }
         return false;
+    }
+
+    // A closing query whose bytes cannot be made has no caller left. Tell it before the link ends (Huly QB-1284).
+    QB_NOINLINE QB_COLD void
+    tell_unsent_end_() {
+        switch (_current_query->describe().kind) {
+            case query_kind::commit:
+            case query_kind::rollback:
+            case query_kind::release_savepoint:
+            case query_kind::rollback_savepoint:
+                fail_current_query_(refused_memory());
+                break;
+            default:
+                break;
+        }
     }
 
     /// A dispatch threw with nothing in flight, and the session not put back: the queue is, and goes on -- outside the read
@@ -2829,7 +2850,7 @@ private:
      */
     void
     on_error_query(error::db_error const &err) {
-        own_error_(err);
+        own_error_(copy_error(err));
         fail_current_query_(err);
     }
 
@@ -3585,8 +3606,10 @@ private:
     /// A server in EUC_TW or MULE_INTERNAL takes any second byte in a character of BIG5 (cuts_otherwise()).
     [[nodiscard]] bool
     any_second_byte_() const {
-        const auto server = parameter_status("server_encoding");
-        return server && (*server == "EUC_TW" || *server == "MULE_INTERNAL");
+        for (auto const &[key, value] : server_params_)
+            if (key == "server_encoding")
+                return value == "EUC_TW" || value == "MULE_INTERNAL";
+        return false;
     }
     /// The destruction ends a live session: what it leaves of a plain block is told to its units, which read their record
     /// after it (liveness); a watched block is let go so. Nothing else is told; an allocation failure tells nothing.
@@ -3597,7 +3620,7 @@ private:
             if (_session_live)
                 found = ends_at_session_end_();
             if (leaves_a_word_(found))
-                _alive.end_session_(_session_ends + 1, told_to_units_(found));
+                _alive.end_session_(_session_ends + 1, told_to_units_(found), true);
         } catch (...) {
         }
         let_go_block_(found.in_flight);
@@ -3748,7 +3771,7 @@ public:
         msg.read(notice);
 
         QB_LOG_WARN("[pgsql] Error " << notice);
-        // Every field the server sent, kept whole and shared by the error's copies (Huly QB-108).
+        // One record of the server's fields. The public strings are copies, never required to pass it on (Huly QB-1284).
         error::query_error err(
             std::make_shared<const ::qb::pg::server_error_fields>(std::move(static_cast<::qb::pg::server_error_fields &>(notice))));
 
@@ -3758,19 +3781,23 @@ public:
         }
         if (_session_live && is_fatal_(err)) [[unlikely]] {
             _server_failed = true; // the backend exits after it: it ends the session, its link's loss keeps it (QB-1283)
-            _server_error  = err;
+            _server_error  = copy_error(err);
             _ends_answered = ends_at_session_end_(); // its answer takes the string: what that string leaves of a block is read here
         }
         if (is_stale_cached_plan(err)) [[unlikely]] {
-            if (keep_for_replan_())
-                return;
+            try {
+                if (keep_for_replan_())
+                    return;
+            } catch (std::bad_alloc const &) {
+                // A cache lookup cannot cost the statement its server error (Huly QB-1284).
+            }
         }
         // PostgreSQL's own rule: an ERROR inside a transaction block fails it. An ERROR that answers a statement which
         // would end the block (COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION) is not guessed: one that ran ended the
         // block, rolled back (a deferred constraint: Z:I), one that did not run left it open and failed (a syntax error:
         // Z:E) -- the status stays as it was until the ReadyForQuery says which (Huly QB-1283).
         if (_block) [[unlikely]]
-            _block->error = err;
+            _block->error = copy_error(err);
         if (_session_live && _txn_status == 'T' && _current_query) [[unlikely]] {
             if (_first_tag && ends_transaction_(*_current_query) != txn_end::none)
                 _owed = owed_word::end_error;
@@ -3907,9 +3934,9 @@ public:
      */
     QB_NOINLINE QB_COLD void
     on_startup_error_(error::db_error const &err) {
-        own_error_(err);
+        own_error_(copy_error(err));
         _server_failed = true; // the server closes the link after it: its loss keeps this error (QB-1283)
-        _server_error  = err;
+        _server_error  = copy_error(err);
         if (err.code.size() == 5 && (err.code.starts_with("28") || err.code == "3D000")) {
             refuse_startup_(err);
             return;
@@ -3995,7 +4022,7 @@ public:
             _ends_answered.reset();
             if (_server_failed && _session_ready) {
                 _server_failed = false;
-                _server_error  = error::db_error{no_error_yet};
+                _server_error  = copy_error(no_error());
             }
         }
         if (_replan == replan_phase::owed || _replan == replan_phase::parsing) [[unlikely]] {
@@ -4498,7 +4525,7 @@ public:
         if (auto startup = std::exchange(_startup, nullptr))
             startup->settle(startup_outcome::failed);
         if (auto replay = std::exchange(_replay, nullptr))
-            replay->settle(error::connection_error{"database destroyed"});
+            replay->settle(std::move(replay->destroyed));
         release_waits_();
         release_hook_();
     }
@@ -5280,7 +5307,8 @@ public:
     /// record's link (block_watch::root): its BEGIN not at its turn yet is never sent and stops counting now; else its
     /// ROLLBACK takes its place in the queue now, sent at its turn while the record lives -- the block it names, chained
     /// or not --, and a hold of the streams' gate is queued behind it (queue_stream_point_()): a stream begun meanwhile
-    /// waits for that answer. True when that ROLLBACK is queued (Huly QB-1283).
+    /// waits for that answer. No memory for that ROLLBACK, the link ends, and the server ends the block with it: open, it
+    /// would take in what is begun next, which nobody would commit. True when that ROLLBACK is queued (Huly QB-1283).
     [[nodiscard]] bool
     end_abandoned_block_(std::shared_ptr<detail::block_watch> const &watch) noexcept override {
         watch->abandoned = true;
@@ -5288,8 +5316,11 @@ public:
             detail::give_back_begin(*this, *watch);     // not at its turn yet: never sent, it stops counting here
             return false;
         }
-        if (!detail::rollback_abandoned_block(*this, watch))
+        if (!detail::rollback_abandoned_block(*this, watch)) {
+            if (this->is_connection_usable()) // on the loop's next pass, and asks for no memory; a policy armed reconnects
+                transport_client::disconnect(qb::io::async::event::disconnect_reason::handler_error);
             return false;
+        }
         queue_stream_point_();
         return true;
     }
@@ -6395,7 +6426,7 @@ public:
         _replan          = replan_phase::none;
         _query_sent      = false;
         _ready_for_query = false;
-        _error_kept.reset(); // error() was reset above: the connection's own word
+        _error_kept->reset(); // error() was reset above: the connection's own word
         _found_cause.reset();
         // A new attempt owes nothing of the old session: each of its statements was told its outcome when it ended. A
         // reconnection run's new link (install_link_()) is not one: the loss it follows is still owed to an await().
@@ -7060,7 +7091,7 @@ Database<QB_IO_, NotifyDerived>::go_on_() noexcept {
             return;
         }
         try {
-            on_error_query(end_words::get().unsent);
+            on_error_query(refused_memory());
         } catch (...) {
         }
     }
@@ -7069,7 +7100,7 @@ Database<QB_IO_, NotifyDerived>::go_on_() noexcept {
 /// One reading of the string in flight for both answers (Huly QB-1283). A unit's or a stream's block is watched, from its
 /// BEGIN on: its record is that watch, and what such a BEGIN, in flight, leaves open is the plain block it was sent in, if
 /// one was. The node of the query is read only while that query is in flight, which it owns: a session ended by a callback
-/// of a node being destroyed (an error callback run by its destructor) has no current node to read. A string answered early
+/// of a node leaving the queue has no current node to read. A string answered early
 /// was told its answer, which says nothing of an end it carried: the unit or the stream that still holds its block says it,
 /// else what the next session's COMMIT is told does.
 template <typename QB_IO_, typename NotifyDerived>

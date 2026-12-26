@@ -594,6 +594,9 @@ inline constexpr char const no_error_yet[] = "unknown error";
 /// in 3.3.0 too (Huly QB-1284).
 [[nodiscard]] error::db_error const &no_error() noexcept;
 
+/// The failure of an allocation after a call has returned (Huly QB-1284).
+[[nodiscard]] error::db_error const &refused_memory() noexcept;
+
 /// `what`, the text of what a callback threw, as its statement's error, which no refused allocation prevents: where the
 /// memory for it is refused, the error says that, in the words it has for a std::bad_alloc a callback throws (Huly QB-1284).
 [[nodiscard]] error::db_error thrown_error(char const *what) noexcept;

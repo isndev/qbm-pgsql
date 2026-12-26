@@ -72,8 +72,7 @@ public:
      */
     virtual void on_drained_query(ISqlQuery const &query, error::db_error const &err) noexcept = 0;
 
-    /// One drained sub-command is about to go, its own queue failed: a fluent node's callback runs in its destructor,
-    /// and a fluent `.error()` READS error() there (Huly QB-1283). Does nothing by default.
+    /// Before a drained node runs its fluent callback, restore the error it reads (Huly QB-1284).
     virtual void
     hook_drained_node(hook_key) noexcept {}
 
@@ -101,8 +100,8 @@ class Transaction;
 struct end_words {
     error::connection_error by_client{"database disconnected by client"};
     error::client_error     lost{"database disconnected"};
-    /// A statement no call reports -- its own had returned -- whose message was refused its memory (go_on_()).
-    error::client_error unsent{"query not sent: the memory its message needs was refused"};
+    error::db_error         rolled_back{"rollback processed due to a query failure"};
+    error::db_error         savepoint_rolled_back{"savepoint rollback processed due to a query failure"};
 
     [[nodiscard]] static end_words const &
     get() {
@@ -128,6 +127,17 @@ struct await_frame {
     bool                           failed = false;
     gone_t                         gone   = gone_t::no;
     std::optional<error::db_error> error;
+
+    // A completed node leaves its last error in the outermost wait that needs it (Huly QB-1284).
+    [[nodiscard]] error::db_error
+    take_failure() noexcept {
+        if (error)
+            return std::move(*error);
+        auto const *owner = prev;
+        while (!owner->error)
+            owner = owner->prev;
+        return copy_error(*owner->error);
+    }
 };
 
 /// One transaction block a unit of work opened -- `with_transaction`'s, `query_stream`'s own --, and what the server said
@@ -168,8 +178,8 @@ protected:
     error::db_error                          _error;           ///< Error message of the transaction
     result_impl                              _results;         ///< Last results of the transaction
     /// On the ROOT of a connection: what error() held when something a callback did -- a push refused on a handle that
-    /// is down, a failure written up the chain -- first wrote over it; null when nothing did. See keep_error_().
-    std::unique_ptr<error::db_error> _error_kept;
+    /// is down, a failure written up the chain -- first wrote over it; empty when nothing did. Only the root reserves it (Huly QB-1284).
+    std::unique_ptr<std::optional<error::db_error>> _error_kept;
     /// Decides at its turn whether what it queued is sent (hook_at_its_turn()) (Huly QB-1283).
     bool _turn_check{false};
 
@@ -197,24 +207,24 @@ protected:
      *          QB-1283).
      */
     void
-    keep_error_() {
-        if (_parent == nullptr && !_error_kept) {
-            _error_kept    = std::make_unique<error::db_error>(_error);
-            _kept_reported = _reported; // the word's mark goes with it
+    keep_error_() noexcept {
+        if (_error_kept && !*_error_kept) {
+            _error_kept->emplace(std::move(_error));
+            _kept_reported = _reported;
         }
     }
     void
     restore_error_() noexcept {
-        if (_error_kept) [[unlikely]] {
-            _error = std::move(*_error_kept);
-            _error_kept.reset();
-            _reported = _kept_reported; // a word put back with its mark: one an await() reported is not reported again
+        if (_error_kept && *_error_kept) [[unlikely]] {
+            _error = std::move(**_error_kept);
+            _error_kept->reset();
+            _reported = _kept_reported;
         }
     }
     void
     own_error_(error::db_error err) {
         _error = std::move(err);
-        _error_kept.reset();
+        _error_kept->reset();
         _reported = false;
     }
     /// Records this node's failure -- its error() now, or `why` -- in every await() open on it that holds none
@@ -325,6 +335,10 @@ protected:
         return nullptr;
     }
 
+    /// A fluent node or a sync point also runs when drained, after the observer restores the owner's error (Huly QB-1284).
+    virtual void
+    hook_drained(hook_key) {}
+
     /// A closing node goes: what was queued meanwhile on the node it kept is told the block has ENDED, or its savepoint
     /// was rolled back -- never when the connection is being destroyed, whose callbacks never run
     /// -- each counted as a completed query.
@@ -353,7 +367,7 @@ protected:
     void end_frames_() noexcept;
 
     /// On the ROOT of a connection that is being destroyed: what it queued goes with it, and none of its callbacks
-    /// runs -- a fluent node's, which runs in its destructor, included (Huly QB-1283). See discard_().
+    /// runs -- a fluent node's included (Huly QB-1283). See discard_().
     bool _discarded{false};
     /// The error() this node holds was reported by an await() already: the next empty await() reports success.
     bool _reported{false};
@@ -439,8 +453,8 @@ public:
     /** Preserve prior errors before a savepoint body overwrites the connection error. */
     [[nodiscard]] error_snapshot snapshot_error_chain();
 
-    /** Restore prior errors after a savepoint body has been rolled back and released. */
-    void restore_error_chain(error_snapshot const &prior);
+    /** Restore prior errors after a savepoint body has been rolled back and released: given up to it, they ask for no memory. */
+    void restore_error_chain(error_snapshot prior) noexcept;
 
     /**
      * @brief Gets the parent transaction
@@ -1344,8 +1358,8 @@ private:
     void push_block_(std::unique_ptr<Transaction> opening, std::unique_ptr<Transaction> closing);
     /// What a push does with the exception it caught -- memory refused to the queue, to the statement's message or to the
     /// output buffer; an error callback's own --: `first`, and a block's closing node behind it, are taken back into their
-    /// owners unless their statement has left or was told, and `first` runs nothing as it is destroyed: a fluent callback, a
-    /// sync point's coroutine run in their node's destructor. The session goes on. Whether the caller returns instead of
+    /// owners unless their statement has left or was told. Discarding a node runs no callback (Huly QB-1284).
+    /// The session goes on. Whether the caller returns instead of
     /// rethrowing: its statement was told, and what could not be sent is another, which that callback had queued.
     [[nodiscard]] bool push_threw_(Transaction *first, std::unique_ptr<Transaction> &opening, std::unique_ptr<Transaction> *closing) noexcept;
     /// `node` refused, never queued: the connection is not usable, `err` says so here and up to the root, then to its callback.
@@ -1456,11 +1470,13 @@ private:
     /// its copies hold, and a new record takes over for the sessions after it. Cold: a session's end with a plain block.
     /// No record to take over (the allocation failed): this one goes on, written, and a later loss writes over it.
     void
-    end_session_(std::uint64_t ended, plain_end how) noexcept {
-        record *const old  = _r;
+    end_session_(std::uint64_t ended, plain_end how, bool last = false) noexcept {
+        record *const old = _r;
+        old->ended        = ended;
+        old->how          = how;
+        if (last)
+            return; // destruction has no successor session (Huly QB-1284)
         record *const next = new (std::nothrow) record{};
-        old->ended         = ended;
-        old->how           = how;
         if (next == nullptr) [[unlikely]]
             return;
         old->newer = next; // the old record's holders read finished() through it: it holds a reference

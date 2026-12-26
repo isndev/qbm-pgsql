@@ -47,6 +47,10 @@ This document provides a detailed API reference for the `qb::pg` module, part of
 The `qb::pg` module provides a high-performance, asynchronous C++20/23 client for PostgreSQL databases, designed for integration with the QB Actor Framework. It utilizes `qb-io` for its asynchronous I/O operations. It is a compiled library (**STATIC** by default, **SHARED** when `QB_BUILD_SHARED_LIBS`/`BUILD_SHARED_LIBS` is set; alias `qbm::pgsql`); the umbrella header is `<qbm/pgsql/pgsql.h>`.
 
 Key features include:
+- Awaited statements yield `Reply<T>`. For both `Reply<void>` and `Reply<T>`,
+  `error::db_error const &error() const & noexcept` borrows the error and `error::db_error error() && noexcept`
+  takes it by value. For non-void `T`, `T &result() &` and `T &&result() &&` give references to the payload.
+  Check `ok()` before taking the result and move the value out before a temporary reply expires.
 - Two interchangeable completion styles with the **same method names**: a coroutine API (`co_await`-only, yielding `Reply<T>`) and a fluent, callback-based transaction API. The single-op coroutine entry points (`execute`, `query(sql)`, `prepare`, `begin`/`commit`/`rollback`, savepoints, `notify`/`listen`) return `pg_reply_awaiter<T>`. Inline `query(sql, args...)` returns `qb::io::async::task<Reply<T>>` and admits Parse/Describe plus Bind/Execute as one logical queued command; `copy_out`, `copy_in`, and `query_stream` also return `qb::io::async::task<Reply<T>>`. All are `co_await`-only and yield `Reply<T>`.
 - TCP and SSL/TLS encrypted connections.
 - Comprehensive transaction management including savepoints.
@@ -203,7 +207,9 @@ struct tcp {
     - `execute(...)`: Executes a simple SQL query or a prepared statement. Callbacks handle results or errors.
     - `prepare(...)`: Prepares a named SQL statement. Callbacks for success/failure.
     - `execute_file(...)`: Executes SQL commands from a file.
-    - `prepare_file(...)`: Prepares SQL commands from a file.
+    - `prepare_file(...)`: Prepares SQL commands from a file. On a file error, the callback forms call `on_error` during the call, then
+      throw the same `error::query_error`. Awaited statements give a failed `Reply`. A refused allocation throws
+      `std::bad_alloc` in either form and calls no error callback.
     - `notify(channel, payload={}) -> pg_reply_awaiter<void>` or `notify(channel, payload, success, error)`:
       payloads must contain fewer than 8,000 bytes. A 7,999-byte payload is accepted; 8,000 bytes or more
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.

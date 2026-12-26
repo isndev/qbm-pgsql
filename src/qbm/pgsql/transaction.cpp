@@ -41,22 +41,18 @@ namespace qb::pg::detail {
 Transaction::Transaction(Transaction *parent)
     : _parent(parent)
     , _query_storage(parent->_query_storage)
-    , _error{no_error_yet} {}
+    , _error{no_error()} {}
 
 Transaction::Transaction(PreparedQueryStorage &storage)
     : _parent(nullptr)
     , _query_storage(storage)
-    , _error{no_error_yet} {}
+    , _error{no_error_yet}
+    , _error_kept(std::make_unique<std::optional<error::db_error>>()) {}
 
 Transaction::~Transaction() {
     if (_awaited) [[unlikely]]
         end_frames_();
-    while (!_sub_commands.empty()) {
-        pop_transaction();
-    }
-    while (!_queries.empty()) {
-        pop_query();
-    }
+    // Discard the queues in place. A pop would run callbacks and build a block's closing query (Huly QB-1284).
 }
 
 void
@@ -120,6 +116,7 @@ Transaction::end_frames_() noexcept {
     auto **link = root->hook_await_frames(hook_key{}); // null once the connection's destruction began: its frames are told already
     if (link == nullptr)
         return;
+    await_frame *outer = nullptr;
     while (*link != nullptr) {
         auto *const frame = *link;
         if (frame->node != this) {
@@ -128,11 +125,16 @@ Transaction::end_frames_() noexcept {
         }
         if (!frame->failed && !_result) {
             frame->failed = true;
-            frame->error  = _error;
+            // The waits unwind inside out. Link just those that share the final failure (Huly QB-1284).
+            if (outer)
+                outer->prev = frame;
+            outer = frame;
         }
         frame->gone = await_frame::gone_t::node_completed;
         *link       = frame->prev;
     }
+    if (outer)
+        outer->error.emplace(std::move(_error));
 }
 
 bool
@@ -144,8 +146,9 @@ void
 Transaction::fail(error::db_error const &err) {
     _result = false;
     for (auto *node = this; node; node = node->_parent) {
+        auto copy = copy_error(err);
         node->keep_error_(); // on the connection's root: the owner's word, put back at the session's end (keep_error_())
-        node->_error    = copy_error(err);
+        node->_error    = std::move(copy);
         node->_reported = false; // a new word: no await() reported it
     }
     note_failure_up_(err); // every node it fails -- a block's abort mark --, before what it refuses is told
@@ -161,11 +164,11 @@ Transaction::snapshot_error_chain() {
 }
 
 void
-Transaction::restore_error_chain(error_snapshot const &prior) {
+Transaction::restore_error_chain(error_snapshot prior) noexcept {
     for (auto *node = this; node; node = node->_parent)
-        node->_error = error::db_error{no_error_yet};
-    for (auto const &[node, err] : prior)
-        node->_error = err;
+        node->_error = detail::copy_error(detail::no_error());
+    for (auto &[node, err] : prior)
+        node->_error = std::move(err);
 }
 
 Transaction *
@@ -227,13 +230,15 @@ Transaction::push_threw_(Transaction *first, std::unique_ptr<Transaction> &openi
 void
 Transaction::refuse_push_(Transaction &node, error::connection_error const &err) {
     for (auto *up = this; up; up = up->_parent) {
+        auto copy = err;
         up->keep_error_(); // as fail(): a refused push is the callback's, not the connection's word
         up->_result   = false;
-        up->_error    = err;
+        up->_error    = std::move(copy);
         up->_reported = false;
         up->note_failure_();
     }
     node.fail_all_pending(err);
+    node.hook_drained(hook_key{});
 }
 
 void
@@ -332,17 +337,21 @@ Transaction::tell_kept_(Transaction *kept, bool savepoint) {
     while (root->_parent != nullptr)
         root = root->_parent;
     // A savepoint's ROLLBACK TO rolls the savepoint back and the block goes on: never "the block has ended".
-    kept->fail_queued(
-        [kept, savepoint] {
-            return error::client_error{
-                std::string{
-                    savepoint ? "not sent: the savepoint it was queued in was rolled back -- "
-                              : "not sent: the block it was queued in has ended, rolled back -- "
-                }
-                + kept->error().what()
-            };
-        },
-        root->hook_refusal_observer(hook_key{}));
+    try {
+        kept->fail_queued(
+            [kept, savepoint] {
+                return error::client_error{
+                    std::string{
+                        savepoint ? "not sent: the savepoint it was queued in was rolled back -- "
+                                  : "not sent: the block it was queued in has ended, rolled back -- "
+                    }
+                    + kept->error().what()
+                };
+            },
+            root->hook_refusal_observer(hook_key{}));
+    } catch (std::bad_alloc const &) {
+        kept->fail_queued(refused_memory(), root->hook_refusal_observer(hook_key{}));
+    }
 }
 
 void
@@ -387,7 +396,8 @@ Transaction::tell_queued_(error::db_error const &why, drained_query_observer *ob
         if (sub) {
             sub->fail_all_pending(why, observer);
             if (observer)
-                observer->hook_drained_node(hook_key{}); // before `sub` goes: a fluent callback runs in its destructor
+                observer->hook_drained_node(hook_key{});
+            sub->hook_drained(hook_key{});
         }
     }
 }
@@ -506,7 +516,7 @@ Transaction::await() {
     if (owned || not_ready)
         found_error = _error;
     else if (is_root)
-        _error_kept.reset();
+        _error_kept->reset();
 
     // Found at entry: a failure no await() has reported yet -- with error()'s text, or, when error() holds no cause (a
     // throw leaves the connection no word), with the first cause that reached the root (QB-1283).
@@ -542,7 +552,7 @@ Transaction::await() {
     // (its skipped statements told "not sent") is the consequence (QB-1283).
     if (!is_root && !_result && !holds_no_cause_()) [[unlikely]] {
         frame.failed = true;
-        frame.error  = _error;
+        frame.error  = copy_error(_error);
     }
     struct unlink {
         await_frame **head;
@@ -564,7 +574,7 @@ Transaction::await() {
         if (frame.gone == await_frame::gone_t::connection_destroyed) [[unlikely]]
             return status{result_impl{}, error::db_error{error::client_error{"the connection was destroyed while this await() waited"}}, false};
         if (frame.gone == await_frame::gone_t::node_completed) [[unlikely]]
-            return frame.failed ? status{result_impl{}, std::move(*frame.error), false}
+            return frame.failed ? status{result_impl{}, frame.take_failure(), false}
                                 : status{result_impl{}, error::db_error{no_error_yet}, true};
     }
 

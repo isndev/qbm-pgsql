@@ -21,11 +21,25 @@
  */
 #pragma once
 
+#include <cctype>
+#include <cerrno>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
+#include <utility>
+
+#include <qb/io/system/file.h>
+
+#include "./pg_awaiter.h"
+#include "./pg_notify_sql.h"
 #include "./result_impl.h"
 #include "./resultset.h"
 #include "./transaction.h"
-#include <optional>
-#include <type_traits>
 
 namespace qb::pg::detail {
 using namespace qb::pg;
@@ -70,11 +84,13 @@ public:
         return _kept.get();
     }
     /// What was queued on the kept block meanwhile -- a coroutine resumed with "not sent" that tries again -- is told
-    /// too, never dropped (QB-1283). noexcept by its declaration, as ~Transaction is, and so is the destructor of every
+    /// at the closing node's pop (Huly QB-1284). Its destructor is noexcept, as is the destructor of every
     /// node that keeps a callable: a callable whose own destructor is `noexcept(false)` compiles, by name as through
     /// 3.3.0, which kept a reference to it and destroyed nothing. Should that destructor throw while its node ends, the
     /// program ends (std::terminate), as for any exception that leaves a destructor (Huly QB-1284).
-    ~End() noexcept override {
+    ~End() noexcept override {}
+    void
+    on_before_pop() override {
         tell_kept_(_kept.get(), false);
     }
 
@@ -112,11 +128,20 @@ public:
      * based on the transaction's result status.
      */
     void
-    on_end_transaction() {
-        push_query(_result ? std::unique_ptr<ISqlQuery>(new CommitQuery([]() {}, [this](auto const &err) { _on_error(err); }))
-                           : std::unique_ptr<ISqlQuery>(new RollbackQuery(
-                                 [this]() { _on_error((error::db_error) error::query_error("rollback processed due to a query failure")); },
-                                 [this](auto const &err) { _on_error(err); })));
+    on_end_transaction() try {
+        auto failed = [this](auto const &err) {
+            _on_error(err);
+        };
+        if (_result)
+            push_query(std::unique_ptr<ISqlQuery>(new CommitQuery([] {}, std::move(failed))));
+        else {
+            auto const &why = end_words::get().rolled_back;
+            push_query(std::unique_ptr<ISqlQuery>(new RollbackQuery([this, &why] { _on_error(copy_error(why)); }, std::move(failed))));
+        }
+    } catch (std::bad_alloc const &) {
+        // There is no query for the drain to tell. The throw ends the link (Huly QB-1284).
+        _on_error(refused_memory());
+        throw;
     }
 };
 
@@ -242,7 +267,9 @@ public:
         return _kept.get();
     }
     /// What was queued on the kept savepoint meanwhile is told too, never dropped (QB-1283).
-    ~EndSavePoint() noexcept override {
+    ~EndSavePoint() noexcept override {}
+    void
+    on_before_pop() override {
         tell_kept_(_kept.get(), true);
     }
 
@@ -331,41 +358,42 @@ public:
      */
     void
     on_end_savepoint() {
-        bool should_release = _result && !_force_rollback;
-        push_query(should_release ? std::unique_ptr<ISqlQuery>(new ReleaseSavePointQuery(
-                                        _name, []() {},
-                                        [this](auto const &err) {
-                                            _result = false;
-                                            report_error(err);
-                                            _parent->on_sub_command_failed(err); // the enclosing block: why
-                                        }))
-                                  : std::unique_ptr<ISqlQuery>(new RollbackSavePointQuery(
-                                        _name,
-                                        [this]() {
-                                            // ROLLBACK TO leaves the savepoint defined. Release it
-                                            // before declaring local recovery to the outer block.
-                                            push_query(std::unique_ptr<ISqlQuery>(new ReleaseSavePointQuery(
-                                                _name,
-                                                [this]() {
-                                                    _result = true;
-                                                    restore_error_chain(_prior_errors);
-                                                    if (_rollback_cause)
-                                                        report_error(*_rollback_cause);
-                                                    else
-                                                        report_error((error::db_error) error::query_error(
-                                                            "savepoint rollback processed due to a query failure"));
-                                                },
-                                                [this](auto const &err) {
-                                                    _result = false;
-                                                    report_error(err);
-                                                    _parent->on_sub_command_failed(err); // the enclosing block: why
-                                                })));
-                                        },
-                                        [this](auto const &err) {
-                                            _result = false;
-                                            report_error(err);
-                                            _parent->on_sub_command_failed(err); // the enclosing block: why
-                                        })));
+        if (_result && !_force_rollback)
+            return release_(false);
+        try {
+            push_query(std::unique_ptr<ISqlQuery>(
+                new RollbackSavePointQuery(_name, [this] { release_(true); }, [this](auto const &err) { failed_(err); })));
+        } catch (std::bad_alloc const &) {
+            report_error(refused_memory());
+            throw;
+        }
+    }
+
+private:
+    void
+    failed_(error::db_error const &err) {
+        _result = false;
+        report_error(err);
+        _parent->on_sub_command_failed(err);
+    }
+
+    // ROLLBACK TO leaves the savepoint defined. Only its RELEASE finishes recovery (Huly QB-1284).
+    void
+    release_(bool recover) try {
+        auto const &why = end_words::get().savepoint_rolled_back;
+        push_query(std::unique_ptr<ISqlQuery>(new ReleaseSavePointQuery(
+            _name,
+            [this, recover, &why] {
+                if (!recover)
+                    return;
+                _result = true;
+                restore_error_chain(std::move(_prior_errors));
+                report_error(_rollback_cause ? *_rollback_cause : why);
+            },
+            [this](auto const &err) { failed_(err); })));
+    } catch (std::bad_alloc const &) {
+        report_error(refused_memory());
+        throw;
     }
 };
 
@@ -419,7 +447,12 @@ public:
             _end->get_name(),
             [this]() {
                 _created = true;
-                _end->capture_prior_errors();
+                try {
+                    _end->capture_prior_errors();
+                } catch (std::bad_alloc const &) {
+                    _end->report_error(refused_memory());
+                    throw;
+                }
                 try {
                     _on_success(*this);
                 } catch (std::exception const &e) {
@@ -666,14 +699,13 @@ public:
         : Transaction(parent)
         , _on_success(std::forward<CB_SUCCESS>(on_success)) {}
 
-    /**
-     * @brief Destructor
-     *
-     * Executes the success callback if the parent transaction
-     * has a successful result status. Any exceptions thrown from the callback
-     * will be caught and will cause the parent transaction to be marked as failed.
-     */
-    ~Then() noexcept {
+    ~Then() noexcept override {}
+    void
+    hook_drained(hook_key) override {
+        on_before_pop();
+    }
+    void
+    on_before_pop() override {
         if (discarded_() || !parent()->result())
             return;
         try {
@@ -689,7 +721,7 @@ public:
 /**
  * @brief A node that sends nothing: reached once every statement queued before it on its parent has had its
  *        ReadyForQuery (the status of the last one applied), it calls back and leaves.
- * @details Run in its destructor -- reached, or drained by the end of the session --, never when its connection is
+ * @details Called at its turn or when drained at the session's end, never when its connection is
  *          being destroyed (Huly QB-1283).
  */
 class SyncPoint final : public Transaction {
@@ -700,7 +732,12 @@ public:
         : Transaction(parent)
         , _reached(std::move(reached)) {}
 
-    ~SyncPoint() {
+    void
+    hook_drained(hook_key) override {
+        on_before_pop();
+    }
+    void
+    on_before_pop() override {
         if (discarded_() || !_reached)
             return;
         try {
@@ -867,14 +904,13 @@ public:
         : Transaction(parent)
         , _on_error(std::forward<CB_ERROR>(on_error)) {}
 
-    /**
-     * @brief Destructor
-     *
-     * Executes the error callback if the parent transaction
-     * has an unsuccessful result status. Any exceptions thrown from the callback
-     * will be caught and will cause the parent transaction to be marked as failed.
-     */
-    ~Error() noexcept {
+    ~Error() noexcept override {}
+    void
+    hook_drained(hook_key) override {
+        on_before_pop();
+    }
+    void
+    on_before_pop() override {
         if (discarded_() || parent()->result())
             return;
 
@@ -1095,52 +1131,6 @@ public:
     ~QueryPrepared() noexcept override {}
 };
 
-} // namespace qb::pg::detail
-
-// ---------------------------------------------------------------------------
-// Template + inline definitions for qb::pg::detail::Transaction, merged here
-// from the retired transaction.inl and transaction_coro.inl (3.0).
-//
-// They live at the tail of commands.h rather than transaction.h because
-// commands.h is the header that CLOSES the cycle: transaction.h (included at
-// :26 above) only declares Transaction, while the bodies below need the
-// complete command types defined above. This is byte-for-byte the position the
-// `#include "./transaction.inl"` that used to occupy this line spliced them
-// into, so the preprocessed token stream of commands.h is unchanged.
-//
-// The include block below is the UNION of the two retired files' blocks.
-// transaction_coro.inl's seven includes used to be spliced INSIDE
-// `namespace qb::pg::detail` and were no-ops only because transaction.inl's own
-// block had already pulled the same headers in first. That is a live trap, not
-// a style point: deleting <fstream> from this block was measured to reparse
-// <fstream> inside the namespace and emit 20 errors led by
-// "no template named 'basic_streambuf'; did you mean '::std::basic_streambuf'?".
-// Hoisting them here makes that unreachable.
-//
-// Not carried over: each merged file's own `#pragma once` and transaction.inl's
-// self-include of commands.h. Both were no-ops at this point.
-// A template's body sits at the tail of the header that declares it: 3.0 retired the .inl files.
-// ---------------------------------------------------------------------------
-
-#include <cctype>
-#include <cerrno>
-#include <filesystem>
-#include <fstream>
-#include <memory>
-#include <string>
-#include <string_view>
-#include <system_error>
-#include <type_traits>
-#include <utility>
-
-#include <qb/io/system/file.h>
-
-#include "./pg_awaiter.h"
-#include "./pg_notify_sql.h"
-#include "./transaction.h"
-
-namespace qb::pg::detail {
-
 /// The callbacks of a coroutine's statement. When one of them runs, the answer is out of the connection's queue and nobody
 /// but it tells the coroutine: from there on nothing is asked for that can be refused, but the copy of the rows or of the
 /// prepared query, and what that throws is the statement's failure (Transaction::callback_failed_()) (Huly QB-1284).
@@ -1176,7 +1166,8 @@ answers_with_query(pg_coro_complete<PreparedQuery> complete) {
  */
 [[nodiscard]] inline std::string
 read_sql_file(std::filesystem::path const &path) {
-    if (!std::filesystem::exists(path))
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec)
         throw error::query_error("SQL file not found: " + path.string());
 #ifdef _WIN32
     constexpr int flags = _O_RDONLY | _O_BINARY; // in text mode it drops a CR and ends at a 0x1A
@@ -1535,7 +1526,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
     std::string sql_query; // read inside the try, used after it
     try {
         sql_query = read_sql_file(file_path);
-    } catch (const std::exception &e) {
+    } catch (error::query_error const &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
         throw err;
@@ -1589,7 +1580,7 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
     std::string sql_query; // read inside the try, used after it
     try {
         sql_query = read_sql_file(file_path);
-    } catch (const std::exception &e) {
+    } catch (error::query_error const &e) {
         auto err = error::query_error("Error reading SQL file: " + std::string(e.what()));
         on_error(err);
         throw err;
@@ -1700,13 +1691,6 @@ Transaction::unlisten_all(CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
 }
 
 // --- No-callback overloads: same names as the callback API, return awaiters ---
-// Merged from the retired transaction_coro.inl. These sit INSIDE
-// namespace qb::pg::detail on purpose -- the anonymous namespace below is
-// qb::pg::detail::{anonymous}, and the Transaction:: bodies are unqualified.
-// The include block that used to head this file has been hoisted out of the
-// namespace, into the block at the top of this merge site.
-
-namespace {
 
 /** Append `; SET LOCAL statement_timeout = N` (ms) when @p timeout_ms &gt; 0. */
 inline void
@@ -1801,8 +1785,6 @@ pg_subscription_sql(Transaction *self, Transaction::subscription_change change, 
             answers_with_error(complete));
     }};
 }
-
-} // namespace
 
 inline pg_reply_awaiter<resultset>
 Transaction::execute(std::string_view expr) {
@@ -2028,14 +2010,14 @@ Transaction::release_savepoint(std::string_view name) {
 inline pg_reply_awaiter<resultset>
 Transaction::execute_file(const std::filesystem::path &file_path) {
     return pg_reply_awaiter<resultset>{[this, path = file_path](pg_coro_complete<resultset> complete) mutable {
+        std::string sql_query;
         try {
-            const std::string sql_query = read_sql_file(path);
-            this->execute(std::string_view(sql_query), answers_with_rows(complete), answers_with_error(complete));
-        } catch (error::query_error const &e) {
-            complete(::qb::pg::Reply<resultset>::failure(e)); // the file's own, told as it is
-        } catch (std::exception const &e) {
-            complete(::qb::pg::Reply<resultset>::failure(error::query_error("Error reading SQL file: " + std::string(e.what()))));
+            sql_query = read_sql_file(path);
+        } catch (error::query_error &e) {
+            complete(::qb::pg::Reply<resultset>::failure(std::move(e)));
+            return;
         }
+        this->execute(std::string_view(sql_query), answers_with_rows(complete), answers_with_error(complete));
     }};
 }
 
@@ -2043,15 +2025,15 @@ inline pg_reply_awaiter<PreparedQuery>
 Transaction::prepare_file(std::string_view query_name, const std::filesystem::path &file_path, type_oid_sequence types) {
     return pg_reply_awaiter<PreparedQuery>{[this, qn = std::string(query_name), path = file_path,
                                             t = std::move(types)](pg_coro_complete<PreparedQuery> complete) mutable {
+        std::string sql_query;
         try {
-            const std::string sql_query = read_sql_file(path);
-            this->prepare(std::string_view(qn), std::string_view(sql_query), std::move(t), answers_with_query(complete),
-                          answers_with_error(complete));
-        } catch (error::query_error const &e) {
-            complete(::qb::pg::Reply<PreparedQuery>::failure(e)); // the file's own, told as it is
-        } catch (std::exception const &e) {
-            complete(::qb::pg::Reply<PreparedQuery>::failure(error::query_error("Error reading SQL file: " + std::string(e.what()))));
+            sql_query = read_sql_file(path);
+        } catch (error::query_error &e) {
+            complete(::qb::pg::Reply<PreparedQuery>::failure(std::move(e)));
+            return;
         }
+        this->prepare(std::string_view(qn), std::string_view(sql_query), std::move(t), answers_with_query(complete),
+                      answers_with_error(complete));
     }};
 }
 
@@ -2085,7 +2067,7 @@ rollback_abandoned_block(Transaction &root, std::shared_ptr<block_watch> const &
         root.push_transaction(
             std::unique_ptr<Transaction>(new StreamStatement(&root, "ROLLBACK", block, [](Reply<resultset> &&) {}, block->unit)));
         return true;
-    } catch (...) { // an allocation failure: the block stays open, as it would have without its end
+    } catch (...) { // no memory for it: the link ends in its place (end_abandoned_block_())
         return false;
     }
 }

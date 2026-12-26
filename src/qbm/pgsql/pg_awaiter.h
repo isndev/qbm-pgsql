@@ -86,10 +86,10 @@ public:
             *shared_->alive = false;
     }
 
-    pg_awaiter(pg_awaiter const &)                = delete;
-    pg_awaiter &operator=(pg_awaiter const &)     = delete;
-    pg_awaiter(pg_awaiter &&) noexcept            = default;
-    pg_awaiter &operator=(pg_awaiter &&) noexcept = default;
+    pg_awaiter(pg_awaiter const &)            = delete;
+    pg_awaiter &operator=(pg_awaiter const &) = delete;
+    pg_awaiter(pg_awaiter &&)                 = default;
+    pg_awaiter &operator=(pg_awaiter &&)      = default;
 
     /**
      * @brief Always suspends so the operation can complete asynchronously.

@@ -87,6 +87,15 @@ struct PreparedQuery {
  * QB-114).
  */
 class PreparedStorage {
+    template <typename, typename>
+    friend class ExecuteQuery;
+    // Describing an execution at destruction borrows the key it holds (Huly QB-1284).
+    [[nodiscard]] PreparedQuery const *
+    find_key_(std::string const &key) const {
+        const auto it = _prepared_queries.find(key);
+        return it == _prepared_queries.cend() ? nullptr : &it->second.query;
+    }
+
     // LRU cache implementation
     struct LruEntry {
         std::string                              name;         ///< Query name (key)
@@ -121,7 +130,7 @@ public:
     PreparedStorage &operator=(const PreparedStorage &other);
     /// Move construction and assignment carry the entries, their marks and the pending Closes, and leave
     /// the source as `clear()` leaves it: no entry, no pending Close, no mark counted.
-    PreparedStorage(PreparedStorage &&other) noexcept;
+    PreparedStorage(PreparedStorage &&other);
     PreparedStorage &operator=(PreparedStorage &&other) noexcept;
 
     /**
@@ -1049,7 +1058,7 @@ public:
     /// The statement's SQL when it is still cached (an observer's read: no LRU promotion).
     [[nodiscard]] query_info
     describe() const final {
-        PreparedQuery const *const query = _storage.find(_query_name);
+        PreparedQuery const *const query = _storage.find_key_(_query_name);
         return describe_query(query_kind::execute, _query_name, query ? std::string_view{query->expression} : std::string_view{});
     }
 

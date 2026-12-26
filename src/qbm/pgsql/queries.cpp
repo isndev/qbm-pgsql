@@ -46,29 +46,22 @@ PreparedStorage::operator=(const PreparedStorage &other) {
 
 // A moved-from container is valid but unspecified, and the count is a plain integer the move copies:
 // the source is cleared, so that its has_stale() agrees with its marks (Huly QB-114).
-PreparedStorage::PreparedStorage(PreparedStorage &&other) noexcept
-    : _prepared_queries(std::move(other._prepared_queries))
-    , _lru_list(std::move(other._lru_list))
-    , _max_size(other._max_size)
-    , _evicted_count(other._evicted_count)
-    , _stale_count(other._stale_count)
-    , _pending_close(std::move(other._pending_close))
-    , _hits(other._hits)
-    , _misses(other._misses) {
-    other.clear();
+PreparedStorage::PreparedStorage(PreparedStorage &&other) {
+    // Make the empty list before taking any entry. Its sentinel can need memory (Huly QB-1284).
+    *this = std::move(other);
 }
 
 PreparedStorage &
 PreparedStorage::operator=(PreparedStorage &&other) noexcept {
     if (this != &other) {
-        _prepared_queries = std::move(other._prepared_queries);
-        _lru_list         = std::move(other._lru_list);
-        _max_size         = other._max_size;
-        _evicted_count    = other._evicted_count;
-        _stale_count      = other._stale_count;
-        _pending_close    = std::move(other._pending_close);
-        _hits             = other._hits;
-        _misses           = other._misses;
+        _prepared_queries.swap(other._prepared_queries);
+        _lru_list.swap(other._lru_list);
+        _pending_close.swap(other._pending_close);
+        _max_size      = other._max_size;
+        _evicted_count = other._evicted_count;
+        _stale_count   = other._stale_count;
+        _hits          = other._hits;
+        _misses        = other._misses;
         other.clear();
     }
     return *this;

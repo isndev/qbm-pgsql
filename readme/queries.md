@@ -19,8 +19,9 @@ It is not header-only.
 
 ## Ordered async (callbacks)
 
-All callback overloads **enqueue** and return **`Transaction&`** immediately. Nothing reaches the wire, and no callback
-fires, until the connection's event loop turns — so what you must call depends entirely on whose thread that loop is on:
+A queued statement returns `Transaction&`. The event loop sends it and delivers its answer. A file error is
+synchronous. `execute_file` and `prepare_file` call `on_error` **during the call**, then throw the same
+`error::query_error`. A refused allocation throws `std::bad_alloc` without calling `on_error`.
 
 | Where the `database` lives | What turns the loop | What you call |
 |:---|:---|:---|
@@ -141,10 +142,9 @@ callback
 leaves the session as it was before the call: nothing of it is queued, none of its callbacks is called, no COPY is
 active, no prepared statement is evicted, and the next statement goes out. What the error callback of a statement
 refused in the call queues was taken by a call that returned: where its message is refused too, that statement is tried
-again, then told `query not sent: the memory its message needs was refused`. **`execute_file`** and **`prepare_file`**
-awaited report it in the **`Reply`**, as `Error reading SQL file: <what>`. With callbacks they report so the memory the
-file's text needs, to the error callback, then thrown; what the statement itself throws propagates as it is, told to no
-callback (Huly QB-1283, QB-1284).
+again, then told the shared allocation error, whose text is `std::bad_alloc{}.what()`. When memory is refused while
+`execute_file` or `prepare_file` reads a file, the call or `co_await` throws `std::bad_alloc` without calling
+`on_error` (Huly QB-1284).
 
 ---
 
@@ -361,10 +361,11 @@ differently:
 - **Callback overloads** ([`commands.h`](../src/qbm/pgsql/commands.h)) invoke **`on_error`** with an
   **`error::query_error`**, then **throw** it — wrap the call in `try`/`catch` if a missing or unreadable file
   must not propagate. Its text is the file's own after `Error reading SQL file: `.
-- **Coroutine overloads** ([`commands.h`](../src/qbm/pgsql/commands.h)) do not throw; they surface the
+- **Coroutine overloads** ([`commands.h`](../src/qbm/pgsql/commands.h)) report the
   file error as a failed **`Reply`** (check **`reply.ok()`**), its text as it is. The coroutine **`prepare_file`** yields
   **`Reply<PreparedQuery>`**, matching **`co_await prepare`**.
 
+The system must report the path missing for the first message. Other lookup failures leave the decision to the open.
 The file's own text is `SQL file not found: <path>`, `Cannot open SQL file: <path>` or, for a reading that stops before
 the end, `Cannot read SQL file: <path>: <why>`.
 

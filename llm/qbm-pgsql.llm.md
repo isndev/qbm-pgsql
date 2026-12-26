@@ -278,7 +278,9 @@ db.prepare("sel_user", "SELECT name FROM users WHERE id = $1", {oid::int4},
 
 - **NULL parameter** → bind `std::optional<T>{}` (empty) → SQL NULL.
 - `prepare_file(name, path, types)` / `execute_file(path)` load SQL from a file
-  (file read is **blocking** on the I/O thread); a file that cannot be read whole is an error, and nothing is sent.
+  (file read is **blocking** on the I/O thread); a file that cannot be read whole is an error, and nothing is sent. On a file error, the callback forms call `on_error` during the call, then
+  throw the same `error::query_error`. Awaited statements give a failed `Reply`. A refused allocation throws
+  `std::bad_alloc` in either form and calls no error callback.
 - The prepared-statement cache is a **bounded LRU** (default 100,
   `db.prepared_cache_capacity(n)`; `0` restores the default). Heavy churn evicts the
   least recently used statement, on the server as well: its protocol `Close` message travels
@@ -537,7 +539,7 @@ co_await db.begin();
 
 ### 3.8 Error handling
 
-- **Coroutine:** every awaited op yields `Reply<T>`. Test with `if (reply)` /
+- **Coroutine:** each awaited statement yields `Reply<T>`. Test with `if (reply)` /
   `reply.ok()`; read payload with `reply.result()`, failure with
   `reply.error()` (an `error::db_error`). `std::move(reply)` gives either away:
   `result()` a `T &&`, `error()` an `error::db_error &&`, no copy.

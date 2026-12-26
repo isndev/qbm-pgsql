@@ -100,16 +100,14 @@ struct Reply {
 
     /**
      * @brief Take the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return The stored error, moved: nothing is allocated, where a copy copies its texts. Of a success, which stays
-     *         as it is, a copy of the shared one.
+     * @return The stored error with its strings moved, or a copy of the shared error on success (Huly QB-1284).
+     *         libstdc++ and libc++ share the exception text. MSVC may copy it with `malloc` even on a move.
+     *         If that fails, a client error can read `Unknown exception`. Server errors read the shared fields.
      */
     [[nodiscard]] error::db_error
     error() && noexcept {
         return _err ? std::move(*_err) : detail::copy_error(detail::no_error());
     }
-
-    // --- std::expected-style ergonomics (additive; the .ok()/.result()/.error()
-    // API above is unchanged). Value access is non-throwing — check ok() first. ---
 
     /// @return True if a value is present (alias for `ok()`).
     [[nodiscard]] bool
@@ -252,8 +250,9 @@ struct Reply<void> {
 
     /**
      * @brief Take the error out of an rvalue result (meaningful only when `!ok()`).
-     * @return The stored error, moved: nothing is allocated, where a copy copies its texts. Of a success, which stays
-     *         as it is, a copy of the shared one.
+     * @return The stored error with its strings moved, or a copy of the shared error on success (Huly QB-1284).
+     *         libstdc++ and libc++ share the exception text. MSVC may copy it with `malloc` even on a move.
+     *         If that fails, a client error can read `Unknown exception`. Server errors read the shared fields.
      */
     [[nodiscard]] error::db_error
     error() && noexcept {

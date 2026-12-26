@@ -187,9 +187,8 @@ no_error() noexcept {
     return made;
 }
 
-namespace {
-/// What thrown_error() says where its memory is refused: made and kept as no_error() is, its texts short enough for their
-/// strings to hold them in place, so that a copy asks for nothing either.
+/// The error for a refusal is ready before the first call. Its strings fit in place. The exception base on MSVC can
+/// still copy its text with malloc (Huly QB-1284).
 error::db_error const &
 refused_memory() noexcept {
     static auto const &made = *new error::client_error{std::bad_alloc{}.what()};
@@ -199,7 +198,6 @@ refused_memory() noexcept {
 // Used here, as the image is initialized: once the program runs, nobody is the first to ask for them.
 [[maybe_unused]] auto const &no_error_made       = no_error();
 [[maybe_unused]] auto const &refused_memory_made = refused_memory();
-} // namespace
 
 error::db_error
 copy_error(error::db_error const &why) noexcept {
