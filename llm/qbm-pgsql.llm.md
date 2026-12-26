@@ -478,7 +478,7 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:464-589; src/qbm/pgsql/type_converter.cpp:901-974,1107-1130; src/qbm/pgsql/type_converter.h:1806-1850 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:464-589; src/qbm/pgsql/type_converter.cpp:918-991,1124-1147; src/qbm/pgsql/type_converter.h:1933-1977 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -561,7 +561,8 @@ co_await db.begin();
   inspect the returned `status` (`if (st)`, `st.results()`, `st.error()`).
 - **Exceptions** come from result decoding: `error::value_is_null` /
   `field_is_null` (non-optional read of a NULL — use `std::optional<T>`),
-  `error::field_type_mismatch` (bad conversion). All library exceptions derive
+  `error::field_type_mismatch` (a binary column of a type `T` does not read: the
+  sum of a `bigint` column is `numeric`, cast it `::bigint`). All library exceptions derive
   from `error::db_error : std::runtime_error`.
 - **Classify programmatically** via the structured SQLSTATE enum, not strings:
 
@@ -606,7 +607,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:80-91`, `src/qbm/pgsql/error.cpp:145-156`,
-`src/qbm/pgsql/commands.h:1629-1647,2050-2052`).
+`src/qbm/pgsql/commands.h:1629-1647,2055-2057`).
 
 For a queue-based consumer use the dedicated client:
 

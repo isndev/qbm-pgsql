@@ -226,7 +226,8 @@ binary for the OIDs on `common.h`'s whitelist, text for the rest — instead of 
 returns.
 Cost is two server round-trips (Parse+Describe, then Bind+Execute) — the same as a manual `prepare`+`execute`, but one
 call. Both phases stay in one queued command: another coroutine on the connection cannot replace the unnamed statement
-between Parse and Bind. It returns **`qb::io::async::task<Reply<resultset>>`**. The overload requires at least one bound argument, so
+between Parse and Bind. It returns **`qb::io::async::task<Reply<resultset>>`**, which owns the text and the values: they are
+read by the call, so the task may be kept, returned from a function or spawned. The overload requires at least one bound argument, so
 `query(sql)` with no args still resolves to the simple-query awaiter above. For a hot, repeated query prefer a **named**
 `prepare` (one round-trip after the first).
 
@@ -415,7 +416,7 @@ locally before SQL is queued, with `client_error` (`code == "00000"`). Empty pay
 A payload or a channel that holds a null byte is refused the same way, by its name and the byte's place: the statement is
 one text of the protocol, which such a byte ends.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2050-2052 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2055-2057 -->
 
 **Coroutine**
 

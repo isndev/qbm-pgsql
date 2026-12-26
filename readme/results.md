@@ -36,7 +36,7 @@ You include nothing extra: `#include <qbm/pgsql/pgsql.h>` pulls `resultset.h` th
 
 ### Ownership: owning vs borrowing result sets
 
-`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:850`), so copying one is cheap and copies
+`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:815`), so copying one is cheap and copies
 are safe. There are two flavors:
 
 - An **owning** result set holds a real allocation and keeps its rows alive. `deep_snapshot()` and the coroutine path
@@ -67,7 +67,7 @@ use `rows_affected()` (`resultset.h:298`), which returns the count parsed from t
 ### Binary vs text decoding is per column
 
 Each column carries a `field_description::format_code` (`Text` or `Binary`). `field::as<T>()` branches on it: binary
-fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:594-600,643,653`). After an
+fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:594-600,608,618`). After an
 extended-query execute, the client rewrites the row description's format codes to match what `Bind` requested, so
 columns from a prepared/parameterized query are often binary while the same columns from a simple query stay text. You
 do not choose the format — `as<T>()` reads it and dispatches correctly.
@@ -124,7 +124,7 @@ The `result` here is borrowing. If you need the rows after this lambda returns, 
 ### From `await()` (blocking)
 
 For a blocking drain, pass the discard sentinels and call `await()`. The returned `status` is convertible to `bool`;
-`status.results()` returns the result set for that drain (`transaction.h:1306`).
+`status.results()` returns the result set for that drain (`transaction.h:1310`).
 
 ```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1305-1308,1326 -->
@@ -139,7 +139,7 @@ if (st) {
 
 `status::operator bool` is truthy only when the batch drained with no failed sub-result and
 `_error.sqlstate == sqlstate::unknown_code` (the success sentinel) — always test it before calling `results()` (
-`transaction.h:1295-1298`).
+`transaction.h:1299-1302`).
 
 ---
 
@@ -221,7 +221,7 @@ row.to({"id", "name", "active"}, id, name, active);
 ```
 
 The named form requires at least as many names as targets, or it throws `error::db_error` with message
-`"Not enough names in row data extraction"` before changing any target (`resultset.h:983-993`). Each target decodes through the same path as
+`"Not enough names in row data extraction"` before changing any target (`resultset.h:948-958`). Each target decodes through the same path as
 `field::as<T>()`, so a NULL into a non-`std::optional` target throws `value_is_null` (see below).
 
 ### Typed tuples & structured bindings
@@ -293,7 +293,7 @@ not use them.
 ### NULL handling
 
 A direct `as<T>()` (or `to(T&)`) on a NULL cell, where `T` is not nullable, throws `error::value_is_null(name())` (
-`resultset.h:564`, `resultset.h:673`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
+`resultset.h:564`, `resultset.h:638`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
 
 ```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:553 -->
@@ -314,13 +314,15 @@ if (!field.is_null())
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
 (`resultset.cpp:686-701`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
-empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,608-643`).
+empty text and the column-OID conversion for binary numerics (`resultset.h:558-586,603-608`).
 
 ### Type mismatches
 
-If the requested `T` cannot be decoded for the cell's wire type, the conversion layer throws —
-`error::field_type_mismatch` for a type clash, or `error::db_error` when a binary cell has no binary parser for `T`.
-See [error_handling.md](./error_handling.md).
+A binary column whose type a `T` is not read from throws `error::field_type_mismatch`, whose text names the column and its
+type: a `numeric` read as an `int64_t`, a `timestamptz` read as an `int64_t`, a `uuid` read as a `std::chrono::duration`. Which
+columns each type reads is in [types.md](./types.md#binary-versus-text-on-the-wire). `field.to(value)` throws
+`error::db_error` for a `T` that has no binary parser. See [error_handling.md](./error_handling.md).
+<!-- src: src/qbm/pgsql/resultset.h:601-604 -->
 
 ---
 
@@ -359,7 +361,7 @@ the exact-text guarantee above applies to JSON/JSONB element content and to pres
 A date is written from its own value, not through `qb::wall_time`, and every one PostgreSQL holds has the text a text-format
 column gives it in a session in UTC: its year with as many digits as it has (`9999-12-31`, `10000-01-01`), ` BC` at the end
 before the year 1 (`0044-03-15 BC`), `infinity` and `-infinity`. Times and timestamps omit trailing fractional zeros
-(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:154-172,343-355,407-409,1164-1172,1227-1229 -->
+(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:154-172,343-355,407-409,1181-1189,1244-1246 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---
@@ -380,7 +382,7 @@ This export is convenient for diagnostics and admin endpoints; use typed `as<T>(
   iterators, different rows — trips an assert (`resultset.cpp:110,225-226`).
 - **Do not share a result set across cores/threads.** Text-format `as<T>()` uses a function-local
   `static ParamUnserializer`; this is safe only because an actor/connection runs on a single `VirtualCore` (one thread).
-  Sharing a `results` across cores is a data race (`resultset.h:651`).
+  Sharing a `results` across cores is a data race (`resultset.h:616`).
 - **NULL into a non-`std::optional` target throws.** Always decode possibly-NULL columns as `std::optional<U>`, or guard
   with `is_null()` (`resultset.h:558-565`, `:482`).
 - **Retired time tokens are gone.** `timestamptz` maps to `qb::wall_time`; `qb::Timestamp` / `qb::UtcTimestamp` /
