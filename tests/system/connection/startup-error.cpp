@@ -19528,11 +19528,11 @@ refuse_kept(bool savepoint) {
     using namespace qb::pg::detail;
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP();
-    const auto      quiet = no_log_lines();
-    PreparedStorage storage;
-    QueueRoot       root(storage);
-    auto            kept = std::make_unique<QueueRoot>(&root);
-    Heard           heard;
+    [[maybe_unused]] const auto quiet = no_log_lines();
+    PreparedStorage             storage;
+    QueueRoot                   root(storage);
+    auto                        kept = std::make_unique<QueueRoot>(&root);
+    Heard                       heard;
     kept->execute("SELECT 1", heard.ok(), heard.failed());
     auto close = [&](auto end) {
         end->hook_keep(std::move(kept), hook_key{});

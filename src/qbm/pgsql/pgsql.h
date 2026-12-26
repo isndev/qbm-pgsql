@@ -1780,10 +1780,10 @@ private:
         _error_kept->reset();
         _link_lifecycle = _lifecycle;
         send_startup_message();
-        // Owned, cancellable deadline (see connect_deadline_timer_): reassigning here cancels the previous
-        // one, and ~Database cancels this one -- the callback never fires into a freed `this`. A handshake
-        // still running when it falls is a transport failure: the link drops, and a run may try again.
+        // Owned, cancellable deadline (see connect_deadline_timer_): reassigning here cancels the previous one, and ~Database this
+        // one -- never fired into a freed `this`. A handshake it finds running is a transport failure: a run may try again.
         connect_deadline_timer_ = qb::io::async::scoped_callback(std::function<void()>([this, id, limit]() {
+                                                                     (void) limit; // read by the log line alone
                                                                      if (!handshake_live_(id))
                                                                          return;
                                                                      QB_LOG_WARN("[pgsql] handshake did not complete within "
@@ -4899,7 +4899,7 @@ public:
     [[nodiscard]] connect_awaiter
     connect_ready_(connection_options const &opts) {
         connect_awaiter awaiter{*this};
-        if (char const *const field = options_differ_(opts)) {
+        if ([[maybe_unused]] char const *const field = options_differ_(opts)) {
             QB_LOG_WARN("[pgsql] connect() on a ready connection made under other options ("
                         << field << " differs): refused, the session left as it is");
             awaiter.decided = false;
@@ -4997,7 +4997,7 @@ public:
     qb::io::async::task<bool>
     connect_with_retry(connection_options opts, RetryPolicy policy = RetryPolicy{}) {
         if (_state == qb::io::connection_state::ready) {
-            if (char const *const field = options_differ_(opts)) {
+            if ([[maybe_unused]] char const *const field = options_differ_(opts)) {
                 QB_LOG_WARN("[pgsql] connect_with_retry() on a ready connection made under other options ("
                             << field << " differs): refused, the session left as it is");
                 co_return false;
