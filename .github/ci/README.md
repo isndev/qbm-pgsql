@@ -110,12 +110,12 @@ once.
 worth something because the workflow asserts, separately: a registration floor taken before the
 build (the module total **and** the integration tier on its own), a non-zero translation-unit count,
 an executable on disk for every registered test, an **executed** floor, and `skipped == 0`. With no
-reachable PostgreSQL, 14 tests would self-skip, `ctest` would exit 0 and print `100% tests passed` —
+reachable PostgreSQL, the integration tier would self-skip, `ctest` would exit 0 and print `100% tests passed` —
 that outcome fails this lane. A floor may only ever go **up**.
 
-Unlike qbm-http, nothing here is host-varying: 34 registered (18 unit + 2 system + 14 integration) on
-macOS and 34 on `ubuntu-24.04`, measured. qbm-http has to derive part of its floor from a capability
-because `ubuntu-24.04` cannot build its four HTTP/3 tests. If a capability gate is ever added to this
+Unlike qbm-http, nothing here is host-varying: macOS and `ubuntu-24.04` register the same tests, and the
+floors in `tests.yml` are that count. qbm-http has to derive part of its floor from a capability
+because `ubuntu-24.04` cannot build its HTTP/3 tests. If a capability gate is ever added to this
 module, its floor has to become derived in the same way — a constant would then be red on a host that
 is merely different, not broken.
 
