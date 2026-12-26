@@ -97,7 +97,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
-- **`disconnect()` lets nothing of a callback out (Huly QB-1284).** Called outside a callback on a ready
+- **`disconnect()` lets nothing of a callback out (Huly QB-1307).** Called outside a callback on a ready
   connection, `disconnect()` fails the query in flight first. What that query's error callback threw left
   `disconnect()`: a cleanup function declared `noexcept`, or a destructor, ended the process. It is now contained
   and logged where it is thrown, as what a callback of the queued work throws is, and as both are when a link is
@@ -106,11 +106,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   declaration and is not `noexcept`: it promises nothing for an allocation it is refused itself. A program that
   caught a callback's exception around `disconnect()` handles it in the callback.
 
-- **What a fluent `.error()` callback throws is logged (Huly QB-1284).** It was contained in silence: the chain had
+- **What a fluent `.error()` callback throws is logged (Huly QB-1307).** It was contained in silence: the chain had
   failed already, and nothing told that its callback had not run to its end. It is still contained, and the log says
   what was thrown, at the warning level.
 
-- **`connect_timeout` bounds one attempt whole, up to ready (Huly QB-1284).** The transport and the handshake each
+- **`connect_timeout` bounds one attempt whole, up to ready (Huly QB-1307).** The transport and the handshake each
   had the whole deadline: an attempt could last twice its `connect_timeout`. They now share one clock with the wait
   for the previous link's end -- an attempt begun under a callback of the connection --, started when the attempt is
   accepted -- the `co_await` of `connect()` or of an adoption, the start of each attempt of a run -- and never
@@ -119,7 +119,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   else 10 s. A wait the deadline ends is over, whatever holds the link then. A program that counted on a handshake
   having its whole deadline after a slow transport raises `connect_timeout`.
 
-- **A connect form given options keeps them until its attempt begins (Huly QB-1284).** `connect(dsn)`,
+- **A connect form given options keeps them until its attempt begins (Huly QB-1307).** `connect(dsn)`,
   `connect(options)` and the two forms that adopt a transport wrote their options into the connection when they were
   called. Two calls made, then awaited, both ran under the options of the second: a transport could be adopted under
   the options of another session. The call now owns its options, and its transport, until the `co_await`, which
@@ -128,7 +128,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   it is awaited, a `disconnect()` in between included. A string refused while a connection is in progress is logged,
   and leaves `error()` to that attempt. To set options without connecting, give them to the constructor.
 
-- **A reply that is a temporary gives its payload by value (Huly QB-1284).** `for (auto const &row : (co_await
+- **A reply that is a temporary gives its payload by value (Huly QB-1307).** `for (auto const &row : (co_await
   db.execute(sql)).result())` read the rows of a reply that the statement had destroyed, in 3.3.0 too. `result()` and
   `operator*` of a temporary reply now return the `T` itself, moved out, as `error()` does. A reply that has a name
   lends it as before, and `result()` reads a const one too. `T &&rows = std::move(reply).result();` keeps a value of its
@@ -166,17 +166,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   destructor throws ends the program when its statement is destroyed. The rules are in `readme/queries.md` and
   `readme/transaction.md`.
 
-- **A callable with state of its own no longer shares it with the caller's object (Huly QB-1284).** The statement calls
+- **A callable with state of its own no longer shares it with the caller's object (Huly QB-1307).** The statement calls
   its copy. A hand-written functor given by name, or a `mutable` lambda given twice, no longer changes the caller's
   object. A program that reads that object afterwards gives `std::ref(cb)`, which shares it. The object must then live
   until the last call.
 
-- **A named callable whose copy does not compile is given by `std::move` or `std::ref` (Huly QB-1284).** This is a
+- **A named callable whose copy does not compile is given by `std::move` or `std::ref` (Huly QB-1307).** This is a
   callable whose type declares a copy it cannot make, such as a closure that holds a `std::vector<std::unique_ptr<T>>`.
   `db.execute(sql, cb)` no longer compiles for it. Write `db.execute(sql, std::move(cb))` or
   `db.execute(sql, std::ref(cb))`.
 
-- **Some callables are still kept by reference, as in 3.3.0 (Huly QB-1284).** For a statement they are a named callable
+- **Some callables are still kept by reference, as in 3.3.0 (Huly QB-1307).** For a statement they are a named callable
   whose type has no usable copy, a function, and a named object of a polymorphic class that is not final. Keep it alive
   until its last call, or move it in. The success callable of `listen`, `unlisten` and `unlisten_all` is always copied.
   `with_transaction` also keeps by reference, named or temporary, a body that its coroutine frame cannot own: one it
@@ -319,7 +319,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   connection, with a `connection_error`, and a reconnection run ends there. A parameter's value may hold null bytes, as
   before.
 
-- **A message longer than its length can say is refused before it is sent (Huly QB-1284).** A message past 2 GiB fails
+- **A message longer than its length can say is refused before it is sent (Huly QB-1307).** A message past 2 GiB fails
   its own operation, and the session goes on. The `std::length_error` of a parameter too long for its own length names
   it: `pgsql: parameter $3 is longer than a PostgreSQL message can say (2 GiB)`.
 
@@ -335,7 +335,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   memory, the policy's next attempt follows, and with none left the connection is `down` and `on_down` says so. Refused
   before the attempt begins, the call throws `std::bad_alloc` and the connection is as it was.
 
-- **A refusal of memory is not read as a refusal of the server or of the string (Huly QB-1284).** With no memory to
+- **A refusal of memory is not read as a refusal of the server or of the string (Huly QB-1307).** With no memory to
   check the server's SCRAM signature, the attempt fails and the policy decides; 3.3.0 ended with `handshake_refused`,
   which no attempt follows. With no memory to read a connection string, the call throws `std::bad_alloc`; it does not
   answer `false`, as it does for a string it refuses. A gap marker or a NOTIFY that a `notify_co_consumer` has no memory
@@ -421,7 +421,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   for its type. Not every byte of a malformed value is checked. An `interval` text is read as the entry on text
   intervals says.
 
-- **A binary column is read as a type that holds its values, or refused (Huly QB-1284).** A prepared statement and
+- **A binary column is read as a type that holds its values, or refused (Huly QB-1307).** A prepared statement and
   `query(sql, args...)` receive numbers, times, `uuid`, `jsonb` and arrays in binary. `as<T>()` read their octets whatever the
   column was: `sum(bigint)` is a `numeric`, and 5 read as an `int64_t` was 281474976710656. It now throws
   `error::field_type_mismatch`, which names the column and its type; so does an array for the type of its elements. Cast the
@@ -430,18 +430,18 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   that holds its text. `error::field_type_mismatch` is an `error::client_error` now: what 3.3.0 threw for a `float` or a
   `double` asked of a column that is no number is still caught.
 
-- **A `time` is read as a `qb::time_of_day`, a `timetz` as a `qb::time_of_day_tz`, neither as the other (Huly QB-1284).** From
+- **A `time` is read as a `qb::time_of_day`, a `timetz` as a `qb::time_of_day_tz`, neither as the other (Huly QB-1307).** From
   `query()`, 3.3.0 dropped the offset of a `timetz` read as a `time_of_day`, and gave a `time` read as a `time_of_day_tz` the
   offset 0. From a prepared statement the first was a wrong time, and the second midnight. Both throw now:
   `error::client_error` from a text, `error::field_type_mismatch` from a binary column. Cast it in the query (`t::time`,
   `t::timetz`).
 
-- **Every integer type reads every integer column (Huly QB-1284).** `int` alone did. An `int4` read as an `int64_t` threw
+- **Every integer type reads every integer column (Huly QB-1307).** `int` alone did. An `int4` read as an `int64_t` threw
   `Buffer too small for bigint`, and read as a `short` it gave its two high octets. The value is now read whole, and a value
   the type cannot hold throws `std::runtime_error`. The elements of an array follow, and a `std::vector<double>` or
   `std::vector<float>` reads an array of any number.
 
-- **`query(sql, args...)` reads its arguments when it is called (Huly QB-1284).** Its task kept references to them and read them
+- **`query(sql, args...)` reads its arguments when it is called (Huly QB-1307).** Its task kept references to them and read them
   when it was first resumed. A task kept, spawned or returned from a function sent the value of an object that had changed or
   ended. The task now owns the values, as every other form does. A conversion that throws throws from the call. Awaited in the
   expression that makes it, nothing changes.
@@ -941,20 +941,20 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   a program of 3.3.0, whose unit already named its own functions in full. Those the unit gained since are named in full
   too: a function template of the same name, declared beside the class of a body, is never called in their place.
 
-- **`connect_with_retry(dsn, policy)` owns its string from the call on (Huly QB-1284).** The task kept a reference
+- **`connect_with_retry(dsn, policy)` owns its string from the call on (Huly QB-1307).** The task kept a reference
   to the string it was given and read it when it first ran. Made from a temporary and awaited in a later statement --
   `auto run = db.connect_with_retry(make_dsn(), policy);` then `co_await std::move(run);` -- it read a string that had
   ended: undefined behaviour, in 3.3.0 too. The call now copies the string into the task. It is still read when the
   task first runs, and judged as `connect(dsn)` judges it: a string it refuses answers `false`. The copy is made by
   the call: refused its memory, the call throws `std::bad_alloc` and the connection is untouched. No source changes.
 
-- **The pages say where the failure of an `await()` is read (Huly QB-1284).** `await()` returns a `status` by value,
+- **The pages say where the failure of an `await()` is read (Huly QB-1307).** `await()` returns a `status` by value,
   and on a ready connection it resets the connection's `error()` as it returns: `db.await();` followed by a read of
   `db.error()` misses a failed statement, and `db.await().error()` is a reference into a temporary. The reference and
   the transaction page show the status kept in a variable and read there, and say that an `await()` made under a
   completion callback with work queued is refused at once, cancelling nothing. No code changes.
 
-- **The pages say when a stream's block is rolled back after `on_row` throws (Huly QB-1284).** The reference
+- **The pages say when a stream's block is rolled back after `on_row` throws (Huly QB-1307).** The reference
   promised the exception after the rollback. That holds for a stream alone in the block `query_stream()` opened. With
   overlapping streams the block is only marked failed, and the exception is rethrown before the `ROLLBACK`, which the
   last stream to leave sends: a statement queued in the `catch` runs inside that block. Wait for every overlapping
