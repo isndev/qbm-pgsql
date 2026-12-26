@@ -25,15 +25,20 @@
  * @ingroup Pgsql
  */
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,6 +50,9 @@
 
 #include <gtest/gtest.h>
 
+#include <qb/io/async.h>
+#include <qb/io/tcp/listener.h>
+#include <qb/io/tcp/socket.h>
 #include "../../shared/pg_wire_ground_truth.hpp"
 #include <qbm/pgsql/pgsql.h>
 #include "../../shared/pg_test_main.h"
@@ -55,6 +63,10 @@ using namespace qb::pg::detail;
 using qb::pg::test::hex_to_bytes;
 
 namespace protocol_message_codec_test {
+
+static_assert(static_cast<unsigned>(static_cast<qb::pg::detail::message_tag>(0xD6)) == 0xD6);
+static_assert(sizeof(qb::pg::detail::message_tag) == sizeof(int));
+static_assert(std::is_same_v<std::underlying_type_t<qb::pg::detail::message_tag>, int>);
 
 struct FramingProbeIO {
     using base_io_t = FramingProbeIO;
@@ -102,6 +114,55 @@ struct ContainerIO : FramingProbeIO {
     }
 };
 
+/// A pipe of octets that are not char.
+struct OctetPipe : qb::allocator::pipe<unsigned char> {
+    using value_type = unsigned char;
+
+    void
+    push_back(unsigned char octet) {
+        *allocate_back(1) = octet;
+    }
+    void
+    clear() {
+        reset();
+    }
+};
+
+/// A buffer of the program's own: a pointer to octets that are not char, and a size() of a type of its own.
+template <typename Size>
+struct OctetBuffer {
+    using value_type = unsigned char;
+    std::vector<unsigned char> octets;
+
+    const unsigned char *
+    begin() const noexcept {
+        return octets.data();
+    }
+    Size
+    size() const noexcept {
+        return static_cast<Size>(octets.size());
+    }
+    void
+    push_back(unsigned char octet) {
+        octets.push_back(octet);
+    }
+    void
+    clear() {
+        octets.clear();
+    }
+};
+
+/// One octet of memory that is not the octet it stands for: its conversion to char says which.
+struct Flipped {
+    unsigned char stored;
+
+    explicit Flipped(unsigned char octet) noexcept
+        : stored(static_cast<unsigned char>(~octet)) {}
+    operator char() const noexcept {
+        return static_cast<char>(~stored);
+    }
+};
+
 struct LimitedIO : FramingProbeIO {
     using base_io_t = LimitedIO;
     std::size_t limit;
@@ -112,28 +173,156 @@ struct LimitedIO : FramingProbeIO {
     }
 };
 
+class LimitedTcpClient : public qb::io::use<LimitedTcpClient>::tcp::client<> {
+public:
+    using Protocol = qb::protocol::pgsql<LimitedTcpClient>;
+
+    int disconnected_reason = 0;
+    int delivered           = 0;
+
+    void
+    on(Protocol::message &&) {
+        ++delivered;
+    }
+
+    void
+    on(qb::io::async::event::disconnected &&event) {
+        disconnected_reason = event.reason;
+    }
+};
+
+/// A client whose class has a max_message_size() of its own, which is not qb-io's limit.
+template <std::size_t Own>
+class OwnNameTcpClient : public qb::io::use<OwnNameTcpClient<Own>>::tcp::template client<> {
+public:
+    using Protocol = qb::protocol::pgsql<OwnNameTcpClient>;
+
+    int         disconnected_reason = 0;
+    std::size_t delivered           = 0;
+
+    std::size_t
+    max_message_size() const noexcept {
+        return Own;
+    }
+
+    void
+    on(typename Protocol::message msg) {
+        delivered = msg->buffer_size();
+    }
+
+    void
+    on(qb::io::async::event::disconnected &&event) {
+        disconnected_reason = event.reason;
+    }
+};
+
+/// Starts a client on a connection of its own, sends it `octets` and runs the loop until it delivers or ends.
+template <typename Client, std::size_t N>
+void
+send_to(Client &client, const std::array<char, N> &octets) {
+    using namespace std::chrono_literals;
+    qb::io::tcp::listener listener;
+    qb::io::tcp::socket   peer;
+    ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+    ASSERT_EQ(client.transport().connect_v4("127.0.0.1", listener.local_endpoint().port()), qb::io::SocketStatus::Done);
+    ASSERT_EQ(listener.accept(peer), qb::io::SocketStatus::Done);
+    client.start();
+    ASSERT_EQ(peer.write(octets.data(), octets.size()), static_cast<int>(octets.size()));
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!client.delivered && !client.disconnected_reason && std::chrono::steady_clock::now() < deadline) {
+        qb::io::async::run(EVRUN_NOWAIT);
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
+template <typename Buffer>
+void
+append(Buffer &bytes, const std::vector<unsigned char> &octets) {
+    for (const auto octet : octets)
+        bytes.push_back(static_cast<typename Buffer::value_type>(octet));
+}
+
 template <typename Buffer>
 void
 check_container() {
     ContainerIO<Buffer>                      io;
     qb::protocol::pgsql<ContainerIO<Buffer>> framing{io};
-    for (unsigned tag = 0x80; tag <= 0xff; ++tag) {
-        io.bytes = {static_cast<char>(tag), 0, 0, 0, 5};
+    EXPECT_EQ(framing.getMessageSize(), 0u); // nothing received yet
+    for (unsigned tag = 0; tag <= 0xff; ++tag) {
+        // Another length stays in the storage behind the first four octets: the one read were the header taken too early.
+        io.bytes.clear();
+        append(io.bytes, {'Z', 0, 0, 0, 9});
+        io.bytes.clear();
+        append(io.bytes, {static_cast<unsigned char>(tag), 0, 0, 0});
         ASSERT_EQ(framing.getMessageSize(), 0u);
-        io.bytes.push_back('I');
+        append(io.bytes, {5});
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+        append(io.bytes, {'I'});
         ASSERT_EQ(framing.getMessageSize(), 6u);
         framing.onMessage(6);
         ASSERT_TRUE(io.delivered);
         EXPECT_EQ(static_cast<unsigned>(io.delivered->tag()), tag);
     }
-    EXPECT_EQ(io.count, 128);
+    EXPECT_EQ(io.count, 256);
+
+    // A frame the framer owns in two parts, every value of an octet in its length and body.
+    std::vector<unsigned char> wire(6000);
+    for (std::size_t i = 0; i < wire.size(); ++i)
+        wire[i] = static_cast<unsigned char>(i % 256);
+    wire[0]           = 'D';
+    const auto length = htonl(static_cast<std::uint32_t>(wire.size() - 1));
+    std::memcpy(wire.data() + 1, &length, sizeof(length));
+    io.bytes.clear();
+    append(io.bytes, {wire.begin(), wire.begin() + 300});
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+    append(io.bytes, {wire.begin() + 300, wire.end()});
+    ASSERT_EQ(framing.getMessageSize(), wire.size());
+    framing.onMessage(wire.size());
+    ASSERT_EQ(io.count, 257);
+    const auto [first, last] = io.delivered->buffer();
+    EXPECT_TRUE(std::equal(first, last, wire.begin(), wire.end(), [](char a, unsigned char b) { return static_cast<unsigned char>(a) == b; }));
 }
 
 } // namespace protocol_message_codec_test
 
-TEST(ProtocolMessageFraming, ContiguousContainersPreserveEveryHighTagByte) {
+TEST(ProtocolMessageFraming, ContiguousContainersPreserveEveryTagByte) {
     protocol_message_codec_test::check_container<std::string>();
     protocol_message_codec_test::check_container<std::vector<char>>();
+}
+
+TEST(ProtocolMessageFraming, ABufferMayHoldAnyOctetTypeAndCountInAnyInteger) {
+    using namespace protocol_message_codec_test;
+    check_container<std::vector<unsigned char>>();
+    check_container<std::vector<signed char>>();
+    check_container<OctetPipe>();
+    check_container<OctetBuffer<std::size_t>>();
+    check_container<OctetBuffer<std::uint32_t>>();
+    check_container<OctetBuffer<int>>();
+    check_container<std::vector<int>>();     // read through the iterator: an element wider than its octet,
+    check_container<std::vector<Flipped>>(); // and one whose memory is not its octet
+}
+
+TEST(ProtocolMessageFraming, NonContiguousInputPreservesFramesAcrossDequeBlocks) {
+    using protocol_message_codec_test::ContainerIO;
+    protocol_message_codec_test::check_container<std::deque<char>>();
+    protocol_message_codec_test::check_container<std::deque<unsigned char>>();
+
+    std::vector<char> wire(6000);
+    wire[0]           = 'D';
+    const auto length = htonl(static_cast<std::uint32_t>(wire.size() - 1));
+    std::memcpy(wire.data() + 1, &length, sizeof(length));
+    for (std::size_t i = 5; i < wire.size(); ++i)
+        wire[i] = static_cast<char>(i % 251);
+    ContainerIO<std::deque<char>>                      io;
+    qb::protocol::pgsql<ContainerIO<std::deque<char>>> framing{io};
+    io.bytes.insert(io.bytes.end(), wire.begin(), wire.begin() + 300);
+    EXPECT_EQ(framing.getMessageSize(), 0u);
+    io.bytes.insert(io.bytes.end(), wire.begin() + 300, wire.end());
+    ASSERT_EQ(framing.getMessageSize(), wire.size());
+    framing.onMessage(wire.size());
+    ASSERT_TRUE(io.delivered);
+    const auto [first, last] = io.delivered->buffer();
+    EXPECT_TRUE(std::equal(first, last, wire.begin(), wire.end()));
 }
 
 TEST(ProtocolMessageFraming, CountsTheTagAgainstTheCurrentLimitFromTheFirstCompleteHeader) {
@@ -157,10 +346,150 @@ TEST(ProtocolMessageFraming, CountsTheTagAgainstTheCurrentLimitFromTheFirstCompl
         if (!lower_at)
             std::memcpy(io.in().allocate_back(5), wire.data(), 5);
         --io.limit;
-        EXPECT_EQ(framing.getMessageSize(), 0u);
-        EXPECT_FALSE(framing.ok());
+        EXPECT_EQ(framing.getMessageSize(), wire.size());
+        EXPECT_TRUE(framing.ok()); // qb-io assigns message_too_large from the reported size
         EXPECT_EQ(io.count, 0);
     }
+}
+
+TEST(ProtocolMessageFraming, OversizedHeaderDisconnectsWithMessageTooLargeBeforeItsBody) {
+    using namespace std::chrono_literals;
+    qb::io::async::init();
+    struct ResetLoop {
+        ~ResetLoop() {
+            qb::io::async::listener::current.clear();
+        }
+    } reset_loop;
+
+    protocol_message_codec_test::LimitedTcpClient client;
+    qb::io::tcp::listener                         listener;
+    qb::io::tcp::socket                           peer;
+    ASSERT_EQ(listener.listen_v4(0, "127.0.0.1"), qb::io::SocketStatus::Done);
+    ASSERT_EQ(client.transport().connect_v4("127.0.0.1", listener.local_endpoint().port()), qb::io::SocketStatus::Done);
+    ASSERT_EQ(listener.accept(peer), qb::io::SocketStatus::Done);
+    client.set_max_message_size(261);
+    client.start();
+
+    constexpr std::array<char, 5> header = {'d', 0, 0, 1, 5}; // declares a 262-byte frame
+    ASSERT_EQ(peer.write(header.data(), header.size()), static_cast<int>(header.size()));
+    for (int i = 0; i != 500 && !client.disconnected_reason; ++i) {
+        qb::io::async::run(EVRUN_NOWAIT);
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(client.disconnected_reason, static_cast<int>(qb::io::async::event::disconnect_reason::message_too_large));
+    EXPECT_EQ(client.delivered, 0);
+}
+
+TEST(ProtocolMessageFraming, AMemberNamedAsTheLimitInTheProgramsClassRefusesNoFrame) {
+    qb::io::async::init();
+    struct ResetLoop {
+        ~ResetLoop() {
+            qb::io::async::listener::current.clear();
+        }
+    } reset_loop;
+
+    // Over the number of the class, under the limit of qb-io.
+    protocol_message_codec_test::OwnNameTcpClient<100> client;
+    constexpr std::array<char, 262>                    wire = {'d', 0, 0, 1, 5};
+    protocol_message_codec_test::send_to(client, wire);
+    EXPECT_EQ(client.delivered, wire.size());
+    EXPECT_EQ(client.disconnected_reason, 0);
+}
+
+TEST(ProtocolMessageFraming, AMemberNamedAsTheLimitInTheProgramsClassLiftsNoLimit) {
+    qb::io::async::init();
+    struct ResetLoop {
+        ~ResetLoop() {
+            qb::io::async::listener::current.clear();
+        }
+    } reset_loop;
+
+    // Under the number of the class, over the limit of qb-io: refused at the header of a 262-byte frame.
+    protocol_message_codec_test::OwnNameTcpClient<1000> client;
+    client.set_max_message_size(261);
+    protocol_message_codec_test::send_to(client, std::array<char, 5>{'d', 0, 0, 1, 5});
+    EXPECT_EQ(client.delivered, 0u);
+    EXPECT_EQ(client.disconnected_reason, static_cast<int>(qb::io::async::event::disconnect_reason::message_too_large));
+}
+
+TEST(ProtocolMessageFraming, ALoopThatTakesARefusedSizeFindsTheProtocolInvalid) {
+    using protocol_message_codec_test::LimitedIO;
+    LimitedIO                       io;
+    qb::protocol::pgsql<LimitedIO>  framing{io};
+    constexpr std::array<char, 262> wire = {'d', 0, 0, 1, 5};
+    io.limit                             = wire.size() - 1;
+    std::memcpy(io.in().allocate_back(wire.size()), wire.data(), wire.size());
+    ASSERT_EQ(framing.getMessageSize(), wire.size());
+    ASSERT_TRUE(framing.ok());
+    framing.onMessage(wire.size()); // the size of a refused frame: no message is behind it
+    EXPECT_FALSE(framing.ok());
+    EXPECT_EQ(io.count, 0);
+}
+
+TEST(ProtocolMessageFraming, ARefusedPartialFrameLeavesNoStateForTheNextStream) {
+    using protocol_message_codec_test::LimitedIO;
+    LimitedIO                      io;
+    qb::protocol::pgsql<LimitedIO> framing{io};
+    std::array<char, 300>          prefix{};
+    prefix[0]                       = 'D';
+    constexpr std::uint32_t length  = 5999;
+    const auto              network = htonl(length);
+    std::memcpy(prefix.data() + 1, &network, sizeof(network));
+    io.limit = length + 1;
+    std::memcpy(io.in().allocate_back(prefix.size()), prefix.data(), prefix.size());
+    ASSERT_EQ(framing.getMessageSize(), 0u); // the framer owns a partial copy after 256 bytes
+
+    --io.limit;
+    ASSERT_EQ(framing.getMessageSize(), length + 1); // qb-io refuses this reported size
+    io.in().reset();                                 // a new stream has its own bytes
+    io.limit                            = 6;
+    constexpr std::array<char, 6> ready = {'Z', 0, 0, 0, 5, 'I'};
+    std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
+    ASSERT_EQ(framing.getMessageSize(), ready.size());
+    framing.onMessage(ready.size());
+    ASSERT_TRUE(io.delivered);
+    EXPECT_EQ(io.delivered->tag(), qb::pg::detail::ready_for_query_tag);
+}
+
+TEST(ProtocolMessageFraming, AnInvalidatedHandlerDiscardsItsPartialFrame) {
+    using protocol_message_codec_test::FramingProbeIO;
+    FramingProbeIO                      io;
+    qb::protocol::pgsql<FramingProbeIO> framing{io};
+    std::array<char, 300>               prefix{};
+    prefix[0]                       = 'D';
+    constexpr std::uint32_t length  = 5999;
+    const auto              network = htonl(length);
+    std::memcpy(prefix.data() + 1, &network, sizeof(network));
+    std::memcpy(io.in().allocate_back(prefix.size()), prefix.data(), prefix.size());
+    ASSERT_EQ(framing.getMessageSize(), 0u);
+
+    framing.not_ok();
+    framing.onMessage(prefix.size()); // a defensive call after invalidation must release the partial copy
+    io.in().reset();
+    constexpr std::array<char, 6> ready = {'Z', 0, 0, 0, 5, 'I'};
+    std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
+    EXPECT_EQ(framing.getMessageSize(), ready.size());
+    EXPECT_EQ(io.count, 0); // the invalid protocol may no longer deliver messages
+}
+
+TEST(ProtocolMessageFraming, DatabaseDisconnectHandlerResetsItsPartialFrame) {
+    qb::pg::tcp::database db;
+    auto                 *framing = db.switch_protocol<qb::pg::tcp::database::pg_protocol>(db);
+    ASSERT_NE(framing, nullptr);
+    std::array<char, 300> prefix{};
+    prefix[0]                       = 'D';
+    constexpr std::uint32_t length  = 5999;
+    const auto              network = htonl(length);
+    std::memcpy(prefix.data() + 1, &network, sizeof(network));
+    std::memcpy(db.in().allocate_back(prefix.size()), prefix.data(), prefix.size());
+    ASSERT_EQ(framing->getMessageSize(), 0u);
+
+    const qb::io::async::event::disconnected lost{};
+    db.on(lost);
+    db.in().reset(); // the next stream has its own bytes
+    constexpr std::array<char, 6> ready = {'Z', 0, 0, 0, 5, 'I'};
+    std::memcpy(db.in().allocate_back(ready.size()), ready.data(), ready.size());
+    EXPECT_EQ(framing->getMessageSize(), ready.size());
 }
 
 TEST(ProtocolMessageFraming, DecodesOnceAndCopiesOnlyTheNewRange) {

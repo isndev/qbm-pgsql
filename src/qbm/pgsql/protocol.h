@@ -61,7 +61,10 @@ namespace detail {
  *
  * @see https://www.postgresql.org/docs/current/protocol-message-formats.html
  */
-enum message_tag {
+// Keep the four-byte representation on supported targets while accepting every wire byte, including
+// tags the protocol has not assigned. A fixed underlying type gives those values
+// defined enum semantics without adding a member to exhaustive client switches.
+enum message_tag : int {
     empty_tag                 = '\0', /** (F) Startup message, SSL request, cancel request */
     authentication_tag        = 'R',  /**< (B) All authentication requests begin with 'R' */
     backend_key_data_tag      = 'K',  /**< (B) Backend key data (cancellation key data) */
@@ -98,7 +101,6 @@ enum message_tag {
     row_description_tag       = 'T',  /**< (B) Row description for query results */
     sync_tag                  = 'S',  /**< (F) Synchronize command sequence */
     terminate_tag             = 'X',  /**< (F) Terminate session */
-    max_tag_byte              = 0xff, /**< Upper bound of the tag byte, including unassigned values. */
 };
 typedef std::set<message_tag> tag_set_type;
 
@@ -406,7 +408,8 @@ private:
     void check_room(std::size_t more, char const *what) const;
 
     // The framer validated the header. Own the available prefix, which may be the whole frame.
-    message(const char *first, const char *last)
+    template <typename It>
+    message(It first, It last)
         : payload(first, last)
         , packed_(false) {}
 
