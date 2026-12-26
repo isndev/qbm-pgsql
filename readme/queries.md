@@ -65,7 +65,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1315-1324,1411-1420 -->
+<!-- src: src/qbm/pgsql/commands.h:1320-1329,1416-1425 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -281,7 +281,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3203-3242,3250-3267,4655-4671,5898-5906 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3301-3331,3339-3356,4748-4764,5999-6007 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -367,7 +367,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5994-6202,6023-6064,6066-6069,6159-6194,5631-5639, qbm/pgsql/src/qbm/pgsql/commands.h:2074-2087,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5671-5677 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:6095-6303,6124-6165,6167-6170,6260-6295,5725-5733, qbm/pgsql/src/qbm/pgsql/commands.h:2088-2101,811-817,854-867, qbm/pgsql/src/qbm/pgsql/pgsql.h:5765-5771 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -417,7 +417,7 @@ locally before SQL is queued, with `client_error` (`code == "00000"`). Empty pay
 A payload or a channel that holds a null byte is refused the same way, by its name and the byte's place: the statement is
 one text of the protocol, which such a byte ends.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2055-2057 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1634-1652,2069-2071 -->
 
 **Coroutine**
 

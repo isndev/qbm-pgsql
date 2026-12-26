@@ -128,7 +128,7 @@ if (!r.ok() && r.error().sqlstate == qb::pg::sqlstate::unique_violation) {
 
 The fields are shared by the error's copies and allocated only for a server error: `db_error`, and so every `Reply<T>`,
 grows by one `std::shared_ptr` (16 bytes on a 64-bit target).
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:4051-4052 (on_error_response keeps them) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:4143-4144 (on_error_response keeps them) -->
 
 ### Notices
 
@@ -137,7 +137,7 @@ nothing. `db.on_notice([](qb::pg::notice const &n) { ... })` receives each one w
 `server_error_fields`): `n.severity_nonlocalized`, `n.sqlstate`, `n.message`, `n.hint`, ... It runs on the connection's
 thread as the message is read, must not drive the connection, and an exception escaping it is contained and logged.
 Without a handler a notice is logged at INFO, as before.
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:5462-5465,4264-4273 (in that order: on_notice; on_notice_response) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:5556-5559,4356-4365 (in that order: on_notice; on_notice_response) -->
 
 ### What each path fills
 

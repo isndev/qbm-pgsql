@@ -611,7 +611,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
 (`src/qbm/pgsql/pg_notify_sql.cpp:92-108`, `src/qbm/pgsql/error.cpp:145-156`,
-`src/qbm/pgsql/commands.h:1629-1647,2055-2057`).
+`src/qbm/pgsql/commands.h:1634-1652,2069-2071`).
 
 For a queue-based consumer use the dedicated client:
 
@@ -693,7 +693,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3203-3242,3250-3267,4655-4671,5898-5906)_
+_(src/qbm/pgsql/pgsql.h:3301-3331,3339-3356,4748-4764,5999-6007)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -773,7 +773,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6325-6336`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6426-6437`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -952,7 +952,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   stack has returned (the drain, the teardown, its hooks). A callback may OWN the last
   reference (`db->execute(sql, [db](auto &&...) {}, qb::pg::discard_error)`): told from
   the loop, it ends in the same pass, after the pass's other handlers, before what
-  `defer()` queued and before `await()` returns (at once when trivially destructible), as
+  `async::defer` queued and before `await()` returns (at once when trivially destructible), as
   does a hook, a policy, a sink or a source a callback replaces; told inside a call of the
   program's (`disconnect()`, a refused `execute()`, a setter), it is that call's last step:
   touch nothing of the connection after it, chain nothing on it (3.4, Huly QB-1351).
