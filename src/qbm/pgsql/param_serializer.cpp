@@ -26,9 +26,8 @@ ParamSerializer::throw_too_long() const {
                             + " is longer than a PostgreSQL message can say (2 GiB)");
 }
 
-// checked_param_length(...) is the shared length-prefix guard defined in pg_types.h (qb::pg scope,
-// found here via enclosing-namespace lookup) — used at every var-length write so the invariant holds
-// uniformly across the param serializer AND the TypeConverter binary encoders.
+// append_octets() and append_fixed() are the writers the TypeConverter encoders use (type_converter.h): one form of a
+// value on the wire, and one check that its length can be said.
 
 void
 ParamSerializer::add_string_vector(const std::vector<std::string> &values) {
@@ -47,14 +46,8 @@ ParamSerializer::add_string_vector(const std::vector<std::string> &values) {
         // Add the OID type
         param_types_.push_back(25); // text (was oid::text)
 
-        // Write the parameter length (4 bytes)
-        integer len = checked_param_length(value.size());
-        write_integer(params_buffer_, len);
-
-        // Write the string data without terminator
-        if (!value.empty()) {
-            params_buffer_.insert(params_buffer_.end(), value.data(), value.data() + value.size());
-        }
+        // Its length and its bytes, without a terminator
+        append_octets(params_buffer_, value.data(), value.size());
     }
 }
 
@@ -87,120 +80,53 @@ ParamSerializer::write_null() {
 
 void
 ParamSerializer::write_bool(bool value) {
-    // Write length (1 byte)
-    write_integer(params_buffer_, 1);
-
-    // Write value (PostgreSQL boolean is 1 byte)
-    params_buffer_.push_back(value ? 1 : 0);
+    append_fixed(params_buffer_, value);
 }
 
 void
 ParamSerializer::write_smallint(smallint value) {
-    // Write length (2 bytes)
-    write_integer(params_buffer_, 2);
-
-    // Write value (network byte order)
-    smallint    networkValue = qb::endian::to_big_endian(value);
-    const byte *bytes        = reinterpret_cast<const byte *>(&networkValue);
-    params_buffer_.insert(params_buffer_.end(), bytes, bytes + sizeof(smallint));
+    append_fixed(params_buffer_, value);
 }
 
 void
 ParamSerializer::write_integer(integer value) {
-    // Write length (4 bytes)
-    write_integer(params_buffer_, 4);
-
-    // Write value (network byte order)
-    integer     networkValue = qb::endian::to_big_endian(value);
-    const byte *bytes        = reinterpret_cast<const byte *>(&networkValue);
-    params_buffer_.insert(params_buffer_.end(), bytes, bytes + sizeof(integer));
+    append_fixed(params_buffer_, value);
 }
 
 void
 ParamSerializer::write_bigint(bigint value) {
-    // Write length (8 bytes)
-    write_integer(params_buffer_, 8);
-
-    // Use endian utility for 64-bit conversion
-    bigint      networkValue = qb::endian::to_big_endian(value);
-    const byte *bytes        = reinterpret_cast<const byte *>(&networkValue);
-    params_buffer_.insert(params_buffer_.end(), bytes, bytes + sizeof(bigint));
+    append_fixed(params_buffer_, value);
 }
 
 void
 ParamSerializer::write_float(float value) {
-    write_integer(params_buffer_, 4);
-    uint32_t raw;
-    std::memcpy(&raw, &value, sizeof(float));
-    uint32_t    be    = qb::endian::to_big_endian(raw);
-    const byte *bytes = reinterpret_cast<const byte *>(&be);
-    params_buffer_.insert(params_buffer_.end(), bytes, bytes + sizeof(float));
+    append_fixed(params_buffer_, value);
 }
 
 void
 ParamSerializer::write_double(double value) {
-    write_integer(params_buffer_, 8);
-    uint64_t raw;
-    std::memcpy(&raw, &value, sizeof(double));
-    uint64_t    be    = qb::endian::to_big_endian(raw);
-    const byte *bytes = reinterpret_cast<const byte *>(&be);
-    params_buffer_.insert(params_buffer_.end(), bytes, bytes + sizeof(double));
+    append_fixed(params_buffer_, value);
 }
 
+// A text goes as its length and its bytes, without a null terminator.
 void
 ParamSerializer::write_string(const std::string &value) {
-    // PostgreSQL binary format: length (int32) + raw bytes (NO null terminators)
-
-    // 1. Write the 4-byte length
-    integer len = checked_param_length(value.size());
-    write_integer(params_buffer_, len);
-
-    // 2. Write the raw data WITHOUT null terminator
-    if (!value.empty()) {
-        // Use data() + size() to avoid any potential null terminators
-        params_buffer_.insert(params_buffer_.end(), value.data(), value.data() + value.size());
-    }
+    append_octets(params_buffer_, value.data(), value.size());
 }
 
 void
 ParamSerializer::write_string_view(std::string_view value) {
-    // PostgreSQL binary format: length (int32) + raw bytes (NO null terminators)
-
-    // 1. Write the 4-byte length
-    integer len = checked_param_length(value.size());
-    write_integer(params_buffer_, len);
-
-    // 2. Write the raw data WITHOUT null terminator
-    if (!value.empty()) {
-        // String views have no null terminators by design
-        params_buffer_.insert(params_buffer_.end(), value.data(), value.data() + value.size());
-    }
+    append_octets(params_buffer_, value.data(), value.size());
 }
 
 void
 ParamSerializer::write_cstring(const char *value) {
-    // Get length WITHOUT null terminator
-    size_t len = strlen(value);
-
-    // PostgreSQL binary format: length (int32) + raw bytes (NO null terminators)
-
-    // 1. Write the 4-byte length
-    write_integer(params_buffer_, checked_param_length(len));
-
-    // 2. Write the raw data WITHOUT null terminator
-    if (len > 0) {
-        // Copy exactly len bytes (excluding the null terminator)
-        params_buffer_.insert(params_buffer_.end(), value, value + len);
-    }
+    append_octets(params_buffer_, value, std::strlen(value));
 }
 
 void
 ParamSerializer::write_byte_array(const byte *data, size_t size) {
-    // Write length
-    write_integer(params_buffer_, checked_param_length(size));
-
-    // Write byte array data
-    params_buffer_.insert(params_buffer_.end(), data, data + size);
+    append_octets(params_buffer_, data, size);
 }
 
 } // namespace qb::pg::detail

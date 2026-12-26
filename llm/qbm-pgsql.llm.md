@@ -478,11 +478,11 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:464-589; src/qbm/pgsql/type_converter.cpp:918-991,1124-1147; src/qbm/pgsql/type_converter.h:1933-1977 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:464-589; src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1962-2006 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
-<!-- src: src/qbm/pgsql/type_converter.cpp:441-459 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:425-443 -->
 
 Binary JSON/JSONB decoding preserves JSON structure: `[[1,2]]` remains an array
 of arrays. A pair-shaped array is never inferred to be an object.
@@ -536,7 +536,8 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
 - Unmapped C++ types **fail to compile** for both `type_mapping` (`static_assert`)
   and `TypeConverter` (`static_assert`) — the generic OID-705 (unknown) fallback
   was removed. Add a `type_mapping<>` specialization (and `TypeConverter`
-  `from_binary`/`to_binary`) for any new type.
+  `from_binary`/`to_binary`) for any new type. `to_binary` appends the int32 length,
+  then the value; the buffer it is given for a parameter is empty.
 
 ### 3.7 Statement timeout
 
@@ -606,7 +607,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 8,000 or more fail locally before SQL is queued. The failure is `error::client_error`
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
-(`src/qbm/pgsql/pg_notify_sql.cpp:80-91`, `src/qbm/pgsql/error.cpp:145-156`,
+(`src/qbm/pgsql/pg_notify_sql.cpp:92-108`, `src/qbm/pgsql/error.cpp:145-156`,
 `src/qbm/pgsql/commands.h:1629-1647,2055-2057`).
 
 For a queue-based consumer use the dedicated client:

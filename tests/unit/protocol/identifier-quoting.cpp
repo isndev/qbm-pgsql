@@ -36,9 +36,15 @@
 
 #include <gtest/gtest.h>
 #include <string>
+#include <qbm/pgsql/pg_notify_sql.h>
 #include <qbm/pgsql/queries.h>
 
+using qb::pg::detail::build_listen_sql;
+using qb::pg::detail::build_notify_sql;
+using qb::pg::detail::build_unlisten_sql;
 using qb::pg::detail::pg_quote_identifier;
+using qb::pg::detail::quote_notify_identifier;
+using qb::pg::detail::quote_notify_string_literal;
 
 namespace {
 
@@ -120,4 +126,24 @@ TEST(PgQuoteIdentifier, EveryByteValueSurvivesQuoting) {
         ASSERT_TRUE(is_single_quoted_identifier(quoted)) << "byte 0x" << std::hex << c << " broke the quoting";
         EXPECT_EQ(quoted.size(), c == '"' ? 4u : 3u) << "byte 0x" << std::hex << c << " produced an unexpected length";
     }
+}
+
+// LISTEN, UNLISTEN and NOTIFY take no parameters: the channel and the payload are written in the statement too.
+TEST(NotifyStatements, TheChannelIsOneIdentifier) {
+    EXPECT_EQ(build_listen_sql("jobs"), R"(LISTEN "jobs")");
+    EXPECT_EQ(build_unlisten_sql(R"(a"b)"), R"(UNLISTEN "a""b")");
+    EXPECT_EQ(build_notify_sql(R"("";drop")", ""), R"(NOTIFY """"";drop""")");
+    for (int c = 0; c < 256; ++c) {
+        const std::string in = std::string("a") + static_cast<char>(c) + "b";
+        EXPECT_EQ(quote_notify_identifier(in), pg_quote_identifier(in)) << "byte 0x" << std::hex << c;
+    }
+}
+
+TEST(NotifyStatements, ThePayloadNeverEndsItsOwnQuotes) {
+    EXPECT_EQ(build_notify_sql("jobs", "id=42"), R"(NOTIFY "jobs", $qb_notify$id=42$qb_notify$)");
+    // The first delimiter in the payload, across its end, and the second one too.
+    EXPECT_EQ(quote_notify_string_literal("a$qb_notify$b"), "$qb_notify_1$a$qb_notify$b$qb_notify_1$");
+    EXPECT_EQ(quote_notify_string_literal("abc$qb_notify"), "$qb_notify_1$abc$qb_notify$qb_notify_1$");
+    EXPECT_EQ(build_notify_sql("jobs", "$qb_notify$abc$qb_notify_1"), R"(NOTIFY "jobs", $qb_notify_2$$qb_notify$abc$qb_notify_1$qb_notify_2$)");
+    EXPECT_EQ(quote_notify_string_literal(""), "$qb_notify$$qb_notify$");
 }

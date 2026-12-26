@@ -14,38 +14,50 @@
 
 namespace qb::pg::detail {
 
+namespace {
+
+void
+append_identifier(std::string &sql, std::string_view ident) {
+    sql.push_back('"');
+    for (auto quote = ident.find('"'); quote != std::string_view::npos; quote = ident.find('"')) {
+        sql.append(ident.substr(0, quote)).append("\"\"");
+        ident.remove_prefix(quote + 1);
+    }
+    sql.append(ident).push_back('"');
+}
+
+void
+append_string_literal(std::string &sql, std::string_view s) {
+    // Dollar-quoted content is literal even when a multibyte character ends in
+    // the byte value of a backslash. Check the completed literal: a payload
+    // ending in "$qb_notify" would otherwise borrow the closing '$' and end early.
+    std::string       delimiter = "$qb_notify$";
+    const std::size_t at        = sql.size();
+    for (std::size_t suffix = 1;; ++suffix) {
+        sql.resize(at);
+        sql.reserve(at + s.size() + 2 * delimiter.size());
+        sql.append(delimiter).append(s).append(delimiter);
+        if (sql.find(delimiter, at + delimiter.size()) == at + delimiter.size() + s.size())
+            return;
+        delimiter = "$qb_notify_" + std::to_string(suffix) + "$";
+    }
+}
+
+} // namespace
+
 std::string
 quote_notify_identifier(std::string_view ident) {
     std::string out;
     out.reserve(ident.size() + 2);
-    out.push_back('"');
-    for (char c : ident) {
-        if (c == '"')
-            out.append("\"\"");
-        else
-            out.push_back(c);
-    }
-    out.push_back('"');
+    append_identifier(out, ident);
     return out;
 }
 
 std::string
 quote_notify_string_literal(std::string_view s) {
-    // Dollar-quoted content is literal even when a multibyte character ends in
-    // the byte value of a backslash. Check the completed literal: a payload
-    // ending in "$qb_notify" would otherwise borrow the closing '$' and end early.
-    std::string delimiter = "$qb_notify$";
     std::string out;
-    for (std::size_t suffix = 1;; ++suffix) {
-        out.clear();
-        out.reserve(s.size() + 2 * delimiter.size());
-        out.append(delimiter);
-        out.append(s.data(), s.size());
-        out.append(delimiter);
-        if (out.find(delimiter, delimiter.size()) == delimiter.size() + s.size())
-            return out;
-        delimiter = "$qb_notify_" + std::to_string(suffix) + "$";
-    }
+    append_string_literal(out, s);
+    return out;
 }
 
 namespace {
@@ -84,9 +96,14 @@ build_notify_sql(std::string_view channel, std::string_view payload) {
         throw error::client_error{"NOTIFY payload exceeds maximum length"};
     refuse_null_byte(channel, "the NOTIFY channel name");
     refuse_null_byte(payload, "the NOTIFY payload");
-    std::string sql = std::string("NOTIFY ") + quote_notify_identifier(channel);
-    if (!payload.empty())
-        sql.append(", ").append(quote_notify_string_literal(payload));
+    std::string sql;
+    sql.reserve(channel.size() + payload.size() + 33); // the words, the quotes and the two delimiters
+    sql.append("NOTIFY ");
+    append_identifier(sql, channel);
+    if (!payload.empty()) {
+        sql.append(", ");
+        append_string_literal(sql, payload);
+    }
     return sql;
 }
 

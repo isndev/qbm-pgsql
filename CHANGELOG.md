@@ -145,6 +145,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   now return the vector itself and leave the serializer without it. On any other they return a `const &`, as before. The
   `-Wstringop-overread` that g++ 13 reported on that copy is gone.
 
+- **A parameter is written where it is sent (Huly QB-1336).** The value of each parameter, and each element of an array,
+  went through a buffer of its own, which was then copied. The module's types now write into the statement's buffer. On
+  an Apple M-series, encoding five scalars takes 485 instructions against 5528 in 3.3.0, and an array of 1000 `int4`
+  takes 2615 against 1.13 million. The bytes sent are the same. `NOTIFY` builds its statement in one string. A
+  `TypeConverter` a program writes for a type of its own is still given an empty buffer.
+
 - **Move exception specifications reflect the stored types (Huly QB-1284).** The move constructor of
   `detail::PreparedStorage` can throw if construction of its empty list fails. Its move assignment stays `noexcept`.
   The move constructor and move assignment of `detail::pg_awaiter<T, Operation>` follow `Operation`. The statement

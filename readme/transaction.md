@@ -736,7 +736,7 @@ The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local 
 `code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds
 a null byte is refused the same way, by its name and the byte's place; so is the channel of a `listen` or an `unlisten`.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2055-2057 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2055-2057 -->
 
 ```cpp
 // Callback

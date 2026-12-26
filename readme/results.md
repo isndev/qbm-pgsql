@@ -361,7 +361,7 @@ the exact-text guarantee above applies to JSON/JSONB element content and to pres
 A date is written from its own value, not through `qb::wall_time`, and every one PostgreSQL holds has the text a text-format
 column gives it in a session in UTC: its year with as many digits as it has (`9999-12-31`, `10000-01-01`), ` BC` at the end
 before the year 1 (`0044-03-15 BC`), `infinity` and `-infinity`. Times and timestamps omit trailing fractional zeros
-(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:154-172,343-355,407-409,1181-1189,1244-1246 -->
+(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:150-168,339-351,391-393,1141-1149,1204-1206 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---

@@ -79,11 +79,7 @@ namespace qb::pg::detail {
 void
 TypeConverter<qb::uuid>::to_binary(const qb::uuid &value, std::vector<byte> &buffer) {
     // PostgreSQL UUID binary format: 4-byte length prefix (16) + 16 raw bytes
-    write_integer(buffer, 16);
-    const auto &uuid_bytes = value.as_bytes();
-    for (size_t i = 0; i < 16; ++i) {
-        buffer.push_back(static_cast<byte>(uuid_bytes[i]));
-    }
+    append_octets(buffer, value.as_bytes().data(), value.as_bytes().size());
 }
 
 qb::uuid
@@ -370,18 +366,6 @@ append_timestamp(std::string &out, std::int64_t pg_usecs, bool with_zone, bool t
     append_instant(out, secs + pg_epoch_usecs / 1000000, micros, with_zone, trim);
 }
 
-/// Append a value the wire gives its length: the length, then the octets of @p value, in one insertion.
-template <typename Integer>
-void
-append_sized(std::vector<byte> &buffer, Integer value) {
-    const integer length  = qb::endian::to_big_endian(static_cast<integer>(sizeof(value)));
-    const Integer network = qb::endian::to_big_endian(value);
-    byte          wire[sizeof(length) + sizeof(network)];
-    std::memcpy(wire, &length, sizeof(length));
-    std::memcpy(wire + sizeof(length), &network, sizeof(network));
-    buffer.insert(buffer.end(), wire, wire + sizeof(wire));
-}
-
 [[noreturn]] QB_NOINLINE void
 throw_no_pg_timestamp(const qb::wall_time &value) {
     throw error::client_error("qb::wall_time " + TypeConverter<qb::wall_time>::to_text(value)
@@ -434,7 +418,7 @@ TypeConverter<qb::wall_time>::to_binary(const qb::wall_time &value, std::vector<
     const int64_t unix_usecs = qb::unix_micros(value);
     if (unix_usecs < first_wall_usecs)
         throw_no_pg_timestamp(value);
-    append_sized(buffer, unix_usecs - pg_epoch_usecs);
+    append_fixed(buffer, static_cast<bigint>(unix_usecs - pg_epoch_usecs));
 }
 
 std::string
@@ -534,16 +518,8 @@ TypeConverter<qb::wall_time>::from_text(const std::string &text) {
 void
 TypeConverter<qb::json>::to_binary(const qb::json &value, std::vector<byte> &buffer) {
     // For JSON format, we just store the JSON as a text representation
-    std::string json_str = value.dump();
-
-    // PostgreSQL JSON binary format is simply the JSON text
-    buffer.reserve(4 + json_str.size());
-
-    // 1. Write length of JSON string
-    write_integer(buffer, checked_param_length(json_str.size()));
-
-    // 2. Write JSON content as string
-    buffer.insert(buffer.end(), json_str.begin(), json_str.end());
+    const std::string json_str = value.dump();
+    append_octets(buffer, json_str.data(), json_str.size());
 }
 
 TypeConverter<qb::json>::value_type
@@ -805,11 +781,9 @@ void
 TypeConverter<qb::jsonb>::to_binary(const qb::jsonb &value, std::vector<byte> &buffer) {
     // ParamSerializer expects typbinary layout: Int32 byte length of payload,
     // then jsonb_recv payload: version 1 + UTF-8 JSON text (see jsonb_send/recv).
-    std::string json_str = value.dump();
-    buffer.reserve(sizeof(integer) + 1 + json_str.size());
-    // +1 for the jsonb version byte; guard the full payload length against the int32 wire prefix.
-    write_integer(buffer, checked_param_length(1 + json_str.size()));
-    buffer.push_back(static_cast<byte>(1));
+    const std::string json_str = value.dump();
+    append_length(buffer, 1 + json_str.size()); // the version byte is of the payload
+    buffer.push_back(1);
     buffer.insert(buffer.end(), json_str.begin(), json_str.end());
 }
 
@@ -859,16 +833,7 @@ TypeConverter<qb::jsonb>::from_text(const std::string &text) {
 void
 TypeConverter<std::string>::to_binary(const value_type &value, std::vector<byte> &buffer) {
     // Bind framing for a text value: [int32 byte-length][raw bytes], no NUL terminator.
-    integer len = checked_param_length(value.size());
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(len);
-    memcpy(dest, &nbo, sizeof(integer));
-
-    // Write raw data (without null terminator)
-    if (!value.empty()) {
-        buffer.insert(buffer.end(), reinterpret_cast<const byte *>(value.data()), reinterpret_cast<const byte *>(value.data() + value.size()));
-    }
+    append_octets(buffer, value.data(), value.size());
 }
 
 TypeConverter<std::string>::value_type
@@ -1112,12 +1077,7 @@ TypeConverter<numeric>::to_binary(const value_type &num, std::vector<byte> &buff
     // ExecuteQuery). The previous implementation sent the decimal text bytes,
     // which PostgreSQL then mis-parsed as binary.
     const std::vector<byte> body = encode_pg_numeric(num.str());
-    const integer           len  = checked_param_length(body.size());
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(len);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    buffer.insert(buffer.end(), body.begin(), body.end());
+    append_octets(buffer, body.data(), body.size());
 }
 
 TypeConverter<numeric>::value_type
@@ -1166,7 +1126,7 @@ TypeConverter<qb::date>::to_binary(const value_type &d, std::vector<byte> &buffe
     const std::int64_t pg_days = d.days_since_epoch() - DAYS_1970_TO_2000;
     if (pg_days <= PG_MINUS_INFINITY)
         throw_no_pg_date(d);
-    append_sized(buffer, static_cast<std::int32_t>(pg_days));
+    append_fixed(buffer, static_cast<integer>(pg_days));
 }
 
 std::string
@@ -1267,13 +1227,7 @@ append_pg_date(std::string &out, std::span<const byte> buffer) {
 
 void
 TypeConverter<qb::time_of_day>::to_binary(const value_type &t, std::vector<byte> &buffer) {
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(8);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    int64_t     net_micros = qb::endian::to_big_endian(static_cast<int64_t>(t.since_midnight().count()));
-    const byte *bytes      = reinterpret_cast<const byte *>(&net_micros);
-    buffer.insert(buffer.end(), bytes, bytes + sizeof(int64_t));
+    append_fixed(buffer, static_cast<bigint>(t.since_midnight().count()));
 }
 
 TypeConverter<qb::time_of_day>::value_type
@@ -1300,16 +1254,11 @@ TypeConverter<qb::time_of_day_tz>::to_binary(const value_type &z, std::vector<by
     // east+ -> west+ wire, an int32: an offset it does not hold has no other to be sent as.
     if (!std::in_range<std::int32_t>(z.offset.count()) || !std::in_range<std::int32_t>(-z.offset.count()))
         throw error::client_error("a UTC offset of " + std::to_string(z.offset.count()) + " seconds is outside what a PostgreSQL timetz holds");
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(12);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    int64_t     net_micros = qb::endian::to_big_endian(static_cast<int64_t>(z.tod.since_midnight().count()));
-    const byte *b1         = reinterpret_cast<const byte *>(&net_micros);
-    buffer.insert(buffer.end(), b1, b1 + sizeof(int64_t));
-    int32_t     net_offset = qb::endian::to_big_endian(static_cast<int32_t>(-z.offset.count()));
-    const byte *b2         = reinterpret_cast<const byte *>(&net_offset);
-    buffer.insert(buffer.end(), b2, b2 + sizeof(int32_t));
+    const auto  net_micros = pg_fixed(static_cast<bigint>(z.tod.since_midnight().count()));
+    const auto  net_offset = pg_fixed(static_cast<integer>(-z.offset.count()));
+    byte *const to         = append_field(buffer, sizeof(net_micros) + sizeof(net_offset));
+    std::memcpy(to, &net_micros, sizeof(net_micros));
+    std::memcpy(to + sizeof(net_micros), &net_offset, sizeof(net_offset));
 }
 
 TypeConverter<qb::time_of_day_tz>::value_type
@@ -1374,20 +1323,19 @@ append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone) {
 // ============================================================================
 
 void
+append_pg_interval_field(std::vector<byte> &buffer, std::int64_t micros, std::int32_t days, std::int32_t months) {
+    const auto  net_micros = pg_fixed(static_cast<bigint>(micros));
+    const auto  net_days   = pg_fixed(static_cast<integer>(days));
+    const auto  net_months = pg_fixed(static_cast<integer>(months));
+    byte *const to         = append_field(buffer, sizeof(net_micros) + sizeof(net_days) + sizeof(net_months));
+    std::memcpy(to, &net_micros, sizeof(net_micros));
+    std::memcpy(to + sizeof(net_micros), &net_days, sizeof(net_days));
+    std::memcpy(to + sizeof(net_micros) + sizeof(net_days), &net_months, sizeof(net_months));
+}
+
+void
 TypeConverter<qb::calendar_interval>::to_binary(const value_type &iv, std::vector<byte> &buffer) {
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(16);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    int64_t     net_micros = qb::endian::to_big_endian(static_cast<int64_t>(iv.micros.count()));
-    const byte *b          = reinterpret_cast<const byte *>(&net_micros);
-    buffer.insert(buffer.end(), b, b + sizeof(int64_t));
-    int32_t net_days = qb::endian::to_big_endian(iv.days);
-    b                = reinterpret_cast<const byte *>(&net_days);
-    buffer.insert(buffer.end(), b, b + sizeof(int32_t));
-    int32_t net_months = qb::endian::to_big_endian(iv.months);
-    b                  = reinterpret_cast<const byte *>(&net_months);
-    buffer.insert(buffer.end(), b, b + sizeof(int32_t));
+    append_pg_interval_field(buffer, iv.micros.count(), iv.days, iv.months);
 }
 
 TypeConverter<qb::calendar_interval>::value_type
@@ -1585,13 +1533,7 @@ TypeConverter<qb::calendar_interval>::from_text(const std::string &text) {
 
 void
 TypeConverter<std::vector<std::byte>>::to_binary(const value_type &v, std::vector<byte> &buffer) {
-    const integer len = checked_param_length(v.size());
-    buffer.resize(buffer.size() + sizeof(integer));
-    byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-    integer nbo  = qb::endian::to_big_endian(len);
-    std::memcpy(dest, &nbo, sizeof(integer));
-    for (std::byte b : v)
-        buffer.push_back(static_cast<byte>(b));
+    append_octets(buffer, v.data(), v.size());
 }
 
 TypeConverter<std::vector<std::byte>>::value_type

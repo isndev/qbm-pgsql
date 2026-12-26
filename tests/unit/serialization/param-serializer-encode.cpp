@@ -29,7 +29,10 @@
  * @ingroup Pgsql
  */
 
+#include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -46,8 +49,44 @@
 #include <qbm/pgsql/pgsql.h>
 #include "../../shared/pg_test_main.h"
 
+namespace param_serializer_encode_test {
+
+/// A type of a program's own, whose converter takes the buffer it is given for the whole of the value.
+struct celsius {
+    double degrees{};
+};
+
+} // namespace param_serializer_encode_test
+
+namespace qb::pg::detail {
+
+template <>
+struct type_mapping<param_serializer_encode_test::celsius> {
+    static constexpr integer type_oid = 701; // float8
+};
+
+template <>
+struct TypeConverter<param_serializer_encode_test::celsius> {
+    using value_type = param_serializer_encode_test::celsius;
+    static integer
+    get_oid() {
+        return 701;
+    }
+    static void
+    to_binary(const value_type &value, std::vector<byte> &buffer) {
+        const integer       length = qb::endian::to_big_endian(static_cast<integer>(sizeof(double)));
+        const std::uint64_t bits   = qb::endian::to_big_endian(std::bit_cast<std::uint64_t>(value.degrees));
+        buffer.resize(sizeof(length) + sizeof(bits));
+        std::memcpy(buffer.data(), &length, sizeof(length));
+        std::memcpy(buffer.data() + sizeof(length), &bits, sizeof(bits));
+    }
+};
+
+} // namespace qb::pg::detail
+
 using namespace qb::pg;
 using namespace qb::pg::detail;
+using param_serializer_encode_test::celsius;
 using qb::pg::test::hex_to_bytes;
 using qb::pg::test::gt::numeric::Case;
 
@@ -742,6 +781,99 @@ TEST_F(ParamSerializerTest, JsonbEncodesVersionByteAndParsableContent) {
         }
     }
     EXPECT_TRUE(saw_id);
+}
+
+// ===========================================================================
+// One buffer for a whole statement (Huly QB-1336): an encoder of the module
+// appends to what the buffer holds, and a program's converter is given an empty one.
+// ===========================================================================
+
+namespace {
+
+template <typename T>
+void
+expect_appended(const T &value, const char *what) {
+    std::vector<byte> alone;
+    TypeConverter<T>::to_binary(value, alone);
+    ASSERT_GE(alone.size(), sizeof(integer)) << what;
+    const auto length = read_be<integer>(alone, 0);
+    EXPECT_EQ(length < 0 ? 0u : static_cast<std::size_t>(length), alone.size() - sizeof(integer)) << what;
+
+    std::vector<byte> behind{'q', 'b', '!'};
+    TypeConverter<T>::to_binary(value, behind);
+    EXPECT_EQ(read_str(behind, 0, 3), "qb!") << what;
+    EXPECT_EQ(read_str(behind, 3, behind.size() - 3), read_str(alone, 0, alone.size())) << what;
+}
+
+} // namespace
+
+TEST(OneBufferForAStatement, EveryEncoderAppendsBehindWhatTheBufferHolds) {
+    using namespace std::chrono_literals;
+    expect_appended(true, "bool");
+    expect_appended(smallint{-2}, "smallint");
+    expect_appended(integer{-3}, "integer");
+    expect_appended(bigint{-4}, "bigint");
+    expect_appended(other_long{-5}, "the other long");
+    expect_appended(1.5F, "float");
+    expect_appended(-2.5, "double");
+    expect_appended(std::string("text"), "string");
+    expect_appended(std::string(), "empty string");
+    expect_appended(std::string_view("view"), "string_view");
+    expect_appended(std::string_view(), "empty string_view");
+    expect_appended(bytea{'\0', '\xFF'}, "bytea");
+    expect_appended(std::vector<std::byte>{std::byte{0}, std::byte{0xFF}}, "vector of std::byte");
+    expect_appended(TypeConverter<qb::uuid>::from_text("00112233-4455-6677-8899-aabbccddeeff"), "uuid");
+    expect_appended(qb::wall_time{std::chrono::seconds{1'700'000'000}}, "wall_time");
+    expect_appended(TypeConverter<qb::date>::from_text("2026-12-26"), "date");
+    expect_appended(TypeConverter<qb::time_of_day>::from_text("12:34:56.789"), "time_of_day");
+    expect_appended(TypeConverter<qb::time_of_day_tz>::from_text("12:34:56+02"), "time_of_day_tz");
+    expect_appended(qb::calendar_interval{14, 3, 5us}, "calendar_interval");
+    expect_appended(90s, "duration");
+    expect_appended(TypeConverter<numeric>::from_text("-1234.5600"), "numeric");
+    expect_appended(qb::json{{"a", 1}}, "json");
+    expect_appended(qb::jsonb{{"a", 1}}, "jsonb");
+    expect_appended(std::optional<integer>{7}, "optional");
+    expect_appended(std::optional<integer>{}, "optional without a value");
+    expect_appended(std::vector<integer>{1, 2, 3}, "array");
+    expect_appended(std::vector<integer>{}, "empty array");
+    expect_appended(std::vector<bool>{true, false}, "array of booleans");
+    expect_appended(std::vector<std::string>{"a", "", "c"}, "array of texts");
+    expect_appended(std::vector<std::optional<integer>>{1, std::nullopt, 3}, "array with a NULL");
+    expect_appended(std::vector<std::optional<std::string>>{"a", std::nullopt}, "array of texts with a NULL");
+}
+
+TEST(OneBufferForAStatement, NullElementsTakeTheirLengthAlone) {
+    ParamSerializer both;
+    both.add_param(std::vector<std::optional<smallint>>{std::nullopt, smallint{0x0102}, std::nullopt});
+    both.add_param(std::vector<std::optional<std::string>>{std::nullopt, "ab", std::nullopt});
+    const auto &wire = both.params_buffer();
+    EXPECT_EQ(both.param_types(), (std::vector<integer>{1005, 1009}));
+    EXPECT_EQ(wire, hex_to_bytes("00000022" // the length: five words, two NULL, one int2
+                                 "0000000100000001000000150000000300000001"
+                                 "ffffffff"
+                                 "000000020102"
+                                 "ffffffff"
+                                 "00000022"
+                                 "0000000100000001000000190000000300000001"
+                                 "ffffffff"
+                                 "000000026162"
+                                 "ffffffff"));
+}
+
+TEST(OneBufferForAStatement, AConverterOfTheProgramIsGivenAnEmptyBuffer) {
+    ParamSerializer statement;
+    statement.serialize_params(integer{1}, celsius{1.5}, std::vector<celsius>{{2.5}, {3.5}}, std::optional<celsius>{celsius{4.5}},
+                               std::optional<celsius>{}, std::string("end"));
+    EXPECT_EQ(statement.param_types(), (std::vector<integer>{23, 701, 1022, 701, 701, 25}));
+    EXPECT_EQ(statement.params_buffer(), hex_to_bytes("0006"
+                                                      "0000000400000001"
+                                                      "000000083ff8000000000000"
+                                                      "0000002c0000000100000000000002bd0000000200000001"
+                                                      "000000084004000000000000"
+                                                      "00000008400c000000000000"
+                                                      "000000084012000000000000"
+                                                      "ffffffff"
+                                                      "00000003656e64"));
 }
 
 // ===========================================================================

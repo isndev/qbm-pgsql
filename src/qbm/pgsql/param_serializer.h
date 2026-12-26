@@ -411,9 +411,7 @@ public:
             }
 
             // 3. Serialize to binary and append to the parameter buffer
-            std::vector<byte> buffer;
-            TypeConverter<value_type>::to_binary(param, buffer);
-            params_buffer_.insert(params_buffer_.end(), buffer.begin(), buffer.end());
+            append_value<value_type>(params_buffer_, param);
         }
     }
 
@@ -446,6 +444,7 @@ public:
 
         constexpr smallint expected_count = sizeof...(Args);
         params_buffer_.reserve(sizeof(smallint) + expected_count * 32);
+        param_types_.reserve(expected_count);
 
         // Reserve space for the count prefix; it will be filled in below.
         params_buffer_.resize(sizeof(smallint));
@@ -617,9 +616,7 @@ private:
         // decode_pg_array). An empty vector yields a valid EMPTY ARRAY ('{}', ndim=1
         // size=0), NOT SQL NULL — binding NULL would be a different value and break
         // `col = ANY($1)` / array_length / cardinality semantics.
-        const std::vector<byte> body = encode_pg_array<element_type>(vector);
-        write_integer(params_buffer_, checked_param_length(body.size()));
-        params_buffer_.insert(params_buffer_.end(), body.begin(), body.end());
+        append_pg_array<element_type>(params_buffer_, vector);
     }
 };
 

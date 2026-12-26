@@ -323,6 +323,66 @@ pg_float_text(Float value, char (&buf)[64]) {
 }
 
 /**
+ * @brief Appends the length of a value to @p buffer and makes room behind it for its @p size bytes.
+ * @details The encoders of a value of a few bytes write it there, in the buffer the statement sends: one growth a value
+ *          (Huly QB-1336). The room is zeroed first, which a long text or bytea would pay for: see append_octets().
+ * @return where the value goes, until the buffer changes again
+ * @throws std::length_error for more bytes than the length can say (2 GiB)
+ */
+inline byte *
+append_field(std::vector<byte> &buffer, std::size_t size) {
+    const integer     length = qb::endian::to_big_endian(checked_param_length(size));
+    const std::size_t at     = buffer.size();
+    buffer.resize(at + sizeof(length) + size);
+    std::memcpy(buffer.data() + at, &length, sizeof(length));
+    return buffer.data() + at + sizeof(length);
+}
+
+/// Appends the length alone, for a value whose @p size bytes are appended next.
+inline void
+append_length(std::vector<byte> &buffer, std::size_t size) {
+    const integer length = qb::endian::to_big_endian(checked_param_length(size));
+    buffer.resize(buffer.size() + sizeof(length));
+    std::memcpy(buffer.data() + buffer.size() - sizeof(length), &length, sizeof(length));
+}
+
+/// Appends @p size bytes as they are, behind their length. @p data may be null for none.
+inline void
+append_octets(std::vector<byte> &buffer, const void *data, std::size_t size) {
+    append_length(buffer, size);
+    if (size)
+        buffer.insert(buffer.end(), static_cast<const byte *>(data), static_cast<const byte *>(data) + size);
+}
+
+/// The types the wire holds in a fixed number of bytes: a boolean, the integers, the floating-point types.
+template <typename T>
+inline constexpr bool is_pg_fixed_v = std::is_same_v<T, bool> || std::is_same_v<T, smallint> || std::is_same_v<mapped_integer_t<T>, integer>
+                                      || std::is_same_v<mapped_integer_t<T>, bigint> || std::is_same_v<T, float> || std::is_same_v<T, double>;
+
+/// A value of those types as the wire has it: one byte, or an integer in network order.
+template <typename T>
+constexpr auto
+pg_fixed(T value) noexcept {
+    static_assert(is_pg_fixed_v<T>);
+    if constexpr (std::is_same_v<T, bool>)
+        return static_cast<byte>(value);
+    else if constexpr (std::is_same_v<T, float>)
+        return qb::endian::to_big_endian(std::bit_cast<std::uint32_t>(value)); // IEEE 754
+    else if constexpr (std::is_same_v<T, double>)
+        return qb::endian::to_big_endian(std::bit_cast<std::uint64_t>(value));
+    else
+        return qb::endian::to_big_endian(static_cast<mapped_integer_t<T>>(value));
+}
+
+/// Appends a value of those types, behind its length.
+template <typename T>
+void
+append_fixed(std::vector<byte> &buffer, T value) {
+    const auto wire = pg_fixed(value);
+    std::memcpy(append_field(buffer, sizeof(wire)), &wire, sizeof(wire));
+}
+
+/**
  * @brief Unified PostgreSQL type conversion system
  *
  * Primary template class providing bidirectional conversion between C++ types
@@ -377,75 +437,14 @@ public:
      */
     static void
     to_binary(const value_type &value, std::vector<byte> &buffer) {
-        if constexpr (std::is_same_v<value_type, std::string> || std::is_same_v<value_type, std::string_view>) {
-            // Write length
-            integer len = checked_param_length(value.size());
-            write_integer(buffer, len);
-
-            // Write raw data (without null terminator)
-            if (!value.empty()) {
-                buffer.insert(buffer.end(), reinterpret_cast<const byte *>(value.data()),
-                              reinterpret_cast<const byte *>(value.data() + value.size()));
-            }
-        } else if constexpr (std::is_same_v<value_type, bool>) {
-            // PostgreSQL boolean: length (1) + value (0/1)
-            write_integer(buffer, 1);
-            buffer.push_back(value ? 1 : 0);
-        } else if constexpr (std::is_same_v<value_type, smallint>) {
-            // PostgreSQL smallint: length (2) + network value
-            write_integer(buffer, 2);
-            smallint    netval = qb::endian::to_big_endian(value);
-            const byte *bytes  = reinterpret_cast<const byte *>(&netval);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(smallint));
-        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, integer>) {
-            // PostgreSQL integer: length (4) + network value
-            write_integer(buffer, 4);
-            integer     netval = qb::endian::to_big_endian(value);
-            const byte *bytes  = reinterpret_cast<const byte *>(&netval);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(integer));
-        } else if constexpr (std::is_same_v<mapped_integer_t<value_type>, bigint>) {
-            // PostgreSQL bigint: length (8) + network value (manual swap)
-            write_integer(buffer, 8);
-
-            bigint      networkValue = qb::endian::to_big_endian(value);
-            const byte *bytes        = reinterpret_cast<const byte *>(&networkValue);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(bigint));
-        } else if constexpr (std::is_same_v<value_type, float>) {
-            // PostgreSQL float4: length (4) + big-endian IEEE 754
-            write_integer(buffer, 4);
-            uint32_t raw;
-            std::memcpy(&raw, &value, sizeof(float));
-            uint32_t    be    = qb::endian::to_big_endian(raw);
-            const byte *bytes = reinterpret_cast<const byte *>(&be);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(float));
-        } else if constexpr (std::is_same_v<value_type, double>) {
-            // PostgreSQL float8: length (8) + big-endian IEEE 754
-            write_integer(buffer, 8);
-            uint64_t raw;
-            std::memcpy(&raw, &value, sizeof(double));
-            uint64_t    be    = qb::endian::to_big_endian(raw);
-            const byte *bytes = reinterpret_cast<const byte *>(&be);
-            buffer.insert(buffer.end(), bytes, bytes + sizeof(double));
-        } else if constexpr (std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
-            // PostgreSQL bytea: length + raw bytes
-            integer len = checked_param_length(value.size());
-            write_integer(buffer, len);
-
-            if (!value.empty()) {
-                buffer.insert(buffer.end(), value.begin(), value.end());
-            }
+        if constexpr (is_pg_fixed_v<value_type>) {
+            append_fixed(buffer, value);
+        } else if constexpr (std::is_same_v<value_type, std::string> || std::is_same_v<value_type, std::string_view>
+                             || std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
+            // A text goes without a null terminator
+            append_octets(buffer, value.data(), value.size());
         } else if constexpr (std::is_same_v<value_type, qb::uuid>) {
-            // PostgreSQL UUID: length (16) + 16 bytes in network byte order
-            write_integer(buffer, 16);
-
-            // Convert UUID to byte array (ensuring network byte order if needed)
-            std::array<byte, 16> bytes;
-            const auto          &uuid_bytes = value.as_bytes();
-            for (size_t i = 0; i < uuid_bytes.size(); ++i) {
-                bytes[i] = static_cast<byte>(uuid_bytes[i]);
-            }
-
-            buffer.insert(buffer.end(), bytes.begin(), bytes.end());
+            append_octets(buffer, value.as_bytes().data(), value.as_bytes().size());
         } else if constexpr (std::is_same_v<value_type, qb::wall_time>) {
             // A qualified qb::wall_time: the converter of the plain type has the one form.
             TypeConverter<value_type>::to_binary(value, buffer);
@@ -1116,6 +1115,9 @@ private:
 // P2-2: Additional PostgreSQL type specializations
 // ============================================================================
 
+/// Appends an INTERVAL behind its length: the microseconds, the days, the months.
+void append_pg_interval_field(std::vector<byte> &buffer, std::int64_t micros, std::int32_t days, std::int32_t months);
+
 /// The parameter spelling also works for spans of seconds outside the range of the wire's microseconds.
 inline std::optional<std::int64_t>
 interval_seconds(std::string_view text) noexcept {
@@ -1155,22 +1157,7 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         const auto micros = checked_duration_cast<std::chrono::microseconds>(value, [] {
             return std::string("a span of more microseconds than an int64 counts, about 292 277 years, is no PostgreSQL interval");
         });
-        // Write total length (16 bytes for interval)
-        buffer.resize(buffer.size() + sizeof(integer));
-        byte   *dest = &buffer[buffer.size() - sizeof(integer)];
-        integer nbo  = qb::endian::to_big_endian(16);
-        memcpy(dest, &nbo, sizeof(integer));
-        int64_t     count     = micros.count();
-        int64_t     net_count = qb::endian::to_big_endian(count);
-        const byte *bytes     = reinterpret_cast<const byte *>(&net_count);
-        buffer.insert(buffer.end(), bytes, bytes + sizeof(int64_t));
-
-        // Days = 0
-        int32_t zero     = 0;
-        int32_t net_zero = qb::endian::to_big_endian(zero);
-        bytes            = reinterpret_cast<const byte *>(&net_zero);
-        buffer.insert(buffer.end(), bytes, bytes + sizeof(int32_t));
-        buffer.insert(buffer.end(), bytes, bytes + sizeof(int32_t)); // months = 0
+        append_pg_interval_field(buffer, micros.count(), 0, 0);
     }
 
     static std::string
@@ -1542,6 +1529,31 @@ inline constexpr bool is_duration_v = false;
 template <typename Rep, typename Period>
 inline constexpr bool is_duration_v<std::chrono::duration<Rep, Period>> = true;
 
+/// True for the types the module encodes itself: each of its encoders appends, whatever the buffer holds before. The converter a
+/// program writes for a type of its own is always given an empty buffer, as it was before the module's own went without one.
+template <typename T>
+inline constexpr bool appends_in_place_v =
+    is_pg_fixed_v<T> || is_pg_array_v<T> || is_duration_v<T> || std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view>
+    || std::is_same_v<T, bytea> || std::is_same_v<T, std::vector<byte>> || std::is_same_v<T, std::vector<std::byte>>
+    || std::is_same_v<T, qb::uuid> || std::is_same_v<T, qb::wall_time> || std::is_same_v<T, qb::date> || std::is_same_v<T, qb::time_of_day>
+    || std::is_same_v<T, qb::time_of_day_tz> || std::is_same_v<T, qb::calendar_interval> || std::is_same_v<T, numeric>
+    || std::is_same_v<T, qb::json> || std::is_same_v<T, qb::jsonb>;
+template <typename T>
+inline constexpr bool appends_in_place_v<std::optional<T>> = appends_in_place_v<T>;
+
+/// Appends a value as its converter encodes it, its length first.
+template <typename T>
+void
+append_value(std::vector<byte> &buffer, const T &value) {
+    if constexpr (appends_in_place_v<T>) {
+        TypeConverter<T>::to_binary(value, buffer);
+    } else {
+        std::vector<byte> field;
+        TypeConverter<T>::to_binary(value, field);
+        buffer.insert(buffer.end(), field.begin(), field.end());
+    }
+}
+
 /**
  * @brief The types of column whose binary value a @p T is read from; empty when a T reads any column.
  *
@@ -1734,60 +1746,77 @@ decode_pg_array(std::span<const byte> buffer) {
 }
 
 /**
- * @brief Encode a std::vector<Elem> into PostgreSQL binary array value bytes (no
- *        length prefix). Inverse of decode_pg_array. The real parameter path uses
- *        ParamSerializer::add_vector(); this mirrors it so the converter is also
- *        correct if used directly (and lets ParamSerializer ODR-use to_binary).
+ * @brief Append a std::vector<Elem> to @p buffer as a PostgreSQL binary array, its length first. The inverse of
+ *        decode_pg_array, for a parameter (`ParamSerializer`) and for the converters below.
  *        An `Elem` of `std::optional<T>` writes a NULL element as the -1 length and
  *        raises the has-null flag (Huly QB-109).
  */
 template <typename Elem>
-std::vector<byte>
-encode_pg_array(const std::vector<Elem> &vec) {
+void
+append_pg_array(std::vector<byte> &buffer, const std::vector<Elem> &vec) {
     using traits = pg_array_elem<Elem>;
     using inner  = typename traits::inner;
-    std::vector<byte> buf;
-    // Appended with resize()+memcpy() rather than the insert(end(), p, p + N) used
-    // elsewhere in this file, and that is deliberate -- do not "simplify" it back.
-    // GCC 13 at -O3 inlines the five calls below into one chain over a vector it has
-    // tracked from empty, mis-computes the destination extent of the range-insert's
-    // reallocation, and emits
-    //     error: writing 4 bytes into a region of size 0 [-Werror=stringop-overflow=]
-    // pointing at __builtin_memmove inside std::copy. It is a false positive (insert
-    // grows the vector first), but every test and benchmark target compiles with
-    // -Werror under QB_TESTS_WERROR=ON, i.e. on every CI runner, so it is fatal there
-    // and invisible on the maintainer's clang. resize()+memcpy() states the extent
-    // GCC could not infer; the emitted bytes are identical.
-    auto wr32 = [](std::vector<byte> &b, std::int32_t v) {
-        const std::int32_t be = qb::endian::to_big_endian(v);
-        const std::size_t  at = b.size();
-        b.resize(at + sizeof(be));
-        std::memcpy(b.data() + at, &be, sizeof(be));
+    // resize() then memcpy(), as append_field() does, not insert(end(), p, p + N): GCC 13 at -O3 mis-computes the
+    // extent of the range-insert's reallocation over a vector it has tracked from empty, and says so with
+    // -Wstringop-overflow, an error in every test and benchmark target.
+    const auto put = [](byte *to, std::int32_t value) {
+        const std::int32_t be = qb::endian::to_big_endian(value);
+        std::memcpy(to, &be, sizeof(be));
+        return to + sizeof(be);
     };
     bool has_null = false;
     if constexpr (traits::nullable)
         for (const Elem &e : vec)
             has_null = has_null || !e.has_value();
-    wr32(buf, 1);                                     // ndim (1-D)
-    wr32(buf, has_null ? 1 : 0);                      // has-null flags
-    wr32(buf, TypeConverter<inner>::get_oid());       // element OID
-    wr32(buf, static_cast<std::int32_t>(vec.size())); // dimension size
-    wr32(buf, 1);                                     // lower bound
-    for (const Elem &e : vec) {
-        if constexpr (traits::nullable) {
-            if (!e.has_value()) {
-                wr32(buf, -1); // SQL NULL element
-                continue;
-            }
+    const std::size_t at   = buffer.size(); // of the length, known once the elements are written
+    constexpr auto    head = 6 * sizeof(std::int32_t);
+    if constexpr (is_pg_fixed_v<inner>) {
+        using wire = decltype(pg_fixed(inner{}));
+        buffer.resize(at + head + vec.size() * (sizeof(std::int32_t) + sizeof(wire)));
+        byte *to = buffer.data() + at + head;
+        for (const Elem &e : vec) {
+            wire value{};
+            if constexpr (traits::nullable) {
+                if (!e.has_value()) {
+                    to = put(to, -1); // SQL NULL element
+                    continue;
+                }
+                value = pg_fixed(*e);
+            } else
+                value = pg_fixed(static_cast<inner>(e));
+            to = put(to, sizeof(wire));
+            std::memcpy(to, &value, sizeof(value));
+            to += sizeof(value);
         }
-        std::vector<byte> elem; // each scalar to_binary emits [int32 length][value]
-        if constexpr (traits::nullable)
-            TypeConverter<inner>::to_binary(*e, elem);
-        else
-            TypeConverter<inner>::to_binary(e, elem);
-        buf.insert(buf.end(), elem.begin(), elem.end());
+        buffer.resize(static_cast<std::size_t>(to - buffer.data())); // a NULL element took its length alone
+    } else {
+        buffer.resize(at + head);
+        for (const Elem &e : vec) {
+            if constexpr (traits::nullable) {
+                if (e.has_value())
+                    append_value<inner>(buffer, *e);
+                else
+                    put(append_field(buffer, 0) - sizeof(std::int32_t), -1); // SQL NULL element
+            } else
+                append_value<inner>(buffer, e);
+        }
     }
-    return buf;
+    byte *to = put(buffer.data() + at, checked_param_length(buffer.size() - at - sizeof(std::int32_t)));
+    to       = put(to, 1);                                     // ndim (1-D)
+    to       = put(to, has_null ? 1 : 0);                      // has-null flags
+    to       = put(to, TypeConverter<inner>::get_oid());       // element OID
+    to       = put(to, static_cast<std::int32_t>(vec.size())); // dimension size
+    put(to, 1);                                                // lower bound
+}
+
+/// The value bytes of that array alone, without the length before them.
+template <typename Elem>
+std::vector<byte>
+encode_pg_array(const std::vector<Elem> &vec) {
+    std::vector<byte> field;
+    append_pg_array(field, vec);
+    field.erase(field.begin(), field.begin() + sizeof(integer));
+    return field;
 }
 
 /**
@@ -2032,42 +2061,34 @@ render_pg_array_text(const std::vector<Elem> &vec) {
  *        column whose array can hold NULL elements is read and bound, Huly QB-109).
  *
  * `from_binary` decodes the binary result (arrays are requested in binary),
- * `from_text` the text one (the simple query protocol). `to_binary` length-prefixes
- * encode_pg_array (the live parameter path actually goes through
- * ParamSerializer::add_vector, but a compiling to_binary is required because add_param
- * ODR-uses it). Restricted to non-byte element types so std::vector<byte>/std::vector<char>
+ * `from_text` the text one (the simple query protocol). `to_binary` appends the array, as
+ * ParamSerializer::add_vector does for a parameter. Restricted to non-byte element types so std::vector<byte>/std::vector<char>
  * stay on the bytea path.
  */
-#define QB_PG_DEFINE_ARRAY_CONVERTER_FOR(VEC, ELEM, ARRAY_OID)                \
-    template <>                                                               \
-    struct TypeConverter<VEC> {                                               \
-        using value_type = VEC;                                               \
-        static integer                                                        \
-        get_oid() {                                                           \
-            return (ARRAY_OID);                                               \
-        }                                                                     \
-        static void                                                           \
-        to_binary(const value_type &vec, std::vector<byte> &buffer) {         \
-            const std::vector<byte> body = encode_pg_array<ELEM>(vec);        \
-            integer                 len  = checked_param_length(body.size()); \
-            buffer.resize(buffer.size() + sizeof(integer));                   \
-            byte   *dest = &buffer[buffer.size() - sizeof(integer)];          \
-            integer nbo  = qb::endian::to_big_endian(len);                    \
-            std::memcpy(dest, &nbo, sizeof(integer));                         \
-            buffer.insert(buffer.end(), body.begin(), body.end());            \
-        }                                                                     \
-        static value_type                                                     \
-        from_binary(std::span<const byte> buffer) {                           \
-            return decode_pg_array<ELEM>(buffer);                             \
-        }                                                                     \
-        static value_type                                                     \
-        from_text(const std::string &text) {                                  \
-            return parse_pg_array_text<ELEM>(text);                           \
-        }                                                                     \
-        static std::string                                                    \
-        to_text(const value_type &vec) {                                      \
-            return render_pg_array_text<ELEM>(vec);                           \
-        }                                                                     \
+#define QB_PG_DEFINE_ARRAY_CONVERTER_FOR(VEC, ELEM, ARRAY_OID)        \
+    template <>                                                       \
+    struct TypeConverter<VEC> {                                       \
+        using value_type = VEC;                                       \
+        static integer                                                \
+        get_oid() {                                                   \
+            return (ARRAY_OID);                                       \
+        }                                                             \
+        static void                                                   \
+        to_binary(const value_type &vec, std::vector<byte> &buffer) { \
+            append_pg_array<ELEM>(buffer, vec);                       \
+        }                                                             \
+        static value_type                                             \
+        from_binary(std::span<const byte> buffer) {                   \
+            return decode_pg_array<ELEM>(buffer);                     \
+        }                                                             \
+        static value_type                                             \
+        from_text(const std::string &text) {                          \
+            return parse_pg_array_text<ELEM>(text);                   \
+        }                                                             \
+        static std::string                                            \
+        to_text(const value_type &vec) {                              \
+            return render_pg_array_text<ELEM>(vec);                   \
+        }                                                             \
     };
 #define QB_PG_DEFINE_ARRAY_CONVERTER(ELEM, ARRAY_OID)                    \
     QB_PG_DEFINE_ARRAY_CONVERTER_FOR(std::vector<ELEM>, ELEM, ARRAY_OID) \
