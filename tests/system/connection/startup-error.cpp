@@ -106,6 +106,9 @@
  *    completion callback nor while a link is installed; a refusal callback that throws leaves the queue going; a
  *    wait that expires inside a reconnection run, an adoption begun under a callback, and the deadline's last look
  *    for an attempt and for an adoption.
+ *  - a connect form given options owns them from its call to its attempt (Huly QB-1284): two calls made on an idle
+ *    connection each connect under their own, one that is never awaited leaves the connection's, and a string refused
+ *    while a connection is in progress leaves error() to that attempt.
  */
 
 #include <algorithm>
@@ -130,6 +133,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -435,6 +439,12 @@ public:
     last_message() const noexcept {
         return _last;
     }
+    /// The user each StartupMessage named, in the order they were read.
+    [[nodiscard]] std::vector<std::string>
+    users() const {
+        const std::lock_guard<std::mutex> lock{_users_mutex};
+        return _users;
+    }
     /// Ends an `until_released()` step.
     void
     release() noexcept {
@@ -476,6 +486,15 @@ private:
                 ++_unstarted; // the client closed it: no session was begun on this connection
                 peer.disconnect();
                 continue;
+            }
+            {
+                // The protocol version, then `name\0value\0` pairs: the value of `user`.
+                static constexpr std::string_view key{"user\0", 5};
+                const std::string_view            text{reinterpret_cast<char const *>(startup.data()), startup.size()};
+                const auto                        at    = text.find(key, 4);
+                const auto                        value = at == std::string_view::npos ? std::string_view{} : text.substr(at + key.size());
+                const std::lock_guard<std::mutex> lock{_users_mutex};
+                _users.emplace_back(value.substr(0, value.find('\0')));
             }
             ++_startups;
             for (auto const &step : script) {
@@ -531,20 +550,22 @@ private:
         }
     }
 
-    std::vector<Script>   _scripts;
-    qb::duration          _accept_wait;
-    qb::io::tcp::listener _listener;
-    bool                  _listening = false;
-    std::uint16_t         _port      = 0;
-    std::string           _dsn;
-    std::atomic<int>      _startups{0};
-    std::atomic<int>      _unstarted{0};
-    std::atomic<int>      _queries{0};
-    std::atomic<bool>     _scripted{true};
-    std::atomic<bool>     _released{false};
-    std::atomic<bool>     _ended{false};
-    std::string           _last;
-    std::thread           _thread;
+    std::vector<Script>      _scripts;
+    qb::duration             _accept_wait;
+    qb::io::tcp::listener    _listener;
+    bool                     _listening = false;
+    std::uint16_t            _port      = 0;
+    std::string              _dsn;
+    std::atomic<int>         _startups{0};
+    std::atomic<int>         _unstarted{0};
+    std::atomic<int>         _queries{0};
+    std::atomic<bool>        _scripted{true};
+    std::atomic<bool>        _released{false};
+    std::atomic<bool>        _ended{false};
+    std::string              _last;
+    mutable std::mutex       _users_mutex;
+    std::vector<std::string> _users;
+    std::thread              _thread;
 };
 
 /// What the connection held once it ended.
@@ -816,8 +837,8 @@ connect_again_in_a_coroutine(qb::pg::tcp::database &db, std::shared_ptr<Said> sa
     said->answered = true;
 }
 
-/// An awaiter made elsewhere -- an adoption, connect(dsn, transport), made while the connection still held its options
-/// -- awaited in a coroutine. A template, so it awaits into a local (see connect_in_a_coroutine()).
+/// An awaiter made elsewhere -- an adoption, connect(options, transport), which carries its options with its
+/// transport -- awaited in a coroutine. A template, so it awaits into a local (see connect_in_a_coroutine()).
 template <typename Awaiter>
 qb::io::async::task<void>
 await_in_a_coroutine(Awaiter awaiter, std::shared_ptr<Said> said) {
@@ -3381,31 +3402,38 @@ TEST(PgsqlStartupError, AConnectBegunUnderTheRefusalsCallbackAfterItsDisconnectC
     EXPECT_EQ(backend.startups(), 2);
 }
 
-// An adoption waits as an attempt does: `connect(dsn, raw_io)` awaited under that callback hands its transport to no
-// session, and answers false at the connection's `connect_timeout`, the transport closed unstarted.
+// An adoption waits as an attempt does: `connect(options, raw_io)` awaited under that callback hands its transport to no
+// session, and answers false at the `connect_timeout` of the options it was given -- the connection's own is the
+// default, 10 s: the deadline travels with the transport --, the transport closed unstarted.
 TEST(PgsqlStartupError, AnAdoptionAwaitedUnderTheRefusalsCallbackAfterItsDisconnectInstallsNoLink) {
     Backend backend({kHeldSession, may_not_start(kHeldSession)});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
-    ASSERT_TRUE(qb::io::async::run_sync(db.connect(with_deadline(backend, kShortDeadline))));
-    bool        called = false, opened = false, up = true;
-    int         startups_under = 0;
-    std::string under;
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
+    bool         called = false, opened = false, up = true;
+    int          startups_under = 0;
+    std::string  under;
+    qb::duration waited{};
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         called = true;
         qb::io::tcp::socket fresh;
         opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
-        // Made while the connection is ready: it keeps its options -- the short deadline -- and adopts once awaited.
-        auto adoption = db.connect(backend.dsn(), std::move(fresh));
         db.disconnect();
-        up             = static_cast<bool>(qb::io::async::run_sync(std::move(adoption)));
-        under          = db.error().what();
-        startups_under = backend.startups();
+        // Made once the connection is down -- on a ready one it is refused at the call --, with its options: the short
+        // deadline travels with the transport.
+        auto       adoption = db.connect(with_deadline(backend, kShortDeadline), std::move(fresh));
+        const auto before   = std::chrono::steady_clock::now();
+        up                  = static_cast<bool>(qb::io::async::run_sync(std::move(adoption)));
+        waited              = std::chrono::duration_cast<qb::duration>(std::chrono::steady_clock::now() - before);
+        under               = db.error().what();
+        startups_under      = backend.startups();
     });
     ASSERT_TRUE(called) << "the client did not refuse the unknown statement from execute()";
     ASSERT_TRUE(opened) << "no transport to the backend: the case tests nothing";
     EXPECT_FALSE(up) << "the adopted transport became a link under the callback";
     EXPECT_EQ(startups_under, 1) << "a StartupMessage left under the callback";
+    EXPECT_GE(waited, kShortDeadline / 2) << "the adoption answered long before the deadline it was given";
+    EXPECT_LT(waited, 4s) << "the adoption waited the connection's own deadline, not the one given with its transport";
     EXPECT_EQ(under, kCallbackHeld);
     EXPECT_EQ(db.state(), qb::io::connection_state::down);
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 10s)) << "the backend never saw the transport close";
@@ -4642,9 +4670,9 @@ TEST(PgsqlStartupError, AnAdoptionBegunUnderTheRefusalsCallbackAfterItsDisconnec
     db.execute("startup_error_no_such_statement", qb::pg::params{}, qb::pg::discard_query, [&](qb::pg::error::db_error const &) {
         called = true;
         qb::io::tcp::socket fresh;
-        opened        = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
+        opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
+        db.disconnect(); // first: an adoption made on a ready connection is refused at its call
         auto adoption = db.connect(backend.dsn(), std::move(fresh));
-        db.disconnect();
         qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(std::move(adoption), said));
         qb::pg::test::pump_for(50ms); // the adoption begins under the callback, and waits for its return
         answered_under = said->answered;
@@ -4718,9 +4746,9 @@ TEST(PgsqlStartupError, AnAdoptionWhoseDeadlineFellAsItsCallbackReturnedInstalls
         called = true;
         qb::io::tcp::socket fresh;
         opened = fresh.connect_v4("127.0.0.1", backend.port()) == 0;
-        // Made while the connection is ready: it keeps its options -- that deadline.
-        auto adoption = db.connect(backend.dsn(), std::move(fresh));
-        db.disconnect();
+        db.disconnect(); // first: an adoption made on a ready connection is refused at its call
+        // Its options travel with the transport: that deadline.
+        auto adoption = db.connect(with_deadline(backend, kLastLookDeadline), std::move(fresh));
         qb::io::async::coro_scheduler().spawn(await_in_a_coroutine(std::move(adoption), said));
         // The adoption begins, and waits for this callback.
         waited_under = qb::pg::test::pump_until([] { return a_frame_waits_for_a_link(); }, kLastLookDeadline / 2);
@@ -9658,6 +9686,74 @@ TEST(PgsqlStartupError, ConnectDecidesAtItsCallWhatItsAwaiterAnswers) {
     second.join();
 }
 
+// A connect form given options owns them from its call to its attempt: two calls made on an idle connection and awaited
+// later each connect under their own -- the second call wrote its options over the first's, whose attempt then named
+// the other's user --, a call that is never awaited leaves the connection's options as they were, and so does one that
+// is refused: made while a connection is in progress, with a string it refuses, it leaves error() to the attempt
+// (Huly QB-1284).
+TEST(PgsqlStartupError, AConnectFormOwnsItsOptionsFromItsCallToItsAttempt) {
+    const auto as = [](Backend const &backend, std::string const &user) {
+        auto options = qb::pg::connection_options::parse(backend.dsn());
+        options.user = user;
+        return options;
+    };
+    {
+        SCOPED_TRACE("two calls made while idle");
+        Backend backend({kHeldSession}, 500ms);
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        auto                  first  = db.connect(as(backend, "alice"));
+        auto                  second = db.connect(as(backend, "bob"));
+        ASSERT_TRUE(qb::io::async::run_sync(std::move(first))) << db.error().what();
+        EXPECT_EQ(backend.users(), (std::vector<std::string>{"alice"})) << "the first call connected under the options of the second";
+        EXPECT_FALSE(qb::io::async::run_sync(std::move(second))) << "a call answered by the session another call made";
+        EXPECT_TRUE(qb::io::async::run_sync(db.connect(as(backend, "alice")))) << "the session's options are not those its call was given";
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(as(backend, "bob"))))
+            << "the options of a call that began nothing became the connection's";
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+        EXPECT_EQ(backend.startups(), 1);
+    }
+    {
+        SCOPED_TRACE("a call that is never awaited");
+        Backend backend({kHeldSession}, 500ms);
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db{backend.dsn()};
+        {
+            auto dropped = db.connect("tcp://stranger:test@127.0.0.1:1[test]");
+        }
+        {
+            auto dropped = db.connect(as(backend, "stranger"));
+        }
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << "connect() did not dial the connection's own options: " << db.error().what();
+        EXPECT_EQ(backend.users(), (std::vector<std::string>{"test"})) << "connect() ran under the options of a call that never began";
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+    }
+    {
+        SCOPED_TRACE("a string refused while a connection is in progress");
+        Backend backend({{until_released(), say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        auto                  said = std::make_shared<Said>();
+        qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
+        ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 5s));
+        const std::string before = db.error().what();
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect(backend.dsn() + "?bogus=1")));
+        EXPECT_FALSE(qb::io::async::run_sync(db.connect_with_retry(backend.dsn() + "?bogus=1", qb::pg::RetryPolicy{})));
+        EXPECT_EQ(std::string{db.error().what()}, before) << "a call refused while a connection was in progress wrote its error()";
+        EXPECT_EQ(db.state(), qb::io::connection_state::handshaking);
+        backend.release();
+        ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s));
+        EXPECT_TRUE(said->ok) << db.error().what();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+    }
+}
+
 // "Equal options" compares require_auth as the list it parses to: order and blanks do not make two lists (Huly QB-1283).
 TEST(PgsqlStartupError, EqualOptionsCompareRequireAuthAsTheListItParsesTo) {
     TxResponder backend;
@@ -9945,7 +10041,7 @@ TEST(PgsqlStartupError, TheKeepaliveAskedForLastIsEveryLaterLinks) {
     link(
         "connect(options with a keepalive), enable_keepalive(), then awaited",
         [&] {
-            auto called = db.connect(own); // the options are taken at the call: what is set after it is asked for last
+            auto called = db.connect(own); // the options are the call's from here: what is set after it is asked for last
             db.enable_keepalive(12);
             return called;
         },

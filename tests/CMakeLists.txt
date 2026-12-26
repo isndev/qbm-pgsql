@@ -141,7 +141,8 @@ qpg_test(system prepared-replan-wire system/query/prepared-replan-wire.cpp EXTRA
 # sent: a query, a statement and its name, a savepoint's name, a channel and a payload, a stream's and a COPY's statement,
 # the texts of the startup (Huly QB-1284). No daemon.
 qpg_test(system unsendable-text system/query/unsendable-text.cpp EXTRA_LABELS protocol)
-# connect(dsn, raw_io) runs the handshake on the transport it is given, against a fake backend (Huly QB-1096).
+# connect(dsn, raw_io) runs the handshake on the transport it is given, against a fake backend (Huly QB-1096), under
+# the options given with it: judged at the call, installed when the adoption begins (Huly QB-1284).
 qpg_test(system adopted-transport system/connection/adopted-transport.cpp EXTRA_LABELS connection)
 if (QB_HAS_SSL AND TARGET qbm-pgsql-test-system-adopted-transport)
     # The TLS case reuses qb's test certificate (ssl_fixtures.h).
