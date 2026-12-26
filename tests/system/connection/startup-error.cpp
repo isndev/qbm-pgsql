@@ -18372,8 +18372,9 @@ TEST(PgsqlStartupError, AMessageThereIsNoMemoryForEndsTheLink) {
             for (auto *waiter : {&second, &third}) {
                 EXPECT_EQ(waiter->ran + waiter->told, 1);
                 EXPECT_EQ(waiter->told, db.is_connected() ? 0 : 1);
-                if (waiter->told)
+                if (waiter->told) {
                     EXPECT_EQ(waiter->what, "database disconnected");
+                }
             }
             if (refused && !db.is_connected()) {
                 ++ended;
@@ -19646,8 +19647,9 @@ refuse_finish(Finish step) {
         },
         &threw);
     const bool final_reply = step == Finish::rollback_reply || step == Finish::release_reply;
-    if (!final_reply)
+    if (!final_reply) {
         EXPECT_TRUE(refused);
+    }
     EXPECT_EQ(threw, !final_reply);
     EXPECT_EQ(heard.told, 1);
     EXPECT_EQ(heard.ran, 0);
@@ -19719,12 +19721,13 @@ TEST(PgsqlStartupError, ABlockOwnerHearsOnlyTheLossOfItsOwnStatement) {
             EXPECT_EQ(owner.told, at >= 2 ? 1 : 0);
             EXPECT_EQ(statement.told, at == 1 || at == 3 ? 1 : 0);
             EXPECT_EQ(next.told, at < 2 ? 1 : 0);
-            if (at >= 2)
+            if (at >= 2) {
                 EXPECT_EQ(
                     owner.what,
                     at == 2 && !point
                         ? qb::pg::detail::pg_end_in_doubt_error("database disconnected", qb::pg::detail::plain_end::commit_in_doubt).what()
                         : std::string{"database disconnected"});
+            }
         }
 }
 
@@ -19779,8 +19782,9 @@ TEST(PgsqlStartupError, AParsedServerErrorKeepsItsFieldsAndItsLink) {
         EXPECT_STREQ(told.what(), "forced by the case");
         ASSERT_NE(told.server_fields(), nullptr);
         EXPECT_EQ(told.server_fields()->detail, detail);
-        if (!unit)
+        if (!unit) {
             EXPECT_EQ(s.db.error().server_fields(), told.server_fields());
+        }
     }
 }
 

@@ -267,12 +267,12 @@ namespace {
 /// the threads that read it.
 detail::result_impl const &
 no_rows() noexcept {
-    static auto const &made = []() -> detail::result_impl const & {
-        auto const &none = *new detail::result_impl{};
-        static_cast<void>(none.column_index_of({}));
+    static detail::result_impl const *const made = [] {
+        auto const *const none = new detail::result_impl{};
+        static_cast<void>(none->column_index_of({}));
         return none;
     }();
-    return made;
+    return *made;
 }
 [[maybe_unused]] auto const &no_rows_made = no_rows(); // used here, as the image is initialized: no answer is the first to ask
 } // namespace
