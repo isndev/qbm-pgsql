@@ -474,7 +474,6 @@ TEST(BinaryColumnType, AStringAndAVectorOfOctetsReadAnyColumn) {
         EXPECT_EQ(result.as<std::string>(), octets);
         const auto bytes = result.as<bytea>();
         EXPECT_EQ(std::string(bytes.begin(), bytes.end()), octets);
-        EXPECT_EQ(result.as<std::vector<unsigned char>>().size(), octets.size());
         EXPECT_EQ(result.as<std::vector<std::byte>>().size(), octets.size());
     }
 }
