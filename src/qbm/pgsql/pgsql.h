@@ -4816,18 +4816,19 @@ public:
      *          superseded by `disconnect()` -- the connection is then `down`, `down_reason()` says why and
      *          `error()` holds the failure -- and at once when a connection, a handshake or a reconnection
      *          run is already in progress. Resolves `true` at once on a connection that is already ready.
-     *          An awaiter made by `connect(dsn, raw_io)` carries that transport and adopts it when awaited
-     *          (Huly QB-1096); destroyed unawaited, it closes it.
      *
-     *          A call that is given options -- a string, a struct, with or without a transport -- is judged when it is
-     *          MADE, and owns what it was given until it is awaited (Huly QB-1284). Made on a connection that is ready,
-     *          or while a connection, a handshake or a run is in progress, its answer is decided there and nothing of
-     *          the connection changes: the transport it was given is closed at the call. Made on a connection that is
-     *          idle or down, it keeps its options -- and its transport -- and they become the connection's when its
-     *          attempt BEGINS, at the `co_await`: two calls made one after the other and awaited later each connect
-     *          under their own, never under the other's, and a call that is never awaited leaves the connection's
-     *          options as they were (through 3.3.0 the options were written at the call). Awaited once another call
-     *          has begun or made a session, it answers `false`, its options dropped and its transport closed.
+     *          Each await answers of the connection as it is then (Huly QB-1342), and nothing of the connection changes
+     *          before an attempt begins. A form given options -- a string, a struct -- keeps them for all its awaits: on
+     *          a ready connection it answers `true` only when the session was made under equal options, else `false`,
+     *          logged naming the field that differs, the session left as it is; on a connection idle or down it connects
+     *          under them, and they become the connection's when that attempt BEGINS (Huly QB-1284; through 3.3.0 the
+     *          options were written at the call). So two calls made one after the other and awaited later each ask for
+     *          their own, and a call that is never awaited leaves the connection's options as they were. Made while a
+     *          connection, a handshake or a run is in progress it is refused there and then: it answers `false`
+     *          whenever it is awaited, until an await finds the connection ready.
+     *          A form given a transport too adopts it when awaited (Huly QB-1096), and a transport serves once: made on a
+     *          connection that is ready or busy, or awaited on one, it closes it and answers `false`, as it does awaited
+     *          again; destroyed unawaited, it closes it.
      *
      *          From a completion callback of this connection -- the success or error callback of a query it ran or
      *          had queued, a fluent `.then()` / `.error()`, the failure callback of a query a `disconnect()` or a lost
@@ -4861,14 +4862,13 @@ public:
     struct connect_awaiter {
         Database<QB_IO_, NotifyDerived>                  &db;
         qb::duration                                      timeout{};
-        std::shared_ptr<connect_completion>               done{};
+        std::shared_ptr<connect_completion>               done{};    ///< of the last await, when it asked for an attempt
         std::optional<typename QB_IO_::transport_io_type> adopted{}; ///< the transport to run the handshake on, if any
-        /// The options of a call made on a connection idle or down: installed when its attempt begins, and it is answered
-        /// by that attempt alone -- never by a session another call brought up meanwhile.
-        std::optional<given_options> given{};
-        /// What the call decided -- a ready session, a connection in progress, a refused string --: answered as is.
-        std::optional<bool>                 decided{};
-        qb::io::async::detail::foreign_wait wake{}; ///< of a coroutine type of the program: its wake's place, and its wake
+        std::optional<given_options>                      given{};   ///< the options of its attempts, the connection's once one begins
+        bool                                refused{false};          ///< at each await: the string it was given, or its transport's one use
+        bool                                made_busy{false};        ///< refused by its call, until an await finds the connection ready
+        bool                                ready{false};            ///< what the last await answers when it asked for no attempt
+        qb::io::async::detail::foreign_wait wake{};                  ///< of a coroutine type of the program: its wake's place, and its wake
 
         explicit connect_awaiter(Database<QB_IO_, NotifyDerived> &d, qb::duration t = qb::duration::zero()) noexcept
             : db(d)
@@ -4888,35 +4888,53 @@ public:
         connect_awaiter(connect_awaiter &&)                 = default;
         connect_awaiter &operator=(connect_awaiter &&)      = default;
 
+        /// Never: await_suspend() decides, and resumes at once when there is nothing to wait for.
         [[nodiscard]] bool
         await_ready() const noexcept {
-            // A call that carries a transport or options always goes through await_suspend: on a connection another
-            // call made ready meanwhile it must still close the transport it was given, and say false.
-            return decided.has_value() || (!adopted && !given && db._state == qb::io::connection_state::ready);
+            return false;
         }
 
         template <typename Promise>
         bool
         await_suspend(std::coroutine_handle<Promise> h) {
+            done.reset(); // what an earlier await was answered is no word on this one
+            ready = false;
+            if (refused)
+                return false;
+            if (!adopted && db._state == qb::io::connection_state::ready) {
+                made_busy = false;
+                ready     = !given || db.made_under_(given->options);
+                return false;
+            }
+            if (made_busy)
+                return false;
             qb::io::async::track_suspension(h, "pgsql connect");
             wake.prepare(h);
-            done                = std::make_shared<connect_completion>();
-            auto *const carried = given ? &*given : nullptr;
-            if (adopted ? db.begin_adopt_(std::move(*adopted), carried, timeout, done) : db.begin_connect_(carried, timeout, done)) {
-                done->waiter = h; // now that it began, and from the loop: a throw above leaves no handle behind
-                given.reset();    // the connection holds them: what is left here is what it held before
-                return true;
-            }
-            adopted.reset(); // busy or ready by now: the transport was not adopted, and closes here; the options stay the call's
-            return false;    // resolves false at once
+            auto completion = std::make_shared<connect_completion>();
+            if (!begin(completion))
+                return false; // busy, or ready for an adoption: resolves false at once
+            done         = std::move(completion);
+            done->waiter = h; // now that it began, and from the loop: a throw above leaves no handle behind
+            return true;
         }
 
         [[nodiscard]] bool
         await_resume() noexcept {
             wake.resumed();
-            if (decided)
-                return *decided;
-            return done ? done->ok : db._state == qb::io::connection_state::ready;
+            return done ? done->ok : ready;
+        }
+
+    private:
+        /// Ask for the attempt of this await; false when the connection is busy, nothing of it changed.
+        bool
+        begin(std::shared_ptr<connect_completion> const &completion) {
+            auto        options = given; // each await connects under those it was given: the attempt takes a copy
+            auto *const carried = options ? &*options : nullptr;
+            if (!adopted)
+                return db.begin_connect_(carried, timeout, completion);
+            refused        = true;                                 // a transport serves once
+            auto transport = std::exchange(adopted, std::nullopt); // not adopted, it closes here
+            return db.begin_adopt_(std::move(*transport), carried, timeout, completion);
         }
     };
 
@@ -4943,11 +4961,10 @@ public:
      *         change only while the connection is idle or down: a connection in progress, and the reconnection run
      *         that may follow a session, keep theirs. On a ready connection: `true` only when the session was made under
      *         equal options, else `false` at once, logged naming the field that differs (3.3.0 answered `true`). A string
-     *         it refuses: `false` at once, never a throw -- on a connection that is ready or in progress the session, the
-     *         attempt and error() left as they are, the refusal logged; idle or down, error() names it;
-     *         connection_options::parse() on it says why. Decided at the call: made while a connection is in progress,
-     *         `false`, whenever it is awaited (Huly QB-1283). Made while the connection is idle or down, the call keeps its
-     *         options and installs them when its attempt begins, at the `co_await` (see `connect_awaiter`, Huly QB-1284). */
+     *         it refuses, which the call reads: `false` at each await, never a throw -- on a connection that is ready or in
+     *         progress the session, the attempt and error() left as they are, the refusal logged; idle or down, error()
+     *         names it; connection_options::parse() on it says why (Huly QB-1283). The call keeps its options, which are
+     *         installed when an attempt begins, at the `co_await`; `connect_awaiter` says what each await answers. */
     [[nodiscard]] connect_awaiter
     connect(std::string const &conn_opts) {
         auto opts = parse_or_refuse_(conn_opts);
@@ -4977,11 +4994,11 @@ public:
         }
     }
 
-    /// An awaiter that answers false at once: what its call decided.
+    /// An awaiter that answers false at each await: what its call decided.
     [[nodiscard]] connect_awaiter
     refused_awaiter_() noexcept {
         connect_awaiter awaiter{*this};
-        awaiter.decided = false;
+        awaiter.refused = true;
         return awaiter;
     }
 
@@ -5031,19 +5048,15 @@ public:
         }
     }
 
-    /// A connect form with options on a READY connection: `true` only when the session was made under equal options;
-    /// else refused, logged naming what differs -- never a silent `true`.
-    [[nodiscard]] connect_awaiter
-    connect_ready_(connection_options const &opts) {
-        connect_awaiter awaiter{*this};
-        if ([[maybe_unused]] char const *const field = options_differ_(opts)) {
-            QB_LOG_WARN("[pgsql] connect() on a ready connection made under other options ("
-                        << field << " differs): refused, the session left as it is");
-            awaiter.decided = false;
-        } else {
-            awaiter.decided = true;
-        }
-        return awaiter;
+    /// Whether the session of a READY connection was made under `opts`; false is logged, naming what differs.
+    [[nodiscard]] bool
+    made_under_(connection_options const &opts) const noexcept {
+        [[maybe_unused]] char const *const field = options_differ_(opts);
+        if (!field)
+            return true;
+        QB_LOG_WARN("[pgsql] connect() on a ready connection made under other options (" << field
+                                                                                         << " differs): refused, the session left as it is");
+        return false;
     }
 
     /**
@@ -5057,19 +5070,16 @@ public:
      * idle or down. On a ready connection: `true` only when the session was made under equal options -- those
      * its connect was given, whatever `enable_keepalive()` set since, or those with what it set --, else
      * `false` at once, logged naming the field that differs -- never a silent `true` (3.3.0 answered `true`
-     * and kept the session's, `ssl_verify` included). Made while the connection is idle or down, the call keeps
-     * `opts` and installs them when its attempt begins, at the `co_await`: until then the connection's options
-     * are those it had (see `connect_awaiter`, Huly QB-1284).
+     * and kept the session's, `ssl_verify` included). The call keeps `opts`, which are installed when an attempt
+     * begins, at the `co_await`: until then the connection's options are those it had (Huly QB-1284). Made while a
+     * connection is in progress, whose options `opts` cannot be, it is refused there (see `connect_awaiter`).
      */
     [[nodiscard]] connect_awaiter
     connect(connection_options opts) {
-        if (_state == qb::io::connection_state::ready)
-            return connect_ready_(opts);
-        if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
-            return refused_awaiter_(); // a connection in progress: its options cannot be applied -- decided now, false
         connect_awaiter awaiter{*this};
-        // The call's own: installed when its attempt begins, which alone answers it.
         awaiter.given = given_options{std::move(opts), _keepalive_asks};
+        awaiter.made_busy =
+            _state != qb::io::connection_state::ready && _state != qb::io::connection_state::idle && _state != qb::io::connection_state::down;
         return awaiter;
     }
 
@@ -5353,13 +5363,13 @@ public:
      * transport and then dialled `conn_opts` itself, so the given transport was never used. A string it
      * refuses: `false` at once and the transport closed, as connect(dsn) answers it (Huly QB-1283).
      *
-     * The call is judged when it is MADE (Huly QB-1284). On a connection that is ready, or while a connection, a
-     * handshake or a run is in progress, it is refused there: the transport is closed at the call, nothing of the
-     * connection changes -- neither its options nor error() --, and the awaiter answers `false` whenever it is
-     * awaited, a `disconnect()` made in between included. On a connection that is idle or down the options travel
-     * with the transport: both are the awaiter's until it is awaited, and the options become the connection's when
-     * the adoption begins -- a transport is never adopted under the options of another call. Awaited once another
-     * call has begun or made a session, it answers `false`, the transport closed and its options dropped.
+     * On a connection that is ready, or while a connection, a handshake or a run is in progress, the call is refused
+     * when it is MADE (Huly QB-1284): the transport is closed there, nothing of the connection changes -- neither its
+     * options nor error() --, and the awaiter answers `false` whenever it is awaited, a `disconnect()` made in between
+     * included. On a connection that is idle or down the options travel with the transport: both are the awaiter's
+     * until it is awaited, and the options become the connection's when the adoption begins -- a transport is never
+     * adopted under the options of another call. Awaited once another call has begun or made a session, it answers
+     * `false`, the transport closed. A transport serves once: awaited again, `false`.
      *
      * @param conn_opts The session's DSN
      * @param raw_io The connected transport to adopt

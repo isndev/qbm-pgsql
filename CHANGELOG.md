@@ -58,9 +58,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **An adoption and a retry run take their options as a struct (Huly QB-1283).** `connect(connection_options, raw_io)`
   and `connect_with_retry(connection_options, policy)` need no connection string. A connect form given options, as a
   string or a struct, replaces the options of the `Database`, but for the keepalive that `enable_keepalive()` set (see
-  Fixed): `connect(dsn)` after `connect(options)` keeps nothing of the earlier ones. The options live in the `Database`,
-  not in what the call returns. With the connection idle or down, `auto a = db.connect(x);` followed by `db.connect(y)`
-  makes `co_await a` connect with `y`. Await each connect before you give the `Database` other options.
+  Fixed): `connect(dsn)` after `connect(options)` keeps nothing of the earlier ones. When they are replaced is said
+  under Changed.
 
 - **A prepared statement whose cached plan went stale is re-prepared, and the execution whose Bind it refused retried
   once outside a transaction block (Huly QB-114).** A DDL that changes the result columns of a statement (a column added
@@ -274,12 +273,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `error()` are left as they are, and the refusal is logged. `connection_options::parse()` and the `_pg` literal still
   throw. A program that caught the exception around a connect form tests the answer instead.
 
-- **`connect()` with options decides at its call what it answers (Huly QB-1283).** One made while another connection,
-  handshake or run is in progress answers `false`, even when it is awaited after that handshake made the session ready.
-  3.3.0 answered `true` there, under the other call's options. One made on a ready connection has compared its options
-  at the call (see below). One made while the connection is idle or down starts its attempt when it is awaited: await it
-  at once. An adoption (a form given a `raw_io`) and `connect_with_retry()` still read the connection's state when they
-  are awaited.
+- **Each `co_await` of a `connect()` kept in a variable answers of the connection as it is then (Huly QB-1342).** In
+  3.3.0 a second `co_await` on a ready connection could answer `false`, from the attempt of the first. It is `true` now
+  on a ready connection, for a form with options only when the session was made under equal ones. On a connection that
+  is idle or down each `co_await` makes an attempt, under the options its call was given. A form with options made while
+  another connection, handshake or run is in progress cannot apply them: it is refused there, and answers `false` at
+  each `co_await` until one finds the connection ready. 3.3.0 answered `true` there, under the other call's options. A
+  transport given to `connect(dsn, raw_io)` serves one `co_await`; the next answers `false`.
 
 - **A connection string, `connect()` on a ready connection, and SCRAM-SHA-256-PLUS on a link that is not TLS: three
   behaviours that differ from 3.3.0 (Huly QB-1283).** Any text after the database in a connection string is refused, and

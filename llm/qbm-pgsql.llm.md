@@ -163,13 +163,16 @@ first connection: the handshake runs on it, a reconnection dials the DSN; on
 made on a busy or ready connection it is refused at the call -- the transport closed
 there, `false` whenever it is awaited — Huly QB-1096, QB-1284).
 
-A call given options (a DSN or a struct, with or without a transport) is judged when it
-is MADE and owns what it was given until it is awaited: on an idle or down connection
-the options -- and an adoption's transport -- are installed when its attempt begins, at
-the `co_await`, so two calls made first and awaited later each connect under their own,
-and a call that is never awaited leaves the connection's options as they were (through
-3.3.0 they were written at the call). Do not make a `connect(dsn)` only to store options:
-give them to the constructor, or to the call you await (Huly QB-1284).
+A `connect()` kept in a variable may be awaited more than once: each `co_await` answers of
+the connection as it is then (Huly QB-1342). A form given options (a DSN or a struct)
+keeps them for all its awaits: ready, it answers `true` only under equal options; idle or
+down, it connects under them, and they are installed when that attempt begins, so two
+calls made first and awaited later each ask for their own, and a call that is never
+awaited leaves the connection's options as they were (through 3.3.0 they were written at
+the call, Huly QB-1284). Made while a connection, a handshake or a run is in progress, it
+answers `false` until a `co_await` finds the connection ready. An adoption's transport
+serves one `co_await`. Do not make a `connect(dsn)` only to store options: give them to
+the constructor, or to the call you await.
 
 `connection_options` fields (parsed from the DSN or set by hand):
 `alias`, `schema`, `uri` (`host:port` or `/path` for a Unix socket), `database`,
@@ -690,7 +693,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3203-3242,3250-3267,4655-4671,5888-5896)_
+_(src/qbm/pgsql/pgsql.h:3203-3242,3250-3267,4655-4671,5898-5906)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -770,7 +773,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6315-6326`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6325-6336`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 

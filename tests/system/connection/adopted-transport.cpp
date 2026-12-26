@@ -507,6 +507,38 @@ TEST(PgsqlAdoptedTransport, TwoAdoptionsMadeOnAnIdleConnectionEachRunUnderTheirO
     EXPECT_FALSE(others) << "the options of the adoption that began nothing became the connection's";
 }
 
+// An adoption awaited again: its transport served its one session, and there is nothing left to adopt. It began an
+// attempt on the transport it had already given away, and the connection went down with its error (Huly QB-1342).
+TEST(PgsqlAdoptedTransport, AnAdoptionAwaitedAgainAnswersFalseAndLeavesTheConnectionAsItIs) {
+    using namespace adopted_transport_test;
+    qb::io::async::init();
+    Backends play{{Plays::answers}};
+    ASSERT_TRUE(play.open());
+    qb::pg::tcp::database db;
+    auto                  adoption = db.connect(options_of("alice", 1), transport_to(play.ends[0].port));
+    const auto            again    = [&adoption] {
+        return qb::io::async::run_sync([](qb::pg::tcp::database::connect_awaiter &a) -> qb::io::async::task<bool> {
+            co_return co_await a;
+        }(adoption));
+    };
+    const bool up    = again();
+    const bool ready = again();
+    const bool same  = db.is_connected();
+    db.disconnect();
+    const std::string said   = db.error().what();
+    const bool        down   = again();
+    const auto        reason = db.down_reason();
+    const std::string after  = db.error().what();
+    play.join();
+
+    EXPECT_TRUE(up) << said;
+    EXPECT_FALSE(ready) << "a transport that was given away was adopted again";
+    EXPECT_TRUE(same) << "the second await disturbed the session";
+    EXPECT_FALSE(down);
+    EXPECT_EQ(reason, qb::io::down_reason::user) << "the third await ended as an attempt of its own";
+    EXPECT_EQ(after, said) << "the third await wrote the connection's error";
+}
+
 // An adoption that is made and never awaited closes its transport and leaves the connection's options as they were:
 // they were written at the call, and the next connect() dialled the address of an adoption that never ran.
 TEST(PgsqlAdoptedTransport, AnAdoptionThatIsNeverAwaitedLeavesTheConnectionsOptions) {

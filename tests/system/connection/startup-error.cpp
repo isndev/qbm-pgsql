@@ -9861,42 +9861,105 @@ TEST(PgsqlStartupError, ARunOwnsTheStringItWasGiven) {
     }
 }
 
-// connect() with options decides at its call what its awaiter answers: called while another connect's handshake is in
-// progress -- its options cannot be applied -- it answers false, even when it is awaited after that handshake made the
-// session ready under the other options (Huly QB-1283).
-TEST(PgsqlStartupError, ConnectDecidesAtItsCallWhatItsAwaiterAnswers) {
-    Backend backend({{until_released(), say(authentication_ok()), say(ready_for_query()), read_until_closed()}});
+// A connect() kept in a variable, awaited in a coroutine.
+bool
+awaited(qb::pg::tcp::database::connect_awaiter &connecting) {
+    return qb::io::async::run_sync([](qb::pg::tcp::database::connect_awaiter &c) -> qb::io::async::task<bool> {
+        co_return co_await c;
+    }(connecting));
+}
+
+// connect() with options, made while another connect's handshake is in progress -- its options cannot be applied --, is
+// refused there: `false` at each await until one finds the connection ready, a disconnect() made in between included.
+// On the ready connection its options are compared as any call's (Huly QB-1283, QB-1342).
+TEST(PgsqlStartupError, AConnectMadeWhileOneIsInProgressIsRefusedUntilAnAwaitFindsTheConnectionReady) {
+    const Script held{until_released(), say(authentication_ok()), say(ready_for_query()), read_until_closed()};
+    Backend      backend({held, held});
     ASSERT_TRUE(backend.listening());
     qb::pg::tcp::database db;
-    bool                  first = false, first_done = false;
-    qb::io::async::coro_scheduler().spawn([](qb::pg::tcp::database &d, std::string dsn, bool &ok, bool &fin) -> qb::io::async::task<void> {
-        ok  = co_await d.connect(dsn);
-        fin = true;
-    }(db, backend.dsn(), first, first_done));
+    auto                  said = std::make_shared<Said>();
+    qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(db, backend.dsn(), said));
     ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.startups() == 1; }, 5s));
-    auto other         = qb::pg::connection_options::parse(backend.dsn());
-    other.require_auth = "none";
-    auto later         = db.connect(other); // the handshake under the first call's options is in progress
+    auto options         = qb::pg::connection_options::parse(backend.dsn());
+    auto equal           = db.connect(options); // the handshake under the first call's options is in progress
+    options.require_auth = "none";
+    auto other           = db.connect(options);
+    EXPECT_FALSE(awaited(equal));
+    db.disconnect();
+    ASSERT_TRUE(qb::pg::test::pump_until([&said] { return said->answered; }, 5s));
+    EXPECT_FALSE(said->ok);
+    EXPECT_FALSE(awaited(equal)) << "a disconnect() made a refused call eligible";
+    EXPECT_EQ(db.state(), qb::io::connection_state::down) << "a refused call began an attempt";
     backend.release();
-    ASSERT_TRUE(qb::pg::test::pump_until([&first_done] { return first_done; }, 5s));
-    ASSERT_TRUE(first) << db.error().what();
-    EXPECT_FALSE(qb::io::async::run_sync(std::move(later)))
-        << "a session made under other options answered a call that could not apply its own";
+    ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn()))) << db.error().what();
+    EXPECT_FALSE(awaited(other)) << "a session made under other options answered a call that could not apply its own";
+    EXPECT_TRUE(awaited(equal)) << "the connection is ready under the options of this call";
     db.disconnect();
     (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
     backend.join();
-    // Made on a connection that is idle, its options replaced by another call before it is awaited: it answers its own
-    // attempt -- none, the session the other call made is not its own --, false.
-    TxResponder           second;
-    qb::pg::tcp::database idle;
-    auto                  mine = idle.connect(second.dsn());
-    auto                  next = qb::pg::connection_options::parse(second.dsn());
-    next.require_auth          = "none";
-    ASSERT_TRUE(qb::io::async::run_sync(idle.connect(next))) << idle.error().what();
-    EXPECT_FALSE(qb::io::async::run_sync(std::move(mine))) << "a call answered by a session made under the options of another";
-    idle.disconnect();
-    (void) qb::pg::test::pump_until([&second] { return second.ended(); }, 5s);
-    second.join();
+    EXPECT_EQ(backend.startups(), 2);
+}
+
+// Each await of a connect() kept in a variable answers of the connection as it is then. One without options answered a
+// ready connection with the failure of its own first attempt; one with options, made on a ready connection, went on
+// answering `true` once that connection was down, and awaited again it dialled the options it had replaced (Huly QB-1342).
+TEST(PgsqlStartupError, EachAwaitOfAKeptConnectAnswersOfTheConnectionAsItIsThen) {
+    const auto as = [](Backend const &backend, std::string const &user) {
+        auto options = qb::pg::connection_options::parse(backend.dsn());
+        options.user = user;
+        return options;
+    };
+    {
+        SCOPED_TRACE("without options");
+        Backend backend({{}, kHeldSession, kHeldSession}); // the first connection: closed once its StartupMessage is read
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db{backend.dsn()};
+        auto                  kept = db.connect();
+        EXPECT_FALSE(awaited(kept));
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect())) << db.error().what();
+        EXPECT_TRUE(awaited(kept)) << "a ready connection answered with the failure of an earlier attempt";
+        db.disconnect();
+        EXPECT_TRUE(awaited(kept)) << db.error().what();
+        EXPECT_EQ(db.state(), qb::io::connection_state::ready) << "true, of a connection that is not ready";
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+        EXPECT_EQ(backend.startups(), 3);
+    }
+    {
+        SCOPED_TRACE("with options");
+        Backend backend({kHeldSession, kHeldSession, kHeldSession, kHeldSession});
+        ASSERT_TRUE(backend.listening());
+        qb::pg::tcp::database db;
+        ASSERT_TRUE(qb::io::async::run_sync(db.connect(as(backend, "alice")))) << db.error().what();
+        auto alice = db.connect(as(backend, "alice")); // both made on the ready connection
+        auto bob   = db.connect(as(backend, "bob"));
+        EXPECT_TRUE(awaited(alice));
+        EXPECT_FALSE(awaited(bob));
+        db.disconnect();
+        EXPECT_TRUE(awaited(alice)) << db.error().what();
+        EXPECT_EQ(db.state(), qb::io::connection_state::ready) << "true, of a connection that is not ready";
+        EXPECT_FALSE(awaited(bob));
+        db.disconnect();
+        EXPECT_TRUE(awaited(bob)) << db.error().what();
+        EXPECT_FALSE(awaited(alice)) << "answered by the session of another call's options";
+        db.disconnect();
+        EXPECT_TRUE(awaited(alice)) << db.error().what();
+        db.disconnect();
+        (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, 5s);
+        backend.join();
+        EXPECT_EQ(backend.users(), (std::vector<std::string>{"alice", "alice", "bob", "alice"}))
+            << "an attempt was not made under the options its call was given";
+    }
+    {
+        SCOPED_TRACE("a string it refuses");
+        TxSession  s;
+        auto       kept   = s.db.connect(s.backend.dsn() + "?bogus=1");
+        const auto before = s.db.state();
+        EXPECT_FALSE(awaited(kept));
+        EXPECT_FALSE(awaited(kept)) << "a string that names no connection answered for the session";
+        EXPECT_EQ(s.db.state(), before);
+    }
 }
 
 // A connect form given options owns them from its call to its attempt: two calls made on an idle connection and awaited
