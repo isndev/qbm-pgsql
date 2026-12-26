@@ -64,7 +64,7 @@ The overload selects the command type from your lambda's arity via `if constexpr
 ([`commands.h`](../src/qbm/pgsql/commands.h)). Only these two arities are valid; any other success
 signature stops compilation at the `execute` call; no command is silently omitted. The same check applies to
 prepared `execute(name, params, ...)`.
-<!-- src: src/qbm/pgsql/commands.h:1306-1315,1402-1411 -->
+<!-- src: src/qbm/pgsql/commands.h:1315-1324,1411-1420 -->
 
 **Coroutine:** only **`co_await execute(expr)`** → **`Reply<resultset>`**; no SFINAE split (always a resultset
 payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
@@ -279,7 +279,7 @@ Ordinary chunk delivery borrows the operation and callable without copying eithe
 If cancellation detaches the sink or completion releases the operation during a call, ownership
 is retained in that operation's outermost sink invocation until it returns. Nested calls share
 that retention. This protects owned captures; it does not extend the lifetime of borrowed data.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3092-3131,3139-3156,4544-4560,5705-5713 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:3179-3218,3226-3243,4631-4647,5864-5872 (CopyOperation / SinkInvocation / detach_sink; finish_copy; on_copy_data; copy_out) -->
 The source or sink activates only when that command reaches the wire, so an earlier
 plain SQL command cannot borrow it.
 
@@ -310,9 +310,24 @@ co_await db.query_stream("SELECT amount FROM ledger", 1000,
 Cursors need a transaction. If the connection is **idle**, `query_stream` opens its own (`BEGIN` … `COMMIT`, or
 `ROLLBACK` on failure); if it is **already in a transaction** (`db.in_transaction()`), the cursor is declared there and
 only closed — the caller's transaction is untouched. It returns `Reply<void>` (`ok()` once the whole result streamed,
-else the server error), and the connection stays usable after a failure. If `on_row` throws, the cursor is closed (and a
-self-opened transaction rolled back) and the exception is **rethrown**. The `row` passed to `on_row` is a view valid
-only for that call — copy out anything you keep.
+else the server error), and the connection stays usable after a failure. If `on_row` throws, that stream stops, its
+cursor is closed and the exception is **rethrown** from the `co_await`; what `on_row` returns is ignored -- returning
+`false` does not stop a stream, throwing does. The `row` passed to `on_row` is a view valid only for that call — copy
+out anything you keep.
+
+**When the exception reaches you, the block may not have ended yet** (Huly QB-1284). Which comes first depends on who
+else is in the block:
+
+| The stream that throws is | Before the exception is rethrown | The block |
+|:--|:--|:--|
+| alone in the block `query_stream` opened | its cursor is closed, then the `ROLLBACK` is sent and answered | has ended |
+| one of several overlapping streams in that block | its cursor is closed and the block is marked failed | is still open: the last stream to leave sends the `ROLLBACK` |
+| in the caller's own transaction | its cursor is closed | is the caller's, untouched |
+
+So a `catch` that starts new work assuming the rollback is done is right only for a stream that ran alone. With
+overlapping streams, a statement queued in that `catch` runs inside that block and is rolled back with it: wait
+for every overlapping stream to end -- each returns a failed `Reply<void>` or rethrows its own exception -- before
+relying on the block having ended.
 
 **Overlapping streams share the self-opened block.** Each stream names its own cursor (`qb_stream_cursor_<n>`, from a
 per-connection counter), so two `query_stream` calls may be in flight on the same `database` at once. A PostgreSQL
@@ -350,7 +365,7 @@ once, in [transaction.md](./transaction.md#one-connection-one-block).
 > yours was answered, finds your block open and is not sent: the stream declares, fetches and closes its cursor in your
 > block, opens no block and ends none — your block is still open when the stream ended, and yours to end. Nothing to
 > await first: a stream started before your `BEGIN` was answered and one started after it run the same.
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5798-6006,5827-5868,5870-5873,5963-5998,5438-5446, qbm/pgsql/src/qbm/pgsql/commands.h:2060-2073,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5478-5484 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5960-6168,5989-6030,6032-6035,6125-6160,5597-5605, qbm/pgsql/src/qbm/pgsql/commands.h:2069-2082,809-815,852-865, qbm/pgsql/src/qbm/pgsql/pgsql.h:5637-5643 (in that order: query_stream; the seat/guard bookkeeping; the cursor name; the last-one-out COMMIT/ROLLBACK; in_transaction; the abandoned block's ROLLBACK, rollback_abandoned_block; StreamStatement and its turn; watch_block_) -->
 
 ---
 
@@ -400,7 +415,7 @@ locally before SQL is queued, with `client_error` (`code == "00000"`). Empty pay
 A payload or a channel that holds a null byte is refused the same way, by its name and the byte's place: the statement is
 one text of the protocol, which such a byte ends.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1620-1638,2041-2043 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:80-91; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1629-1647,2050-2052 -->
 
 **Coroutine**
 

@@ -97,6 +97,43 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Changed
 
+- **`disconnect()` lets nothing of a callback out (Huly QB-1284).** Called outside a callback on a ready
+  connection, `disconnect()` fails the query in flight first. What that query's error callback threw left
+  `disconnect()`: a cleanup function declared `noexcept`, or a destructor, ended the process. It is now contained
+  and logged where it is thrown, as what a callback of the queued work throws is, and as both are when a link is
+  lost; the callbacks of the queued work, silent until now, are logged too. The order is unchanged: the query in
+  flight, then the queued work, each told once; then the link is dropped and the hooks told. `disconnect()` keeps its
+  declaration and is not `noexcept`: it promises nothing for an allocation it is refused itself. A program that
+  caught a callback's exception around `disconnect()` handles it in the callback.
+
+- **What a fluent `.error()` callback throws is logged (Huly QB-1284).** It was contained in silence: the chain had
+  failed already, and nothing told that its callback had not run to its end. It is still contained, and the log says
+  what was thrown, at the warning level.
+
+- **`connect_timeout` bounds one attempt whole, up to ready (Huly QB-1284).** The transport and the handshake each
+  had the whole deadline: an attempt could last twice its `connect_timeout`. They now share one clock with the wait
+  for the previous link's end -- an attempt begun under a callback of the connection --, started when the attempt is
+  accepted -- the `co_await` of `connect()` or of an adoption, the start of each attempt of a run -- and never
+  started again: a step has what the steps before it left. It holds for `connection_options::connect_timeout`,
+  `connect(timeout)` and a `RetryPolicy`'s `connect_timeout`; zero or less there still means the connection's own,
+  else 10 s. A wait the deadline ends is over, whatever holds the link then. A program that counted on a handshake
+  having its whole deadline after a slow transport raises `connect_timeout`.
+
+- **A connect form given options keeps them until its attempt begins (Huly QB-1284).** `connect(dsn)`,
+  `connect(options)` and the two forms that adopt a transport wrote their options into the connection when they were
+  called. Two calls made, then awaited, both ran under the options of the second: a transport could be adopted under
+  the options of another session. The call now owns its options, and its transport, until the `co_await`, which
+  installs them as its attempt begins; a call that is never awaited changes nothing. An adoption made on a connection
+  that is ready or in progress is refused at the call: its transport is closed there, and it answers `false` whenever
+  it is awaited, a `disconnect()` in between included. A string refused while a connection is in progress is logged,
+  and leaves `error()` to that attempt. To set options without connecting, give them to the constructor.
+
+- **A reply that is a temporary gives its payload by value (Huly QB-1284).** `for (auto const &row : (co_await
+  db.execute(sql)).result())` read the rows of a reply that the statement had destroyed, in 3.3.0 too. `result()` and
+  `operator*` of a temporary reply now return the `T` itself, moved out, as `error()` does. A reply that has a name
+  lends it as before, and `result()` reads a const one too. `T &&rows = std::move(reply).result();` keeps a value of its
+  own, and the reply has given its payload up. The type of a pointer to `result()` has changed.
+
 - **A text read from a message is copied once with GCC 13 too (Huly QB-1284).** Each text of a message -- an error's fields,
   a notice's, a command's tag, a column in text format -- was assigned from the buffer's iterators. libstdc++ before 14
   makes a second string of them and copies it: two allocations and two copies for each text past 15 octets, in 3.3.0 too.
@@ -598,8 +635,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A link is no longer installed over the one a callback has just ended (Huly QB-1278).** A callback may call
   `disconnect()`, begin a `connect()` and then run the loop itself. In 3.3.0 the new link was installed inside the
   teardown of the old one, which corrupted the heap. So was an adopted transport, and the link of a callback that
-  connects again after a loss. The new attempt now waits until that teardown is over, for `connect_timeout` at most,
-  counted from the moment its transport is made. Past it the attempt has failed: `down` with `down_reason::peer` for a
+  connects again after a loss. The new attempt now waits until that teardown is over, within the attempt's one deadline
+  (see `connect_timeout` under Changed). Past it the attempt has failed: `down` with `down_reason::peer` for a
   `connect()` or an adoption, one more attempt for a run. The transport stays idle meanwhile, and a server may close it
   (`authentication_timeout`). See `readme/connection.md`.
 
@@ -643,8 +680,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A `disconnect()` or a loss completes when an error callback throws (Huly QB-1283).** In 3.3.0 an exception of the
   error callback of the query in flight left the connection half ended. The queued statements were not told, no hook
   ran, and the next `connect()` sent the old queue on the new session. With a policy armed, a loss left the connection
-  `reconnecting` for good. Now `disconnect()` completes, then throws the exception again. A loss contains it and logs
-  it.
+  `reconnecting` for good. Both now complete, contain the exception and log it (see `disconnect()` under Changed).
 
 - **A session's end tells every statement whatever allocation is refused meanwhile (Huly QB-1283).** In 3.3.0 a
   `std::bad_alloc` at a session's end left the statements untold, and the connection's next session sent them. Under a
@@ -874,6 +910,26 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A unit of work calls its own functions, whatever the body's namespace declares (Huly QB-1284).** Nothing changes for
   a program of 3.3.0, whose unit already named its own functions in full. Those the unit gained since are named in full
   too: a function template of the same name, declared beside the class of a body, is never called in their place.
+
+- **`connect_with_retry(dsn, policy)` owns its string from the call on (Huly QB-1284).** The task kept a reference
+  to the string it was given and read it when it first ran. Made from a temporary and awaited in a later statement --
+  `auto run = db.connect_with_retry(make_dsn(), policy);` then `co_await std::move(run);` -- it read a string that had
+  ended: undefined behaviour, in 3.3.0 too. The call now copies the string into the task. It is still read when the
+  task first runs, and judged as `connect(dsn)` judges it: a string it refuses answers `false`. The copy is made by
+  the call: refused its memory, the call throws `std::bad_alloc` and the connection is untouched. No source changes.
+
+- **The pages say where the failure of an `await()` is read (Huly QB-1284).** `await()` returns a `status` by value,
+  and on a ready connection it resets the connection's `error()` as it returns: `db.await();` followed by a read of
+  `db.error()` misses a failed statement, and `db.await().error()` is a reference into a temporary. The reference and
+  the transaction page show the status kept in a variable and read there, and say that an `await()` made under a
+  completion callback with work queued is refused at once, cancelling nothing. No code changes.
+
+- **The pages say when a stream's block is rolled back after `on_row` throws (Huly QB-1284).** The reference
+  promised the exception after the rollback. That holds for a stream alone in the block `query_stream()` opened. With
+  overlapping streams the block is only marked failed, and the exception is rethrown before the `ROLLBACK`, which the
+  last stream to leave sends: a statement queued in the `catch` runs inside that block. Wait for every overlapping
+  stream before relying on the block having ended. In the caller's own transaction nothing is rolled back, and what
+  `on_row` returns is ignored. No code changes.
 
 ### Security
 
