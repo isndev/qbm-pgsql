@@ -91,6 +91,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <random>
@@ -213,6 +214,19 @@ private:
     message     message_;        ///< Current message being processed
     std::size_t frame_size_ = 0; ///< Validated size including the tag, or zero while waiting for the header
 
+    /// Where the input starts: its address when it is one run of octets (qb's pipe, a string, a vector), copied as such.
+    /// Any other input -- a deque, elements wider than an octet -- is read through its iterator, as it converts to char.
+    template <typename It>
+    static auto
+    octets(It begin) noexcept {
+        using octet                = std::remove_const_t<std::remove_reference_t<decltype(*begin)>>;
+        constexpr bool is_an_octet = std::is_same_v<octet, char> || std::is_same_v<octet, unsigned char> || std::is_same_v<octet, signed char>;
+        if constexpr (std::contiguous_iterator<It> && is_an_octet)
+            return reinterpret_cast<const char *>(std::to_address(begin));
+        else
+            return begin;
+    }
+
 public:
     pgsql() = delete;
 
@@ -259,22 +273,23 @@ public:
      * message after the pipe advances. A frame there is no memory for ends the link,
      * as an invalid one does, and what waited is told (Huly QB-1284).
      *
-     * @return The frame size including the tag, or zero if the frame is incomplete or invalid.
+     * @return The frame size including the tag; zero if the frame is incomplete or invalid. A frame over the io's
+     *         limit gives its size as soon as its header is here, with no message behind it: the io refuses that size.
      */
     std::size_t
     getMessageSize() noexcept final {
         constexpr std::size_t tag_size    = sizeof(qb::pg::byte);
         constexpr std::size_t header_size = tag_size + sizeof(qb::pg::uinteger);
         const auto           &in          = this->_io.in();
-        // A pipe returns a pointer. A contiguous standard container may return a checked iterator.
-        const char *const first = std::to_address(in.begin());
+        const auto            available   = static_cast<std::size_t>(in.size());
+        auto                  first       = octets(in.begin());
         if (!frame_size_) {
-            if (in.size() < header_size)
+            if (available < header_size)
                 return 0;
 
             // The wire length includes its own field, but excludes the preceding tag.
             qb::pg::uinteger network_len;
-            std::memcpy(&network_len, first + tag_size, sizeof(network_len));
+            std::copy_n(first + tag_size, sizeof(network_len), reinterpret_cast<char *>(&network_len));
             const auto wire_len = qb::endian::from_big_endian(network_len);
             if (wire_len < sizeof(network_len) || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES) {
                 QB_LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " (must be 4.." << qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES
@@ -289,14 +304,20 @@ public:
 
         // qb-io counts the tag too. Check as soon as the length is known and again if the
         // application lowers the limit while the frame is arriving. Standalone framers may have no limit.
-        if constexpr (requires { static_cast<std::size_t>(this->_io.max_message_size()); }) {
-            if (frame_size_ > static_cast<std::size_t>(this->_io.max_message_size())) {
+        // The limit is the one qb-io judges the size with: asked of the io's qb-io base, whatever the program's class
+        // declares under that name (netstring.h and varint.h ask it so), and of the io itself when it has no such base.
+        if constexpr (requires { static_cast<std::size_t>(qb::io::async::detail::io_base(this->_io).max_message_size()); }) {
+            const auto limit = static_cast<std::size_t>(qb::io::async::detail::io_base(this->_io).max_message_size());
+            if (frame_size_ > limit) {
+                QB_LOG_CRIT("[pgsql] Wire message size " << frame_size_ << " exceeds configured limit " << limit << "; dropping connection");
+                const auto refused_size = frame_size_;
                 reset();
-                this->not_ok();
-                return 0;
+                // qb-io owns this refusal: a size above its limit sets message_too_large.
+                // Returning it before the body arrives avoids buffering an oversized frame.
+                return refused_size;
             }
         }
-        const auto received = std::min(in.size(), frame_size_);
+        const auto received = std::min(available, frame_size_);
         try {
             if (!message_) {
                 // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
@@ -322,7 +343,7 @@ public:
      * received and parsed according to the PostgreSQL protocol rules.
      *
      * This method:
-     * 1. Validates the connection state
+     * 1. Validates the connection state, and that a message is behind the size
      * 2. Resets the message read pointer
      * 3. Forwards the complete message to the I/O handler for processing
      * 4. Resets the protocol state to prepare for the next message
@@ -331,6 +352,9 @@ public:
      */
     void
     onMessage(std::size_t) noexcept final {
+        // No message: a loop that does not judge the sizes it is given took the one of a refused frame.
+        if (!message_) [[unlikely]]
+            this->not_ok();
         if (!this->ok()) {
             reset();
             return;

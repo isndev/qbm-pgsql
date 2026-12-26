@@ -194,8 +194,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **PostgreSQL reads group small fragments (Huly QB-1283).** The client checks a message against the connection's limit
   as soon as its header arrives. It then waits for 256 bytes or the complete message, whichever comes first, and copies
   only new bytes after that. A handler can retain the message after the next read. A reset, a rejected message or a
-  disconnected session releases the partial copy. A contiguous string or vector also works as the input buffer. A
-  message whose tag is not assigned is an unknown message, whatever the value of the tag.
+  disconnected session releases the partial copy. A message whose tag is not assigned is an unknown message, whatever
+  the value of the tag.
+
+- **A message over the limit is refused at its header, with its reason (Huly QB-1330).** The limit is qb-io's
+  `max_message_size()`, whatever the program's own class declares under that name, and the connection ends with
+  `message_too_large`. 3.3.0 read the limit once the whole message had arrived. Raise it before a larger message
+  begins: raised after the header, it no longer saves that message.
 
 - **Rebuild users of the PostgreSQL client (Huly QB-1283).** The layout of its classes changes, so everything compiled
   against the headers of 3.3.0 must be compiled again. `qb::pg::connection_options` has two more fields, and

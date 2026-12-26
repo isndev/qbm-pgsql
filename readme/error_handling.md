@@ -128,7 +128,7 @@ if (!r.ok() && r.error().sqlstate == qb::pg::sqlstate::unique_violation) {
 
 The fields are shared by the error's copies and allocated only for a server error: `db_error`, and so every `Reply<T>`,
 grows by one `std::shared_ptr` (16 bytes on a 64-bit target).
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:4027-4028 (on_error_response keeps them) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:51,159,183,256 (in that order: server_error_fields; the db_error constructor from it; server_fields; the shared member); qbm/pgsql/src/qbm/pgsql/pgsql.h:4051-4052 (on_error_response keeps them) -->
 
 ### Notices
 
@@ -137,7 +137,7 @@ nothing. `db.on_notice([](qb::pg::notice const &n) { ... })` receives each one w
 `server_error_fields`): `n.severity_nonlocalized`, `n.sqlstate`, `n.message`, `n.hint`, ... It runs on the connection's
 thread as the message is read, must not drive the connection, and an exception escaping it is contained and logged.
 Without a handler a notice is logged at INFO, as before.
-<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:5428-5431,4240-4249 (in that order: on_notice; on_notice_response) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/error.h:75 (notice); qbm/pgsql/src/qbm/pgsql/pgsql.h:5452-5455,4264-4273 (in that order: on_notice; on_notice_response) -->
 
 ### What each path fills
 
@@ -326,7 +326,7 @@ them tells you what to expect when a connection misbehaves.
 
 ### The `noexcept` `onMessage` boundary (pre-auth DoS containment)
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:332-358 (onMessage) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:353-382 (onMessage) -->
 
 `qb::protocol::pgsql<IO_>::onMessage` is declared `noexcept final` — it is the qb-io seam that hands each decoded frame
 to the message handler. Because it is `noexcept`, any exception thrown by a handler would call `std::terminate` and kill
@@ -362,15 +362,17 @@ pending `connect()` awaiter with an error** rather than crashing. The supported 
 
 ### Malformed-frame drop via `not_ok()`
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:264-316 (getMessageSize) -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:279-337 (getMessageSize) -->
 
 The input pipe keeps the prefix until the entire message is consumed. After all five header bytes arrive,
 `getMessageSize()` decodes the big-endian length once. The length includes its own four bytes and excludes the
 one-byte tag. A wire length must be between 4 bytes and 256 MiB inclusive. The client also checks the entire
 frame, including the tag, against `max_message_size()` as soon as the header arrives. The default limit is
-100 MiB. For larger rows, call `db.set_max_message_size(bytes)` before reading them. Allow one extra byte for
-the tag when sizing that limit. Lowering the limit also affects a frame still arriving. A shorter header waits
-for the next read.
+100 MiB. For larger rows, call `db.set_max_message_size(bytes)` before reading them. Above 200 MiB, also call
+`db.set_max_read_buffer_size(bytes)` because the TCP input buffer has its own 200 MiB default limit. Size both
+limits for the complete frame, including the tag. Lowering the message limit also affects a frame still arriving.
+A shorter header waits for the next read. An oversized frame disconnects with `message_too_large` as soon as
+the header is complete.
 
 The pipe collects the first 256 bytes or the entire frame, whichever comes first. The framer then copies the available
 bytes into an owned message. Each later read appends only new bytes up to that frame's end. The next frame stays in the
@@ -386,6 +388,7 @@ if (wire_len < sizeof(network_len) || wire_len > qb::pg::PG_PROTOCOL_MAX_MESSAGE
     QB_LOG_CRIT("[pgsql] Invalid wire message length " << wire_len << " (must be 4.." << qb::pg::PG_PROTOCOL_MAX_MESSAGE_BYTES
                                                        << "); dropping connection");
     // The I/O layer disposes the connection and notifies pending queries and connect awaiters.
+    reset();
     this->not_ok();
     return 0;
 }
