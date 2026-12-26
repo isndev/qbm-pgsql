@@ -113,6 +113,8 @@
  *    in a later statement reads its own copy.
  *  - `connect_timeout` bounds one attempt whole (Huly QB-1284): the wait for a callback's return and the handshake
  *    share one deadline, counted from the attempt's beginning.
+ *  - nothing a callback throws leaves disconnect() (Huly QB-1284): the error callback of the query in flight and those
+ *    of the queued work are contained, in the drain's order.
  */
 
 #include <algorithm>
@@ -4925,11 +4927,14 @@ TEST(PgsqlStartupError, EachAttemptOfARunHasItsOwnDeadline) {
     EXPECT_TRUE(backend.scripted());
 }
 
-// An error callback that THROWS does not leave the connection half ended. disconnect() outside a callback fails the
-// query in flight first: that callback's exception left through disconnect() before the drain, the last word and the
-// drop -- the link stayed installed, the queued work was neither failed nor sent, no hook was told, and the NEXT
-// session sent the old queue. Every step goes on as if the callback had returned; then the exception reaches the caller.
-TEST(PgsqlStartupError, ADisconnectWhoseErrorCallbackThrowsCompletesThenThrows) {
+// An error callback that THROWS does not leave the connection half ended, and nothing of it leaves disconnect() (Huly
+// QB-1284). disconnect() outside a callback fails the query in flight first: that callback's exception left through
+// disconnect() before the drain, the last word and the drop -- the link stayed installed, the queued work was neither
+// failed nor sent, no hook was told, and the NEXT session sent the old queue. Every step goes on as if the callback
+// had returned, and the exception is contained and logged where it is thrown, as the queued work's are and as both
+// are at a link's loss: it was kept and thrown again last, out of a function a cleanup path calls. The drain keeps its order: the query in
+// flight is told first, then the queued work, each once.
+TEST(PgsqlStartupError, ADisconnectWhoseErrorCallbackThrowsCompletesAndThrowsNothing) {
     Backend backend({{say(authentication_ok()), say(ready_for_query()), read_query(), read_until_closed()}});
     Backend next({{say(authentication_ok()), say(ready_for_query()), read_query()}}, 1500ms);
     ASSERT_TRUE(backend.listening() && next.listening());
@@ -4937,12 +4942,24 @@ TEST(PgsqlStartupError, ADisconnectWhoseErrorCallbackThrowsCompletesThenThrows) 
     Watched               seen;
     seen.watch(db);
     ASSERT_TRUE(qb::io::async::run_sync(db.connect(backend.dsn())));
-    std::string queued;
-    db.execute("SELECT 1", qb::pg::discard_query,
-               [](qb::pg::error::db_error const &) { throw std::runtime_error("thrown by the error callback"); });
-    db.execute("SELECT 2", qb::pg::discard_query, [&queued](qb::pg::error::db_error const &e) { queued = e.what(); });
+    std::string              queued;
+    std::vector<std::string> told;
+    db.execute("SELECT 1", qb::pg::discard_query, [&told](qb::pg::error::db_error const &) {
+        told.emplace_back("in flight");
+        throw std::runtime_error("thrown by the error callback");
+    });
+    db.execute("SELECT 2", qb::pg::discard_query, [&told](qb::pg::error::db_error const &) {
+        told.emplace_back("queued, and throws");
+        throw std::runtime_error("thrown by a queued error callback");
+    });
+    db.execute("SELECT 3", qb::pg::discard_query, [&queued, &told](qb::pg::error::db_error const &e) {
+        told.emplace_back("queued");
+        queued = e.what();
+    });
     ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 10s)) << "the query never left";
-    EXPECT_THROW(db.disconnect(), std::runtime_error);
+    EXPECT_NO_THROW(db.disconnect()) << "what an error callback threw left disconnect()";
+    EXPECT_EQ(told, (std::vector<std::string>{"in flight", "queued, and throws", "queued"})) << "the drain's order, each told once";
+    EXPECT_EQ(db.state(), qb::io::connection_state::down);
     EXPECT_EQ(queued, "database disconnected by client") << "the queued query was not failed by the disconnect()";
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.ended(); }, 2s)) << "the link was not dropped: its backend still holds it";
     backend.join();
@@ -17121,10 +17138,7 @@ TEST(PgsqlStartupError, AQueryInFlightWhoseOutcomeCannotBeBuiltIsToldByTheDrainA
         refuse      = row.refused;
         counting    = true;
         if (row.end == End::client)
-            try {
-                db.disconnect();
-            } catch (std::bad_alloc const &) { // what the telling threw, thrown again last
-            }
+            EXPECT_NO_THROW(db.disconnect()) << "the memory refused to the telling of the query in flight left disconnect()";
         else
             first.release();
         const bool down = qb::pg::test::pump_until([&db] { return db.state() == qb::io::connection_state::down; }, 5s);
@@ -17257,7 +17271,7 @@ TEST(PgsqlStartupError, WhateverAllocationASessionsEndIsRefusedItsStatementsAreT
             if (row.end == End::client || row.end == End::after_a_fatal)
                 try {
                     db.disconnect();
-                } catch (std::bad_alloc const &) { // what a telling threw, thrown again last
+                } catch (std::bad_alloc const &) { // not a callback's: disconnect() promises nothing for an allocation it is refused
                 }
             else if (row.end == End::peer)
                 first.release();

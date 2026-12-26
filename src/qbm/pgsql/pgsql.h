@@ -6820,11 +6820,11 @@ public:
      * inside one of this client's own protocol handlers the teardown runs right after that
      * dispatch returns, in the same pass -- qb-io's `disconnect_now()`, as qbm-redis uses it.
      *
-     * @throws Whatever the error callback of the query IN FLIGHT threw, when `disconnect()` is called outside any
-     *         callback of this connection on a ready one: thrown again LAST, once every step is done -- the session
-     *         ended, the query in flight and the queued work failed, the link dropped and its teardown run, the hooks
-     *         told. What a callback of the queued work throws is contained, as at a link's loss. So it is not for a
-     *         destructor, nor for any `noexcept` function, while such a callback may throw (Huly QB-1283).
+     * Nothing a callback throws leaves `disconnect()` (Huly QB-1284): what the error callback of the query in flight
+     * throws is contained and logged, as what a callback of the queued work throws is, and as both are at a link's
+     * loss -- every step goes on as if the callback had returned. Through 3.3.0 the exception of the query in flight
+     * left `disconnect()`, the session half ended. Nor does the memory refused to the text of that query's outcome:
+     * the drain tells it. The function is not `noexcept`: it promises nothing for an allocation it is refused itself.
      */
     void
     disconnect() {
@@ -6837,8 +6837,7 @@ public:
                 // callback arms from starting a run: an explicit disconnect starts none, whatever the policy.
                 // And the session ends, as from every other state: the listened set is forgotten.
                 _stay_down = true;
-                if (const auto thrown = end_session_())
-                    std::rethrow_exception(thrown);
+                end_session_();
                 return;
             case qb::io::connection_state::ready: {
                 // Leave `ready` before teardown so a new query is refused immediately.
@@ -6846,7 +6845,7 @@ public:
                 _down_reason     = qb::io::down_reason::user;
                 _user_down_epoch = ++_epoch;
                 name_cause_(qb::io::down_reason::user); // before end_session_() runs anything of the user
-                const auto thrown = end_session_();
+                end_session_();
                 // The teardown, in the call (drop_link_ -> disconnect_now()): on(disconnected) says so and
                 // settles down. It used to be a deferred disconnect() followed by a nested listener pass,
                 // which re-entered the coroutine scheduler from a coroutine body (Huly QB-253).
@@ -6854,8 +6853,6 @@ public:
                 // A link lost under a failure callback of end_session_() left nothing to drop, and no teardown follows
                 // here: what waited to install a link under that callback is let go by this call.
                 release_link_waiters_();
-                if (thrown) [[unlikely]]
-                    std::rethrow_exception(thrown); // what the error callback of the query in flight threw: last
                 return;
             }
             default: {
@@ -6865,7 +6862,7 @@ public:
                 release_waits_();
                 _adopted.reset(); // an adoption superseded before its coroutine ran: its transport closes here
                 name_cause_(qb::io::down_reason::user);
-                const auto thrown = end_session_();
+                end_session_();
                 drop_link_(qb::io::down_reason::user);
                 // Neither a session nor a link to end -- the transport still being made: an attempt that holds no error of
                 // its own ends by the client, error() reading nothing yet or what an earlier lifecycle left there
@@ -6875,8 +6872,6 @@ public:
                 if (_error_stale || no_error_of_its_own_(_error))
                     own_error_(end_words::get().by_client);
                 enter_down_(qb::io::down_reason::user);
-                if (thrown) [[unlikely]]
-                    std::rethrow_exception(thrown);
                 return;
             }
         }
@@ -6894,41 +6889,38 @@ private:
      *          query's; what a failure callback pushes or throws after it is put back at the drain and before a
      *          hook, and what its connect() makes the connection say stands --, unless the server's error ended
      *          the session first (`_server_failed`): the connection's word is that one (Huly QB-1283).
-     * @return What the error callback of the query in flight threw, if it did: the session's end goes on, and
-     *         disconnect() throws it again last.
+     *          Nothing a callback throws leaves it: an end that has begun throws nothing of the user's (Huly QB-1284).
      */
-    [[nodiscard]] std::exception_ptr
+    void
     end_session_() {
         _listened.clear();
         _ever_ready = false;
         if (!_session_live)
-            return {};
+            return;
         _session_live = false;
         ++_session_ends; // the client's end ends the session
         // And its exchange, before any callback of the application runs: the connection is down from here, its link only
         // about to be dropped, and nothing of it may read authenticated or bound (Huly QB-1286). on(disconnected) ends
         // the exchange of a link the peer or the socket ends.
         _auth = std::nullopt;
-        std::exception_ptr thrown;
         say_client_end_();
         note_session_end_(); // the session's end, recorded as said -- before any callback of the user runs (QB-1283)
         if (_completion_callback_depth != 0) {
             _deferred_disconnect = DeferredDisconnect::client;
         } else {
-            // An error callback that THROWS: the session's end goes on as if it had returned -- the drain, the last
-            // word, and in disconnect() the drop --, and disconnect() throws it again last. Left through here, it
-            // skipped all three: the link stayed installed, and the next session sent this one's queue (QB-1283).
-            try {
-                fail_current_query_(loss_of_query_in_flight_(end_words::get().by_client));
-            } catch (...) {
-                thrown = std::current_exception();
-            }
+            // The query in flight first, then the drain (fail_all_pending_counted()): the queued work -- and the query in
+            // flight once more where this first telling could not be made, the text of its outcome refused its memory. An
+            // error callback that THROWS is contained and logged, as at a link's loss, and the session's end goes on as if
+            // it had returned -- the drain, the last word, and in disconnect() the drop: left through here, it skipped all
+            // three, the link stayed installed and the next session sent this one's queue (QB-1283). Nothing of it leaves
+            // disconnect() either, nor does that refusal (QB-1284).
             // The drain destroys the Transaction of the query just failed while the link is still open: the root is current
-            // before it (fail_all_pending_counted()), and that query's answer, read under a drained callback that runs the
-            // loop, finds no command (QB-1283).
+            // before it, and that query's answer, read under a drained callback that runs the loop, finds no command
+            // (QB-1283).
+            if (_current_query != nullptr)
+                fail_query_in_flight_contained_(end_words::get().by_client);
             fail_all_pending_counted(end_words::get().by_client);
         }
-        return thrown;
     }
 };
 
