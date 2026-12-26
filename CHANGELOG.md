@@ -248,6 +248,17 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Fixed
 
+- **A connection that is refused memory answers (Huly QB-1284).** An allocation refused while a connection was being
+  made ended the coroutine that made it, which nobody awaits: `connect()` never answered, the connection stayed
+  `connecting` for good, a reconnection run stopped where it was, and an adopted transport stayed open; in 3.3.0 too. It
+  is now an attempt that failed: `error()` names the memory, the policy's next attempt follows, and with none left the
+  connection is `down` and `on_down` says so. Refused before the attempt begins, the call throws `std::bad_alloc` and
+  the connection is as it was. Two refusals of memory were read as verdicts, and no longer are: a SCRAM server signature
+  there was no memory to check, as a server that does not know the password (`handshake_refused`, which no attempt
+  follows), and a connection string there was no memory to read, as a string that is refused (`false`). A gap marker or a
+  NOTIFY that a `notify_co_consumer` has no memory to queue is a hole its stream tells later. Witnessed one allocation at
+  a time in `qbm-pgsql-test-system-connect-alloc-failure` and `qbm-pgsql-test-system-scram-alloc-failure`.
+
 - **`socket://` connects, as `unix://` does (Huly QB-1283).** The documents give a Unix socket as
   `socket:///tmp/.s.PGSQL.5432[db]`; the string parsed and no connection was ever made, qb-io knowing that scheme as
   `unix` alone, which no document named. The two spellings are now one: at each place the client dials -- a connection, a

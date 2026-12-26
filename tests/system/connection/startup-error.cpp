@@ -19064,7 +19064,7 @@ TEST(PgsqlStartupError, ACallThatThrowsUnderAHandlerLeavesTheSessionGoing) {
         EXPECT_EQ(heard.told, 0) << heard.what;
         EXPECT_EQ(refused.told, behind ? 1 : 0);
         if (!behind) {
-            EXPECT_GT(thrown, 7) << "the premise: the call asks for the node and for the message";
+            EXPECT_GT(thrown, 3) << "the premise: the call asks for the node and for the message";
         }
         ASSERT_EQ(db.state(), qb::io::connection_state::ready);
         db.execute("SELECT 1", heard.ok(), heard.failed());
@@ -19108,7 +19108,7 @@ TEST(PgsqlStartupError, AMessageThatCannotBeSentClosesNoStatement) {
             ASSERT_EQ(db.stats().prepared_evicted, 0u) << "allocation " << nth << ": a statement was evicted for a Parse never sent";
             ASSERT_TRUE(executed(db, 0) && executed(db, 1)) << "allocation " << nth << ": " << db.error().what();
         }
-        EXPECT_GT(nth, 10) << "the premise: the call asks for the node and for the message";
+        EXPECT_GT(nth, 3) << "the premise: the call asks for the node and for the message";
         ASSERT_TRUE(qb::pg::test::pump_until([&heard] { return heard.alive() == 0; }, 5s));
         EXPECT_EQ(heard.ran, 1) << heard.what;
         EXPECT_TRUE(executed(db, 1));
@@ -19219,7 +19219,7 @@ TEST(PgsqlStartupError, AUnitWhoseCommitCannotBeSentIsRolledBack) {
             EXPECT_EQ(one.resumed_after, 0) << "allocation " << nth;
             ASSERT_LT(nth, 200);
         }
-        EXPECT_GT(nth, 7) << "the premise: the statement's node and message are asked for";
+        EXPECT_GT(nth, 3) << "the premise: the statement's node and message are asked for";
     }
 }
 

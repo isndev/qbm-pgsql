@@ -85,6 +85,10 @@ if (NOT (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT APPLE
     qpg_test(unit prepared-storage-lru unit/prepared/prepared-storage-lru.cpp EXTRA_LABELS prepared)
     # The same replacement: the text of a BEGIN is whole or refused (Huly QB-1284).
     qpg_test(unit begin-text-alloc-failure unit/transaction/begin-text-alloc-failure.cpp)
+    # The last step of SCRAM, each of the client's allocations refused: never a refusal of the server.
+    qpg_test(system scram-alloc-failure system/auth/scram-alloc-failure.cpp REQUIRES ssl EXTRA_LABELS auth)
+    # Each allocation of a connection refused in turn: whoever waits for it is answered, and the next one goes through.
+    qpg_test(system connect-alloc-failure system/connection/connect-alloc-failure.cpp)
 endif ()
 qpg_test(unit prepared-storage-stale unit/prepared/prepared-storage-stale.cpp EXTRA_LABELS prepared)
 qpg_test(unit module-surface unit/misc/module-surface.cpp)

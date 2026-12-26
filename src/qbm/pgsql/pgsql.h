@@ -1179,6 +1179,19 @@ private:
         restore_error_();
     }
 
+    /// The notify consumer's part of a transition the connection goes through all the same: what it throws is contained.
+    template <typename Fn>
+    void
+    tell_consumer_(Fn &&fn, char const *what) noexcept {
+        try {
+            consumer_(std::forward<Fn>(fn));
+        } catch (std::exception const &ex) {
+            QB_LOG_WARN("[pgsql] the notify consumer's " << what << " threw: " << ex.what());
+        } catch (...) {
+            QB_LOG_WARN("[pgsql] the notify consumer's " << what << " threw a non-std exception");
+        }
+    }
+
     /// The notify consumer's part of a transition, when the derived class is one.
     template <typename Fn>
     void
@@ -1298,10 +1311,10 @@ private:
     /// policy decides -- nothing of this connection's credentials was decided against it (Huly QB-1286).
     void
     fail_startup_(error::db_error const &why) {
-        own_error_(why);
+        own_error_(copy_error(why));
         if (_session_live) { // the session of AuthenticationOk ends with the link: its loss keeps this word, as a FATAL's
             _server_failed = true;
-            _server_error  = _error;
+            _server_error  = copy_error(_error);
         }
         _startup->settle(startup_outcome::failed);
     }
@@ -1309,8 +1322,8 @@ private:
     /// The server or the client's own check refused the startup: terminal for the attempt and for any run.
     void
     refuse_startup_(error::db_error const &why) {
-        _refusal = why;
-        own_error_(why);
+        _refusal = copy_error(why);
+        own_error_(copy_error(why));
         if (_startup)
             _startup->settle(startup_outcome::refused);
     }
@@ -1563,7 +1576,16 @@ private:
     transport_awaiter *_transport = nullptr; ///< the transport wait the attempt is in, if any
 
     /// What the hook's runner leaves for the handshake that waits for it.
-    struct hook_state {
+    struct hook_state : qb::io::async::with_timeout<hook_state> {
+        hook_state()
+            : qb::io::async::with_timeout<hook_state>(qb::duration::zero()) {}
+
+        // The runner owns this timer while it waits. Cancellation can destroy both (Huly QB-1284).
+        void
+        on(auto const &) noexcept {
+            end_hook_(*this);
+        }
+
         bool                    done    = false;
         bool                    verdict = false;
         std::string             why; ///< what the hook threw
@@ -1596,9 +1618,12 @@ private:
             const bool verdict = co_await hook(session); // into a local: g++ 14 does not type it inside another expression here
             state->verdict     = verdict;
         } catch (std::exception const &ex) {
-            state->why = ex.what();
+            try {
+                state->why = ex.what();
+            } catch (std::bad_alloc const &) { // no words: a refusal all the same
+            }
         } catch (...) {
-            state->why = "the handshake hook threw";
+            state->why = "unknown";
         }
         state->done = true;
         if (const auto waiter = std::exchange(state->waiter, {}))
@@ -1615,22 +1640,21 @@ private:
      *          an inline resume. While one is, the cancel waits: it is tried again from the loop, a millisecond
      *          later. So a hook let go by what ended its attempt is destroyed from the loop, after what was already
      *          queued has run -- one that was already made ready runs to where it next waits --, and a hook whose
-     *          run is destroyed from outside any coroutine goes at once. The retry is an `async::callback()`: an
-     *          allocation that fails there, under `noexcept`, ends the process, as qb's `push` / `send` do. The
+     *          run is destroyed from outside any coroutine goes at once. The runner holds its own retry timer (Huly QB-1284). The
      *          test answers for this thread's scheduler alone: a hook resumed by ANOTHER scheduler's drain that runs
      *          the loop from its body is not seen executing -- qb-io has no thread-wide answer --, and is destroyed
      *          under its own body; keep a hook's frames on the thread's scheduler (Huly QB-1283).
      */
     static void
-    end_hook_(std::shared_ptr<hook_state> state) noexcept {
-        if (state->done || !state->runner)
+    end_hook_(hook_state &state) noexcept {
+        if (state.done || !state.runner)
             return;
         auto *const scheduler = qb::io::async::detail::cleanup_scheduler();
         if (scheduler != nullptr && qb::io::async::detail::resuming_one_of_its_own(*scheduler)) {
-            qb::io::async::callback([state = std::move(state)]() mutable { end_hook_(std::move(state)); }, std::chrono::milliseconds{1});
+            state.setTimeout(std::chrono::milliseconds{1});
             return;
         }
-        qb::io::async::detail::cleanup_cancel_spawned(std::exchange(state->runner, {}));
+        qb::io::async::detail::cleanup_cancel_spawned(std::exchange(state.runner, {}));
     }
 
     /// The handshake's wait for its hook: let go by the hook's end (run_hook_()) or by what ends the attempt -- the
@@ -1650,7 +1674,7 @@ private:
         ~hook_awaiter() {
             state->waiter = {}; // a frame destroyed while it waits is never resumed
             leave_();
-            end_hook_(state);
+            end_hook_(*state);
         }
 
         [[nodiscard]] bool
@@ -1707,6 +1731,7 @@ private:
     template <typename Sock_>
     void
     install_link_(Sock_ &&sock, qb::duration limit) {
+        auto startup = std::make_shared<startup_slot>(); // first: refused, nothing of an earlier link was touched
         this->reset_for_reconnect();
         storage_.clear();
         server_params_.clear();
@@ -1717,12 +1742,19 @@ private:
         _txn_status      = 'I';
         _last_txn_failed = false;
         let_go_block_();
-        _owed                  = owed_word::none;
-        serverPid_             = 0;
-        serverSecret_          = 0;
-        this->transport()      = std::forward<Sock_>(sock);
+        _owed             = owed_word::none;
+        serverPid_        = 0;
+        serverSecret_     = 0;
+        this->transport() = std::forward<Sock_>(sock);
+        try {
+            this->template switch_protocol<pg_protocol>(*this);
+            this->start();
+        } catch (...) {
+            this->transport().close(); // no link was made of it, and none is to be dropped: the server is not left with one
+            throw;
+        }
         _auth                  = auth_exchange{}; // a fresh exchange: nothing of an earlier link's authentication is kept
-        _error                 = error::db_error{no_error_yet};
+        _error                 = copy_error(no_error());
         _error_stale           = false; // from this link on, error() is this attempt's
         _current_command       = root_transaction();
         _current_query         = nullptr;
@@ -1733,13 +1765,13 @@ private:
         _link_open             = true;
         _cause_set             = false;
         _server_failed         = false;
-        _server_error          = error::db_error{no_error_yet};
+        _server_error          = copy_error(no_error());
         _session_ready         = false;
         _session_live          = false;
         _state                 = qb::io::connection_state::handshaking;
         const std::uint64_t id = ++_handshake_seq;
         _gate->live            = id;
-        _startup               = std::make_shared<startup_slot>();
+        _startup               = std::move(startup);
         _replay.reset();
         _held_notifications.clear(); // a session that never became ready has no notifications to give
         // error() was reset above: the connection's own word. The kept cause stays: this install keeps the result, false
@@ -1747,8 +1779,6 @@ private:
         // belongs to the lifecycle that installs it.
         _error_kept->reset();
         _link_lifecycle = _lifecycle;
-        this->template switch_protocol<pg_protocol>(*this);
-        this->start();
         send_startup_message();
         // Owned, cancellable deadline (see connect_deadline_timer_): reassigning here cancels the previous
         // one, and ~Database cancels this one -- the callback never fires into a freed `this`. A handshake
@@ -1759,7 +1789,7 @@ private:
                                                                      QB_LOG_WARN("[pgsql] handshake did not complete within "
                                                                                  << qb::detail::to_ev_seconds(limit) << "s; dropping the link");
                                                                      drop_link_(qb::io::down_reason::peer);
-                                                                     own_error_(error::db_error{"connection timeout"});
+                                                                     own_error_(thrown_error("connection timeout"));
                                                                  }),
                                                                  limit);
     }
@@ -1791,7 +1821,7 @@ private:
                 },
                 [this, slot](error::db_error const &e) {
                     _raw_listen_seen = false;
-                    slot->settle(e);
+                    slot->settle(copy_error(e));
                 });
         });
     }
@@ -1815,7 +1845,7 @@ private:
         _state         = qb::io::connection_state::ready;
         _session_ready = true;
         _result        = true; // the session begins here: a drain's, a handshake's failure is not its (QB-1283)
-        _error         = error::db_error{no_error_yet};
+        _error         = copy_error(no_error());
         _recovering    = false;
         _ever_ready    = true;
         _gate->live    = 0;
@@ -1830,14 +1860,20 @@ private:
         // epoch moves) stops the release: what is left belonged to a session that is over.
         const auto epoch = _epoch;
         if (follows_gap) {
-            consumer_([](auto &consumer) { consumer.on_pg_notify_gap(::qb::io::gap_info{::qb::io::gap_reason::reconnect, 0}); });
+            tell_consumer_([](auto &consumer) { consumer.on_pg_notify_gap(::qb::io::gap_info{::qb::io::gap_reason::reconnect, 0}); }, "gap");
             if (epoch != _epoch || _state != qb::io::connection_state::ready)
                 return;
         }
         while (!_held_notifications.empty()) {
             auto n = std::move(_held_notifications.front());
             _held_notifications.pop_front();
-            deliver_notification_(std::move(n));
+            try { // as under the read dispatch: what a handler throws is not the session's
+                deliver_notification_(std::move(n));
+            } catch (std::exception const &ex) {
+                QB_LOG_WARN("[pgsql] the handler of a held NOTIFY threw: " << ex.what());
+            } catch (...) {
+                QB_LOG_WARN("[pgsql] the handler of a held NOTIFY threw a non-std exception");
+            }
             if (epoch != _epoch || _state != qb::io::connection_state::ready)
                 return;
         }
@@ -1889,19 +1925,65 @@ private:
         _recovering  = false;
         _held_notifications.clear();
         if (reason == qb::io::down_reason::handshake_refused)
-            own_error_(_refusal);
-        else if (reason == qb::io::down_reason::retries_exhausted)
-            own_error_(exhausted_(_error, attempts, after_loss));
+            own_error_(std::move(_refusal));
+        else if (reason == qb::io::down_reason::retries_exhausted) {
+            try {
+                own_error_(exhausted_(_error, attempts, after_loss));
+            } catch (std::bad_alloc const &) { // the last attempt's own error stays
+            }
+        }
         const auto epoch = ++_epoch;
         settle_down_(reason, epoch);
     }
 
     void
     settle_down_(qb::io::down_reason reason, std::uint64_t epoch) {
-        consumer_([](auto &consumer) { consumer.on_pg_notify_down(); });
+        tell_consumer_([](auto &consumer) { consumer.on_pg_notify_down(); }, "end");
         if (epoch != _epoch)
             return; // a callback connected again: the client did not stay down
         tell_(_on_down, "on_down", reason);
+    }
+
+    /// Called from a catch: what was thrown, memory refused as a rule, is the connection's error.
+    void
+    name_what_was_thrown_() noexcept {
+        try {
+            throw;
+        } catch (std::exception const &thrown) {
+            own_error_(thrown_error(thrown.what()));
+        } catch (...) {
+            own_error_(thrown_error("unknown exception"));
+        }
+    }
+
+    /// Called from a catch: an attempt something was refused to -- memory -- is one that failed. Its link goes, and another
+    /// attempt may follow (Huly QB-1284).
+    [[nodiscard]] attempt_outcome
+    attempt_threw_(liveness const &alive, std::uint64_t const epoch) noexcept {
+        if (alive.finished() || epoch != _epoch)
+            return attempt_outcome::cancelled;
+        const bool ended_by_server = _link_open && _server_failed;
+        _loss_cause                = qb::io::down_reason::peer;
+        static_cast<void>(finish_attempt_(attempt_outcome::transport_failed));
+        if (alive.finished() || epoch != _epoch)
+            return attempt_outcome::cancelled;
+        if (!ended_by_server) // said last, as the deadline's word is: the loss of the link is not why it ended
+            name_what_was_thrown_();
+        return attempt_outcome::transport_failed;
+    }
+
+    /// Called from a catch: a run something was refused to between two attempts, or before the first, has none left. The
+    /// connection goes down, and says so to whoever it owes it (Huly QB-1284).
+    void
+    end_run_(run_mode const mode, liveness const &alive, std::uint64_t const epoch) noexcept {
+        if (alive.finished() || epoch != _epoch)
+            return;
+        _error_stale = false;
+        name_what_was_thrown_();
+        if (mode == run_mode::single)
+            enter_down_(qb::io::down_reason::peer);
+        else
+            enter_down_(qb::io::down_reason::retries_exhausted, 1, mode == run_mode::recovery);
     }
 
     /// The reconnection run: the policy's attempts, until ready, refused, spent or superseded.
@@ -1911,7 +1993,12 @@ private:
         if (alive.finished() || epoch != _epoch)
             co_return;
         QB_LOG_INFO("[pgsql] auto-reconnect starting");
-        const bool ok = co_await establish_(std::move(policy), run_mode::recovery, alive, epoch);
+        bool ok = false;
+        try {
+            ok = co_await establish_(std::move(policy), run_mode::recovery, alive, epoch);
+        } catch (...) {
+            end_run_(run_mode::recovery, alive, epoch);
+        }
         if (alive.finished())
             co_return;
         if (ok)
@@ -1938,8 +2025,13 @@ private:
             if (alive.finished() || epoch != _epoch)
                 co_return false;
             ++attempt;
-            _state             = between;
-            const auto outcome = co_await attempt_(limit, alive, epoch);
+            _state       = between;
+            auto outcome = attempt_outcome::cancelled;
+            try {
+                outcome = co_await attempt_(limit, alive, epoch);
+            } catch (...) {
+                outcome = attempt_threw_(alive, epoch);
+            }
             if (alive.finished() || epoch != _epoch || outcome == attempt_outcome::cancelled)
                 co_return false; // disconnect(), a new connect() or destruction owns the state now
             // An attempt of this lifecycle ended: error() is its own from here, a link installed or not.
@@ -2178,9 +2270,7 @@ private:
             if (!handshake_live_(id) || _server_failed) // the link went away under the hook, or a FATAL ended the session
                 co_return finish_attempt_(attempt_outcome::transport_failed);
             if (!state->verdict) {
-                _refusal = error::connection_error{
-                    state->why.empty() ? std::string{"the handshake hook refused the connection"} : "the handshake hook threw: " + state->why
-                };
+                _refusal = hook_refusal_(state->why);
                 co_return finish_attempt_(attempt_outcome::refused);
             }
         }
@@ -2202,6 +2292,18 @@ private:
         co_return attempt_outcome::ready;
     }
 
+    /// The hook's refusal: its verdict stands where the memory for its words is refused.
+    [[nodiscard]] static error::db_error
+    hook_refusal_(std::string const &why) noexcept {
+        try {
+            return error::connection_error{
+                why.empty() ? std::string{"the handshake hook refused the connection"} : "the handshake hook threw: " + why
+            };
+        } catch (std::bad_alloc const &) {
+            return copy_error(refused_memory());
+        }
+    }
+
     /// An attempt that ends before ready leaves no handshake live and no link.
     attempt_outcome
     finish_attempt_(attempt_outcome outcome) {
@@ -2218,43 +2320,64 @@ private:
     /// link that connects runs before the on_disconnected hook, which reads the loss there --: `_error_stale` says that
     /// what it holds is an earlier lifecycle's, until an attempt of this one ends with its error or installs its link.
     /// Read by disconnect() alone, while such an attempt is being made (Huly QB-1283).
+    /// `start(epoch)` spawns what drives the lifecycle, which runs from the loop. It goes first: refused its memory, no
+    /// lifecycle has begun, and the caller is told by what is thrown (Huly QB-1284).
+    template <typename Start>
     [[nodiscard]] bool
-    begin_lifecycle_() {
+    begin_lifecycle_(Start &&start) {
         if (_state != qb::io::connection_state::idle && _state != qb::io::connection_state::down)
             return false; // a connection, a handshake or a run is in progress: it owns the state
+        std::forward<Start>(start)(_epoch + 1);
+        const auto before = _state;
+        const bool stayed = _stay_down;
+        const bool stale  = _error_stale;
         ++_epoch;
         ++_lifecycle; // a teardown of an earlier link that runs from here on writes nothing in error()
         _stay_down   = false;
         _error_stale = true;
         _state       = qb::io::connection_state::connecting;
-        consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
+        try {
+            consumer_([](auto &consumer) { consumer.on_pg_notify_lifecycle_start(); });
+        } catch (...) {
+            ++_epoch; // what was spawned steps aside
+            _adopted.reset();
+            _stay_down   = stayed;
+            _error_stale = stale;
+            _state       = before;
+            throw;
+        }
         return true;
     }
 
     qb::io::async::task<void>
     connect_flow_(RetryPolicy policy, std::shared_ptr<connect_completion> done, liveness alive, std::uint64_t epoch) {
-        const bool ok = co_await establish_(std::move(policy), run_mode::single, alive, epoch);
+        bool ok = false;
+        try {
+            ok = co_await establish_(std::move(policy), run_mode::single, alive, epoch);
+        } catch (...) {
+            end_run_(run_mode::single, alive, epoch);
+        }
         done->settle(ok && alive.alive() && _state == qb::io::connection_state::ready);
     }
 
     /// Start one connect() attempt for `done`; false when the client was busy (nothing started).
     bool
     begin_connect_(qb::duration timeout, std::shared_ptr<connect_completion> done) {
-        if (!begin_lifecycle_())
-            return false;
-        auto policy = RetryPolicy{}.with_max_attempts(1).with_connect_timeout(attempt_timeout_(timeout));
-        qb::io::async::coro_scheduler().spawn(connect_flow_(std::move(policy), std::move(done), _alive, _epoch));
-        return true;
+        return begin_lifecycle_([&](std::uint64_t epoch) {
+            auto policy = RetryPolicy{}.with_max_attempts(1).with_connect_timeout(attempt_timeout_(timeout));
+            qb::io::async::coro_scheduler().spawn(connect_flow_(std::move(policy), std::move(done), _alive, epoch));
+        });
     }
 
     /// Start a lifecycle on a transport connect(dsn, raw_io) was given; false when busy or ready (nothing taken).
     bool
     begin_adopt_(typename QB_IO_::transport_io_type &&raw_io, qb::duration timeout, std::shared_ptr<connect_completion> done) {
-        if (!begin_lifecycle_())
-            return false;
-        _adopted.emplace(std::move(raw_io));
-        qb::io::async::coro_scheduler().spawn(adopted_flow_(attempt_timeout_(timeout), std::move(done), _alive, _epoch));
-        return true;
+        return begin_lifecycle_([&](std::uint64_t epoch) {
+            _adopted.emplace(std::move(raw_io));
+            auto unused = qb::scope_guard([this] { _adopted.reset(); });
+            qb::io::async::coro_scheduler().spawn(adopted_flow_(attempt_timeout_(timeout), std::move(done), _alive, epoch));
+            unused.dismiss();
+        });
     }
 
     /// One attempt on the adopted transport: the handshake on it, or down -- never a dial of the DSN.
@@ -2264,33 +2387,13 @@ private:
             done->settle(false);
             co_return;
         }
-        auto sock = std::move(*_adopted);
+        auto given = std::move(*_adopted); // this frame's: whatever ends the adoption closes it
         _adopted.reset();
-        // The caller ran the loop under the dispatch or the callback it called from: as an attempt waits (attempt_()).
-        bool              held = false;
-        link_free_awaiter link_free{*this, limit};
-        while (!held && !link_installable_()) {
-            const bool in_time = co_await link_free;
-            if (alive.finished() || epoch != _epoch) {
-                done->settle(false); // superseded while it waited: the call that did it owns the state
-                co_return;
-            }
-            held = !in_time && !link_installable_();
-        }
-        attempt_outcome outcome = attempt_outcome::transport_failed;
-        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
-            QB_LOG_CRIT("[pgsql] " << refusal->what());
-            _refusal = *refusal; // nothing is sent on the given transport, which closes with this frame (Huly QB-1283)
-            outcome  = attempt_outcome::refused;
-        } else if (held) {
-            _loss_cause = qb::io::down_reason::peer; // the transport closes with this frame: no session began on it
-            own_error_(link_held_());
-        } else if (sock.is_open()) {
-            install_link_(std::move(sock), limit);
-            outcome = co_await handshake_(alive, epoch);
-        } else {
-            _loss_cause = qb::io::down_reason::peer;
-            own_error_(error::connection_error{"the transport given to connect(dsn, raw_io) is not open"});
+        auto outcome = attempt_outcome::cancelled;
+        try {
+            outcome = co_await adopt_(given, limit, alive, epoch);
+        } catch (...) {
+            outcome = attempt_threw_(alive, epoch);
         }
         if (alive.finished()) {
             done->settle(false);
@@ -2299,6 +2402,35 @@ private:
         if (epoch == _epoch && outcome != attempt_outcome::ready && outcome != attempt_outcome::cancelled)
             enter_down_(outcome == attempt_outcome::refused ? qb::io::down_reason::handshake_refused : _loss_cause);
         done->settle(outcome == attempt_outcome::ready && _state == qb::io::connection_state::ready);
+    }
+
+    /// The attempt itself, on the transport its caller holds.
+    qb::io::async::task<attempt_outcome>
+    adopt_(typename QB_IO_::transport_io_type &sock, qb::duration limit, liveness alive, std::uint64_t epoch) {
+        // The caller ran the loop under the dispatch or the callback it called from: as an attempt waits (attempt_()).
+        bool              held = false;
+        link_free_awaiter link_free{*this, limit};
+        while (!held && !link_installable_()) {
+            const bool in_time = co_await link_free;
+            if (alive.finished() || epoch != _epoch)
+                co_return attempt_outcome::cancelled; // superseded while it waited: the call that did it owns the state
+            held = !in_time && !link_installable_();
+        }
+        if (auto refusal = auth_options_refusal_()) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] " << refusal->what());
+            _refusal = *refusal; // nothing is sent on the given transport, which its holder closes (Huly QB-1283)
+            co_return attempt_outcome::refused;
+        }
+        if (!held && sock.is_open()) {
+            install_link_(std::move(sock), limit);
+            co_return co_await handshake_(alive, epoch);
+        }
+        _loss_cause = qb::io::down_reason::peer; // the holder closes the transport: no session began on it
+        if (held)
+            own_error_(link_held_());
+        else
+            own_error_(error::connection_error{"the transport given to connect(dsn, raw_io) is not open"});
+        co_return attempt_outcome::transport_failed;
     }
 
     /// The connection's part of a LISTEN / UNLISTEN that `listen()` / `unlisten()` / `unlisten_all()` ran.
@@ -3485,6 +3617,9 @@ public:
                     QB_LOG_INFO("[pgsql] SCRAM-SHA-256 Authentication successful: server "
                                 "signature verified");
                     break;
+                } catch (std::bad_alloc const &) {
+                    // No word on the server: what the client lacked the memory to compute ends this attempt, no run of them.
+                    throw;
                 } catch (std::exception &ex) {
                     QB_LOG_CRIT("[pgsql] SCRAM-SHA-256 Failed verifying server signature: " << ex.what());
                     refuse_startup_(error::connection_error{std::string("SCRAM-SHA-256 server signature: ") + ex.what()});
@@ -4662,6 +4797,8 @@ public:
     parse_or_refuse_(std::string const &conn_opts) {
         try {
             return connection_options::parse(conn_opts);
+        } catch (std::bad_alloc const &) {
+            throw; // no verdict on the string: the caller's to know (Huly QB-1284)
         } catch (std::exception const &e) {
             if (_state == qb::io::connection_state::ready)
                 QB_LOG_WARN("[pgsql] connect() on a ready connection: " << e.what() << ": refused, the session left as it is");
@@ -4797,9 +4934,17 @@ public:
     connect_with_retry(RetryPolicy policy = RetryPolicy{}) {
         if (_state == qb::io::connection_state::ready)
             co_return true;
-        if (!begin_lifecycle_())
+        if (!begin_lifecycle_([](std::uint64_t) {}))
             co_return false;
-        co_return co_await establish_(std::move(policy), run_mode::run, _alive, _epoch);
+        const auto alive = _alive;
+        const auto epoch = _epoch;
+        bool       ok    = false;
+        try {
+            ok = co_await establish_(std::move(policy), run_mode::run, alive, epoch);
+        } catch (...) {
+            end_run_(run_mode::run, alive, epoch);
+        }
+        co_return ok;
     }
 
     /** @brief Parse connection string then `connect_with_retry(policy)`: the string defines the run's options (they
@@ -6357,8 +6502,12 @@ public:
         }
         _state      = qb::io::connection_state::reconnecting;
         _recovering = true;
-        auto policy = *_reconnect_policy;
-        qb::io::async::coro_scheduler().spawn(run_(std::move(policy), _alive, _epoch));
+        try {
+            auto policy = *_reconnect_policy;
+            qb::io::async::coro_scheduler().spawn(run_(std::move(policy), _alive, _epoch));
+        } catch (...) {
+            end_run_(run_mode::recovery, _alive, _epoch);
+        }
     }
 
     /**
@@ -6420,7 +6569,7 @@ public:
         let_go_block_();
         // No link, no exchange: on(disconnected), its one owner, cleared it when the last link ended; a reset all the same.
         _auth            = std::nullopt;
-        _error           = error::db_error{no_error_yet};
+        _error           = copy_error(no_error());
         _current_command = root_transaction();
         _current_query   = nullptr;
         _replan          = replan_phase::none;
@@ -6739,17 +6888,40 @@ class notify_co_consumer : public notify_consumer<QB_IO_, notify_co_consumer<QB_
             pending_gap_ = loss;
     }
 
-    /// Queue the pending loss as a marker; the caller made sure there is room for it.
+    /// Queue the pending loss as a marker; the caller made sure there is room for it. Refused its memory, it stays pending.
     void
-    queue_marker_() {
-        ::qb::pg::notification marker;
-        marker.kind = ::qb::pg::notification_kind::gap;
-        if (!notify_channel_->try_send(std::move(marker)))
-            return; // closed: the stream already ended
-        marker_infos_.push_back(*pending_gap_);
+    queue_marker_() noexcept {
+        try {
+            marker_infos_.push_back(*pending_gap_); // first: a marker in the stream has its account
+            auto                   unsent = qb::scope_guard([this] { marker_infos_.pop_back(); });
+            ::qb::pg::notification marker;
+            marker.kind = ::qb::pg::notification_kind::gap;
+            if (!notify_channel_->try_send(std::move(marker)))
+                return; // closed: the stream already ended
+            unsent.dismiss();
+        } catch (std::bad_alloc const &) {
+            return;
+        }
         pending_gap_.reset();
         marker_is_tail_ = true;
         this->count_gap();
+    }
+
+    /// Queue one NOTIFY, the hole before it first. False when the stream has no room for it, or no memory.
+    [[nodiscard]] bool
+    queue_(::qb::pg::notification &n) noexcept {
+        if (notify_channel_->size() >= notify_capacity_)
+            return false;
+        if (pending_gap_) {
+            queue_marker_();
+            if (pending_gap_)
+                return false;
+        }
+        try {
+            return notify_channel_->try_send(std::move(n)); // which moves it only into a place it has
+        } catch (std::bad_alloc const &) {
+            return false;
+        }
     }
 
 public:
@@ -6782,13 +6954,9 @@ public:
                 QB_LOG_WARN("[pgsql] notify_co_consumer on_notify callback threw a non-std exception");
             }
         }
-        if (notify_channel_->size() < notify_capacity_) {
-            if (pending_gap_)
-                queue_marker_(); // the hole goes before the first notification after it
-            if (notify_channel_->try_send(std::move(n))) {
-                marker_is_tail_ = false;
-                return;
-            }
+        if (queue_(n)) {
+            marker_is_tail_ = false;
+            return;
         }
         this->count_notification_dropped();
         note_loss_(::qb::io::gap_info{::qb::io::gap_reason::overflow, 1});
@@ -6801,7 +6969,7 @@ public:
                 QB_LOG_WARN("[pgsql] notify_co_consumer on_notify_dropped threw a non-std exception");
             }
         } else {
-            QB_LOG_WARN("[pgsql] notify_co_consumer: notification dropped (buffer full)");
+            QB_LOG_WARN("[pgsql] notify_co_consumer: notification dropped (buffer full, or no memory for it)");
         }
     }
 
@@ -6831,6 +6999,11 @@ public:
         if (!notify_channel_->is_closed())
             return;
         auto fresh = std::make_unique<notify_channel_type>(notify_capacity_ + marker_room);
+        // Its places first: what is moved below asks for nothing, and a refusal here leaves the old stream whole.
+        for (std::size_t places = notify_channel_->size(); places != 0; --places)
+            (void) fresh->try_send({});
+        while (fresh->try_recv())
+            ;
         while (auto unread = notify_channel_->try_recv())
             (void) fresh->try_send(std::move(*unread)); // never full: same capacity, at most as many
         notify_channel_ = std::move(fresh);
@@ -6871,6 +7044,12 @@ public:
             marker_infos_.pop_front();
             if (marker_infos_.empty())
                 marker_is_tail_ = false;
+        }
+        if (!next && alive.alive() && pending_gap_) [[unlikely]] { // the hole the stream ended on, whose marker had no memory
+            next.emplace();
+            next->kind = ::qb::pg::notification_kind::gap;
+            next->gap  = *std::exchange(pending_gap_, std::nullopt);
+            this->count_gap();
         }
         co_return next;
     }

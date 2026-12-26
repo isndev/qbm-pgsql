@@ -1020,6 +1020,25 @@ queries was destroyed with the loop, before it, and is not resumed (Huly QB-1246
 
 ---
 
+### Allocation limits (Huly QB-1284)
+
+The module prepares the shared success error, allocation error and empty result when the image loads. If it cannot
+make those objects, the process stops before they can be used. In a checked build the standard library can also stop while
+allocating bookkeeping for a non-throwing container move. Any other allocation the connection is refused is told: thrown to
+the caller, given to the statement it was for, or the connection ends and each statement waiting is told the loss.
+
+While a connection is being made, a refused allocation is an attempt that failed: `error()` names the memory, the
+policy's next attempt follows, and with none left the connection is `down` and `on_down` says so -- `connect()`,
+`connect_with_retry()` and an adoption answer `false`, a reconnection run ends `retries_exhausted`. Refused between two
+attempts, it ends the run. Refused before the first attempt begins, the call throws `std::bad_alloc` and the connection
+is as it was. It is never read as a refusal of the server or of the connection string.
+<!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (Database::attempt_threw_) -->
+
+A unit or the last stream abandoned with its block open queues a rollback, which asks for memory. Refused it, the
+connection ends, and the server rolls the block back with it: what is queued is told the loss, and a reconnection policy
+applies.
+The cancellation timer for an unfinished handshake hook is part of the hook's state.
+
 ## Pitfalls
 
 - **No blocking `connect()`.** `connect()` returns an awaiter; nothing happens until you `co_await` it or pass it to
