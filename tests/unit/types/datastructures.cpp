@@ -107,14 +107,14 @@ TEST(ResultsetPopulated, ALongAndALongLongReadAColumn) {
     EXPECT_EQ(rs[0][0].as<std::optional<long long>>(), 42);
 
     pr.impl.rows()[0].data = {0, 0, 0, 42}; // int4, as a prepared statement returns it to a 4-octet `long`
-    if (sizeof(long) == 8)
+    if constexpr (sizeof(long) == 8)
         pr.impl.rows()[0].data.insert(pr.impl.rows()[0].data.begin(), 4, 0);
     pr.impl.row_description()[0].format_code = protocol_data_format::Binary;
     long                     l               = 0;
     std::optional<long long> ll;
     EXPECT_TRUE(rs[0][0].to(l));
     EXPECT_EQ(l, 42);
-    if (sizeof(long) == 8) {
+    if constexpr (sizeof(long) == 8) {
         EXPECT_TRUE(rs[0][0].to(ll));
         EXPECT_EQ(ll, 42);
     }
