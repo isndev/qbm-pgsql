@@ -5001,6 +5001,7 @@ public:
         template <typename Promise>
         bool
         await_suspend(std::coroutine_handle<Promise> h) {
+            qb::io::async::track_suspension(h, "pgsql connect");
             done.reset(); // what an earlier await was answered is no word on this one
             ready = false;
             if (refused)
@@ -5012,7 +5013,6 @@ public:
             }
             if (made_busy)
                 return false;
-            qb::io::async::track_suspension(h, "pgsql connect");
             wake.prepare(h);
             auto completion = std::make_shared<connect_completion>();
             if (!begin(completion))
