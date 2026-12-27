@@ -172,6 +172,7 @@
 #include "../../shared/pg_integration_fixture.hpp"
 #include "../../shared/pg_pump.hpp"
 #include "../../shared/pg_test_main.h"
+#define QB_TEST_GLOBAL_ALLOCATION_LIVE // and the octets the program holds, counted: live()
 #include "qb_test_global_allocation.h" // qb's tests/shared: the twenty global allocation forms, replaced
 
 using namespace std::chrono_literals;
@@ -14585,6 +14586,47 @@ TEST(PgsqlStartupError, AUnitKeptAcrossLostPlainBlocksStillHearsOfItsConnection)
         } else
             db->disconnect();
     }
+}
+
+namespace startup_error_test {
+struct records_of_a_connection;
+} // namespace startup_error_test
+
+/// A connection reduced to its liveness, which only a connection makes: what its copies hold is counted, nothing else being made.
+template <>
+class qb::pg::detail::Database<startup_error_test::records_of_a_connection, void> {
+public:
+    /// The octets a copy taken before `sessions` sessions, each ended with a plain block open under a unit of its own, keeps
+    /// alive once the connection is gone.
+    [[nodiscard]] static std::size_t
+    kept_past(int sessions) {
+        const std::size_t       before = qb::test::global_allocation::live();
+        std::optional<liveness> connection{liveness::made()};
+        const liveness          kept{*connection};
+        for (int session = 0; session < sessions; ++session) {
+            const auto     began = static_cast<std::uint64_t>(session);
+            const liveness unit{*connection};
+            connection->end_session_(began + 1, plain_end::lost);
+            EXPECT_EQ(unit.lost_in_session(began), plain_end::lost) << "the unit of session " << session;
+        }
+        EXPECT_TRUE(kept.alive());
+        connection->finish();
+        connection.reset();
+        EXPECT_TRUE(kept.finished());
+        return qb::test::global_allocation::live() - before;
+    }
+};
+
+// What a unit kept across lost sessions holds does not grow with them: the one record it was made with. Each record held the
+// next, and a unit kept for the life of a connection held one per session lost with a plain block open (Huly QB-1439).
+TEST(PgsqlStartupError, AUnitKeptAcrossLostPlainBlocksHoldsOneRecord) {
+    if (!qb::test::global_allocation::replaced)
+        GTEST_SKIP() << "this sanitizer's runtime defines the allocation forms: nothing is counted";
+    using connection       = qb::pg::detail::Database<startup_error_test::records_of_a_connection, void>;
+    const std::size_t none = connection::kept_past(0);
+    EXPECT_GT(none, 0u) << "nothing was counted";
+    EXPECT_EQ(connection::kept_past(1), none);
+    EXPECT_EQ(connection::kept_past(8), none);
 }
 
 // A unit resumed after its connection's destruction answers for the block plain SQL left open on its own session as every
