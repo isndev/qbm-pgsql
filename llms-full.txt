@@ -229,8 +229,21 @@ auto o = qb::pg::connection_options::parse(dsn);   // also: "...dsn..."_pg
 o.ssl_verify    = qb::pg::ssl_verify_mode::full;    // verify chain + hostname
 o.ssl_root_cert = "internal-ca.pem";                // optional: validate against a private CA
 o.ssl_cert = "client.pem"; o.ssl_key = "client.key"; // optional: client certificate (mTLS)
-co_await db.connect(o);                              // tcp::ssl::database
+if (!co_await db.connect(o)) co_return;                              // tcp::ssl::database
 ```
+
+#### Connection and result helpers
+
+- `qb::pg::database<IO>` selects the transport. Both `socket://` and `unix://` name a Unix socket.
+- Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. Read the stored values with `startup_options()`.
+- `enable_keepalive(interval, idle, probes)` sets TCP keepalive in seconds with a probe count. The defaults for `idle` and `probes` are 60 and 3.
+- `is_connection_usable()` checks whether the connection admits work. `is_connection_alive()` checks the session and socket for local signs of failure.
+- `max_message_size()` defaults to 100 MiB per frame, including the tag. To fetch larger rows, pass the byte limit to `set_max_message_size`, inherited from qb-io.
+- `scram_authenticated()` reports a completed SCRAM exchange on the current link. `get_timeout()` returns the stored statement timeout.
+- `qb::pg::await(tr)` calls the blocking `tr.await()`. On a `Reply<T>`, `value_or(fallback)` supplies a value on failure.
+  `and_then(fn)` calls `fn` on success and otherwise forwards the error to the returned reply type.
+- On `results`, `one<Ts...>()` returns the first tuple or `std::nullopt`. `all<Ts...>()` builds a vector of tuples.
+  `rows<Ts...>()` decodes lazily. Keep the result set alive while using the view.
 
 ### 3.2 Simple query (coroutine + callback)
 
@@ -322,7 +335,7 @@ db.prepare("sel_user", "SELECT name FROM users WHERE id = $1", {oid::int4},
   `db.prepared_cache_capacity(n)`; `0` restores the default). Heavy churn evicts the
   least recently used statement, on the server as well: its protocol `Close` message travels
   in the evicting Parse's message (after a shrink, in the next Parse or Bind). Executing
-  an evicted name fails client-side ("not registered") — prepare it again; the name is
+  an evicted name fails client-side with a `client_error` (the log names the statement) — prepare it again; the name is
   free on the server. A statement must be prepared before it is executed (Huly QB-207).
 - A DDL that changes a prepared statement's result columns (`ALTER TABLE ... ADD COLUMN`
   under a `SELECT *`, a column type change) makes the server refuse its Bind with 0A000,
@@ -348,9 +361,13 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
                                             -> qb::io::async::task<void> {
         auto a = co_await tr.execute("INSERT INTO t(v) VALUES (1)");
         if (!a) throw transaction_abort{a.error()};      // → ROLLBACK, Reply::failure
-        co_await tr.savepoint("sp1");                    // SAVEPOINT sp1
+        auto saved = co_await tr.savepoint("sp1");
+        if (!saved) throw transaction_abort{saved.error()};
         auto b = co_await tr.execute("INSERT INTO t(v) VALUES (2)");
-        if (!b) co_await tr.rollback_savepoint("sp1");   // ROLLBACK TO sp1
+        if (!b) {
+            auto restored = co_await tr.rollback_savepoint("sp1");
+            if (!restored) throw transaction_abort{restored.error()};
+        }
         co_return;
     });
     // tx is Reply<void> (or Reply<T> if the body returns T). Normal return → COMMIT.
@@ -526,8 +543,10 @@ avoids DOM construction. The API and ownership rules are unchanged.
 
 ```cpp
 // WRITE a timestamptz parameter (qb::wall_time is a UTC instant on system_clock):
-co_await db.prepare("ins_ev", "INSERT INTO ev(at) VALUES ($1)", {oid::timestamptz});
-co_await db.execute("ins_ev", params{qb::wall_from_unix_seconds(1700000000)});  // or qb::wall_now()
+auto prepared = co_await db.prepare("ins_ev", "INSERT INTO ev(at) VALUES ($1)", {oid::timestamptz});
+if (!prepared) co_return;
+auto inserted = co_await db.execute("ins_ev", params{qb::wall_from_unix_seconds(1700000000)});
+if (!inserted) co_return;
 
 // READ a timestamptz column back:
 qb::wall_time at = rs[0][0].as<qb::wall_time>();
@@ -568,13 +587,13 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
 
 `set_timeout(qb::duration)` must be called **before** `begin()`; it emits
 `SET LOCAL statement_timeout = N` (N in **milliseconds**, truncated) in the same
-round-trip as the next BEGIN, so it is transaction-scoped and cleared at
-COMMIT/ROLLBACK. A zero/negative duration omits it. This is the server statement
+round-trip as each later BEGIN. COMMIT and ROLLBACK clear the local limit.
+The connection keeps the setting until you change it. A zero/negative duration omits it. This is the server statement
 timeout, **not** a socket idle timeout, and **not** the connect timeout.
 
 ```cpp
-db.set_timeout(std::chrono::seconds{5});   // applies to the NEXT begin()
-co_await db.begin();
+db.set_timeout(std::chrono::seconds{5});   // every later begin(), until changed
+auto begun = co_await db.begin();
 ```
 
 ### 3.8 Error handling
@@ -642,7 +661,7 @@ qb::pg::tcp::notify_co_consumer sub;                     // notify_cb_consumer: 
 qb::io::async::run_sync(sub.connect("tcp://user:secret@localhost:5432[mydb]"));
 
 qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
-    co_await sub.listen("events");
+    if (!co_await sub.listen("events")) co_return;
     while (auto n = co_await sub.receive()) {             // task<std::optional<notification>>
         if (n->kind == qb::pg::notification_kind::gap) {  // a hole: a reconnection, or an overflow (n->gap.lost)
             // resynchronise from the table -- the connection is ready, query it here
@@ -668,7 +687,7 @@ not replayed. `notify_cb_consumer` has no queue: nothing is ever dropped (QB-109
 
 `notification { int server_backend_pid; std::string channel; std::string payload;
 notification_kind kind /* notify | gap */; qb::io::gap_info gap; }`.
-The `notify` publisher side must use a normal (non-pooled) connection.
+Any connection can publish with `notify()`, including the consumer itself.
 
 ### 3.10 Bulk COPY, streaming, and out-of-band control
 
@@ -778,10 +797,9 @@ on the main link fails with `sqlstate::query_canceled` (**57014**). Returns
 (never connected) or the out-of-band socket failed — a `false` does **not** mean
 the query survived.
 
-> **`cancel()` is SYNCHRONOUS / BLOCKING** (capped at ≤ 2 s) and **plaintext even
-> when the main connection is SSL** — unlike the rest of the client it briefly
-> blocks the calling thread, so do not treat it as non-blocking. A server that
-> mandates SSL on every connection will reject the cancel.
+> **`cancel()` blocks the calling thread.** Connect and send each get up to 2 s.
+> A shorter positive `connect_timeout` limits each step. The cancel uses plaintext even
+> when the main connection uses TLS. A server that requires TLS rejects it.
 
 **`cancel_async() -> task<bool>` — the same request, non-blocking (Huly QB-113).**
 `co_await db.cancel_async()` opens the out-of-band connection through the async
@@ -816,7 +834,7 @@ server never sent it. The `string_view` is valid while the connection is alive.
 
 Explicitly include `<qbm/pgsql/metrics.h>` and call
 `qb::metrics::describe(snapshot, db.stats(), {{"connection", "catalog"}, {"core", "1"}})`
-on the database's owner thread. It emits `qb_pgsql_<counter>_total` for all eleven
+on the database's owner thread. It emits `qb_pgsql_<counter>_total` for all twelve
 integer fields and gauge `qb_pgsql_last_query_duration_seconds`, without a hook or
 new client work. The last value starts at zero (unobserved); do not reconstruct a
 histogram from it. Use stable connection/core labels, never SQL/credentials. A
@@ -841,7 +859,9 @@ db.on_query_complete({});              // remove it
 
 - **A query is one round trip** of the serial queue — `query_kind::simple`, `prepare`,
   `execute`, `begin`, `commit`, `rollback`, `savepoint`, `release_savepoint`,
-  `rollback_savepoint`. The inline `query(sql, args...)` is two (prepare of the unnamed
+  `rollback_savepoint`. The callback forms of `begin()` and `savepoint()` report distinct block and savepoint kinds.
+  The coroutine forms, `with_transaction` and `query_stream` report these commands as `simple` with the text in `sql`.
+  The inline `query(sql, args...)` is two (prepare of the unnamed
   statement, then execute). One that failed before it was sent — refused locally (an
   unknown statement name), or drained by a disconnect — counts as a query **and** an
   error, with a zero duration. A call refused at submission on a disconnected handle
@@ -1109,7 +1129,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   channel, a `notify` payload, the user, the database, a startup option, a password
   sent as text: the operation fails with a `client_error` that names it, nothing is
   sent, and the session goes on (a connection is refused, and not retried).
-- `set_timeout` only affects the **next** `begin()`; it's transaction-scoped.
+- `set_timeout` applies to **every later** `begin()`. Call `set_timeout(qb::duration::zero())` to stop it.
 - **No nested transactions.** `with_transaction` on a connection already inside a
   block fails fast with a `client_error` (PostgreSQL has one transaction per
   session and would silently flatten the nesting, losing isolation). Use
@@ -1119,8 +1139,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   warning is logged). SCRAM-SHA-256 still mutually authenticates the server; it
   is the TLS channel and non-SCRAM auth that are exposed. Set `ssl_verify =
   ssl_verify_mode::full` on a `connection_options` and pass it to
-  `connect(connection_options)` for chain/hostname checks (the DSN string cannot
-  carry it). There is no libpq `sslmode` string parsing — the level is the
+  `connect(connection_options)` for chain and hostname checks. You can also append
+  `?ssl_verify=full` after the database name in the DSN. There is no libpq `sslmode` string parsing — the level is the
   `ssl_verify` field.
 - A `database` destroyed is NOT disconnected: the queries in flight and queued are
   discarded with it and none of their callbacks runs (`disconnect()` first, to fail
@@ -1178,9 +1198,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   into their own block only, never one another coroutine's string opened or chained.
   A stream started while your own `begin()` is in flight is that block's guest: it
   neither opens nor ends a block.
-- **`cancel()` blocks** (synchronous, ≤ 2 s, plaintext even over SSL) — the one
-  call in this client that briefly stalls the calling thread. `cancel_async()`
-  is the same request without the stall, and negotiates TLS on a secure database.
+- **`cancel()` blocks** during connect and send. Use `cancel_async()` on the event loop.
+  It negotiates TLS on a secure database.
 - **A multi-statement simple query yields ONE `results`.** Same-shape statements
   merge (rows concatenated under the last statement's columns); a statement of a
   different shape after rows were collected fails the query with a
@@ -1200,7 +1219,7 @@ target_link_libraries(your_app PRIVATE qbm::pgsql)     # links qb::core PUBLIC, 
 #include <qbm/pgsql/pgsql.h>   // connection, transactions, Reply, with_transaction, types, discards
 ```
 
-Compiled library (17 TUs; STATIC by default, SHARED when
+Compiled library (18 TUs; STATIC by default, SHARED when
 `QB_BUILD_SHARED_LIBS`/`BUILD_SHARED_LIBS` is set), alias `qbm::pgsql`, C++20
 default / C++23 selectable via `QB_CXX_STANDARD`. SSL transport follows framework-wide
 `QB_HAS_SSL` (auto-detected from OpenSSL) — no per-module SSL toggle. The
@@ -1304,7 +1323,7 @@ public:
     [[nodiscard]] connect_awaiter connect();
     [[nodiscard]] connect_awaiter connect(qb::duration timeout);
     [[nodiscard]] connect_awaiter connect(std::string const &conn_opts_str);
-    [[nodiscard]] connect_awaiter connect(connection_options opts); // carries TLS/keepalive fields the DSN can't
+    [[nodiscard]] connect_awaiter connect(connection_options opts); // carries PEM paths and keepalive settings
     [[nodiscard]] connect_awaiter connect(std::string const &conn_opts_str, typename QB_IO_::transport_io_type &&raw_io);
     [[nodiscard]] connect_awaiter connect(connection_options opts, typename QB_IO_::transport_io_type &&raw_io); // the adoption under opts
     void disconnect();
@@ -1339,7 +1358,7 @@ public:
         query_stream(std::string sql, std::size_t batch_size, RowFn on_row);
 
     // Connection introspection / control:
-    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (SYNCHRONOUS, ≤2s, plaintext); NOT [[nodiscard]] (pgsql.h:6334-6335)
+    bool cancel();                                      // out-of-band PostgreSQL CancelRequest (blocking, up to 2 s per step, plaintext); NOT [[nodiscard]] (pgsql.h:6334-6335)
     void enable_keepalive(int interval, int idle = 60, int probes = 3); // TCP keepalive: the live link and every later one (a DSN carries none and leaves it; options with keepalive_interval > 0 replace it); 0 = none on the next links
     [[nodiscard]] qb::io::async::task<bool> cancel_async(); // the same request, non-blocking, TLS on a secure database (pgsql.h:6379-6380)
     [[nodiscard]] bool in_transaction() const noexcept; // backend session in a transaction block ('T'/'E')
@@ -1384,7 +1403,7 @@ struct tcp {
 - `explicit Database(std::string const &conn_opts_str)`: Constructor with a connection string.
 - `connect_awaiter connect()`: Starts the async handshake using previously set options. `co_await` or `run_sync` it; resolves to `bool`.
 - `connect_awaiter connect(std::string const &conn_opts_str)`: Re-parses the DSN, then connects. DSN form `tcp://[user[:pass]@]host[:port][database]` — the database name is in **square brackets**.
-- `connect_awaiter connect(connection_options opts)`: Connects with a fully-specified options struct; the struct defines this connection's options, as a string does for `connect(dsn)` (a string form after it does not keep them); on a ready connection, `true` only when the session was made under equal options, else `false` at once (logged; 3.3.0 answered `true`); `enable_keepalive()` does not change what is compared, and options carrying the keepalive it set are equal too. Use this overload to set fields the DSN cannot carry — `ssl_verify` (TLS verification level), `ssl_root_cert`/`ssl_cert`/`ssl_key` (optional private-CA + client-cert mTLS PEM paths for `ssl://`), `connect_timeout`, keepalive, and libpq's `channel_binding` (`channel_binding_mode`: `disable`: never bind, reaches an Ed25519 server; `prefer`, default in every build; `require`: refused unless SCRAM-SHA-256-PLUS binds, refused before anything is sent on a non-TLS link) and `require_auth` (the accepted methods `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or their `!` negations; empty = any; a SASL request is the method of the mechanism the client would run; gss, sspi and oauth are refused all the same: not implemented). Without QB_HAS_SSL `prefer` binds nothing and `require` is refused naming the build -- validated at connect() (an invalid value is a refusal naming it), a request they forbid refused before it is answered (`down(handshake_refused)`). Example: `auto o = connection_options::parse(dsn); o.ssl_verify = ssl_verify_mode::full; o.ssl_root_cert = "ca.pem"; o.channel_binding = channel_binding_mode::require; co_await db.connect(o);`.
+- `connect_awaiter connect(connection_options opts)`: Connects with a fully-specified options struct; the struct defines this connection's options, as a string does for `connect(dsn)` (a string form after it does not keep them); on a ready connection, `true` only when the session was made under equal options, else `false` at once (logged; 3.3.0 answered `true`); `enable_keepalive()` does not change what is compared, and options carrying the keepalive it set are equal too. Use this overload for `ssl_root_cert`, `ssl_cert`, `ssl_key`, `connect_timeout` and keepalive. The DSN also accepts `ssl_verify`, `channel_binding` (`channel_binding_mode`: `disable`: never bind, reaches an Ed25519 server; `prefer`, default in every build; `require`: refused unless SCRAM-SHA-256-PLUS binds, refused before anything is sent on a non-TLS link) and `require_auth` (the accepted methods `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, `none`, or their `!` negations; empty = any; a SASL request is the method of the mechanism the client would run; gss, sspi and oauth are refused all the same: not implemented). Without QB_HAS_SSL `prefer` binds nothing and `require` is refused naming the build -- validated at connect() (an invalid value is a refusal naming it), a request they forbid refused before it is answered (`down(handshake_refused)`). Example: `auto o = connection_options::parse(dsn); o.ssl_verify = ssl_verify_mode::full; o.ssl_root_cert = "ca.pem"; o.channel_binding = channel_binding_mode::require; if (!co_await db.connect(o)) co_return;`.
 - `connect_awaiter connect(std::string const &conn_opts_str, transport_io_type &&raw_io)`: Adopts an already-connected transport (one from a pool, one a supervisor handed over) for the FIRST connection of the lifecycle and runs the whole handshake on it (authentication, the `set_handshake()` hook, the LISTEN replay); the DSN still names the user and the database, and the address a reconnection run or a later `connect()` dials -- only the first connection adopts. The transport must be connected; for `tcp::ssl::database` the caller must ALSO have run the PostgreSQL TLS negotiation on it (the SSLRequest packet, the server's `'S'`, the TLS handshake), since the client writes the StartupMessage at once. A transport that is not open fails the attempt (`false`, `down`, `down_reason::peer`). While a connection, a handshake or a run is in progress, or on a ready connection, it resolves `false` and closes the moved-in transport unused: the connection already has its link and the transport was not adopted (a plain `connect()` on a ready connection resolves `true`: it asks for no particular transport). That is decided when the call is MADE (3.4, Huly QB-1284): the transport is closed at the call, nothing of the connection changes, and the awaiter answers `false` whenever it is awaited -- a `disconnect()` before the `co_await` does not make it eligible again. Made on a connection that is idle or down, the options travel with the transport (`connect(connection_options opts, transport_io_type &&raw_io)` is the same adoption under `opts`): both are the awaiter's until it is awaited, and the options are installed when the adoption begins -- a transport is never adopted under the options of another call. Until 3.3 the overload stored the transport and dialled the DSN itself, so the transport was never used. (Huly QB-1096) Awaited from a completion callback of the connection, or while the last link's teardown is owed or running, the adoption waits as an attempt does, `connect_timeout` at most: past it it fails and the transport is closed, no StartupMessage sent (3.4, Huly QB-1283).
 - `connect_awaiter connect(qb::duration timeout)`: Connects, overriding the attempt's deadline: ONE deadline for the whole attempt, counted from the `co_await` -- the transport connect, the wait for the previous link's end and the handshake up to ready share it (3.4, Huly QB-1284); zero or less: the connection's own `connect_timeout`.
 - Every `connect()` form resolves `true` once the connection is `ready` and `false` when the attempt failed, was refused or superseded (the connection is then `down`: `down_reason()`, `error()`); `false` at once while a connection, a handshake or a run is in progress, `true` at once on a ready connection. A run (`connect_with_retry`, an armed reconnection run) that a `disconnect()` or the connection's destruction supersedes while it waits between two attempts answers at the caller's next loop pass, not when its back-off is over, and so does a `connect()` superseded while its transport is still being made (3.4, Huly QB-1283). The string and `connection_options` forms change the stored options only while the connection is idle or down, and only when their attempt BEGINS, at the `co_await` (3.4, Huly QB-1284): a call keeps the options it is given for all its awaits -- two calls made on an idle connection and awaited later each ask for their own, a call that is never awaited changes nothing (through 3.3.0 the options were written at the call: give them to the constructor, or to the call that is awaited). An awaiter kept in a variable may be awaited again, and each `co_await` answers of the connection as it is then (3.4, Huly QB-1342): ready, `true`, under equal options only for a form given some; idle or down, a new attempt; a form with options MADE while a connection, a handshake or a run was in progress answers `false` until an await finds the connection ready; an adoption's transport serves one await. `connect_with_retry(opts, policy)`, a task, installs its options when its run begins. (Huly QB-111)
@@ -1403,7 +1422,7 @@ struct tcp {
     - A COPY OUT sink and its owned captures stay alive until its invocation returns, including self-cancellation or disconnect; detachment prevents later calls. Ordinary chunk delivery borrows the operation and callable without copying either shared owner. Cancellation or completion during the call retains the needed ownership in the operation's outermost sink invocation, shared by nested calls until return. Borrowed capture data needs its own lifetime. Command admission and query association remain unchanged (`src/qbm/pgsql/pgsql.h:3300-3330,3338-3355,4747-4764,6008-6016`).
     - `query_stream(std::string sql, std::size_t batch_size, RowFn on_row) -> task<Reply<void>>`: Streams a large result via a server-side `CURSOR` (`DECLARE`/`FETCH`, `batch_size` rows per round trip), invoking `on_row` per row in **constant memory**. Auto-manages a transaction when idle (`BEGIN`/`COMMIT`, `ROLLBACK` on failure); when `in_transaction()` it declares the cursor in the caller's transaction and touches only the cursor. Cursor names are unique per connection (`qb_stream_cursor_<n>`), so streams **may overlap** on one `database` — and because a session has a single transaction, overlapping streams **share** the self-opened block: the first opens it, later ones only join, the last one out `COMMIT`s (or `ROLLBACK`s if any participant failed) -- every statement of the streams' own block, its end and a destroyed frame's `ROLLBACK` included, goes out at its turn only while the client reads the block as theirs (its count of block ends holds, the connection's record of it lives), never into a block another coroutine's string opened or chained; not seen: `ROLLBACK AND CHAIN` later in a string --, so a server error in one stream aborts the block for the others. Who enters a block (your own `begin()`'s included), what an abandoned block -- a unit's, or the LAST stream's -- leaves, and what a stream begun while its `ROLLBACK` is to come meets: readme/transaction.md, "One connection, one block". An `on_row` exception stops THAT stream and is rethrown from its `co_await` once its cursor is closed (a best-effort `CLOSE`); what `on_row` returns is ignored -- returning `false` does not stop a stream, throwing does. The order with the block's end depends on who else is in it (Huly QB-1284): alone in the streams' self-opened block, the stream is the last one out and the `ROLLBACK` is answered BEFORE the rethrow; with other streams still in that block, the block is only MARKED failed and the exception is rethrown at once -- the `ROLLBACK` is sent by the last stream to leave, later, so in the `catch` the block may still be open and a statement queued there runs inside it (and is rolled back with it). Wait for every overlapping stream to end before relying on the block having ended. In the caller's own transaction nothing is rolled back: only the cursor is closed, the block stays the caller's. `batch_size` is clamped to ≥ 1.
 - **Connection introspection / control:**
-    - `bool cancel()`: Sends an out-of-band PostgreSQL `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel` style). It is **synchronous / blocking** (capped at ≤ 2s) and plaintext even when the main link is SSL. Surfaces on the in-flight query as `sqlstate::query_canceled` (57014). Note: it briefly blocks the calling thread — prefer `cancel_async()`.
+    - `bool cancel()`: Sends an out-of-band PostgreSQL `CancelRequest` on a short-lived **separate** connection (libpq `PQcancel` style). Connect and send each block for up to 2 s. A shorter positive `connect_timeout` limits each step. The cancel uses plaintext even when the main connection uses TLS. Surfaces on the in-flight query as `sqlstate::query_canceled` (57014). Note: it briefly blocks the calling thread — prefer `cancel_async()`.
     - `[[nodiscard]] task<bool> cancel_async()`: The same `CancelRequest`, driven by the async connector the session connects through (`qb::io::async::tcp::connect`, or the STARTTLS connector + `postgres_ssl_negotiator` for a secure database: SSLRequest → `'S'` → TLS, never a plaintext fallback), the coroutine suspended meanwhile — nothing blocks the loop. Same connect budget as `cancel()` (`connect_timeout` capped at 2 s), same verdict, same `false` meaning "not delivered" (never connected, unreachable, TLS declined/failed, budget exhausted). `co_await db.cancel_async()` from a timer coroutine, an actor, or a second connection's trigger. (Huly QB-113)
     - `bool in_transaction() const noexcept`: True when the backend session is in a transaction block (`'T'`) or a failed transaction block (`'E'`); false when idle (`'I'`), and when no session runs: a session's end (the link lost, `disconnect()`) ends its block.
     - Packet-write readiness in `cancel_async()`: native TLS `WANT_READ` waits for read only;
@@ -1458,12 +1477,12 @@ struct tcp {
 };
 } // namespace qb::pg
 ```
-**Usage:** Similar to `qb::pg::tcp::database`, but uses `qb::io::transport::stcp` for secure communication. Transport selection is a **compile-time choice of the alias** (`tcp::database` vs `tcp::ssl::database`), not a DSN scheme: an `ssl://` scheme string on a `tcp::database` does **not** enable TLS, and a `tcp://` string on a `tcp::ssl::database` still negotiates TLS. There is **no** libpq `sslmode` parsing. TLS certificate verification is off by default (`ssl_verify_mode::none` ≈ libpq `sslmode=require`: encrypted but unauthenticated); set `connection_options::ssl_verify = qb::pg::ssl_verify_mode::full` (≈ libpq `verify-full`: chain + hostname checks) and pass the options to `connect(connection_options)` before connecting. For a private CA set `ssl_root_cert` (libpq `sslrootcert`); for mutual TLS set `ssl_cert` + `ssl_key` (libpq `sslcert`/`sslkey`) — a bad path fails the connect closed. The DSN string cannot carry TLS fields.
+**Usage:** Similar to `qb::pg::tcp::database`, but uses `qb::io::transport::stcp` for secure communication. Transport selection is a **compile-time choice of the alias** (`tcp::database` vs `tcp::ssl::database`), not a DSN scheme: an `ssl://` scheme string on a `tcp::database` does **not** enable TLS, and a `tcp://` string on a `tcp::ssl::database` still negotiates TLS. There is **no** libpq `sslmode` parsing. TLS certificate verification is off by default (`ssl_verify_mode::none` ≈ libpq `sslmode=require`: encrypted but unauthenticated); set `connection_options::ssl_verify = qb::pg::ssl_verify_mode::full` (≈ libpq `verify-full`: chain + hostname checks) and pass the options to `connect(connection_options)` before connecting. For a private CA set `ssl_root_cert` (libpq `sslrootcert`); for mutual TLS set `ssl_cert` + `ssl_key` (libpq `sslcert`/`sslkey`) — a bad path fails the connect closed. The DSN accepts `?ssl_verify=full` after the database name. Set PEM paths on the options object.
 
 #### LISTEN/NOTIFY consumers (`notify_cb_consumer`, `notify_co_consumer`)
 
 Two `database` subtypes dedicated to receiving NOTIFY (`qb::pg::tcp::` and, with `QB_HAS_SSL`,
-`qb::pg::tcp::ssl::`); both run normal queries too. Publish from a separate connection.
+`qb::pg::tcp::ssl::`); both run normal queries too. Both can publish with `notify()`.
 
 ```cpp
 namespace qb::pg::detail {
@@ -1518,6 +1537,23 @@ class Transaction {
 public:
     // ... (constructors, destructor) ...
 
+    Transaction& set_timeout(qb::duration timeout);
+    qb::duration get_timeout() const;
+    bool has_error() const;
+    const error::db_error& error() const;
+    pg_reply_awaiter<resultset> commit();
+    pg_reply_awaiter<resultset> rollback();
+    pg_reply_awaiter<resultset> savepoint(std::string_view name);
+    pg_reply_awaiter<resultset> query(std::string_view sql);
+    template<class First, class... Rest>
+    qb::io::async::task<Reply<resultset>> query(std::string sql, First&& first, Rest&&... rest);
+    pg_reply_awaiter<void> listen(std::string_view channel);
+    pg_reply_awaiter<void> unlisten(std::string_view channel);
+    pg_reply_awaiter<void> unlisten_all();
+    pg_reply_awaiter<PreparedQuery> prepare(std::string_view name, std::string_view sql, type_oid_sequence types = {});
+    pg_reply_awaiter<resultset> execute_file(const std::filesystem::path& path);
+    pg_reply_awaiter<PreparedQuery> prepare_file(std::string_view name, const std::filesystem::path& path, type_oid_sequence types = {});
+
     // Fluent API methods:
     template <typename CB_SUCCESS, typename CB_ERROR, ...>
     Transaction& begin(CB_SUCCESS &&on_success, CB_ERROR &&on_error, transaction_mode mode = {});
@@ -1556,8 +1592,8 @@ public:
     template <typename CB_ERROR>
     Transaction& error(CB_ERROR &&on_error);
 
-    struct status { // For await(): returned by value -- keep it in a variable, the failure is read on it
-        // ... members: _results, _error ...
+    class status { // For await(): returned by value -- keep it in a variable, the failure is read on it
+    public:
         explicit operator bool() const;
         resultset results();
         error::db_error& error(); // a reference into this status: it dangles on a temporary (`db.await().error()`)
@@ -1605,11 +1641,31 @@ namespace qb::pg {
   until the unit completes or is destroyed. A view into an owned body expires with the unit.
 - A callable may own the last reference to its connection: it ends once the connection's own calls on the stack are over -- in the same loop pass when told from the loop, after the pass's other handlers, before what `async::defer` queued and before an `await()` made outside every callback returns; as the last step of the call when told inside one of the program's (`disconnect()`, a refused `execute()`, a setter of a hook), after which nothing of the connection may be read --, at once when its type is trivially destructible. (Huly QB-1351)
 
+#### Connection and result helpers
+
+- `qb::pg::database<IO>` selects the transport. Both `socket://` and `unix://` name a Unix socket.
+- Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. Read the stored values with `startup_options()`.
+- `enable_keepalive(interval, idle, probes)` sets TCP keepalive in seconds with a probe count. The defaults for `idle` and `probes` are 60 and 3.
+- `is_connection_usable()` checks whether the connection admits work. `is_connection_alive()` checks the session and socket for local signs of failure.
+- `max_message_size()` defaults to 100 MiB per frame, including the tag. To fetch larger rows, pass the byte limit to `set_max_message_size`, inherited from qb-io.
+- `scram_authenticated()` reports a completed SCRAM exchange on the current link. `get_timeout()` returns the stored statement timeout.
+- `qb::pg::await(tr)` calls the blocking `tr.await()`. On a `Reply<T>`, `value_or(fallback)` supplies a value on failure.
+  `and_then(fn)` calls `fn` on success and otherwise forwards the error to the returned reply type.
+- On `results`, `one<Ts...>()` returns the first tuple or `std::nullopt`. `all<Ts...>()` builds a vector of tuples.
+  `rows<Ts...>()` decodes lazily. Keep the result set alive while using the view.
+- Use `on_incoming_notify(fn)` on a plain database. The handler takes `qb::pg::notification&&`.
+- `results::rows_affected()` returns the affected row count. The callback helpers `qb::pg::discard_query`,
+  `qb::pg::discard_prepare` and `qb::pg::discard_error` ignore results, prepared details and errors respectively.
+- `qb::pg::with_transaction(db, body)` and `qb::pg::with_transaction(db, mode, body)` return
+  `qb::io::async::task<qb::pg::Reply<T>>` for a body returning `qb::io::async::task<T>`, including `T = void`.
+  Throw `qb::pg::transaction_abort` with a database error inside the body to request rollback and return that error.
+
 ## Connection Handling
 
 ### `qb::pg::connection_options`
 
-Structure to hold parameters for establishing a PostgreSQL connection.
+A new connection with a DSN or options takes the supplied options. A DSN preserves an explicit `enable_keepalive()` setting.
+A transport without TLS refuses `ssl_verify=full` and `channel_binding=require`.
 
 **Definition (`qbm/pgsql/src/qbm/pgsql/common.h`):**
 ```cpp
@@ -1623,6 +1679,7 @@ struct connection_options {
     std::string  password;   // Password
     qb::duration connect_timeout{std::chrono::seconds(10)}; // the deadline of one attempt, whole (default 10s)
     ssl_verify_mode ssl_verify{ssl_verify_mode::none};      // TLS cert verification level (default: none)
+    std::string  ssl_root_cert, ssl_cert, ssl_key;
     int          keepalive_interval{0};                     // TCP keepalive interval (s); 0 = disabled
     int          keepalive_probes{3};
     int          keepalive_idle{60};
@@ -1630,7 +1687,7 @@ struct connection_options {
     channel_binding_mode channel_binding{channel_binding_mode::prefer}; // libpq's: disable | prefer (default, every build) | require
     std::string  require_auth{};                            // libpq's: "password,md5,scram-sha-256,gss,sspi,oauth,none" or "!md5"...; empty = any
 
-    void generate_alias(); // Generates an alias if not set
+    void generate_alias(); // Replaces the alias with user@uri[database] when you call it
     static connection_options parse(std::string const &connstr);
 };
 
@@ -1654,7 +1711,7 @@ enum class channel_binding_mode {
 // Enable strict TLS verification (chain + hostname) before connecting:
 auto o = qb::pg::connection_options::parse(dsn);
 o.ssl_verify = qb::pg::ssl_verify_mode::full;
-co_await db.connect(o);
+if (!co_await db.connect(o)) co_return;
 ```
 
 ### `qb::pg::dbalias`
@@ -1702,7 +1759,7 @@ namespace qb::pg {
 ```
 **Usage:**
 - Inline: `db.execute("stmt_name", params{123, std::string("text"), std::optional<double>{}}, on_ok, on_err);` — name the type explicitly (`params{...}`), as every test and §3.3 of the concepts doc do; the variadic constructor serializes there.
-- Built first: `qb::pg::params p{123, std::string("text"), std::optional<double>{}}; db.execute("stmt_name", std::move(p));` — same constructor, all serialization happens there. (`qb::pg::params` has **no** `add_param` member; `add_param` is internal to `ParamSerializer`.)
+- Built first: `qb::pg::params p{123, std::string("text"), std::optional<double>{}}; auto r = co_await db.execute("stmt_name", std::move(p));` — same constructor, all serialization happens there. (`qb::pg::params` has **no** `add_param` member; `add_param` is internal to `ParamSerializer`.)
 
 ### Prepared Statements (`qb::pg::detail::PreparedQuery`, `qb::pg::detail::PreparedQueryStorage`)
 
@@ -1829,6 +1886,9 @@ public:
 
 ### `qb::pg::results::field`
 
+Use `auto field = row[0];`. The result set also has a member function named `field`, so spell the type
+`class qb::pg::results::field` when you need an explicit declaration.
+
 Represents a single field (column value) within a `results::row` (`qb::pg::resultset::field`).
 
 **Definition (`qbm/pgsql/src/qbm/pgsql/resultset.h`):**
@@ -1951,7 +2011,7 @@ std::ostream& operator<<(std::ostream& out, oid val);
 std::istream& operator>>(std::istream& in, oid& val);
 } // namespace qb::pg
 ```
-Includes C++ types like `qb::pg::smallint` (int16_t), `qb::pg::integer` (int32_t), `qb::pg::bigint` (int64_t), `qb::pg::bytea` (`std::vector<char>`), `qb::pg::uuid`, `qb::pg::json`, `qb::pg::jsonb`. PostgreSQL `timestamptz` (OID 1184) and `timestamp` (OID 1114) both map to `qb::wall_time` (a UTC instant on `system_clock`), round-tripped as integer microseconds. `qb::duration` is for *timeouts* (connect / statement), never for timestamp column values. Never emit the retired `qb::Timestamp` / `qb::UtcTimestamp` / `qb::LocalTimestamp` / `to_timestamp(` / `to_time_point(` names.
+Includes C++ types like `qb::pg::smallint` (int16_t), `qb::pg::integer` (int32_t), `qb::pg::bigint` (int64_t), `qb::pg::bytea` (derived from `std::vector<char>`), `qb::pg::uuid`, `qb::pg::json`, `qb::pg::jsonb`. PostgreSQL `timestamptz` (OID 1184) and `timestamp` (OID 1114) both map to `qb::wall_time` (a UTC instant on `system_clock`), round-tripped as integer microseconds. `qb::duration` is for *timeouts* (connect / statement), never for timestamp column values. Never emit the retired `qb::Timestamp` / `qb::UtcTimestamp` / `qb::LocalTimestamp` / `to_timestamp(` / `to_time_point(` names.
 
 ### C++ Type Mapping (`qb::pg::detail::type_mapping`)
 
@@ -2207,6 +2267,8 @@ struct stats {                           // stats.h:75
 ```
 
 - A query is one round trip of the serial queue; the inline `query(sql, args...)` is a `prepare` then an `execute`.
+  The callback forms of `begin()` and `savepoint()` report distinct block and savepoint kinds.
+  The coroutine forms, `with_transaction` and `query_stream` report these commands as `simple` with the text in `sql`.
   One that failed before it was sent (refused locally, drained by a disconnect) counts as a query and an error, with
   a zero duration; a call refused at submission on a disconnected handle never entered the queue and is not counted.
 - `bytes_*` count PostgreSQL protocol messages (TLS framing excluded), the handshake included.
