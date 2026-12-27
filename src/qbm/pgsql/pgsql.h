@@ -1346,11 +1346,17 @@ private:
     }
 
     /// Whether a message of `length` octets, its length field counted as on the wire, is longer than a start-up reads before
-    /// AuthenticationOk: libpq's bounds. The attempt has then failed, from the message's header (Huly QB-1378).
-    [[nodiscard]] QB_NOINLINE QB_COLD bool
+    /// AuthenticationOk: libpq's bounds. The attempt has then failed, from the message's header (Huly QB-1378). A session's
+    /// long messages, its rows among them, ask no more than whether it is open.
+    [[nodiscard]] bool
     startup_refuses_length_(char tag, std::size_t length) noexcept {
+        return !_session_live && startup_refuses_long_message_(tag, length);
+    }
+
+    [[nodiscard]] QB_NOINLINE QB_COLD bool
+    startup_refuses_long_message_(char tag, std::size_t length) noexcept {
         const std::size_t most = tag == 'E' ? qb::pg::PG_STARTUP_MAX_ERROR_BYTES : qb::pg::PG_STARTUP_MAX_MESSAGE_BYTES;
-        if (_session_live || !startup_pending_() || length <= most)
+        if (!startup_pending_() || length <= most)
             return false;
         try {
             if (!startup_admits_(tag)) {
