@@ -304,13 +304,18 @@ private:
     std::thread                         _thread;
 };
 
+/// The client's StartupMessage; its parameters, each name and value ended by a null byte, go to @p parameters.
 inline bool
-read_startup_io(AuthIo &io) {
+read_startup_io(AuthIo &io, std::string *parameters = nullptr) {
     std::uint8_t length[4];
     if (!io.recv(length, sizeof length) || get_i32(length) < 8u || get_i32(length) > 65536u)
         return false;
     std::vector<std::uint8_t> startup(get_i32(length) - 4u);
-    return io.recv(startup.data(), startup.size());
+    if (!io.recv(startup.data(), startup.size()))
+        return false;
+    if (parameters != nullptr)
+        parameters->assign(startup.begin() + 4, startup.end()); // behind the version
+    return true;
 }
 
 /// One 'p' message from the client, its body; nothing when the client sent none (it closed, or sent another type).

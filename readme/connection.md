@@ -341,7 +341,8 @@ is a `NegotiateProtocolVersion` that answers nothing this client asked: it asks 
 PostgreSQL's startup code (`ProcessStartupPacket`) sends one for the protocol options it does not know alone. A program
 that sent such an option -- a name that begins with `_pq_.`, given to `set_startup_option()` -- gets a session that goes
 on without it, with a warning in the log; a message that names no option, one this client did not send or another major
-version, a second one, and one cut short are refused, as in libpq 18's `pqGetNegotiateProtocolVersion3` (libpq 17 fails
+version, a second one, one cut short -- a name without its final null byte included -- and one that holds more than the
+names it counts are refused, as in libpq 18's `pqGetNegotiateProtocolVersion3` (libpq 17 fails
 the connection on every such message). A server-first message is read as RFC 5802 writes it -- `r=`, `s=`,
 `i=` in that order, a mandatory extension `m=` refused, the salt base64, the count with no leading zero -- and refused
 before any proof is computed; the proof is made over the server-first as received, and a

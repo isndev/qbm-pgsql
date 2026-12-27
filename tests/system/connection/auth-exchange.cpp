@@ -1872,7 +1872,8 @@ TEST(AuthExchange, AStartUpMessageOverItsBoundIsRefusedFromItsHeader) {
 // A server that does not know a protocol option of the StartupMessage names it in a NegotiateProtocolVersion and goes on:
 // the session is ready. Any other one is refused, and the refusal says what the client asked (Huly QB-1378).
 TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdmitted) {
-    const auto negotiation = [](std::uint32_t version, std::uint32_t count, std::vector<std::string> const &names) {
+    const auto negotiation = [](std::uint32_t version, std::uint32_t count, std::vector<std::string> const &names,
+                                std::string const &behind = {}) {
         std::vector<std::uint8_t> v;
         put_i32(v, version);
         put_i32(v, count);
@@ -1880,12 +1881,15 @@ TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdm
             v.insert(v.end(), name.begin(), name.end());
             v.push_back(0);
         }
+        v.insert(v.end(), behind.begin(), behind.end());
         return backend_msg('v', v);
     };
-    const auto why = [](std::vector<std::vector<std::uint8_t>> const &before_ok, bool with_option = true) {
-        return attempt_once(
-            [before_ok = before_ok](AuthIo &io) {
-                if (!read_startup_io(io))
+    const std::string option = std::string{"_pq_.of_this_client"} + '\0' + "on" + '\0';
+    const auto        why    = [&option](std::vector<std::vector<std::uint8_t>> const &before_ok, bool with_option = true) {
+        const auto sent = std::make_shared<std::string>(); // the StartupMessage's parameters: attempt_once() joins its server
+        const auto said = attempt_once(
+            [before_ok = before_ok, sent](AuthIo &io) {
+                if (!read_startup_io(io, sent.get()))
                     return;
                 for (auto const &message : before_ok)
                     if (!io.send(message))
@@ -1900,6 +1904,8 @@ TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdm
                 if (with_option)
                     db.set_startup_option("_pq_.of_this_client", "on");
             });
+        EXPECT_EQ(sent->find(option) != std::string::npos, with_option) << "what the StartupMessage carries";
+        return said;
     };
     const std::uint32_t v3 = 196608; // 3.0
     EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"})}), "<ready>");
@@ -1915,6 +1921,12 @@ TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdm
                                              "of which it names"
                                                  + violation);
     EXPECT_EQ(why({negotiation(v3, 2, {"_pq_.of_this_client"})}), "a NegotiateProtocolVersion cut short" + violation);
+    // A name without its end, and what the count does not say: each was admitted (Huly QB-1440).
+    EXPECT_EQ(why({negotiation(v3, 1, {}, "_pq_.of_this_client")}), "a NegotiateProtocolVersion cut short" + violation);
+    for (auto const &behind : {std::string{"_pq_.of_another"} + '\0', std::string{"x"}, std::string(1, '\0')})
+        EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"}, behind)}),
+                  "a NegotiateProtocolVersion that holds more than its 1 names" + violation);
+    EXPECT_EQ(why({negotiation(v3, 0, {}, "x")}), "a NegotiateProtocolVersion that holds more than its 0 names" + violation);
     EXPECT_EQ(why({negotiation(2u << 16, 1, {"_pq_.of_this_client"})}),
               "a NegotiateProtocolVersion for protocol 2, and this client asked for 3" + violation);
     EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"})}, false),

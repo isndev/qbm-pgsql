@@ -1385,11 +1385,13 @@ private:
                    + ", and this client asked for 3: a protocol violation";
         std::string name;
         for (integer i = 0; i < count; ++i) {
-            if (!msg.read(name))
+            if (msg.remaining().find('\0') == std::string_view::npos || !msg.read(name)) // read() takes the message's end for the name's
                 return "a NegotiateProtocolVersion cut short: a protocol violation";
             if (name.compare(0, prefix.size(), prefix) != 0 || client_opts_.find(name) == client_opts_.end())
                 return "a NegotiateProtocolVersion that names " + name + ", an option this client did not send: a protocol violation";
         }
+        if (!msg.remaining().empty())
+            return "a NegotiateProtocolVersion that holds more than its " + std::to_string(count) + " names: a protocol violation";
         if (count > 0)
             return {};
         std::string sent;
@@ -5611,9 +5613,10 @@ public:
      * @brief Set a client-supplied startup option sent in the StartupMessage (and re-sent on
      *        reconnect), e.g. `application_name`, `search_path`, `client_encoding`, `datestyle`.
      *
-     * Must be called BEFORE `connect()` — the option set is serialized at handshake time. Only
-     * GUCs settable as startup parameters are valid (server-reported read-only parameters such as
-     * `server_version` are NOT echoed back; see @ref on_parameter_status). Returns `*this` for
+     * Must be called BEFORE `connect()` — the option set is serialized at handshake time. A GUC
+     * settable as a startup parameter is valid (server-reported read-only parameters such as
+     * `server_version` are NOT echoed back; see @ref on_parameter_status), and so is a protocol option, whose name begins
+     * with `_pq_.`: a server that does not know it says so, and the session goes on without it. Returns `*this` for
      * chaining. The value is sent verbatim; the caller is responsible for a valid GUC value. A name or a value that holds a
      * null byte, which would end it there, refuses the connection (Huly QB-1284).
      */
