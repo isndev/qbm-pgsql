@@ -522,7 +522,8 @@ open. It then returns a failed `Reply<T>`, or rethrows what the body threw, `qb:
 
 The unit is lazy. You can save `auto unit = qb::pg::with_transaction(db, body);` and await it later. The first argument is
 the connection, or the `Transaction &` that a callback receives: the unit runs on that object's connection, and the object
-may end first (Huly QB-1406).
+may end first (Huly QB-1406). First awaited once the connection itself is destroyed, the unit answers the refusal every
+statement gets then, and its body is never called (Huly QB-1439).
 
 The unit owns its body until the unit has ended: a temporary is moved in, one given by name is copied, and
 `std::ref(callback)` shares yours, to be kept alive until the unit has ended. A name whose copy may not be the same

@@ -367,15 +367,6 @@ refusal_of_body() {
         return body_refusal::none;
 }
 
-/// The lazy unit owns its body before it can suspend. A temporary moves into the parameter and then into
-/// the frame. A name costs one copy and one move. The frame outlives the body's coroutine, which can read
-/// the body's captures on each resumption. Forwarding restores the original qualification and value category.
-template <typename T, typename F>
-qb::io::async::task<::qb::pg::Reply<T>>
-with_transaction_owned(Transaction &tr, frame_body_t<F> body, transaction_mode mode) {
-    co_return co_await ::qb::pg::detail::with_transaction_impl<T>(tr, std::forward<F>(body), mode);
-}
-
 /// The connection that `tr` is, or is an object of. Read when the unit is made: the object a callback receives ends with its
 /// statement, before the lazy unit runs (Huly QB-1406).
 [[nodiscard]] inline Transaction &
@@ -384,6 +375,39 @@ connection_of(Transaction &tr) noexcept {
     while (auto *const above = node->parent())
         node = above;
     return *node;
+}
+
+/// The connection a unit is made on, and its liveness, held from then on: a unit first awaited after the connection's
+/// destruction reads nothing of it (Huly QB-1439).
+class unit_connection {
+public:
+    explicit unit_connection(Transaction &tr)
+        : _root(connection_of(tr))
+        , _alive(_root.liveness_(liveness_key{})) {}
+
+    [[nodiscard]] bool
+    gone() const noexcept {
+        return _alive.finished();
+    }
+    [[nodiscard]] Transaction &
+    root() const noexcept {
+        return _root;
+    }
+
+private:
+    Transaction &_root;
+    liveness     _alive;
+};
+
+/// The lazy unit owns its body before it can suspend. A temporary moves into the parameter and then into
+/// the frame. A name costs one copy and one move. The frame outlives the body's coroutine, which can read
+/// the body's captures on each resumption. Forwarding restores the original qualification and value category.
+template <typename T, typename F>
+qb::io::async::task<::qb::pg::Reply<T>>
+with_transaction_owned(unit_connection on, frame_body_t<F> body, transaction_mode mode) {
+    if (on.gone()) // it answers what a unit whose connection is destroyed at its BEGIN does
+        co_return ::qb::pg::Reply<T>::failure(pg_not_connected_error());
+    co_return co_await ::qb::pg::detail::with_transaction_impl<T>(on.root(), std::forward<F>(body), mode);
 }
 
 /// Only instantiate the coroutine for a body it can take. Otherwise a failed initialisation would hide the remedy.
@@ -403,7 +427,7 @@ make_unit(Transaction &tr, F &&f, transaction_mode mode) {
     static_assert(refusal != body_refusal::construction, "with_transaction cannot copy or move this body into its coroutine frame. "
                                                          "Give std::ref(name) and keep the object alive until the unit has ended");
     if constexpr (refusal == body_refusal::none)
-        return ::qb::pg::detail::with_transaction_owned<pg_with_transaction_value_t<F>, F>(connection_of(tr), qb::detail::to_own<F>(f), mode);
+        return ::qb::pg::detail::with_transaction_owned<pg_with_transaction_value_t<F>, F>(unit_connection{tr}, qb::detail::to_own<F>(f), mode);
 }
 
 #undef QBM_PGSQL_OUT_OF_FRAME
@@ -434,9 +458,10 @@ namespace qb::pg {
  * outside the unit, committed alone or inside whatever block is open there; a block it opens there is left open, ended
  * by no unit. The first statement the body sent on the lost link was answered with the loss: a body that reads its
  * replies stops there. The unit's own failure is the loss, unless its body throws: a `transaction_abort` gives its own
- * error, any other exception goes on to the caller. A block a stream or another unit opened is its owner's, never ended
- * here; and no unit's BEGIN enters a block it did not open: where one is open at its turn, the unit is refused, nothing
- * sent. A unit that must be isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
+ * error -- the refusal every statement gets, once the connection is destroyed --, any other exception goes on to the caller. A block a stream
+ * or another unit opened is its owner's, never ended here; and no unit's BEGIN enters a block it did not open: where one is open at its turn,
+ * the unit is refused, nothing sent. A unit that must be isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside
+ * the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
@@ -451,7 +476,8 @@ namespace qb::pg {
  *           (`disconnect()` first when the unit must answer). Resumed after the destruction is only a unit that an
  *           answer or the session's end had handed to the scheduler before it: that one touches nothing of the
  *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
- *           is unknown; its COMMIT answered, that answer.
+ *           is unknown; its COMMIT answered, that answer. A unit first awaited after the destruction answers the refusal,
+ *           and its body is never called (Huly QB-1439).
  * @param f A callable returning `qb::io::async::task<T>` or `task<void>` when called with the connection. The unit owns its
  *          body by the statement rule. A temporary is moved in and a name is copied when the unit is made.
  *          The call propagates any exception from the copy or move. A name whose copy may not be the same

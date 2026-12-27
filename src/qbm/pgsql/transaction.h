@@ -617,6 +617,7 @@ public:
 protected:
     template <typename T, typename F>
     friend qb::io::async::task<::qb::pg::Reply<T>> with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode);
+    friend class unit_connection;
     /// The connection's liveness, read on the root, held by value by with_transaction, the only maker of the key: the
     /// connection's destruction finishes it; with no connection above, the empty holder (Huly QB-1283). Defined below.
     [[nodiscard]] virtual liveness liveness_(liveness_key key) const;
@@ -1562,6 +1563,7 @@ class liveness_key {
     friend class notify_co_consumer;
     template <typename T, typename F>
     friend qb::io::async::task<::qb::pg::Reply<T>> with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode);
+    friend class unit_connection;
 };
 
 inline liveness

@@ -761,6 +761,24 @@ TEST_P(UnitBody, MadeFromWhatACallbackReceivesItRunsOnTheConnection) {
     EXPECT_EQ(ran_on, &root) << "the body was given an object that has ended";
 }
 
+// A unit kept past its connection, and awaited then, reads nothing of it: it answers the refusal every statement gets, its
+// body never called. It read the connection before it held its liveness (Huly QB-1439).
+TEST_P(UnitBody, AwaitedAfterItsConnectionIsDestroyedItIsToldSo) {
+    Counts counts;
+    auto   db   = std::make_unique<qb::pg::tcp::database>();
+    auto   unit = unit_of(*db, GetParam(), CountedBody{counts, 7});
+    db.reset();
+    async::coro_scheduler().spawn(await_later(std::move(unit), &seen));
+    for (int pass = 0; pass < 64 && !seen.done; ++pass)
+        async::run(EVRUN_NOWAIT);
+    ASSERT_TRUE(seen.done);
+    EXPECT_FALSE(seen.ok);
+    EXPECT_FALSE(seen.threw);
+    EXPECT_NE(seen.said.find("connect"), std::string::npos) << seen.said;
+    EXPECT_EQ(counts.calls, 0) << "the body ran without a connection";
+    EXPECT_EQ(counts.alive, 0);
+}
+
 // A unit never awaited sends nothing, and its body ends with it.
 TEST_P(UnitBody, AUnitNeverAwaitedDestroysItsBodyOnce) {
     Counts counts;
