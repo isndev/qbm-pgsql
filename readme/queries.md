@@ -81,7 +81,7 @@ payload, possibly empty). Check **`reply.ok()`** before **`reply.result()`**.
 | API                                     | Typical wire path             | Notes                                                                    |
 |:----------------------------------------|:------------------------------|:-------------------------------------------------------------------------|
 | **`execute("SELECT …")`**               | Simple query (**Q**)          | Server often returns **text** columns — [types.md](./types.md).          |
-| **`prepare` + `execute(name, params)`** | Parse / Bind / Execute / Sync | Parameters **binary**; result formats from OID heuristics.               |
+| **`prepare` + `execute(name, params)`** | Parse, Describe, Sync then Bind, Execute, Sync | Parameters **binary**; result formats from OID heuristics.               |
 | **`LISTEN` / `NOTIFY` / `UNLISTEN`**    | Simple query                  | Payload/channel safety: [`src/qbm/pgsql/pg_notify_sql.h`](../src/qbm/pgsql/pg_notify_sql.h). |
 
 One connection = **one serial** stream ([`transaction.cpp`](../src/qbm/pgsql/transaction.cpp) **`_queries`** queue).
@@ -92,11 +92,11 @@ The extended (prepared) path on the wire:
 sequenceDiagram
     participant C as client (qb::pg)
     participant S as PostgreSQL server
-    C->>S: Parse (name, SQL, param OIDs)
+    C->>S: Parse (name, SQL, param OIDs) · Describe · Sync
+    S-->>C: ParseComplete · ParameterDescription · RowDescription or NoData · ReadyForQuery
     C->>S: Bind (params, binary)
     C->>S: Execute · Sync
-    S-->>C: ParseComplete · BindComplete
-    S-->>C: RowDescription
+    S-->>C: BindComplete
     loop each row
         S-->>C: DataRow
     end
@@ -164,7 +164,7 @@ Copying a storage value keeps an independent LRU order, and self-move assignment
 as it is written, and a protocol `Close` message for that statement goes out in front of the Parse in the same
 message: the backend never holds more named statements than the cache, and no round trip is added. A smaller
 capacity evicts at once; the Closes it owes ride the next Parse or Bind. Executing an evicted name fails
-client-side (`not registered`) without touching the wire; prepare it again — the name is free on the server.
+client-side with a `client_error` (the log names the statement) without touching the wire; prepare it again — the name is free on the server.
 The unnamed statement of `query(sql, args...)` takes one slot and is never closed: the next unnamed Parse
 replaces it (Huly QB-207).
 

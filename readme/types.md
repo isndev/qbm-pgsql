@@ -115,11 +115,10 @@ see [connection.md](./connection.md) and [transaction.md](./transaction.md)), no
 
 ## OID ↔ C++ type table
 
-The table below is the **complete set of types that `type_mapping<T>` recognizes** (the send-side auto-deduction
-surface) plus how each decodes inbound. Every row has a `type_mapping<T>` specialization, so `get_type_oid<T>()` returns
-the listed OID. A C++ type with **no** specialization is a **compile error** when auto-deduced (the primary template
-`static_assert`s), not a silent OID `705`; to bind such a value you must declare its OID explicitly — see [Types with no
-auto-deduction](#types-without-auto-deduction).
+This table shows scalar mappings and how to read each type. Arrays, civil types, `numeric` and
+`std::chrono::duration` have their own sections below. `get_type_oid<T>()` returns the mapped OID.
+Auto-deduction fails at compile time for a type without a `type_mapping<T>` specialization.
+See [Temporal and exact decimal mappings](#temporal-and-exact-decimal-mappings).
 
 A signed integer is mapped by its width, whatever its name and the platform: two octets are a `smallint`, four an `integer`,
 eight a `bigint`. So `short`, `int`, `long` and `long long` all bind, read and fill an array wherever the program is built.
@@ -428,7 +427,7 @@ whitelisted type, cast it in SQL (`SELECT id::text`).
 
 ---
 
-## Types without auto-deduction
+## Temporal and exact decimal mappings
 
 The temporal and exact-decimal types below **do** have a `type_mapping<T>` specialization, so `get_type_oid<T>()` and
 `fill_types<T...>()` return the OID listed here — they auto-deduce correctly and do **not** fall back to `705`. The civil
@@ -509,8 +508,8 @@ is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:852-
   `to_timestamp(...)` no longer exist. Every timestamp is `qb::wall_time`.
 - **A C++ type with no `type_mapping<T>` entry is a compile error when auto-deduced** — the primary template
   `static_assert`s; it no longer silently binds OID `705` ('unknown'). `numeric` and the `qb::*` civil types **do** have
-  mappings and auto-deduce to their real OIDs. The one case that still needs an explicit OID is binding a `numeric`
-  column from a `std::string` (which deduces to `text`/25) — pass `oid::numeric` in `prepare`'s `type_oid_sequence`.
+  mappings and auto-deduce to their real OIDs. For a `std::string` parameter, use `oid::text` and cast `$1::numeric` in SQL.
+  To send binary NUMERIC, bind `qb::pg::detail::numeric{"12.34"}`.
 - **`std::chrono::duration` → `interval` is lossy** (months/days collapse into a total span). Use
   `qb::calendar_interval` to round-trip an interval's months/days/micros exactly.
 - **Arrays do round-trip.** A `std::vector<T>` parameter is sent as the matching PG array and

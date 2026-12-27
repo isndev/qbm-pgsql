@@ -48,8 +48,8 @@ are safe. There are two flavors:
 This matters when you hand rows off past the synchronous callback's return: call `deep_snapshot()` to take an owning
 copy first (`resultset.h:161`).
 
-```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:161 -->
+```cpp
 qb::pg::results owned = borrowed.deep_snapshot();   // safe to keep after the callback returns
 ```
 
@@ -82,8 +82,8 @@ do not choose the format — `as<T>()` reads it and dispatches correctly.
 The `&&` overload (`std::move(reply).result()`, or that of a temporary reply) moves the value out and returns it; the `&`
 overloads return an lvalue reference (`pg_reply.h:81,86,96`).
 
-```cpp
 <!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:108-109, :148-149 (co_await query: ok(), then result()) -->
+```cpp
 #include <qbm/pgsql/pgsql.h>
 
 auto reply = co_await db->query("SELECT id, name FROM users LIMIT 3");
@@ -103,8 +103,8 @@ for (qb::pg::results::row const &row : rows) {
 The success callback receives the result set by value as its second argument. The error callback takes
 `error::db_error const&`.
 
-```cpp
 <!-- src: qbm/pgsql/tests/integration/transaction/transaction-basic.cpp:61-67 -->
+```cpp
 #include <qbm/pgsql/pgsql.h>
 
 db.execute(
@@ -126,8 +126,8 @@ The `result` here is borrowing. If you need the rows after this lambda returns, 
 For a blocking drain, pass the discard sentinels and call `await()`. The returned `status` is convertible to `bool`;
 `status.results()` returns the result set for that drain (`transaction.h:1356`).
 
-```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/transaction.h:1355-1358,1376 -->
+```cpp
 #include <qbm/pgsql/pgsql.h>
 
 auto st = db.execute("SELECT 1 AS x", qb::pg::discard_query, qb::pg::discard_error).await();
@@ -204,8 +204,8 @@ A `results::row` is a non-owning, index-based container of fields.
 
 `row::to(...)` fills several typed targets at once. There are positional and named forms (`resultset.h:391-406`):
 
-```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:391 -->
+```cpp
 // positional: columns 0,1,2 in order
 int         id;
 std::string name;
@@ -275,8 +275,8 @@ A `results::field` is a non-owning view of one cell. Its core members:
 `as<T>()` is the primary accessor. It reads the field's `format_code`, picks the binary or text path, and returns
 `std::decay_t<T>` (`resultset.h:553-567`):
 
-```cpp
 <!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:290-295 -->
+```cpp
 qb::pg::smallint s   = result[0][0].as<qb::pg::smallint>();
 qb::pg::integer  i   = result[0][0].as<qb::pg::integer>();
 qb::pg::bigint   b   = result[0][0].as<qb::pg::bigint>();
@@ -295,8 +295,8 @@ not use them.
 A direct `as<T>()` (or `to(T&)`) on a NULL cell, where `T` is not nullable, throws `error::value_is_null(name())` (
 `resultset.h:566`, `resultset.h:632`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
 
-```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:553 -->
+```cpp
 // as<optional> — empty when NULL
 std::optional<std::string> maybe = field.as<std::optional<std::string>>();
 if (maybe)
@@ -331,8 +331,8 @@ columns each type reads is in [types.md](./types.md#binary-versus-text-on-the-wi
 `results::json()` converts the whole set to a `qb::json` array of objects (one object per row, keyed by column name).
 Every present value is a JSON string, including numbers, booleans, JSONB, and arrays; SQL NULL is JSON null:
 
-```cpp
 <!-- src: qbm/pgsql/src/qbm/pgsql/resultset.cpp:691-706 -->
+```cpp
 qb::json j = rows.json();   // e.g. [{"id":"1","name":"ada"}, ...]
 ```
 

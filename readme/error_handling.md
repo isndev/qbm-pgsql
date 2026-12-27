@@ -263,8 +263,8 @@ using namespace qb::pg;
 
 qb::io::async::task<Reply<void>> transfer(tcp::database &db, int from, int to, int amount) {
     co_return co_await with_transaction(db, [&](transaction &tr) -> qb::io::async::task<void> {
-        // Placeholders ($1/$2) bind only through a prepared statement executed by name —
-        // there is no execute(sql, arg1, arg2, ...) overload that binds against inline SQL.
+        // Bind $1 and $2 by name as here, or inline with tr.query(sql, arg1, arg2).
+        // execute() has no overload that binds inline SQL.
         auto prep = co_await tr.prepare("move_funds",
             "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
             type_oid_sequence{oid::int4, oid::int4});
@@ -339,16 +339,20 @@ The framer contains it by wrapping the dispatch in `try`/`catch` and converting 
 
 ```cpp
 void onMessage(std::size_t) noexcept final {
-    if (!this->ok())
+    if (!message_) [[unlikely]]
+        this->not_ok();
+    if (!this->ok()) {
+        reset();
         return;
+    }
     message_->reset_read();
     try {
         this->_io.on(std::move(message_));        // handler may throw
     } catch (std::exception const &e) {
-        LOG_CRIT("[pgsql] exception in message handler, dropping connection: " << e.what());
+        QB_LOG_CRIT("[pgsql] exception in message handler, dropping connection: " << e.what());
         this->not_ok();
     } catch (...) {
-        LOG_CRIT("[pgsql] unknown exception in message handler, dropping connection");
+        QB_LOG_CRIT("[pgsql] unknown exception in message handler, dropping connection");
         this->not_ok();
     }
     reset();
@@ -357,7 +361,7 @@ void onMessage(std::size_t) noexcept final {
 
 `not_ok()` marks the protocol invalid; the I/O layer then disposes the transport and fires
 `qb::io::async::event::disconnected`. The disconnect handler fails every pending query and **resumes a
-pending `connect()` awaiter with an error** rather than crashing. The supported auth methods are `Ok` (0), Cleartext (
+pending `connect()` awaiter with `false`**. Check `error()` and `down_reason()`. The supported auth methods are `Ok` (0), Cleartext (
 3), MD5 (5), and SCRAM-SHA-256 (10/11/12); anything else reaches the `default:` throw and is contained here.
 
 ### Malformed-frame drop via `not_ok()`
