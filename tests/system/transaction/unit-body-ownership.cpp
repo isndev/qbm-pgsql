@@ -766,8 +766,13 @@ TEST_P(UnitBody, MadeFromWhatACallbackReceivesItRunsOnTheConnection) {
 // body never called. It read the connection before it held its liveness (Huly QB-1439).
 TEST_P(UnitBody, AwaitedAfterItsConnectionIsDestroyedItIsToldSo) {
     Counts counts;
-    auto   db   = std::make_unique<qb::pg::tcp::database>();
-    auto   unit = unit_of(*db, GetParam(), CountedBody{counts, 7});
+    struct Recycled { // a caller that did not end goes before `counts`, which its unit's body writes as it ends
+        ~Recycled() {
+            async::coro_scheduler().recycle();
+        }
+    } const recycled;
+    auto db   = std::make_unique<qb::pg::tcp::database>();
+    auto unit = unit_of(*db, GetParam(), CountedBody{counts, 7});
     db.reset();
     async::coro_scheduler().spawn(await_later(std::move(unit), &seen));
     for (int pass = 0; pass < 64 && !seen.done; ++pass)
@@ -775,7 +780,7 @@ TEST_P(UnitBody, AwaitedAfterItsConnectionIsDestroyedItIsToldSo) {
     ASSERT_TRUE(seen.done);
     EXPECT_FALSE(seen.ok);
     EXPECT_FALSE(seen.threw);
-    EXPECT_NE(seen.said.find("connect"), std::string::npos) << seen.said;
+    EXPECT_EQ(seen.said, qb::pg::detail::pg_not_connected_error().what());
     EXPECT_EQ(counts.calls, 0) << "the body ran without a connection";
     EXPECT_EQ(counts.alive, 0);
 }

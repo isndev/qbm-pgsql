@@ -1448,22 +1448,23 @@ enum class plain_end : std::uint8_t { none, lost, open_in_doubt, commit_in_doubt
  *          the record its copies hold -- the count of sessions ended, and how the block ended (plain_end) -- and the
  *          connection takes a new record for the sessions after it (end_session_()): a record names one session, so a unit
  *          reads what ITS session left, whatever later sessions, its body or other coroutines did since, and reads it after
- *          the connection's destruction as well (lost_in_session()). A record taken by nothing else costs nothing more:
- *          the new record is made only where a session ends so.
+ *          the connection's destruction as well (lost_in_session()). A record nothing took is kept for the sessions after
+ *          it: a new one is made only where a session ends so under a copy, and what a kept copy holds does not grow with
+ *          the sessions lost after its own.
  *
  * THE THREAD RULE: a connection, its queue and every frame of its coroutines live on the thread of its loop. Every
  * holder is made, copied, read and destroyed on that thread, as the connection itself is, and none is handed to another
  * thread: nothing a program can name returns one (its two accessors take a liveness_key, which a program cannot make).
  */
 class liveness {
-    /// Shared by the copies taken in the sessions it names; `newer` holds the record that took over, the last one
-    /// holds whether the connection is finished.
+    /// Shared by the copies taken in the sessions it names. The connection's first record outlives the others: it alone
+    /// says whether the connection is finished, and each later one names it, so no record holds those between.
     struct record {
         unsigned      refs = 1;
-        bool          finished{false};
+        bool          finished{false}; ///< read on the first record
         plain_end     how{plain_end::none};
-        std::uint64_t ended = 0; ///< sessions ended, counted at the end of the session `how` names; 0: none
-        record       *newer = nullptr;
+        std::uint64_t ended = 0;       ///< sessions ended, counted at the end of the session `how` names; 0: none
+        record       *first = nullptr; ///< the connection's first record, held; null: this one
     };
 
 public:
@@ -1495,8 +1496,8 @@ public:
         record const *r = _r;
         if (r == nullptr)
             return false;
-        while (r->newer != nullptr) [[unlikely]]
-            r = r->newer;
+        if (r->first != nullptr) [[unlikely]]
+            r = r->first;
         return r->finished;
     }
     /// How the session `session` counts -- the sessions ended when it began -- ended a plain block, read from this copy:
@@ -1519,11 +1520,11 @@ private:
     made() {
         return liveness{new record{}};
     }
-    /// The connection is destroyed: every holder reads finished() from now on. The connection holds the newest record.
+    /// The connection is destroyed: every holder reads finished() from now on.
     void
     finish() noexcept {
         if (_r != nullptr)
-            _r->finished = true;
+            (_r->first != nullptr ? _r->first : _r)->finished = true;
     }
     /// The session that ends now -- `ended` sessions counted with it -- left a plain block `how`: written in the record
     /// its copies hold, and a new record takes over for the sessions after it. Cold: a session's end with a plain block.
@@ -1531,24 +1532,26 @@ private:
     void
     end_session_(std::uint64_t ended, plain_end how, bool last = false) noexcept {
         record *const old = _r;
-        old->ended        = ended;
-        old->how          = how;
+        if (old->refs == 1)
+            return; // no copy was taken of it: nobody to tell, and it serves the sessions after this one (Huly QB-1439)
+        old->ended = ended;
+        old->how   = how;
         if (last)
             return; // destruction has no successor session (Huly QB-1284)
         record *const next = new (std::nothrow) record{};
         if (next == nullptr) [[unlikely]]
             return;
-        old->newer = next; // the old record's holders read finished() through it: it holds a reference
-        ++next->refs;
+        next->first = old->first != nullptr ? old->first : old;
+        ++next->first->refs;
         _r = next;    // the connection's reference: the new record's first
         release(old); // and no longer the old one's
     }
     static void
     release(record *r) noexcept {
         while (r != nullptr && --r->refs == 0) {
-            record *const newer = r->newer;
+            record *const first = r->first;
             delete r;
-            r = newer;
+            r = first;
         }
     }
 

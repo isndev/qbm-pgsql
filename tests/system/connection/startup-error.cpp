@@ -1799,6 +1799,10 @@ public:
     listening() const noexcept {
         return _listening;
     }
+    [[nodiscard]] std::uint16_t
+    port() const {
+        return _listener.local_endpoint().port();
+    }
     [[nodiscard]] int
     queries() const noexcept {
         return _queries.load();
@@ -14439,6 +14443,54 @@ a_unit_whose_plain_block_waits(qb::pg::tcp::database &db, std::shared_ptr<bool> 
     *told  = r.ok() ? std::string{"ok"} : std::string{r.error().what()};
 }
 } // namespace startup_error_test
+
+// A unit kept while the sessions of its connection were lost, each with a block plain SQL left open under a unit of its own,
+// still hears of its connection: destroyed, it is told so, and its body is not called; alive, the unit runs. Each of those
+// units is told its own session's loss (Huly QB-1439).
+TEST(PgsqlStartupError, AUnitKeptAcrossLostPlainBlocksStillHearsOfItsConnection) {
+    const std::string refusal = qb::pg::detail::pg_not_connected_error().what();
+    for (const bool destroyed : {true, false}) {
+        SCOPED_TRACE(destroyed ? "the connection destroyed" : "the connection up again");
+        auto db    = std::make_unique<qb::pg::tcp::database>();
+        auto calls = std::make_shared<int>(0);
+        auto kept  = qb::pg::with_transaction(*db, [calls](qb::pg::detail::Transaction &) -> qb::io::async::task<void> {
+            ++*calls;
+            co_return;
+        });
+        for (int session = 0; session < 3; ++session) {
+            SCOPED_TRACE(session);
+            TxResponder backend([](std::string const &text, int) {
+                Wish w;
+                w.hold = text == "INSERT INTO T VALUES (3)";
+                return w;
+            });
+            ASSERT_TRUE(backend.listening());
+            ASSERT_TRUE(qb::io::async::run_sync(db->connect(backend.dsn())));
+            auto told = std::make_shared<std::string>("<not told>");
+            qb::io::async::coro_scheduler().spawn(startup_error_test::a_unit_opening_a_plain_block(*db, told));
+            ASSERT_TRUE(qb::pg::test::pump_until([&backend] { return backend.saw("VALUES (3)"); }, 5s));
+            db->disconnect();
+            ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 5s)) << "never resumed";
+            EXPECT_NE(*told, "ok") << "a plain block lost with the unit's session was told ok";
+            backend.release();
+        }
+        TxResponder last;
+        ASSERT_TRUE(last.listening());
+        if (destroyed)
+            db.reset();
+        else
+            ASSERT_TRUE(qb::io::async::run_sync(db->connect(last.dsn())));
+        const auto reply = qb::io::async::run_sync(std::move(kept));
+        EXPECT_EQ(reply.ok(), !destroyed);
+        EXPECT_EQ(*calls, destroyed ? 0 : 1);
+        if (destroyed) {
+            EXPECT_EQ(std::string{reply.error().what()}, refusal);
+            qb::io::tcp::socket poke; // the server waits for the link this half never opens: one that closes at once
+            (void) poke.connect_v4("127.0.0.1", last.port());
+        } else
+            db->disconnect();
+    }
+}
 
 // A unit resumed after its connection's destruction answers for the block plain SQL left open on its own session as every
 // unit does: that block was never committed, so the unit is told the refusal, never ok. Its body ended its own block
