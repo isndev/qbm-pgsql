@@ -178,15 +178,16 @@ endif ()
 qpg_test(system startup-error system/connection/startup-error.cpp EXTRA_LABELS connection coroutine)
 # Its timeout follows its build: twice the binary's measured run plus three waits that reach their bound -- a wait is
 # 5 s times the factor of the binary's sanitizer (1, 8, 10: `kAnswerWait`) --, so such a wait ends in the case's
-# verdict, never in ctest's end of the binary. Measured whole: MSVC Release 97 s (Windows, the whole suite at ctest
-# -j4) and Debug 95 s; AddressSanitizer 62 s, ThreadSanitizer 93 s (arm64 macOS, 231 cases) (Huly QB-1283).
+# verdict, never in ctest's end of the binary. Measured whole: Debug 176 s (MSVC) and 190 s (clang-cl) on Windows, the
+# whole suite at ctest -j4; AddressSanitizer 96 s in Debug (arm64 macOS, at -j5); ThreadSanitizer is taken at one and a
+# half times that, the ratio of the two when both were measured (Huly QB-1283, QB-1356).
 if (TEST qbm-pgsql-test-system-startup-error)
     if (QB_SANITIZE MATCHES "thread")
-        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 340)
+        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 440)
     elseif (QB_SANITIZE MATCHES "address")
-        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 250)
+        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 320)
     else ()
-        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 210)
+        set_tests_properties(qbm-pgsql-test-system-startup-error PROPERTIES TIMEOUT 400)
     endif ()
 endif ()
 qpg_test(system completion-after-loop system/connection/completion-after-loop.cpp EXTRA_LABELS connection coroutine)
