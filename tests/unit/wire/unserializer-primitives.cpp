@@ -195,7 +195,7 @@ TEST_F(UnserializerPrimitives, ReadBinaryStringThrowsOnBufferShorterThanLengthPr
 // treats as SQL NULL and returns "" — any trailing payload bytes are ignored
 // (param_unserializer.cpp:228).
 TEST_F(UnserializerPrimitives, ReadBinaryStringNegativeLengthIsSqlNull) {
-    // '\xFF' rather than byte(0xFF): `byte` is `char` (pg_types.h:126), which is SIGNED on
+    // '\xFF' rather than byte(0xFF): `byte` is `char` (pg_types.h:131), which is SIGNED on
     // MSVC, so the functional cast of 255 is a truncating cast and warns (C4310) x8. The
     // character literal states the same wire byte with no cast at all, on every compiler.
     std::vector<byte> null_prefix{'\xFF', '\xFF', '\xFF', '\xFF'};
