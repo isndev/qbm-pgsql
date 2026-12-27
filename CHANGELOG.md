@@ -252,6 +252,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   the same. The refusal is also given while the BEGIN of a unit or of a stream is queued, so a retry made right after
   the caller's own unit was destroyed can meet it.
 
+- **`with_transaction` is given the connection, never the `Transaction &` that a callback receives (Huly QB-1391).**
+  The reference of 3.3.0 said any transaction object. What a callback receives is its statement's own object, which ends
+  with that statement, while the unit runs later: the unit must not use it. The compiler accepts both, for the
+  connection is a `Transaction` too. In a callback, capture the connection and write `with_transaction(db, body)`.
+
+- **`message_tag`'s underlying type is `int` with every compiler (Huly QB-1391).** This is for code that converts a
+  `qb::pg::detail::message_tag`, such as `message::tag()`. 3.3.0 left the type to the compiler: `unsigned int` with g++
+  and clang, `int` with MSVC. `unsigned{msg.tag()}` compiled with g++ and clang. It is a narrowing now: clang refuses
+  it, and g++ warns. Write `static_cast<unsigned>(msg.tag())`.
+
 - **A stream whose block ended before it is told so by the client (Huly QB-1283).** When the client saw the block of its
   cursor end, `query_stream()` does not send its DECLARE or FETCH. It fails with SQLSTATE `34000`, severity `ERROR`, and
   `query_stream: the block of this stream's cursor "<name>" ended before the stream did -- nothing more of the stream
@@ -294,10 +304,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   there (see Security).
 
 - **A connect form given a string it refuses answers `false` and throws nothing (Huly QB-1283).** `connect(dsn)`,
-  `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once, and `error()` names the refusal.
-  3.3.0 let the parser's exception out when the connection was idle or down. On a ready connection the session and
-  `error()` are left as they are, and the refusal is logged. `connection_options::parse()` and the `_pg` literal still
-  throw. A program that caught the exception around a connect form tests the answer instead.
+  `connect(dsn, raw_io)` and `connect_with_retry(dsn, policy)` answer `false` at once, and `error()` names the refusal
+  (`invalid connection string` alone when no `://` follows the scheme). 3.3.0 let the parser's exception out when the
+  connection was idle or down. On a ready connection the session and `error()` are left as they are, and the refusal is
+  logged. `connection_options::parse()`, the `_pg` literal and the constructors that take a string, of a `database` and
+  of the notify consumers, still throw. A string that a constructor took in 3.3.0 can throw there now: one with
+  `?sslmode=require`, or `postgresql://user:password@host:5432/db`, the form that constructor's comment gave, whose host
+  and database were dropped. Write `tcp://user:password@host:port[database]`. A program that caught the exception around
+  a connect form tests the answer instead.
 
 - **Each `co_await` of a `connect()` kept in a variable answers of the connection as it is then (Huly QB-1342).** In
   3.3.0 a second `co_await` on a ready connection could answer `false`, from the attempt of the first. It is `true` now
@@ -958,8 +972,7 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A completion delivered after the thread's loop is destroyed is dropped (Huly QB-1246).** This is for a `Database`
   with static storage, whose destructor runs after the loop. In 3.3.0 its completions reached the destroyed listener.
-  While the loop lives, a completion is queued on the thread's current scheduler. This requires the qb of the same
-  release train.
+  While the loop lives, a completion is queued on the thread's current scheduler. This requires qb of the same version.
 
 - **`field_handler.h` compiles when it is the only include (Huly QB-1283).** It did not in 3.3.0.
   `qb::pg::get<T>(field)`, `get(field, value)` and `convert_to(row, tuple)` convert a value as `field.as<T>()` does. On
