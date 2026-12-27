@@ -358,14 +358,14 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   trigger that listens, from PostgreSQL 17 on) is delivered once the session is ready. `readme/connection.md` lists the
   messages.
 
-- **The start-up answers, bounds and refuses the server's messages as libpq does (Huly QB-1378).** A server that asks for
-  the cleartext password again, as PAM does for each of its prompts, receives the same password each time. Any other
-  request after an answer fails the attempt. Before `AuthenticationOk`, a message is at most 2,000 octets long, or
-  30,000 for an error: a longer one fails the attempt from its header. An authentication request cut short, or an MD5
-  salt of fewer than four octets, is a protocol violation. SCRAM asked of a client with no password is refused, with
-  that reason. A NegotiateProtocolVersion that names only `_pq_.` options the program gave with `set_startup_option()`
-  is accepted: the session goes on without them, and the log has a warning. One that names nothing or anything else, is
-  cut short, or comes twice or after `AuthenticationOk`, fails the attempt.
+- **The start-up answers, bounds and refuses the server's messages as libpq does (Huly QB-1378).** A server that asks
+  again for the cleartext password, as PAM does, receives the same one. Any other request after an answer fails the
+  attempt. Before `AuthenticationOk`, a message over 2,000 octets, or 30,000 for an error, fails it from its header. An
+  authentication request cut short, or an MD5 salt under four octets, is a protocol violation. SCRAM asked of a client
+  with no password is refused, with that reason. A NegotiateProtocolVersion that names only `_pq_.` options the program
+  gave with `set_startup_option()` is accepted: the session goes on without them, and the log warns. Any other fails the
+  attempt: one that names nothing or anything else, whose last name lacks its null byte, that holds less or more than
+  the names it counts, or comes twice or after `AuthenticationOk` (Huly QB-1440). 3.3.0 ignored them all.
 
 - **A reconnection run ends on a verdict of authentication (Huly QB-1286).** The verdict is the server's (SQLSTATE class
   28, 3D000). It is this connection's, when the link did not finish the exchange its options require or, by what it
