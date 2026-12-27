@@ -1898,7 +1898,8 @@ TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdm
                 while (read_message(io)) {
                 }
             },
-            false, {},
+            // Far from the time an exchange takes: a thread stopped between the link and the StartupMessage would end there.
+            false, [](qb::pg::connection_options &options) { options.connect_timeout = 60s; },
             [with_option](qb::pg::tcp::database &db) {
                 db.set_startup_option("search_path", "public");
                 if (with_option)
