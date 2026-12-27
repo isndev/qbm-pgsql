@@ -2514,6 +2514,101 @@ rule_on(qb::pg::tcp::database &db, std::string const &dsn, ::testing::TestPartRe
 }
 } // namespace startup_error_test
 
+namespace startup_error_test {
+/// One attempt against a `script` that waits for its release once it has read `queries` of the client's.
+struct HeldAttempt {
+    char const                           *name;
+    Script                                script;
+    int                                   queries = 0;
+    qb::pg::tcp::database::handshake_hook hook{};
+};
+
+/// Lets the backends answer, and turns the loop for `span` under a running coroutine, as an await() of another connection
+/// does there: the watchers and the timers run, and no other coroutine goes on before this one yields.
+qb::io::async::task<void>
+answered_under_a_running_coroutine(std::vector<std::unique_ptr<Backend>> &backends, qb::duration span, std::shared_ptr<bool> over) {
+    for (auto &backend : backends)
+        backend->release();
+    int        last_look = 3; // a stop of this thread that outlasts the span leaves the timers it was to run
+    const auto until     = std::chrono::steady_clock::now() + span;
+    while (std::chrono::steady_clock::now() < until || last_look-- > 0) {
+        qb::io::async::listener::current.run(EVRUN_NOWAIT);
+        std::this_thread::sleep_for(1ms);
+    }
+    *over = true;
+    co_return;
+}
+
+/// Each attempt's deadline is `kLastLookDeadline`: what its backend says once released is read by a loop run from a
+/// coroutine until past that deadline, and the attempt is told after it.
+std::vector<Outcome>
+answered_before_their_deadline_told_after(std::vector<HeldAttempt> const &attempts) {
+    std::vector<std::unique_ptr<Backend>>               backends;
+    std::vector<std::unique_ptr<qb::pg::tcp::database>> connections;
+    std::vector<std::shared_ptr<Said>>                  said;
+    for (auto const &attempt : attempts) {
+        backends.push_back(std::make_unique<Backend>(std::vector<Script>{attempt.script}));
+        connections.push_back(std::make_unique<qb::pg::tcp::database>());
+        said.push_back(std::make_shared<Said>());
+        if (attempt.hook)
+            connections.back()->set_handshake(attempt.hook);
+        qb::io::async::coro_scheduler().spawn(
+            await_in_a_coroutine(connections.back()->connect(with_deadline(*backends.back(), kLastLookDeadline)), said.back()));
+    }
+    const auto all = [&](auto const &holds) {
+        for (std::size_t i = 0; i < attempts.size(); ++i) {
+            if (!holds(i))
+                return false;
+        }
+        return true;
+    };
+    EXPECT_TRUE(qb::pg::test::pump_until(
+        [&] { return all([&](std::size_t i) { return backends[i]->startups() == 1 && backends[i]->queries() == attempts[i].queries; }); }, 5s))
+        << "a backend did not come to its release";
+    EXPECT_TRUE(all([&](std::size_t i) { return !said[i]->answered; })) << "an attempt ended before the case began";
+    auto over = std::make_shared<bool>(false);
+    qb::io::async::coro_scheduler().spawn(answered_under_a_running_coroutine(backends, kLastLookDeadline + 100ms, over));
+    EXPECT_TRUE(qb::pg::test::pump_until([&] { return *over && all([&](std::size_t i) { return said[i]->answered; }); }, 10s))
+        << "an attempt was not answered";
+    std::vector<Outcome> out;
+    for (std::size_t i = 0; i < attempts.size(); ++i)
+        out.push_back(outcome_of(*backends[i], *connections[i], said[i]->ok));
+    return out;
+}
+} // namespace startup_error_test
+
+// The attempt's deadline comes due once the attempt has failed, before its coroutine has run: the cause stays the failure's
+// -- its words, its reason, and a refusal stays one, which no run tries again. The deadline wrote its own words over a
+// violation's and a FATAL's, and the peer's end over the violation's (Huly QB-1446).
+TEST(PgsqlStartupError, ADeadlineAfterTheAttemptsFailureKeepsItsCause) {
+    const std::vector<startup_error_test::HeldAttempt> attempts = {
+        {"a protocol violation", {until_released(), say(ready_for_query()), read_until_closed()}},
+        {"a refusal", {until_released(), say(fatal("28P01", "password authentication failed for user \"test\"")), read_until_closed()}},
+        {"a FATAL under the hook",
+         {say(authentication_ok()), say(ready_for_query()), read_query(), until_released(), say(fatal("57P01", kAdminText)),
+          read_until_closed()},
+         1,
+         [](qb::pg::handshake_session &hs) { return one_query(hs); }},
+        {"the control: nothing failed it", {until_released(), read_until_closed()}},
+    };
+    const auto told = startup_error_test::answered_before_their_deadline_told_after(attempts);
+    ASSERT_EQ(told.size(), attempts.size());
+    for (std::size_t i = 0; i < told.size(); ++i) {
+        SCOPED_TRACE(attempts[i].name);
+        EXPECT_EQ(told[i].startups, 1);
+        EXPECT_TRUE(told[i].scripted) << "the client did not close the link";
+        EXPECT_FALSE(told[i].connected);
+    }
+    EXPECT_EQ(told[0].what, "a ReadyForQuery before AuthenticationOk: a protocol violation");
+    EXPECT_EQ(told[0].reason, qb::io::down_reason::protocol);
+    EXPECT_EQ(told[1].code, "28P01") << told[1].what;
+    EXPECT_EQ(told[1].reason, qb::io::down_reason::handshake_refused);
+    EXPECT_EQ(told[2].code, "57P01") << told[2].what;
+    EXPECT_EQ(told[2].reason, qb::io::down_reason::peer);
+    EXPECT_EQ(told[3].what, "connection timeout");
+    EXPECT_EQ(told[3].reason, qb::io::down_reason::peer);
+}
+
 // The suite's one rule on a connect that failed (tests/shared/pg_integration_fixture.hpp): a connect the network refused
 // is a skip -- the daemon is not there --; every other is a failure: one the server answered with an error, one where
 // the client refused a sound server, one that fails once a connection of the process reached that address (Huly

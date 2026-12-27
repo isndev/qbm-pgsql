@@ -1504,6 +1504,14 @@ private:
             _startup->settle(startup_outcome::refused);
     }
 
+    /// Whether the attempt under way has failed already, its coroutine queued to say so: what failed it named the cause,
+    /// which is the attempt's answer whatever comes due before that coroutine runs (Huly QB-1446).
+    [[nodiscard]] bool
+    attempt_failed_() const noexcept {
+        return (_startup && (_startup->outcome == startup_outcome::failed || _startup->outcome == startup_outcome::refused))
+               || (_replay && _replay->error);
+    }
+
     /// Whether the handshake `id` is the one writing on the link now.
     [[nodiscard]] bool
     handshake_live_(std::uint64_t id) const noexcept {
@@ -2007,14 +2015,15 @@ private:
         // Armed with what the attempt has left, not with its limit again: the deadline is the attempt's (Huly QB-1284).
         connect_deadline_timer_ = qb::io::async::scoped_callback(std::function<void()>([this, id, limit]() {
                                                                      (void) limit; // read by the log line alone
-                                                                     if (!handshake_live_(id))
+                                                                     if (!handshake_live_(id) || attempt_failed_())
                                                                          return;
                                                                      const ended_callables::frame under{_ended};
                                                                      QB_LOG_WARN("[pgsql] the connection was not ready within "
                                                                                  << qb::detail::to_ev_seconds(limit)
                                                                                  << "s of its attempt's beginning; dropping the link");
                                                                      drop_link_(qb::io::down_reason::peer);
-                                                                     own_error_(thrown_error("connection timeout"));
+                                                                     if (!_server_failed) // a FATAL under the hook keeps its word
+                                                                         own_error_(thrown_error("connection timeout"));
                                                                  }),
                                                                  left);
     }
