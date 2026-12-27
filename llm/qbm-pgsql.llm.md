@@ -220,7 +220,8 @@ if (!co_await db.connect(o)) co_return;                              // tcp::ssl
 #### Connection and result helpers
 
 - `qb::pg::database<IO>` selects the transport. Both `socket://` and `unix://` name a Unix socket.
-- Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. Read the stored values with `startup_options()`.
+- Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. A name that
+  begins with `_pq_.` is a protocol option: a server that does not know it says so, and the session goes on without it. Read the stored values with `startup_options()`.
 - `enable_keepalive(interval, idle, probes)` sets TCP keepalive in seconds with a probe count. The defaults for `idle` and `probes` are 60 and 3.
 - `is_connection_usable()` checks whether the connection admits work. `is_connection_alive()` checks the session and socket for local signs of failure.
 - `max_message_size()` defaults to 100 MiB per frame, including the tag. To fetch larger rows, pass the byte limit to `set_max_message_size`, inherited from qb-io.
@@ -382,7 +383,8 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
   function given by name stays a function reference. The call that makes the unit
   propagates exceptions from the copy or move. Keep a shared body and what it reads
   alive until the unit completes or is destroyed. A view into an owned body expires
-  with the unit.
+  with the unit. The unit is lazy: first awaited once its connection is destroyed, it
+  answers the refusal every statement gets then, and the body never runs.
 - Isolation/mode: `with_transaction(db, transaction_mode mode, body)`.
   `transaction_mode{ isolation_level::read_committed|repeatable_read|serializable,
   read_only, deferrable }` (defaults: read_committed, false, false).
@@ -719,7 +721,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3377-3407,3415-3432,4842-4859,6107-6115)_
+_(src/qbm/pgsql/pgsql.h:3385-3415,3423-3440,4850-4867,6116-6124)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -798,7 +800,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6534-6545`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6543-6554`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
