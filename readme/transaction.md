@@ -751,7 +751,7 @@ auto r = co_await db.notify("jobs", "id=42");
 if (!r.ok()) { /* r.error() */ }
 
 // No payload
-co_await db.notify("jobs");
+if (!co_await db.notify("jobs")) co_return;
 ```
 
 ### Subscribing (LISTEN / receiving)

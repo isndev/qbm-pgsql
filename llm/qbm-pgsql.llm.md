@@ -223,7 +223,7 @@ if (!co_await db.connect(o)) co_return;                              // tcp::ssl
 - Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. Read the stored values with `startup_options()`.
 - `enable_keepalive(interval, idle, probes)` sets TCP keepalive in seconds with a probe count. The defaults for `idle` and `probes` are 60 and 3.
 - `is_connection_usable()` checks whether the connection admits work. `is_connection_alive()` checks the session and socket for local signs of failure.
-- `max_message_size()` defaults to 100 MiB per frame, including the tag. Use `set_max_message_size(bytes)` before fetching larger rows.
+- `max_message_size()` defaults to 100 MiB per frame, including the tag. To fetch larger rows, pass the byte limit to `set_max_message_size`, inherited from qb-io.
 - `scram_authenticated()` reports a completed SCRAM exchange on the current link. `get_timeout()` returns the stored statement timeout.
 - `qb::pg::await(tr)` calls the blocking `tr.await()`. On a `Reply<T>`, `value_or(fallback)` supplies a value on failure.
   `and_then(fn)` calls `fn` on success and otherwise forwards the error to the returned reply type.
@@ -346,9 +346,13 @@ qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
                                             -> qb::io::async::task<void> {
         auto a = co_await tr.execute("INSERT INTO t(v) VALUES (1)");
         if (!a) throw transaction_abort{a.error()};      // → ROLLBACK, Reply::failure
-        co_await tr.savepoint("sp1");                    // SAVEPOINT sp1
+        auto saved = co_await tr.savepoint("sp1");
+        if (!saved) throw transaction_abort{saved.error()};
         auto b = co_await tr.execute("INSERT INTO t(v) VALUES (2)");
-        if (!b) co_await tr.rollback_savepoint("sp1");   // ROLLBACK TO sp1
+        if (!b) {
+            auto restored = co_await tr.rollback_savepoint("sp1");
+            if (!restored) throw transaction_abort{restored.error()};
+        }
         co_return;
     });
     // tx is Reply<void> (or Reply<T> if the body returns T). Normal return → COMMIT.
@@ -524,8 +528,10 @@ avoids DOM construction. The API and ownership rules are unchanged.
 
 ```cpp
 // WRITE a timestamptz parameter (qb::wall_time is a UTC instant on system_clock):
-co_await db.prepare("ins_ev", "INSERT INTO ev(at) VALUES ($1)", {oid::timestamptz});
-co_await db.execute("ins_ev", params{qb::wall_from_unix_seconds(1700000000)});  // or qb::wall_now()
+auto prepared = co_await db.prepare("ins_ev", "INSERT INTO ev(at) VALUES ($1)", {oid::timestamptz});
+if (!prepared) co_return;
+auto inserted = co_await db.execute("ins_ev", params{qb::wall_from_unix_seconds(1700000000)});
+if (!inserted) co_return;
 
 // READ a timestamptz column back:
 qb::wall_time at = rs[0][0].as<qb::wall_time>();
@@ -640,7 +646,7 @@ qb::pg::tcp::notify_co_consumer sub;                     // notify_cb_consumer: 
 qb::io::async::run_sync(sub.connect("tcp://user:secret@localhost:5432[mydb]"));
 
 qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
-    co_await sub.listen("events");
+    if (!co_await sub.listen("events")) co_return;
     while (auto n = co_await sub.receive()) {             // task<std::optional<notification>>
         if (n->kind == qb::pg::notification_kind::gap) {  // a hole: a reconnection, or an overflow (n->gap.lost)
             // resynchronise from the table -- the connection is ready, query it here
