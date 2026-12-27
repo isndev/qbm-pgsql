@@ -232,8 +232,10 @@ send_to(Client &client, const std::array<char, N> &octets) {
     ASSERT_EQ(listener.accept(peer), qb::io::SocketStatus::Done);
     client.start();
     ASSERT_EQ(peer.write(octets.data(), octets.size()), static_cast<int>(octets.size()));
+    // Turns of the loop as well as a time: a thread stopped before the first one has run none when the time is over.
     const auto deadline = std::chrono::steady_clock::now() + 10s;
-    while (!client.delivered && !client.disconnected_reason && std::chrono::steady_clock::now() < deadline) {
+    for (int turn = 0; !client.delivered && !client.disconnected_reason && (turn < 1000 || std::chrono::steady_clock::now() < deadline);
+         ++turn) {
         qb::io::async::run(EVRUN_NOWAIT);
         std::this_thread::sleep_for(1ms);
     }
