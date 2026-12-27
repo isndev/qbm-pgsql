@@ -998,6 +998,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   memory throws `std::bad_alloc` to the caller in both forms. `SQL file not found` is for a path confirmed missing only.
   Any other path that cannot be opened reports `Cannot open SQL file: <path>`.
 
+- **On Windows the refusal of a SQL file names it whatever alphabet its name is written in (Huly QB-1425).**
+  `execute_file()` and `prepare_file()` wrote the name through the code page. For one that page lacks, as in 3.3.0,
+  `std::system_error` left the callback forms, no callback called, and the `co_await` of the others, in place of the
+  `query_error` they document. The name is now written in UTF-8, half of a surrogate pair as U+FFFD. Elsewhere it is the
+  path's own octets, as before.
+
 - **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** With `cl` 19.51,
   at `/O1` and `/O2`, memory refused as an awaited statement was queued ended in an access violation. The exception now
   reaches the coroutine that awaits.

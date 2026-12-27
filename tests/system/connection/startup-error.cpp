@@ -19082,13 +19082,28 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             received(s, {row.message(row.name_awaited, text)});
         }
 #endif
-        // A failed status lookup leaves the path to the open (Huly QB-1284).
-        for (auto const &path : {Path{"missing_sql_QB1284.sql"}, Path{std::string(400, 'x')}}) {
+        // A failed status lookup leaves the path to the open (Huly QB-1284). The message names the file in UTF-8, whatever
+        // alphabet its name is written in (Huly QB-1425).
+        const auto named = [](Path const &path) {
+            const std::u8string name = path.u8string();
+            return std::string{name.begin(), name.end()};
+        };
+        const std::string                         too_long(400, 'x');
+        std::vector<std::pair<Path, std::string>> missing{
+            {Path{"missing_sql_QB1284.sql"}, "missing_sql_QB1284.sql"},
+            {Path{too_long}, too_long},
+            {Path{u8"missing_\u65E5\u672C\u8A9E_\u0416_QB1425.sql"}, "missing_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD0\x96_QB1425.sql"}
+        };
+#ifdef _WIN32
+        missing.emplace_back(Path{L"missing_\xD800_QB1425.sql"}, "missing_\xEF\xBF\xBD_QB1425.sql");           // half of a pair
+        missing.emplace_back(Path{L"missing_\xD83D\xDE00_QB1425.sql"}, "missing_\xF0\x9F\x98\x80_QB1425.sql"); // a whole one
+#endif
+        for (auto const &[path, name] : missing) {
             Heard           heard;
             TxSession       s;
             std::error_code ec;
             ASSERT_FALSE(std::filesystem::exists(path, ec));
-            const auto cannot = (ec ? "Cannot open SQL file: " : "SQL file not found: ") + path.string();
+            const auto cannot = (ec ? "Cannot open SQL file: " : "SQL file not found: ") + name;
             EXPECT_THROW(row.call(s.db, path, heard), QueryFail);
             EXPECT_EQ(heard.told, 1);
             EXPECT_EQ(heard.what, "Error reading SQL file: " + cannot);
@@ -19101,9 +19116,9 @@ TEST(PgsqlStartupError, AFileIsSentWholeOrNotAtAll) {
             TxSession  s;
             const auto directory = std::filesystem::temp_directory_path();
 #ifdef _WIN32
-            const auto cannot = "Cannot open SQL file: " + directory.string();
+            const auto cannot = "Cannot open SQL file: " + named(directory);
 #else
-            const auto cannot = "Cannot read SQL file: " + directory.string() + ": " + std::generic_category().message(EISDIR);
+            const auto cannot = "Cannot read SQL file: " + named(directory) + ": " + std::generic_category().message(EISDIR);
 #endif
             EXPECT_THROW(row.call(s.db, directory, heard), QueryFail);
             EXPECT_EQ(heard.told, 1);

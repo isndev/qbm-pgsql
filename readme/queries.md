@@ -390,7 +390,7 @@ differently:
 
 The system must report the path missing for the first message. Other lookup failures leave the decision to the open.
 The file's own text is `SQL file not found: <path>`, `Cannot open SQL file: <path>` or, for a reading that stops before
-the end, `Cannot read SQL file: <path>: <why>`.
+the end, `Cannot read SQL file: <path>: <why>`. The path is written in UTF-8 on Windows, as its own octets elsewhere.
 
 **Coroutine**
 

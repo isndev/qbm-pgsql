@@ -1179,6 +1179,29 @@ answers_with_query(pg_coro_complete<PreparedQuery> complete) {
     }};
 }
 
+/// The name of @p path in a message: its UTF-8 on Windows, its own octets elsewhere (Huly QB-1425). path::string() goes
+/// through the code page there and throws std::system_error for a name it lacks. Half of a surrogate pair, which NTFS
+/// takes and no UTF-8 spells, is told as U+FFFD.
+[[nodiscard]] inline std::string
+sql_file_name(std::filesystem::path const &path) {
+#ifdef _WIN32
+    const auto is = [](wchar_t const unit, unsigned const first) {
+        return (static_cast<unsigned>(unit) & 0xFC00u) == first;
+    };
+    std::wstring units = path.native();
+    for (std::size_t at = 0; at < units.size(); ++at) {
+        if (is(units[at], 0xD800u) && at + 1 < units.size() && is(units[at + 1], 0xDC00u))
+            ++at; // a whole pair
+        else if (is(units[at], 0xD800u) || is(units[at], 0xDC00u))
+            units[at] = 0xFFFD;
+    }
+    const std::u8string name = std::filesystem::path{std::move(units)}.u8string();
+    return {reinterpret_cast<char const *>(name.data()), name.size()};
+#else
+    return path.native();
+#endif
+}
+
 /**
  * @brief The text of a SQL file, every octet to its end, or an exception (Huly QB-1284).
  *
@@ -1193,7 +1216,7 @@ answers_with_query(pg_coro_complete<PreparedQuery> complete) {
 read_sql_file(std::filesystem::path const &path) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) && !ec)
-        throw error::query_error("SQL file not found: " + path.string());
+        throw error::query_error("SQL file not found: " + sql_file_name(path));
 #ifdef _WIN32
     constexpr int flags = _O_RDONLY | _O_BINARY; // in text mode it drops a CR and ends at a 0x1A
 #else
@@ -1201,7 +1224,7 @@ read_sql_file(std::filesystem::path const &path) {
 #endif
     const qb::io::sys::file file{path, flags};
     if (!file.is_open())
-        throw error::query_error("Cannot open SQL file: " + path.string());
+        throw error::query_error("Cannot open SQL file: " + sql_file_name(path));
     std::string text;
     char        part[4096];
     for (;;) {
@@ -1210,7 +1233,7 @@ read_sql_file(std::filesystem::path const &path) {
             return text;
         if (octets < 0) {
             const std::string why = std::generic_category().message(errno);
-            throw error::query_error("Cannot read SQL file: " + path.string() + ": " + why);
+            throw error::query_error("Cannot read SQL file: " + sql_file_name(path) + ": " + why);
         }
         text.append(part, static_cast<std::size_t>(octets));
     }
