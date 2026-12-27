@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -492,6 +493,32 @@ TEST(CallbackOwnsConnection, AwaitedToItsEnd) {
     EXPECT_FALSE(static_cast<bool>(raw->execute("SELECT 1", keeping<owner>(std::move(db), t.success), qb::pg::discard_error).await()));
     EXPECT_EQ(t.success, 1);
     EXPECT_TRUE(seen.expired());
+}
+
+// Owning is one thing: a callback that destroys its connection directly frees it under the call that runs the callback, and a
+// Debug build says so (Huly QB-1363): under a call of the application's, and under the connection's own read. std::exit() from
+// the callback is legal, the connection in static storage.
+TEST(CallbackOwnsConnectionDeathTest, DestroyedDirectlyStopsADebugBuildAndExitDoesNot) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe"); // each child runs the case from its beginning: its own server, its own loop
+    qb::io::async::init();
+    auto db = std::make_unique<database>();
+#ifndef NDEBUG
+    EXPECT_DEATH((void) db->execute("SELECT 1", [](auto &&...) {}, [&db](auto &&...) { db.reset(); }), "destroyed by its own callback");
+    EXPECT_DEATH(
+        {
+            backend server;
+            auto    kept = server.connect();
+            (void) kept->execute("SELECT 1", [&kept](auto &&...) { kept.reset(); }, qb::pg::discard_error);
+            (void) pump([&kept] { return kept == nullptr; });
+        },
+        "destroyed by its own callback");
+#endif
+    EXPECT_EXIT(
+        {
+            static auto kept = std::move(db);
+            (void) kept->execute("SELECT 1", [](auto &&...) {}, [](auto &&...) { std::exit(0); });
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 
 /// When a callback ends: after the pass's other handlers, in the order they were told, before what `defer()` queued -- and

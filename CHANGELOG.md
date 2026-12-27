@@ -340,7 +340,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   returns. Told inside a call of the program's (`disconnect()`, an `execute()` that is refused, a setter), it ends as the
   last step of that call: such a call still returns a reference to the connection, so do not chain another one on it when
   the callback may have destroyed the connection. A callback whose type is trivially destructible, and an awaited
-  statement, end as before.
+  statement, end as before. A database destroyed directly by one of its own callbacks stays undefined behaviour, as in
+  3.3.0: let the callback own the last reference, or call `disconnect()` and destroy the database once the callback has
+  returned. A Debug build stops there and says so (Huly QB-1363).
 
 - **A text that holds a null byte is refused before it is sent, by its name (Huly QB-1284).** A null byte ends a text in
   PostgreSQL's protocol. A query, a statement's or a savepoint's name, a channel or a payload that holds one is not

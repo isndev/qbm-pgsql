@@ -1444,6 +1444,8 @@ await_while_a_hook_destroys(DestroyIn where, bool destroy) {
     qb::io::async::coro_scheduler().spawn(connect_in_a_coroutine(*db, backend.dsn(), said));
     EXPECT_TRUE(qb::pg::test::pump_until([&backend] { return backend.queries() == 1; }, 5s)) << "the hook's statement never left";
     backend.release();
+    if (owner == nullptr) // the server never answered, and the hook destroyed the connection already
+        return seen;
     auto st          = db->await(); // the hook's statement is queued on the connection: it pumps
     seen.ok          = static_cast<bool>(st);
     seen.what        = st.error().what();

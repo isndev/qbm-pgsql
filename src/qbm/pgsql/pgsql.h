@@ -83,6 +83,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <chrono>
 #include <coroutine>
@@ -4879,8 +4880,19 @@ public:
      * two attempts, and an attempt whose transport is being made, are let go the same way and answer `false`
      * at the next loop pass. A session copied out of a handshake hook fails from here on with "handshake over". The
      * socket is closed by the TCP client base class.
+     *
+     * @note A database destroyed directly by one of its own callbacks is undefined behaviour, as in 3.3.0: let the callback
+     *       own the last reference, or call `disconnect()` and destroy the database once the callback has returned. Three hooks
+     *       may, where readme/connection.md says so. A Debug build stops there and says so (Huly QB-1363).
      */
     ~Database() {
+        // The call that runs the callback goes on with the connection. A hook the connection's own run tells is one call, and
+        // nothing is read after it: on_connected(), on_retry(), and on_down() of a connect() that failed. std::exit() from a
+        // callback is legal: it ends the thread's loop before the databases in static storage.
+        assert(((_ended.calls() <= _hooks_told && _drain_depth == 0)
+                || qb::io::async::detail::thread_loop().phase != qb::io::async::detail::thread_loop_phase::alive)
+               && "a database was destroyed by its own callback: let the callback own the last reference, or call disconnect() and "
+                  "destroy the database once the callback has returned");
         // An await() pumping on it -- a hook destroyed it -- returns at once, reading nothing of it again (QB-1283).
         for (auto *frame = std::exchange(_await_frames, nullptr); frame != nullptr; frame = frame->prev)
             frame->gone = await_frame::gone_t::connection_destroyed;

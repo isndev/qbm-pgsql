@@ -693,7 +693,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3299-3329,3337-3354,4746-4763,5996-6004)_
+_(src/qbm/pgsql/pgsql.h:3300-3330,3338-3355,4747-4764,6008-6016)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -773,7 +773,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6423-6434`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6435-6446`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -1065,7 +1065,9 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   attempt is accepted, never started again for a step (3.4, Huly QB-1284) --;
   an expired wait is a failed attempt -- `down(peer)` for a `connect()` or an adoption,
   one more attempt for a run --, and the transport it held idle may have been closed by
-  the server meanwhile. A completion callback must not destroy its `Database`, and may own it. The queue
+  the server meanwhile. A completion callback must not destroy its `Database`, and may own it: let it own the last
+  reference, or call `disconnect()` and destroy the database once the callback has returned. A Debug build stops where
+  a callback destroys it directly, and says so (3.4, Huly QB-1363). The queue
   does not advance under a completion callback either, and `prepare_reconnect()` does
   nothing there, nor while a link is still installed. An error callback of a lost link
   that calls `disconnect()` or `connect()` owns the connection, as the `on_disconnected`

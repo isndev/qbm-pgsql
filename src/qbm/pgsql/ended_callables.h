@@ -147,6 +147,9 @@ public:
         return _frames != nullptr;
     }
 
+    /// The calls of the connection on the stack.
+    [[nodiscard]] unsigned calls() const noexcept;
+
     /// `callable` was called for the last time.
     void
     take(ended_callable &callable) noexcept {
@@ -247,6 +250,14 @@ public:
             of->end_all_();
     }
 };
+
+inline unsigned
+ended_callables::calls() const noexcept {
+    unsigned count = 0;
+    for (auto const *on_stack = _frames; on_stack; on_stack = on_stack->_below)
+        ++count;
+    return count;
+}
 
 inline ended_callables::~ended_callables() {
     for (auto *left = _frames; left; left = left->_below)
