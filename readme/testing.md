@@ -70,11 +70,8 @@ before any connect, saying so ("the TLS cases are not configured"), never naming
 the network refused skips. Those are the three skips there are. The three workflows that run the suites with a server
 set `QB_PG_SSL_DSN` -- this repository's `tests.yml`, the superproject's `qbm-tests.yml` and `windows.yml` --, and so
 must a gate that runs them with a server: unset, it would not run the TLS cases. The message carries the DSN and the client's own error (`pg_unreachable()`, `pg_connect_error()`) -- its `down_reason()`
-and `error()`, with the SQLSTATE of an error the server sent. A green CTest
-run on a host with no database therefore proves only that the unit suites and the build are sound — it does not prove
-the integration paths: with `QB_PG_DSN` and `QB_PG_SSL_DSN` both at an address nothing listens on, the suite reads 55
-registered, 36 executed, 19 skipped (macOS arm64, a build with OpenSSL). The sentinel marks the whole binary Skipped, a
-failing case beside it included, so only the fixtures print it, and only for a daemon the PROCESS never reached:
+and `error()`, with the SQLSTATE of an error the server sent. Check the skipped count before claiming integration coverage.
+CTest uses the exit code to mark a suite Skipped when no case runs. A failure still fails the suite.
 `pg_try_connect()` notes every DSN a connection reached, and `QB_PG_DAEMON_UNREACHABLE` makes a fixture that cannot
 reach one of them a failure with the client's error (the daemon went away mid-binary, or refuses this connection). A second connection that does not connect after the fixture's did is a failure with its own message. A
 fixture that derives from `PgIntegrationTest` returns from its own `SetUp` on `IsSkipped() || HasFatalFailure()` after
@@ -110,7 +107,8 @@ or across machines — point each runner at its own database, or run them sequen
 (<!-- src: qb/cmake/qbFunctions.cmake:1201-1202, qb/cmake/qbFunctions.cmake:1228-1231 -->) — and places the executable in
 `${CMAKE_BINARY_DIR}/bin/tests` with that directory as its working
 directory (<!-- src: qb/cmake/qbFunctions.cmake:655-656, qb/cmake/qbFunctions.cmake:747-749 -->). Each test carries `tier:<tier>` and
-`module:qbm-pgsql` CTest labels plus a per-tier timeout (unit 60 s, integration 300 s)
+`module:qbm-pgsql` CTest labels plus a default timeout (unit 60 s, system 120 s, integration 300 s).
+`startup-error` and `auth-exchange` set longer timeouts in `tests/CMakeLists.txt`
 (<!-- src: qb/cmake/qbFunctions.cmake:389-401, qb/cmake/qbFunctions.cmake:753-758 -->). Each binary runs GoogleTest
 from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.h`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
@@ -127,7 +125,7 @@ is the single source of truth for the defaults. Set these before running CTest t
 | Variable            | Role                                                                                                                                                                         | Default                                                   |
 |---------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------|
 | `QB_PG_DSN`         | Primary DSN for `qb::pg::tcp::database`.                                                                                                                                     | `tcp://test:test@localhost:5432[test]`                    |
-| `QB_PG_SSL_DSN`     | DSN for `qb::pg::tcp::ssl::database` (only read when `QB_HAS_SSL`). `tcp://` is valid — the client sends a PostgreSQL `SSLRequest` and upgrades when the server answers `S`. | same as `QB_PG_DSN`                                       |
+| `QB_PG_SSL_DSN`     | DSN for `qb::pg::tcp::ssl::database` (only read when `QB_HAS_SSL`). `tcp://` is valid — the client sends a PostgreSQL `SSLRequest` and upgrades when the server answers `S`. | `tcp://test:test@localhost:5432[test]`. TLS cases skip if unset.                                       |
 | `QB_PG_INVALID_DSN` | DSN that must *fail* authentication; used by negative connection tests.                                                                                                      | `tcp://test:__qb_invalid_password__@localhost:5432[test]` |
 
 <!-- src: qbm/pgsql/tests/shared/test_config.hpp:33-53 -->
@@ -242,9 +240,8 @@ demonstrates.
 
 ## Pitfalls
 
-- **A green CTest run can mean "all skipped."** On a host without a database, every integration suite passes by
-  skipping. Read the CTest summary for the skipped count, or run with `--output-on-failure` and look for `SKIPPED`,
-  before claiming the integration paths are covered. Only the unit suites and the build are validated in that case.
+- **Check the skipped count.** CTest can report success with every integration suite marked Skipped.
+  Check that the suites you need actually run.
 - **Do not run two database-backed runners against one server.** The resource lock serializes suites *within a
   single `ctest` invocation*, not across invocations or machines. Two `ctest` processes pointed at the same
   `localhost:5432` will collide on temp objects. Give each runner its own database.

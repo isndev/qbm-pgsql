@@ -9,7 +9,7 @@
  * Environment variables:
  * - `QB_PG_DSN` — primary connection string for TCP tests (default below).
  * - `QB_PG_SSL_DSN` — DSN for `tcp::ssl::database` tests when OpenSSL is enabled
- *   (defaults to the same as `QB_PG_DSN`; `tcp://` is fine — the client sends
+ *   (defaults independently to `tcp://test:test@localhost:5432[test]`; `tcp://` is fine — the client sends
  *   PostgreSQL SSLRequest and upgrades when the server responds `S`).
  * - `QB_PG_INVALID_DSN` — must fail authentication (default: correct user/db but wrong
  *   password). Use this if your server uses `trust` for some sockets — point tests at a

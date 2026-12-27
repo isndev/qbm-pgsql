@@ -139,9 +139,8 @@ unreachable at startup.
 This is the "discover before activate" shape both shipped *applications* use
 (`examples/07-applications/01-taskmanager/src/actors/task_manager.cpp:55-96`, and
 `examples/07-applications/02-auction-house/src/actors/auction_manager.cpp` step for step): connect PostgreSQL, prepare
-statements, connect Redis, only then compile the HTTP routes. Of the eight programs under
-`examples/06-modules/pgsql/` only `05-errors.cpp` is an actor; the other seven drive one `qb::io::async::init()` loop
-from `main()`, which is the shape "Bridging to synchronous code" below is about.
+statements, connect Redis, only then compile the HTTP routes. For a program that drives its own loop from `main()`,
+see “Bridging to synchronous code” below.
 
 A `co_await` inside `onInit()` is already cancellation-aware for the framework's own operations, because the actor's
 `context()` carries its cancellation scope. It is **not** for a `co_await _db.connect(...)`, for the reason the next
@@ -344,16 +343,19 @@ for the mechanism.
 
 ---
 
-## Two calls that block, inside a client that does not
+## Work that can block an actor
 
-Every operation on this module is non-blocking except two, and both are documented where they live. They are collected
-here because an actor is where the cost lands.
-
-- **`cancel()`** opens a second socket with a *blocking* connect and send, capped at `min(connect_timeout, 2 s)`. Firing
-  it from a timer on the core's own loop — the natural place — parks the `VirtualCore` for that duration. Fire
+- **`await()`** drains the queue on the calling thread. In an actor, use `co_await`.
+- **`execute_file()` and `prepare_file()`** read the SQL file synchronously, even with `co_await`.
+  Load the SQL before the actor starts or read it off the core.
+- **`cancel()`** opens a second socket. The blocking connect and send each get a budget of
+  `min(connect_timeout, 2 s)`. Use
   **`cancel_async()`** instead (`co_await db.cancel_async()` from a coroutine the actor spawns): the same request, the
   coroutine suspended while the cancel connection comes up, the core free — and TLS-negotiated on a secure database.
   See [connection.md](./connection.md#cancelling-a-running-query).
+
+### Disconnect and callbacks
+
 - **`disconnect()`** refuses new queries immediately. Callback commands receive one connection error; coroutine
   calls return failed replies. Outside a completion callback it fails in-flight/queued work and
   completes teardown inside the call, with no loop pass — nothing else resumes under your handler, and it is safe from
