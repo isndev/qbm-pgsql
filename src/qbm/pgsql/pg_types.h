@@ -118,6 +118,11 @@ constexpr const integer PROTOCOL_VERSION = (3 << 16); // 3.0
  */
 constexpr uinteger PG_PROTOCOL_MAX_MESSAGE_BYTES = 256U * 1024U * 1024U;
 
+/// The longest messages a start-up reads before AuthenticationOk, their length field counted: libpq's bounds
+/// (fe-connect.c, PQconnectPoll(): 2000 for an authentication request or a NegotiateProtocolVersion, 30000 for an error).
+constexpr uinteger PG_STARTUP_MAX_MESSAGE_BYTES = 2000U;
+constexpr uinteger PG_STARTUP_MAX_ERROR_BYTES   = 30000U;
+
 /**
  * @brief 1-byte char or byte type.
  *

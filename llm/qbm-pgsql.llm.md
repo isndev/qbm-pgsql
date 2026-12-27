@@ -719,7 +719,7 @@ the operation and callable without copying either shared owner; retention occurs
 cancellation detaches the sink or completion releases the operation during the call. That
 ownership stays in the operation's outermost sink invocation through nested calls until return.
 Borrowed capture data still needs its own lifetime; command admission and reservation are unchanged.
-_(src/qbm/pgsql/pgsql.h:3300-3330,3338-3355,4747-4764,6008-6016)_
+_(src/qbm/pgsql/pgsql.h:3383-3413,3421-3438,4848-4865,6113-6121)_
 
 > **`copy_in` is NOT constant-memory.** It drains the entire `source` into the
 > output pipe synchronously (bounded only by the write-buffer ceiling). Only
@@ -798,7 +798,7 @@ coroutine, an actor, or a second connection's trigger; reach for `cancel()` only
 where no coroutine can run.
 During the packet write, a native TLS `WANT_READ` waits for readability alone;
 otherwise native TLS and plain writes wait for writability. A custom secure transport
-without native TLS state keeps the combined read/write fallback (`pgsql.h:6435-6446`).
+without native TLS state keeps the combined read/write fallback (`pgsql.h:6540-6551`).
 
 **Connection introspection (all `[[nodiscard]]`, libpq-style):**
 
@@ -893,7 +893,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   `qb::pg::handshake_session` queues while the session is not ready; a copy kept past
   its handshake fails with `"handshake over"`.
 - **A refusal is terminal**: SQLSTATE class 28 (credentials, authorization) or 3D000
-  (no such database), a SCRAM server proof that does not verify, an authentication the
+  (no such database), a SCRAM server proof that does not verify, a server that asks for
+  SCRAM when no password is configured, an authentication the
   client does not implement (GSSAPI, SSPI, Kerberos V5, an SCM credential, a SASL
   mechanism other than SCRAM-SHA-256), SCRAM-SHA-256-PLUS offered on a TLS link that
   gives no end-point hash (no server certificate, one signed Ed25519 -- a signature

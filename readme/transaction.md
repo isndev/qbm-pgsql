@@ -535,7 +535,7 @@ through a base reference would take only the base. Share the object or pass the 
 by name stays a function reference. The call that makes the unit propagates exceptions from the copy or move. Keep a
 shared body and what it reads alive until the unit completes or is destroyed. A view into an owned body expires with
 the unit.
-<!-- src: src/qbm/pgsql/with_transaction.h:339-397,455-469 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:339-407,466-480 -->
 
 To abort a block from a statement failure without a noisy throw, raise `transaction_abort{reply.error()}` — the scope
 rolls back and you get a failed `Reply` instead of an attempted `COMMIT` on an aborted transaction:
@@ -729,7 +729,7 @@ Key facts to get right:
 
 ## LISTEN / NOTIFY
 
-<!-- src: src/qbm/pgsql/transaction.h:1009-1073; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:427-444,5546-5551,7096-7416 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
+<!-- src: src/qbm/pgsql/transaction.h:1009-1073; src/qbm/pgsql/pg_notify_sql.h:25-92; qbm/pgsql/src/qbm/pgsql/pgsql.h:439-456,5651-5656,7201-7521 (in that order: notification; on_incoming_notify; notify_consumer / notify_cb_consumer / notify_co_consumer) -->
 
 ### Publishing (NOTIFY)
 
@@ -825,7 +825,7 @@ only when the connection is `down`: `receive()` yields what it holds, then `std:
   `End`/`with_transaction` do it) before sending new commands.
 - **A lost connection fails every pending query automatically.** You do **not** write a disconnect handler. The built-in
   `Database::on(qb::io::async::event::disconnected)` handler calls `fail_all_pending(...)` on the root transaction (through
-  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6830`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
+  `fail_all_pending_counted`, `qbm/pgsql/src/qbm/pgsql/pgsql.h:6935`, which also counts each drained query), which drains every queued query and pending sub-transaction so suspended `co_await`
   awaiters resume with `client_error("database disconnected")` instead of hanging forever.
   See [connection.md](./connection.md) (Fail-all-on-disconnect).
 - **Statement timeout below 1 ms vanishes.** A sub-millisecond `set_timeout` truncates to 0 and emits no `SET LOCAL`.

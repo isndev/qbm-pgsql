@@ -82,6 +82,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cctype>
@@ -299,6 +300,17 @@ public:
                 reset();
                 this->not_ok();
                 return 0;
+            }
+            // What a peer sends before AuthenticationOk is short: longer than libpq takes there, it is refused from its
+            // header, and nothing of it is collected. The length is asked first: a session's frames pay one comparison.
+            if (wire_len > qb::pg::PG_STARTUP_MAX_MESSAGE_BYTES) [[unlikely]] {
+                if constexpr (requires { this->_io.startup_refuses_length_(*first, wire_len); }) {
+                    if (this->_io.startup_refuses_length_(*first, wire_len)) {
+                        reset();
+                        this->not_ok();
+                        return 0;
+                    }
+                }
             }
             frame_size_ = tag_size + wire_len;
         }
@@ -524,15 +536,16 @@ struct scram_server_first {
 scram_read_server_first(std::string_view text) {
     if (text.substr(0, 2) == "m=")
         throw error::connection_error("SCRAM: the server-first message carries a mandatory extension (m=) this client does not understand");
-    std::vector<std::string_view> fields;
-    for (std::size_t from = 0;;) {
+    std::array<std::string_view, 3> fields; // the three it reads: nothing is kept of the extensions behind them (Huly QB-1378)
+    std::size_t                     found = 0;
+    for (std::size_t from = 0; found < fields.size();) {
         const auto comma = text.find(',', from);
-        fields.push_back(text.substr(from, comma == std::string_view::npos ? std::string_view::npos : comma - from));
+        fields[found++]  = text.substr(from, comma == std::string_view::npos ? std::string_view::npos : comma - from);
         if (comma == std::string_view::npos)
             break;
         from = comma + 1;
     }
-    if (fields.size() < 3 || fields[0].substr(0, 2) != "r=" || fields[1].substr(0, 2) != "s=" || fields[2].substr(0, 2) != "i=")
+    if (found < fields.size() || fields[0].substr(0, 2) != "r=" || fields[1].substr(0, 2) != "s=" || fields[2].substr(0, 2) != "i=")
         throw error::connection_error("SCRAM: a server-first message that is not r=, s=, i= in that order");
     scram_server_first out;
     out.nonce             = std::string{fields[0].substr(2)};
@@ -739,6 +752,7 @@ public:
      * Type alias for the protocol handler used by this database client.
      */
     using pg_protocol = qb::protocol::pgsql<Database<QB_IO_, NotifyDerived>>;
+    friend pg_protocol; // startup_refuses_length_()
 
 private:
     using transport_client = qb::io::async::tcp::client<Database<QB_IO_, NotifyDerived>, QB_IO_, void>;
@@ -1335,6 +1349,61 @@ private:
         if (!_session_live)
             return tag == 'R' || tag == 'E' || tag == 'v' || tag == 'Z';
         return tag == 'K' || tag == 'S' || tag == 'N' || tag == 'E' || tag == 'Z' || tag == 'R' || tag == 'v' || tag == 'A';
+    }
+
+    /// Whether a message of `length` octets, its length field counted as on the wire, is longer than a start-up reads before
+    /// AuthenticationOk: libpq's bounds. The attempt has then failed, from the message's header (Huly QB-1378).
+    [[nodiscard]] QB_NOINLINE QB_COLD bool
+    startup_refuses_length_(char tag, std::size_t length) noexcept {
+        const std::size_t most = tag == 'E' ? qb::pg::PG_STARTUP_MAX_ERROR_BYTES : qb::pg::PG_STARTUP_MAX_MESSAGE_BYTES;
+        if (_session_live || !startup_pending_() || length <= most)
+            return false;
+        try {
+            if (!startup_admits_(tag)) {
+                fail_startup_on_(tag);
+                return true;
+            }
+            const std::string what = (tag == 'R' || tag == 'E' ? "an " : "a ") + backend_message_name_(tag) + " of " + std::to_string(length)
+                                     + " octets before AuthenticationOk: too long, " + std::to_string(most) + " at most";
+            QB_LOG_CRIT("[pgsql] " << what);
+            fail_startup_(error::connection_error{what});
+        } catch (...) { // no memory for its words
+            _startup->settle(startup_outcome::failed);
+        }
+        return true;
+    }
+
+    /// What is wrong with a NegotiateProtocolVersion; empty when it answers what this link's StartupMessage asked: each name it
+    /// gives is a `_pq_.` option of this client (set_startup_option()), which the server does not know and goes on without. This
+    /// client asks for protocol 3.0, the oldest: the version field, the newest the server speaks, changes nothing (Huly QB-1378).
+    [[nodiscard]] std::string
+    negotiation_refusal_(message &msg) const {
+        const std::string_view prefix = "_pq_.";
+        if (_session_live)
+            return "a NegotiateProtocolVersion after AuthenticationOk: a protocol violation";
+        if (_auth->negotiated)
+            return "a second NegotiateProtocolVersion on this link: a protocol violation";
+        integer version = 0, count = 0;
+        if (!msg.read(version) || !msg.read(count) || count < 0)
+            return "a NegotiateProtocolVersion cut short: a protocol violation";
+        if ((version >> 16) != (PROTOCOL_VERSION >> 16))
+            return "a NegotiateProtocolVersion for protocol " + std::to_string(version >> 16)
+                   + ", and this client asked for 3: a protocol violation";
+        std::string name;
+        for (integer i = 0; i < count; ++i) {
+            if (!msg.read(name))
+                return "a NegotiateProtocolVersion cut short: a protocol violation";
+            if (name.compare(0, prefix.size(), prefix) != 0 || client_opts_.find(name) == client_opts_.end())
+                return "a NegotiateProtocolVersion that names " + name + ", an option this client did not send: a protocol violation";
+        }
+        if (count > 0)
+            return {};
+        std::string sent;
+        for (auto const &option : client_opts_)
+            if (option.first.compare(0, prefix.size(), prefix) == 0)
+                sent += (sent.empty() ? "" : ", ") + option.first;
+        return "a NegotiateProtocolVersion, but this client asked for protocol 3.0 and "
+               + (sent.empty() ? std::string{"no protocol option"} : sent + ", none of which it names") + ": a protocol violation";
     }
 
     /// The name of a backend message type, for the client's own words.
@@ -3259,6 +3328,20 @@ private:
         std::string                auth_message;              ///< the AuthMessage of the proof
         bool                       ok                = false; ///< AuthenticationOk accepted: no request is answered after it
         bool                       password_answered = false; ///< this link answered a cleartext or MD5 request: only Ok or an error may follow
+        bool                       cleartext_answered = false; ///< that request was a cleartext one: another may follow (PAM)
+        bool                       negotiated         = false; ///< this link's NegotiateProtocolVersion was read: it has one at most
+
+        /// The exchange is over: what it derived from the password leaves the memory, and nothing reads it any more.
+        void
+        finish() noexcept {
+#ifdef QB_HAS_SSL
+            OPENSSL_cleanse(salted_password.data(), salted_password.size());
+#endif
+            std::vector<std::uint8_t>{}.swap(salted_password);
+            std::string{}.swap(auth_message);
+            std::string{}.swap(nonce);
+            state = step::finished;
+        }
 
         /// The exchange FINISHED with SCRAM-SHA-256-PLUS and a binding sent (libpq's channel_bound()).
         [[nodiscard]] bool
@@ -3459,7 +3542,12 @@ public:
     void
     answer_authentication_(message &msg) {
         integer auth_state(-1);
-        msg.read(auth_state);
+        // A request cut short names no method: a malformed message, which fails the attempt as any other (Huly QB-1378).
+        if (!msg.read(auth_state)) [[unlikely]] {
+            QB_LOG_CRIT("[pgsql] An authentication request cut short");
+            fail_startup_(error::connection_error{"an authentication request cut short, its code missing: a protocol violation"});
+            return;
+        }
         // The options' verdict is read first, for every request and in every state: a method they forbid ends the run,
         // after an answered password and inside an exchange too. An AuthenticationSASL's method is the mechanisms it
         // names -- SCRAM when a SCRAM mechanism is offered (the one this client runs), OAuth when OAUTHBEARER is --, read
@@ -3498,8 +3586,9 @@ public:
         }
         // Once this link has answered a password request (cleartext or MD5), the server answers AuthenticationOk or an
         // ErrorResponse (the protocol's own text): any other request there is a message it does not allow -- the attempt
-        // fails, nothing more is sent (Huly QB-1286).
-        if (_auth->password_answered && auth_state != OK) [[unlikely]] {
+        // fails, nothing more is sent (Huly QB-1286). One is legal, and libpq answers it: another cleartext request after a
+        // cleartext one. PostgreSQL's PAM method asks once a prompt of the stack; the same peer reads the same password (Huly QB-1378).
+        if (_auth->password_answered && auth_state != OK && !(auth_state == Cleartext && _auth->cleartext_answered)) [[unlikely]] {
             QB_LOG_CRIT("[pgsql] Authentication request " << auth_state << " after this link answered a password request");
             fail_startup_(error::connection_error{
                 "an authentication request (code " + std::to_string(auth_state)
@@ -3556,7 +3645,8 @@ public:
                 pm.write(conn_opts_.password);
 
                 send_message(pm);
-                _auth->password_answered = true;
+                _auth->password_answered  = true;
+                _auth->cleartext_answered = true;
             } break;
             case MD5Password: {
 #ifndef QB_HAS_SSL
@@ -3566,7 +3656,11 @@ public:
                 QB_LOG_INFO("[pgsql] MD5 authentication requested");
                 // Read salt
                 std::string salt;
-                msg.read(salt, 4);
+                if (!msg.read(salt, 4)) { // no digest over what is there: libpq refuses it too (Huly QB-1378)
+                    QB_LOG_CRIT("[pgsql] An AuthenticationMD5Password cut short");
+                    fail_startup_(error::connection_error{"an AuthenticationMD5Password cut short, its salt missing: a protocol violation"});
+                    break;
+                }
                 // Calculate hash
                 std::string pwdhash =
                     qb::crypto::to_hex_string(qb::crypto::md5(conn_opts_.password + conn_opts_.user), qb::crypto::range_hex_lower);
@@ -3677,6 +3771,13 @@ public:
                         "channel_binding=require: the server offers " + offered
                         + ", and the session needs SCRAM-SHA-256-PLUS with a channel binding"
                     });
+                    break;
+                }
+                // No password configured: the server's signature would prove that it knows the empty one, as any peer does.
+                // libpq stops there too, and PostgreSQL stores no empty password: no attempt can succeed (Huly QB-1378).
+                if (conn_opts_.password.empty()) {
+                    QB_LOG_CRIT("[pgsql] The server asks for SCRAM-SHA-256, and no password is configured");
+                    refuse_startup_(error::connection_error{"the server asks for SCRAM-SHA-256 authentication, and no password is configured"});
                     break;
                 }
                 QB_LOG_INFO("[pgsql] SCRAM-SHA-256 authentication requested");
@@ -3842,7 +3943,7 @@ public:
                     if (!qb::crypto::constant_time_compare(computedServerSignature, receivedServerSignature)) {
                         throw std::runtime_error("server signature does not match. Authentication failed");
                     }
-                    _auth->state = auth_exchange::step::finished; // mutual auth satisfied: AuthenticationOk may now be accepted
+                    _auth->finish(); // mutual auth satisfied: AuthenticationOk may now be accepted
                     QB_LOG_INFO("[pgsql] SCRAM-SHA-256 Authentication successful: server "
                                 "signature verified");
                     break;
@@ -4798,14 +4899,18 @@ public:
      */
     void
     on_unhandled_message(message &msg) {
-        // NegotiateProtocolVersion: this client asks for protocol 3.0 and for no protocol option, a case in which
-        // PostgreSQL's startup code (ProcessStartupPacket) sends none. libpq refuses it there too, in
-        // pqGetNegotiateProtocolVersion3 (17: every such message; 18: "server negotiated but asks for no changes").
+        // NegotiateProtocolVersion: this client asks for protocol 3.0, and PostgreSQL's startup code (ProcessStartupPacket)
+        // then sends one for the `_pq_.` options it does not know alone. The session goes on without them; one that answers
+        // nothing this client asked is refused, as in libpq's pqGetNegotiateProtocolVersion3 (17: every such message; 18:
+        // "server negotiated but asks for no changes", "a parameter that was not requested").
         if (msg.tag() == 'v' && startup_pending_()) [[unlikely]] {
-            QB_LOG_CRIT("[pgsql] A NegotiateProtocolVersion this client did not ask for");
-            fail_startup_(error::connection_error{
-                "a NegotiateProtocolVersion, but this client asked for protocol 3.0 and no protocol option: a protocol violation"
-            });
+            if (const auto refused = negotiation_refusal_(msg); !refused.empty()) {
+                QB_LOG_CRIT("[pgsql] " << refused);
+                fail_startup_(error::connection_error{refused});
+                return;
+            }
+            _auth->negotiated = true;
+            QB_LOG_WARN("[pgsql] The server does not know a protocol option (_pq_.) of this client's start-up: the session goes on without it");
             return;
         }
         QB_LOG_WARN("[pgsql] Unhandled backend message tag " << (char) msg.tag() << " (length " << msg.length()

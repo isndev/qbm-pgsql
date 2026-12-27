@@ -1142,7 +1142,7 @@ TEST(AuthExchange, AReadyForQueryBeforeAuthenticationOkIsRefusedAtOnce) {
     }
 }
 
-// NegotiateProtocolVersion: this client asks for protocol 3.0 and for no protocol option, so a server has nothing to
+// NegotiateProtocolVersion: with no protocol option (`_pq_.`) in this client's StartupMessage a server has nothing to
 // negotiate -- one that sends it is refused, as libpq refuses it.
 TEST(AuthExchange, ANegotiateProtocolVersionThisClientDidNotAskForIsRefused) {
     const auto t = connect_once([](AuthIo &io, Seen &s, auto const &) {
@@ -1216,7 +1216,8 @@ run_against(AuthSession first, bool hook_refuses, std::function<void(qb::pg::con
 }
 /// One connect() against a server whose one link is `first`: the client's error -- why that attempt failed.
 std::string
-attempt_once(AuthSession first, bool hook_refuses, std::function<void(qb::pg::connection_options &)> set = {}) {
+attempt_once(AuthSession first, bool hook_refuses, std::function<void(qb::pg::connection_options &)> set = {},
+             std::function<void(qb::pg::tcp::database &)> prepare = {}) {
     AuthServer server({std::move(first)}, std::nullopt);
     if (!server.listening())
         return "<no server>";
@@ -1225,6 +1226,8 @@ attempt_once(AuthSession first, bool hook_refuses, std::function<void(qb::pg::co
     if (set)
         set(options);
     qb::pg::tcp::database db;
+    if (prepare)
+        prepare(db);
     if (hook_refuses)
         db.set_handshake([](qb::pg::handshake_session &hs) { return refusing_hook(hs); });
     const bool        up  = static_cast<bool>(qb::io::async::run_sync(db.connect(options)));
@@ -1430,6 +1433,17 @@ TEST(AuthExchange, ARunEndsOnAVerdictOfAuthenticationAndNowhereElse) {
          two_requests(auth_request(5, bytes_of("salt")), sasl_offer({"SCRAM-SHA-256"}), std::make_shared<int>(0)),
          {},
          false},
+        {"SCRAM, and no password configured",
+         impostor(seen,
+                  [](AuthIo &io, Seen &st, auto const &m) {
+                      (void) begin(io, st, m);
+                      hold(io, st);
+                  },
+                  {"SCRAM-SHA-256"}),
+         [](qb::pg::connection_options &o) { o.password.clear(); }, true},
+        {"an authentication request cut short", answering(backend_msg('R', {0, 0})), {}, false},
+        {"an AuthenticationMD5Password cut short", answering(auth_request(5, bytes_of("sa"))), {}, false},
+        {"an authentication request of 2001 octets, its header alone", answering({'R', 0, 0, 0x07, 0xd1}), {}, false},
         {"an exchange the options require, skipped", answering(ok_ready()),
          [](qb::pg::connection_options &o) { o.require_auth = "scram-sha-256"; }, true},
         {"SCRAM-SHA-256-PLUS alone on a cleartext link: the link's refusal, channel_binding=disable not reached",
@@ -1506,6 +1520,11 @@ TEST(AuthExchange, ARunEndsOnAVerdictOfAuthenticationAndNowhereElse) {
          "an authentication request (code 10) after this link answered a password request: a protocol violation"},
         {"an MD5 request, answered, then an AuthenticationSASL",
          "an authentication request (code 10) after this link answered a password request: a protocol violation"},
+        {"SCRAM, and no password configured", "the server asks for SCRAM-SHA-256 authentication, and no password is configured"},
+        {"an authentication request cut short", "an authentication request cut short, its code missing: a protocol violation"},
+        {"an AuthenticationMD5Password cut short", "an AuthenticationMD5Password cut short, its salt missing: a protocol violation"},
+        {"an authentication request of 2001 octets, its header alone",
+         "an Authentication of 2001 octets before AuthenticationOk: too long, 2000 at most"},
         {"an exchange the options require, skipped",
          "require_auth=scram-sha-256: the server authenticated the client without asking for any method (none), which it does not allow"},
         {"require_auth=password: a cleartext request, answered, then an AuthenticationSASL",
@@ -1755,6 +1774,172 @@ TEST(AuthExchange, ARequestAfterAnAnsweredPasswordRequestIsAnsweredWithNothing) 
         EXPECT_NE(why.find("after this link answered a password request: a protocol violation"), std::string::npos) << why;
         EXPECT_EQ(*after, 0) << "the client sent more after its password";
     }
+}
+
+// One request after an answered password request is legal: another cleartext one after a cleartext one. PostgreSQL's PAM
+// method asks once a prompt of the stack, and libpq answers each with its password (Huly QB-1378).
+TEST(AuthExchange, AFurtherCleartextRequestAfterACleartextOneIsAnswered) {
+    auto       answers = std::make_shared<std::vector<std::string>>();
+    const auto why     = attempt_once(
+        [answers](AuthIo &io) {
+            if (!read_startup_io(io))
+                return;
+            for (int prompt = 0; prompt < 3; ++prompt) {
+                if (!io.send(auth_request(3, {})))
+                    return;
+                const auto answer = read_message(io);
+                if (!answer || answer->tag != 'p')
+                    return;
+                answers->push_back(answer->body);
+            }
+            (void) io.send(ok_ready());
+            while (read_message(io)) {
+            }
+        },
+        false);
+    EXPECT_EQ(why, "<ready>");
+    ASSERT_EQ(answers->size(), 3u);
+    for (auto const &answer : *answers)
+        EXPECT_EQ(answer, (std::string{"secret-pw"} + '\0'));
+}
+
+// With no password configured a SCRAM exchange would prove the empty one, which every peer knows: refused before anything
+// is sent, as libpq refuses it (Huly QB-1378).
+TEST(AuthExchange, AScramRequestWithNoPasswordConfiguredIsAnsweredWithNothing) {
+    auto       sent = std::make_shared<int>(0);
+    const auto why  = attempt_once(
+        [sent](AuthIo &io) {
+            if (!read_startup_io(io) || !io.send(sasl_offer({"SCRAM-SHA-256"})))
+                return;
+            while (auto m = read_message(io))
+                if (m->tag != 'X')
+                    ++*sent;
+        },
+        false, [](qb::pg::connection_options &o) { o.password.clear(); });
+    EXPECT_EQ(why, "the server asks for SCRAM-SHA-256 authentication, and no password is configured");
+    EXPECT_EQ(*sent, 0);
+}
+
+// Before AuthenticationOk a message longer than libpq takes there is refused from its header: these servers send five
+// octets and wait, and no body is waited for. A message at the bound is read, and so is a longer one once the server
+// has authenticated the client (Huly QB-1378).
+TEST(AuthExchange, AStartUpMessageOverItsBoundIsRefusedFromItsHeader) {
+    const auto header_alone = [](char tag, std::uint32_t length) -> AuthSession {
+        return [tag, length](AuthIo &io) {
+            std::vector<std::uint8_t> header{static_cast<std::uint8_t>(tag)};
+            put_i32(header, length);
+            if (!read_startup_io(io) || !io.send(header))
+                return;
+            while (read_message(io)) {
+            }
+        };
+    };
+    struct Row {
+        char          tag;
+        std::uint32_t length;
+        char const   *why;
+    };
+    for (auto const &row :
+         {Row{'R', 2001, "an Authentication of 2001 octets before AuthenticationOk: too long, 2000 at most"},
+          Row{'v', 2001, "a NegotiateProtocolVersion of 2001 octets before AuthenticationOk: too long, 2000 at most"},
+          Row{'E', 30001, "an ErrorResponse of 30001 octets before AuthenticationOk: too long, 30000 at most"},
+          Row{'D', 50000000, "a DataRow before AuthenticationOk: a protocol violation"}}) {
+        SCOPED_TRACE(row.why);
+        EXPECT_EQ(attempt_once(header_alone(row.tag, row.length), false), row.why);
+    }
+    const auto answer = [](std::vector<std::uint8_t> bytes) -> AuthSession {
+        return [bytes = std::move(bytes)](AuthIo &io) {
+            if (!read_startup_io(io) || !io.send(bytes))
+                return;
+            while (read_message(io)) {
+            }
+        };
+    };
+    // An ErrorResponse of 30000 octets exactly, its length field counted: its words are the server's, whole.
+    const auto  around = error_or_notice('E', "FATAL", "53300", "").size() - 1;
+    std::string words(30000 - around, 'w');
+    const auto  error = error_or_notice('E', "FATAL", "53300", words);
+    ASSERT_EQ(error.size(), 30001u);
+    EXPECT_NE(attempt_once(answer(error), false).find(words), std::string::npos);
+    // After AuthenticationOk: a ParameterStatus of 5000 octets, then the ReadyForQuery.
+    EXPECT_EQ(
+        attempt_once(answer(in_one_send(
+                         {auth_ok_msg(), backend_msg('S', bytes_of(std::string{"note"} + '\0' + std::string(5000, 'v') + '\0')), ready_msg()})),
+                     false),
+        "<ready>");
+}
+
+// A server that does not know a protocol option of the StartupMessage names it in a NegotiateProtocolVersion and goes on:
+// the session is ready. Any other one is refused, and the refusal says what the client asked (Huly QB-1378).
+TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdmitted) {
+    const auto negotiation = [](std::uint32_t version, std::uint32_t count, std::vector<std::string> const &names) {
+        std::vector<std::uint8_t> v;
+        put_i32(v, version);
+        put_i32(v, count);
+        for (auto const &name : names) {
+            v.insert(v.end(), name.begin(), name.end());
+            v.push_back(0);
+        }
+        return backend_msg('v', v);
+    };
+    const auto why = [](std::vector<std::vector<std::uint8_t>> const &before_ok, bool with_option = true) {
+        return attempt_once(
+            [before_ok](AuthIo &io) {
+                if (!read_startup_io(io))
+                    return;
+                for (auto const &message : before_ok)
+                    if (!io.send(message))
+                        return;
+                (void) io.send(ok_ready());
+                while (read_message(io)) {
+                }
+            },
+            false, {},
+            [with_option](qb::pg::tcp::database &db) {
+                db.set_startup_option("search_path", "public");
+                if (with_option)
+                    db.set_startup_option("_pq_.of_this_client", "on");
+            });
+    };
+    const std::uint32_t v3 = 196608; // 3.0
+    EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"})}), "<ready>");
+    EXPECT_EQ(why({negotiation(v3 + 2, 1, {"_pq_.of_this_client"})}), "<ready>") << "the newest minor version the server speaks";
+    const std::string violation = ": a protocol violation";
+    EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"}), negotiation(v3, 1, {"_pq_.of_this_client"})}),
+              "a second NegotiateProtocolVersion on this link" + violation);
+    EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_another"})}),
+              "a NegotiateProtocolVersion that names _pq_.of_another, an option this client did not send" + violation);
+    EXPECT_EQ(why({negotiation(v3, 1, {"search_path"})}),
+              "a NegotiateProtocolVersion that names search_path, an option this client did not send" + violation);
+    EXPECT_EQ(why({negotiation(v3, 0, {})}), "a NegotiateProtocolVersion, but this client asked for protocol 3.0 and _pq_.of_this_client, none "
+                                             "of which it names"
+                                                 + violation);
+    EXPECT_EQ(why({negotiation(v3, 2, {"_pq_.of_this_client"})}), "a NegotiateProtocolVersion cut short" + violation);
+    EXPECT_EQ(why({negotiation(2u << 16, 1, {"_pq_.of_this_client"})}),
+              "a NegotiateProtocolVersion for protocol 2, and this client asked for 3" + violation);
+    EXPECT_EQ(why({negotiation(v3, 1, {"_pq_.of_this_client"})}, false),
+              "a NegotiateProtocolVersion that names _pq_.of_this_client, an option this client did not send" + violation);
+    EXPECT_EQ(why({auth_ok_msg(), negotiation(v3, 1, {"_pq_.of_this_client"})}),
+              "a NegotiateProtocolVersion after AuthenticationOk" + violation);
+}
+
+// RFC 5802's server-final-message is `v=` and the signature, extensions behind a comma: a signature that verifies is accepted
+// with an extension behind it, and the same one is refused behind anything else.
+TEST(AuthExchange, AFinalMessagesSignatureComesFirstAndMayCarryExtensions) {
+    const auto play = [](std::string before, std::string behind) -> Play {
+        return [before, behind](AuthIo &io, Seen &s, auto const &m) {
+            if (begin(io, s, m) && cont(io, s, server_first(s))) {
+                const auto v = final_v(salted_password("secret-pw", kSaltRaw, 4096), auth_message(s));
+                (void) io.send(in_one_send({auth_request(12, bytes_of(before + v + behind)), ok_ready()}));
+            }
+            hold(io, s);
+        };
+    };
+    const auto extended = connect_once(play("", ",x=y"));
+    EXPECT_TRUE(extended.out.connected) << extended.out.error;
+    const auto preceded = connect_once(play("x=y,", ""));
+    EXPECT_FALSE(preceded.out.connected);
+    EXPECT_NE(preceded.out.error.find("does not contain a signature"), std::string::npos) << preceded.out.error;
 }
 
 #endif // QB_HAS_SSL

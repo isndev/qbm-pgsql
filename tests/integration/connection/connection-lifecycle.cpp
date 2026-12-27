@@ -229,6 +229,20 @@ TEST_F(ConnectionLifecycle, ClientStartupOptionsAreSentAndApplied) {
 }
 
 /**
+ * @brief A protocol option (`_pq_.`) the server does not know leaves the session usable: PostgreSQL names it in a
+ *        NegotiateProtocolVersion and goes on without it, and so does this client (Huly QB-1378).
+ */
+TEST_F(ConnectionLifecycle, AProtocolOptionTheServerDoesNotKnowLeavesTheSessionUsable) {
+    auto db = std::make_unique<qb::pg::tcp::database>();
+    db->set_startup_option("_pq_.qbm_pgsql_unknown", "on");
+    ASSERT_TRUE(qb::pg::test::pg_try_connect(*db)) << qb::pg::test::pg_connect_error(*db);
+    const auto one = qb::io::async::run_sync(db->execute("SELECT 1"));
+    ASSERT_TRUE(one.ok());
+    EXPECT_EQ(one.result()[0][0].as<int>(), 1);
+    db->disconnect();
+}
+
+/**
  * @brief A bare connect() after disconnect() re-handshakes on a fresh backend.
  *
  * Ground-truthed against PostgreSQL 18: `connect()` routes through the async connector, which
