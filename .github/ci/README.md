@@ -101,6 +101,10 @@ yet. Decide that before turning the check on, not after.
 
 ## What this lane covers, and what it does not
 
+It builds and runs the suite three times: with clang 22, with clang 22 and no logger, and with g++ 14. On each, a
+warning is an error in qb, in the module and in the tests. The compiler is `-DCMAKE_C_COMPILER=gcc-14
+-DCMAKE_CXX_COMPILER=g++-14` in the configure above.
+
 It answers **"does qbm-pgsql still work with qb?"**. It does not answer *"do all three modules still
 work together?"* — a qb-side change lands with no push here, so nothing in this repository fires for
 it. The superproject's `qbm-tests.yml` remains the only lane that sees qb and all three modules at
