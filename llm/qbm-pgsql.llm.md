@@ -782,10 +782,9 @@ on the main link fails with `sqlstate::query_canceled` (**57014**). Returns
 (never connected) or the out-of-band socket failed — a `false` does **not** mean
 the query survived.
 
-> **`cancel()` is SYNCHRONOUS / BLOCKING** (capped at ≤ 2 s) and **plaintext even
-> when the main connection is SSL** — unlike the rest of the client it briefly
-> blocks the calling thread, so do not treat it as non-blocking. A server that
-> mandates SSL on every connection will reject the cancel.
+> **`cancel()` blocks the calling thread.** Connect and send each get up to 2 s.
+> A shorter positive `connect_timeout` limits each step. The cancel uses plaintext even
+> when the main connection uses TLS. A server that requires TLS rejects it.
 
 **`cancel_async() -> task<bool>` — the same request, non-blocking (Huly QB-113).**
 `co_await db.cancel_async()` opens the out-of-band connection through the async
@@ -1184,9 +1183,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   into their own block only, never one another coroutine's string opened or chained.
   A stream started while your own `begin()` is in flight is that block's guest: it
   neither opens nor ends a block.
-- **`cancel()` blocks** (synchronous, ≤ 2 s, plaintext even over SSL) — the one
-  call in this client that briefly stalls the calling thread. `cancel_async()`
-  is the same request without the stall, and negotiates TLS on a secure database.
+- **`cancel()` blocks** during connect and send. Use `cancel_async()` on the event loop.
+  It negotiates TLS on a secure database.
 - **A multi-statement simple query yields ONE `results`.** Same-shape statements
   merge (rows concatenated under the last statement's columns); a statement of a
   different shape after rows were collected fails the query with a

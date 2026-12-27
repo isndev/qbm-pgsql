@@ -348,8 +348,8 @@ for the mechanism.
 - **`await()`** drains the queue on the calling thread. In an actor, use `co_await`.
 - **`execute_file()` and `prepare_file()`** read the SQL file synchronously, even with `co_await`.
   Load the SQL before the actor starts or read it off the core.
-- **`cancel()`** opens a second socket. The blocking connect and send each get a budget of
-  `min(connect_timeout, 2 s)`. Use
+- **`cancel()`** opens a second socket. The blocking connect and send each get up to 2 s. A shorter
+  positive `connect_timeout` limits each step. Use
   **`cancel_async()`** instead (`co_await db.cancel_async()` from a coroutine the actor spawns): the same request, the
   coroutine suspended while the cancel connection comes up, the core free — and TLS-negotiated on a secure database.
   See [connection.md](./connection.md#cancelling-a-running-query).
@@ -442,8 +442,8 @@ shutdown it is the difference between exiting now and exiting when the slowest q
 - **Sharing one `database` between actors.** A client is one I/O thread and one serial wire stream; it is not
   thread-safe and it cannot be moved. Give each actor its own, or put the database behind a single actor and send it
   events.
-- **Firing `cancel()` from a timer on the core.** It blocks the loop for up to `min(connect_timeout, 2 s)`; `co_await
-  db.cancel_async()` from a spawned coroutine does not.
+- **Firing `cancel()` from a timer on the core.** Both connect and send block the loop.
+  Use `co_await db.cancel_async()` in a spawned coroutine.
 - **Killing before disconnecting.** Parked queries then finish on the server's schedule rather than yours.
 
 ---

@@ -652,14 +652,9 @@ For the packet write, native TLS `WANT_READ` waits on readability alone; native 
 as a plain write does. A custom secure transport without native TLS state retains the combined read/write fallback.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:6435-6446 -->
 
-> **`cancel()` is SYNCHRONOUS / BLOCKING — it is *not* non-blocking like the rest of the client.** Unlike every other
-> operation (which is event-loop-driven and `co_await`-only), `cancel()` opens its out-of-band socket and sends the
-`CancelRequest` with a **blocking** connect + send. It briefly **parks the calling thread**, so if you fire it from a
-> one-shot timer ON the I/O loop, it stalls that loop for the duration. The blocking connect
-> is
-**capped at ≤ 2 s** (it targets the same already-reachable endpoint as the live link, so it is normally sub-millisecond;
-> the cap only bounds the pathological unreachable case). It stays for the one place no coroutine can run; everywhere
-> else, `co_await db.cancel_async()`.
+> **`cancel()` blocks the calling thread.** It opens a second connection and sends the `CancelRequest`.
+> Connect and send each get up to 2 s. A shorter positive `connect_timeout` limits each step.
+> On the event loop, use `co_await db.cancel_async()`.
 
 > The `cancel()` connection is **plaintext** even when the main link is SSL. A server that mandates SSL on every
 > connection (`hostssl`-only) will reject it — `cancel_async()` negotiates TLS on a secure database. For a server-side
