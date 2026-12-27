@@ -150,6 +150,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   Every column of `query(sql)` or `execute(sql)` without parameters comes as text. Blanks around the number are read, a
   `char(n)` column's among them. If you relied on the cut, say it in SQL: `trunc(price)::int`, `avg(n)::int`.
 
+- **A binary column is read as a type that holds its values, or refused (Huly QB-1307).** A prepared statement and
+  `query(sql, args...)` receive numbers, times, `uuid`, `jsonb` and arrays in binary. `as<T>()` read their octets whatever the
+  column was: `sum(bigint)` is a `numeric`, and 5 read as an `int64_t` was 281474976710656. It now throws
+  `error::field_type_mismatch`, which names the column and its type; so does an array for the type of its elements. Cast the
+  column in the query (`sum(n)::bigint`), or read it as the type it has. `readme/types.md` lists the columns each type reads.
+  `std::string` and the vectors of octets still read any column's octets, a `qb::uuid` a `bytea` of sixteen, a `qb::json` one
+  that holds its text. `error::field_type_mismatch` is an `error::client_error` now: what 3.3.0 threw for a `float` or a
+  `double` asked of a column that is no number is still caught.
+
 - **A parameter is written where it is sent (Huly QB-1336).** The value of each parameter, and each element of an array,
   went through a buffer of its own, which was then copied. The module's types now write into the statement's buffer. On
   an Apple M-series, encoding five scalars takes 485 instructions against 5528 in 3.3.0, and an array of 1000 `int4`
@@ -249,6 +258,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   was sent; <N> row(s) delivered`. `server_fields()` is null. In 3.3.0 such a FETCH got the server's own `34000`, with
   its fields. Such a DECLARE got the server's `25P01`, or succeeded in a block that another coroutine had begun since. A
   program that matched `25P01` for a stream matches `34000` now.
+
+- **A COMMIT that PostgreSQL answers with ROLLBACK is a failure, SQLSTATE 25P02 (Huly QB-1283).** The transaction had
+  failed, and nothing of it was committed. 3.3.0 answered ok. This is for `co_await db.commit()` after a failed
+  statement, for COMMIT, END and PREPARE TRANSACTION by `execute()` or by a prepared statement's name, for a block's own
+  COMMIT and for the streams' shared block. A `with_transaction` whose body returns normally with its transaction still
+  failed on the server sends ROLLBACK, and answers 25P02: `with_transaction: the transaction had failed (a statement of
+  the body failed and the body went on): it was rolled back, nothing of it committed`. A program that relied on the ok
+  handles the 25P02. Test every reply of a body all the same: after a statement that the client itself refused, or an
+  error undone by a ROLLBACK TO SAVEPOINT, the transaction still commits.
 
 - **A connection string's characters, and a connect form given one it refuses (Huly QB-1283).** A `=` in the user or the
   password is sent as written. 3.3.0 dropped it, so a password that ends in `=` was not the one sent. A socket's path
@@ -463,15 +481,6 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `bytea` text that is not one throws it too, and so does a `date`, `time`, `timetz` or `numeric` binary value too short
   for its type. Not every byte of a malformed value is checked. An `interval` text is read as the entry on text
   intervals says.
-
-- **A binary column is read as a type that holds its values, or refused (Huly QB-1307).** A prepared statement and
-  `query(sql, args...)` receive numbers, times, `uuid`, `jsonb` and arrays in binary. `as<T>()` read their octets whatever the
-  column was: `sum(bigint)` is a `numeric`, and 5 read as an `int64_t` was 281474976710656. It now throws
-  `error::field_type_mismatch`, which names the column and its type; so does an array for the type of its elements. Cast the
-  column in the query (`sum(n)::bigint`), or read it as the type it has. `readme/types.md` lists the columns each type reads.
-  `std::string` and the vectors of octets still read any column's octets, a `qb::uuid` a `bytea` of sixteen, a `qb::json` one
-  that holds its text. `error::field_type_mismatch` is an `error::client_error` now: what 3.3.0 threw for a `float` or a
-  `double` asked of a column that is no number is still caught.
 
 - **A `time` is read as a `qb::time_of_day`, a `timetz` as a `qb::time_of_day_tz`, neither as the other (Huly QB-1307).** From
   `query()`, 3.3.0 dropped the offset of a `timetz` read as a `time_of_day`, and gave a `time` read as a `time_of_day_tz` the
@@ -854,15 +863,6 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   `await()` never changes the block's own result: a block that failed is rolled back, awaited or not. A
   `prepare_reconnect()` that takes effect, made with the connection idle or down, its last link gone and no callback of
   it running, clears what the old session left: the next `await()` reads ok.
-
-- **A COMMIT that PostgreSQL answers with ROLLBACK is a failure, SQLSTATE 25P02 (Huly QB-1283).** The transaction had
-  failed, and nothing of it was committed. 3.3.0 answered ok. This is for `co_await db.commit()` after a failed
-  statement, for COMMIT, END and PREPARE TRANSACTION by `execute()` or by a prepared statement's name, for a block's own
-  COMMIT and for the streams' shared block. A `with_transaction` whose body returns normally with its transaction still
-  failed on the server sends ROLLBACK, and answers 25P02: `with_transaction: the transaction had failed (a statement of
-  the body failed and the body went on): it was rolled back, nothing of it committed`. A program that relied on the ok
-  handles the 25P02. Test every reply of a body all the same: after a statement that the client itself refused, or an
-  error undone by a ROLLBACK TO SAVEPOINT, the transaction still commits.
 
 - **Which COMMIT the client reads in a string (Huly QB-1283).** For the failure above, the client looks at the first
   statement of a string, past blanks, comments and empty statements. A COMMIT that comes later in a string and is
