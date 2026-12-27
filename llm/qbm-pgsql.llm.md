@@ -214,8 +214,21 @@ auto o = qb::pg::connection_options::parse(dsn);   // also: "...dsn..."_pg
 o.ssl_verify    = qb::pg::ssl_verify_mode::full;    // verify chain + hostname
 o.ssl_root_cert = "internal-ca.pem";                // optional: validate against a private CA
 o.ssl_cert = "client.pem"; o.ssl_key = "client.key"; // optional: client certificate (mTLS)
-co_await db.connect(o);                              // tcp::ssl::database
+if (!co_await db.connect(o)) co_return;                              // tcp::ssl::database
 ```
+
+#### Connection and result helpers
+
+- `qb::pg::database<IO>` selects the transport. Both `socket://` and `unix://` name a Unix socket.
+- Before connecting, call `set_startup_option(key, value)` or `application_name(name)`. Read the stored values with `startup_options()`.
+- `enable_keepalive(interval, idle, probes)` sets TCP keepalive in seconds with a probe count. The defaults for `idle` and `probes` are 60 and 3.
+- `is_connection_usable()` checks whether the connection admits work. `is_connection_alive()` checks the session and socket for local signs of failure.
+- `max_message_size()` defaults to 100 MiB per frame, including the tag. Use `set_max_message_size(bytes)` before fetching larger rows.
+- `scram_authenticated()` reports a completed SCRAM exchange on the current link. `get_timeout()` returns the stored statement timeout.
+- `qb::pg::await(tr)` calls the blocking `tr.await()`. On a `Reply<T>`, `value_or(fallback)` supplies a value on failure.
+  `and_then(fn)` calls `fn` on success and otherwise forwards the error to the returned reply type.
+- On `results`, `one<Ts...>()` returns the first tuple or `std::nullopt`. `all<Ts...>()` builds a vector of tuples.
+  `rows<Ts...>()` decodes lazily. Keep the result set alive while using the view.
 
 ### 3.2 Simple query (coroutine + callback)
 
@@ -307,7 +320,7 @@ db.prepare("sel_user", "SELECT name FROM users WHERE id = $1", {oid::int4},
   `db.prepared_cache_capacity(n)`; `0` restores the default). Heavy churn evicts the
   least recently used statement, on the server as well: its protocol `Close` message travels
   in the evicting Parse's message (after a shrink, in the next Parse or Bind). Executing
-  an evicted name fails client-side ("not registered") — prepare it again; the name is
+  an evicted name fails client-side with a `client_error` (the log names the statement) — prepare it again; the name is
   free on the server. A statement must be prepared before it is executed (Huly QB-207).
 - A DDL that changes a prepared statement's result columns (`ALTER TABLE ... ADD COLUMN`
   under a `SELECT *`, a column type change) makes the server refuse its Bind with 0A000,
@@ -553,13 +566,13 @@ qb::wall_time at = rs[0][0].as<qb::wall_time>();
 
 `set_timeout(qb::duration)` must be called **before** `begin()`; it emits
 `SET LOCAL statement_timeout = N` (N in **milliseconds**, truncated) in the same
-round-trip as the next BEGIN, so it is transaction-scoped and cleared at
-COMMIT/ROLLBACK. A zero/negative duration omits it. This is the server statement
+round-trip as each later BEGIN. COMMIT and ROLLBACK clear the local limit.
+The connection keeps the setting until you change it. A zero/negative duration omits it. This is the server statement
 timeout, **not** a socket idle timeout, and **not** the connect timeout.
 
 ```cpp
-db.set_timeout(std::chrono::seconds{5});   // applies to the NEXT begin()
-co_await db.begin();
+db.set_timeout(std::chrono::seconds{5});   // every later begin(), until changed
+auto begun = co_await db.begin();
 ```
 
 ### 3.8 Error handling
@@ -653,7 +666,7 @@ not replayed. `notify_cb_consumer` has no queue: nothing is ever dropped (QB-109
 
 `notification { int server_backend_pid; std::string channel; std::string payload;
 notification_kind kind /* notify | gap */; qb::io::gap_info gap; }`.
-The `notify` publisher side must use a normal (non-pooled) connection.
+Any connection can publish with `notify()`, including the consumer itself.
 
 ### 3.10 Bulk COPY, streaming, and out-of-band control
 
@@ -801,7 +814,7 @@ server never sent it. The `string_view` is valid while the connection is alive.
 
 Explicitly include `<qbm/pgsql/metrics.h>` and call
 `qb::metrics::describe(snapshot, db.stats(), {{"connection", "catalog"}, {"core", "1"}})`
-on the database's owner thread. It emits `qb_pgsql_<counter>_total` for all eleven
+on the database's owner thread. It emits `qb_pgsql_<counter>_total` for all twelve
 integer fields and gauge `qb_pgsql_last_query_duration_seconds`, without a hook or
 new client work. The last value starts at zero (unobserved); do not reconstruct a
 histogram from it. Use stable connection/core labels, never SQL/credentials. A
@@ -826,7 +839,9 @@ db.on_query_complete({});              // remove it
 
 - **A query is one round trip** of the serial queue — `query_kind::simple`, `prepare`,
   `execute`, `begin`, `commit`, `rollback`, `savepoint`, `release_savepoint`,
-  `rollback_savepoint`. The inline `query(sql, args...)` is two (prepare of the unnamed
+  `rollback_savepoint`. The callback forms of `begin()` and `savepoint()` report distinct block and savepoint kinds.
+  The coroutine forms, `with_transaction` and `query_stream` report these commands as `simple` with the text in `sql`.
+  The inline `query(sql, args...)` is two (prepare of the unnamed
   statement, then execute). One that failed before it was sent — refused locally (an
   unknown statement name), or drained by a disconnect — counts as a query **and** an
   error, with a zero duration. A call refused at submission on a disconnected handle
@@ -1094,7 +1109,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   channel, a `notify` payload, the user, the database, a startup option, a password
   sent as text: the operation fails with a `client_error` that names it, nothing is
   sent, and the session goes on (a connection is refused, and not retried).
-- `set_timeout` only affects the **next** `begin()`; it's transaction-scoped.
+- `set_timeout` applies to **every later** `begin()`. Call `set_timeout(qb::duration::zero())` to stop it.
 - **No nested transactions.** `with_transaction` on a connection already inside a
   block fails fast with a `client_error` (PostgreSQL has one transaction per
   session and would silently flatten the nesting, losing isolation). Use
@@ -1104,8 +1119,8 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   warning is logged). SCRAM-SHA-256 still mutually authenticates the server; it
   is the TLS channel and non-SCRAM auth that are exposed. Set `ssl_verify =
   ssl_verify_mode::full` on a `connection_options` and pass it to
-  `connect(connection_options)` for chain/hostname checks (the DSN string cannot
-  carry it). There is no libpq `sslmode` string parsing — the level is the
+  `connect(connection_options)` for chain and hostname checks. You can also append
+  `?ssl_verify=full` after the database name in the DSN. There is no libpq `sslmode` string parsing — the level is the
   `ssl_verify` field.
 - A `database` destroyed is NOT disconnected: the queries in flight and queued are
   discarded with it and none of their callbacks runs (`disconnect()` first, to fail
@@ -1185,7 +1200,7 @@ target_link_libraries(your_app PRIVATE qbm::pgsql)     # links qb::core PUBLIC, 
 #include <qbm/pgsql/pgsql.h>   // connection, transactions, Reply, with_transaction, types, discards
 ```
 
-Compiled library (17 TUs; STATIC by default, SHARED when
+Compiled library (18 TUs; STATIC by default, SHARED when
 `QB_BUILD_SHARED_LIBS`/`BUILD_SHARED_LIBS` is set), alias `qbm::pgsql`, C++20
 default / C++23 selectable via `QB_CXX_STANDARD`. SSL transport follows framework-wide
 `QB_HAS_SSL` (auto-detected from OpenSSL) — no per-module SSL toggle. The
