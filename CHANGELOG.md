@@ -161,16 +161,16 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A parameter is written where it is sent (Huly QB-1336).** The value of each parameter, and each element of an array,
   went through a buffer of its own, which was then copied. The module's types now write into the statement's buffer. On
-  an Apple M-series, encoding five scalars takes 485 instructions against 5528 in 3.3.0, and an array of 1000 `int4`
+  an Apple M4 Pro, encoding five scalars takes 485 instructions against 5528 in 3.3.0, and an array of 1000 `int4`
   takes 2615 against 1.13 million. The bytes sent are the same. `NOTIFY` builds its statement in one string. A
   `TypeConverter` a program writes for a type of its own is still given an empty buffer.
 
 - **A field is read in one walk to its row (Huly QB-1337).** `as<T>()` asked for the NULL, then for the bytes, and each
-  question checked the row and the column again. An `int4` field is read in 4.1 ns on an Apple M-series, against
+  question checked the row and the column again. An `int4` field is read in 4.1 ns on an Apple M4 Pro, against
   10.5 ns in 3.3.0, with the check of the column's type that this version adds. What it throws is the same.
 
 - **The message of a prepared execution is asked for once (Huly QB-1326).** Bind, Execute and Sync are written in one
-  buffer whose size is known before the first byte: on an Apple M-series, 0.14 µs for three parameters and eight
+  buffer whose size is known before the first byte: on an Apple M4 Pro, 0.14 µs for three parameters and eight
   columns, against 0.29 µs in 3.3.0, and 0.29 µs against 3.3 µs with a text of 4 KiB and forty columns. A message made
   of several texts no longer moves what it holds at each of them.
 
