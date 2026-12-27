@@ -10779,7 +10779,7 @@ TEST(PgsqlStartupError, ASecondSaslRequestDuringAnExchangeIsRefused) {
     ASSERT_TRUE(seen->first_message) << "the premise: an exchange began";
     EXPECT_FALSE(o.connected);
     EXPECT_FALSE(seen->final_message) << "the client started the exchange over";
-    EXPECT_EQ(db.down_reason(), qb::io::down_reason::peer) << "an attempt that failed, never a refusal";
+    EXPECT_EQ(db.down_reason(), qb::io::down_reason::protocol) << "an attempt that failed, never a refusal";
     EXPECT_NE(o.error.find("a second AuthenticationSASL on this link (duplicate SASL authentication request"), std::string::npos) << o.error;
     EXPECT_NE(o.error.find("a protocol violation"), std::string::npos) << o.error;
 }
@@ -19997,12 +19997,13 @@ messages_of_every_kind() {
 
 /// What one connect() reads when the backend sends `script` after the StartupMessage.
 struct StartupReading {
-    bool        connected = false;
-    std::string what;
-    bool        in_transaction = true;
-    std::string application_name;
-    int         notices = 0, notifications = 0;
-    int         backend_pid = -1;
+    bool                connected = false;
+    std::string         what;
+    qb::io::down_reason reason         = qb::io::down_reason::user;
+    bool                in_transaction = true;
+    std::string         application_name;
+    int                 notices = 0, notifications = 0;
+    int                 backend_pid = -1;
 };
 StartupReading
 read_startup_of(Script script) {
@@ -20015,6 +20016,7 @@ read_startup_of(Script script) {
     db.on_notify([&out](qb::pg::notification &&) { ++out.notifications; });
     out.connected = static_cast<bool>(qb::io::async::run_sync(db.connect(backend.dsn())));
     out.what      = db.error().what();
+    out.reason    = db.down_reason();
     db.disconnect();
     (void) qb::pg::test::pump_until([&backend] { return backend.ended(); }, kAnswerWait);
     backend.join();
@@ -20034,6 +20036,9 @@ TEST(PgsqlStartupError, BeforeAuthenticationOkAnyOtherMessageIsAProtocolViolatio
         const auto r = read_startup_of({say(m.bytes), read_until_closed()});
         EXPECT_FALSE(r.connected);
         EXPECT_EQ(r.what, std::string{"a "} + m.name + " before AuthenticationOk: a protocol violation");
+        EXPECT_EQ(r.reason, qb::io::down_reason::protocol); // Huly QB-1444
+        // The server closes behind it: the client reads the message, then the end, and the cause is still the message.
+        EXPECT_EQ(read_startup_of({say(m.bytes)}).reason, qb::io::down_reason::protocol);
         EXPECT_FALSE(r.in_transaction);
         EXPECT_EQ(r.application_name, "");
         EXPECT_EQ(r.notices, 0);
@@ -20057,6 +20062,7 @@ TEST(PgsqlStartupError, BetweenAuthenticationOkAndTheFirstReadyForQueryOnlyItsMe
             read_startup_of({say(authentication_ok()), say(together({m.bytes, notice_response("read after it")})), read_until_closed()});
         EXPECT_FALSE(r.connected);
         EXPECT_EQ(r.what, std::string{"a "} + m.name + " between AuthenticationOk and the first ReadyForQuery: a protocol violation");
+        EXPECT_EQ(r.reason, qb::io::down_reason::protocol);
         EXPECT_FALSE(r.in_transaction);
         EXPECT_EQ(r.notices, 0) << "a message read after the violation reached a handler";
         EXPECT_EQ(r.notifications, 0);

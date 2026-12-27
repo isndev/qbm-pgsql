@@ -1358,6 +1358,7 @@ private:
         const std::size_t most = tag == 'E' ? qb::pg::PG_STARTUP_MAX_ERROR_BYTES : qb::pg::PG_STARTUP_MAX_MESSAGE_BYTES;
         if (!startup_pending_() || length <= most)
             return false;
+        name_cause_(qb::io::down_reason::protocol); // whatever memory there is for its words
         try {
             if (!startup_admits_(tag)) {
                 fail_startup_on_(tag);
@@ -1481,9 +1482,11 @@ private:
     }
 
     /// A message the protocol does not allow at that point of a start-up: this attempt fails, and a reconnection run's
-    /// policy decides -- nothing of this connection's credentials was decided against it (Huly QB-1286).
+    /// policy decides -- nothing of this connection's credentials was decided against it (Huly QB-1286). The cause is named
+    /// here: the link is dropped once the attempt has heard, and the server may have closed it by then (Huly QB-1444).
     void
     fail_startup_(error::db_error const &why) {
+        name_cause_(qb::io::down_reason::protocol);
         own_error_(copy_error(why));
         if (_session_live) { // the session of AuthenticationOk ends with the link: its loss keeps this word, as a FATAL's
             _server_failed = true;
@@ -2566,7 +2569,8 @@ private:
         _replay.reset();
         // The attempt's exchange ends with its link, in on(disconnected) -- its one owner, which drop_link_() reaches.
         connect_deadline_timer_.reset();
-        drop_link_(qb::io::down_reason::peer); // a link already gone keeps the cause it went with
+        // A link already gone keeps the cause it went with, one still open the cause named for it (Huly QB-1444).
+        drop_link_(_cause_set ? _drop_cause : qb::io::down_reason::peer);
         return outcome;
     }
 

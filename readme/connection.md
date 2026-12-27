@@ -814,8 +814,9 @@ nothing of the connection under it -- a `connect()` awaited there goes through.
 A connection reports where it stands in qb-io's vocabulary (`qb/io/reconnect.h`, Huly QB-111), the one qbm-redis
 uses: `state()` is `idle` → `connecting` → `handshaking` → `ready`, and from `ready` either `reconnecting` →
 `handshaking` → `ready` again, or `down` — terminal, with `down_reason()` saying why: `user` (`disconnect()`), `peer`
-(the server closed or reset the link, or could not be reached), `protocol` (a message the parser refused),
-`retries_exhausted` (a run spent its policy) or `handshake_refused`. `is_connected()` is `state() == ready`.
+(the server closed or reset the link, could not be reached, or answered the start-up with an error another attempt may
+not get, `57P03` say), `protocol` (a message the parser refused, or one the protocol does not allow at that point of the
+start-up), `retries_exhausted` (a run spent its policy) or `handshake_refused`. `is_connected()` is `state() == ready`.
 
 **The handshake runs on every connection, the first one included, before it is ready:** authentication and the first
 `ReadyForQuery`, then the hook installed with `set_handshake()`, then the replay of the listened channels. The hook

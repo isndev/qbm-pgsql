@@ -1232,6 +1232,9 @@ attempt_once(AuthSession first, bool hook_refuses, std::function<void(qb::pg::co
         db.set_handshake([](qb::pg::handshake_session &hs) { return refusing_hook(hs); });
     const bool        up  = static_cast<bool>(qb::io::async::run_sync(db.connect(options)));
     const std::string why = up ? std::string{"<ready>"} : std::string{db.error().what()};
+    if (why.find("a protocol violation") != std::string::npos || why.find(" octets before AuthenticationOk: too long") != std::string::npos) {
+        EXPECT_EQ(db.down_reason(), qb::io::down_reason::protocol) << why; // Huly QB-1444
+    }
     db.disconnect();
     qb::pg::test::pump_for(50ms);
     if (server.accepted.load() == 0) { // the options refused before any link: a link that closes at once
