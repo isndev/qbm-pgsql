@@ -17,9 +17,9 @@ drops.
 A database client is a single object. Construct it (optionally with a connection string), then start the handshake with
 `connect()`, which returns an awaiter — there is no blocking `bool connect()`. Drive the awaiter with `co_await` inside
 a coroutine, or with `qb::io::async::run_sync(...)` from synchronous code. Authentication (cleartext, MD5, or
-SCRAM-SHA-256) runs on the event loop; the awaiter resolves to `true` at `AuthenticationOk` (the resume is deferred to
-the coroutine scheduler, by which point `ParameterStatus` / `BackendKeyData` / `ReadyForQuery` have been processed),
-`false` on any failure. The same object *is* the root transaction (see [transaction.md](./transaction.md)), so once connected
+SCRAM-SHA-256) runs on the event loop. The awaiter returns `true` once the connection is ready. It waits for the
+first `ReadyForQuery`, the optional `set_handshake()` hook and any LISTEN replay. It returns `false` on failure.
+The same object *is* the root transaction (see [transaction.md](./transaction.md)), so once connected
 you call `execute`, `prepare`, `begin`, and friends directly on it.
 
 Inside an actor, the handshake belongs in `onInit()` and the awaiter is driven by `co_await` — the actor is not started
@@ -73,7 +73,7 @@ sequenceDiagram
     end
     S-->>C: AuthenticationOk
     S-->>C: ParameterStatus · BackendKeyData · ReadyForQuery
-    Note over C: connect() awaiter resolves true at AuthenticationOk<br/>(resume deferred · ParameterStatus/BackendKeyData/ReadyForQuery already seen)<br/>(false on failure · default 10 s deadline)
+    Note over C: connect() resolves true once ready<br/>(ReadyForQuery, optional hook, LISTEN replay)<br/>(false on failure · default 10 s deadline)
 ```
 
 ---
@@ -107,7 +107,7 @@ rarely build it by hand — a connection string is parsed into it — but these 
 
 | Field                | Type              | Meaning / default                                                                                                 |
 |:---------------------|:------------------|:------------------------------------------------------------------------------------------------------------------|
-| `alias`              | `qb::pg::dbalias` | optional short label; auto-generated from `user@uri[database]` if unset                                           |
+| `alias`              | `qb::pg::dbalias` | optional label, empty by default. `generate_alias()` sets it to `user@uri[database]`                                           |
 | `schema`             | `std::string`     | transport scheme from the connection string (`tcp`, `socket` or `unix`, …)                                        |
 | `uri`                | `std::string`     | `host:port` for TCP, `/path/to/socket` for a Unix socket                                                          |
 | `database`           | `std::string`     | target database name                                                                                              |
@@ -148,7 +148,7 @@ read the connection's `connect_timeout`, never a policy's, capped at 2 s.
 > opts.ssl_root_cert = "certs/internal-ca.pem";         // OPTIONAL: validate against a PRIVATE CA
 > opts.ssl_cert      = "certs/client.pem";              // OPTIONAL: client certificate for mutual TLS
 > opts.ssl_key       = "certs/client.key";              //           (ssl_cert + ssl_key together)
-> co_await db.connect(opts);   // ssl:// database; a bad CA/cert/key path fails the connect CLOSED
+> if (!co_await db.connect(opts)) co_return;   // ssl:// database; a bad CA/cert/key path fails the connect CLOSED
 > ```
 >
 > Under the hood the `ssl://` database builds a value-semantic `qb::io::ssl::Context` from these options
@@ -207,7 +207,7 @@ pass it to `connect()`:
 ```cpp
 qb::pg::tcp::database db("tcp://user:secret@localhost:5432[mydb]");  // stores options
 // ... later, on the I/O thread:
-co_await db.connect();                          // uses the stored options
+if (!co_await db.connect()) co_return;                          // uses the stored options
 ```
 
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:4864-4872 (the explicit Database string ctor) -->
@@ -257,10 +257,10 @@ statement is well defined (through 3.3.0 the task kept a reference to the caller
 ```cpp
 auto first  = db.connect(options_a);   // idle: each call keeps its own options
 auto second = db.connect(options_b);
-co_await first;                        // connects under options_a
-co_await second;                       // false: the session was made under options_a
+if (!co_await first) co_return;        // connects under options_a
+bool same = co_await second;           // false: the session was made under options_a
 db.disconnect();
-co_await second;                       // connects under options_b
+if (!co_await second) co_return;       // connects under options_b
 ```
 
 Through 3.3.0 the options were written when the call was made: a program that made a `connect(dsn)` it did not await,
@@ -513,7 +513,7 @@ the next links; a live one keeps what it has.
 ```cpp
 qb::pg::tcp::database db;
 db.enable_keepalive(/*interval=*/10, /*idle=*/60, /*probes=*/3);  // stored now, applied on connect
-co_await db.connect("tcp://user:secret@localhost:5432[mydb]");
+if (!co_await db.connect("tcp://user:secret@localhost:5432[mydb]")) co_return;
 ```
 
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h:5649-5670 (enable_keepalive) -->
@@ -530,7 +530,7 @@ no wire round-trip — and map onto the corresponding libpq calls:
 | `backend_pid()`                          | `int` — the backend process id captured from `BackendKeyData` at connect time (the same PID `cancel()` targets), or `0` if not connected                                                                                                                                         | `PQbackendPID`      |
 
 ```cpp
-co_await db.connect("tcp://user:secret@localhost:5432[mydb]");
+if (!co_await db.connect("tcp://user:secret@localhost:5432[mydb]")) co_return;
 if (db.server_version() < 140000)
     log_warn("server is older than PostgreSQL 14");
 if (auto tz = db.parameter_status("TimeZone"))
@@ -555,6 +555,7 @@ savepoint name, SQL text when the client has it, duration, outcome and error (Hu
 | `notifications_received` / `notifications_dropped` | NotificationResponse messages, and those a `notify_co_consumer`'s bounded channel refused |
 | `prepared_hits` / `prepared_misses` / `prepared_evicted` | Named executions found / refused by the statement cache, and the statements it evicted (and closed) |
 | `prepared_replans`       | Statements re-prepared because the server reported their cached plan stale (0A000 after a DDL, Huly QB-114) |
+| `reconnects` / `gaps`    | Ready connections after a lost link / gap markers emitted by a notification consumer |
 | `last_query_duration`    | Send-to-completion time of the last query that left the client                                            |
 
 ```cpp
@@ -569,7 +570,9 @@ log_info("pg: " + std::to_string(s.queries) + " queries, " + std::to_string(s.er
 ```
 
 A query is one round trip of the serial queue: `query_kind::simple` (`execute(sql)`, `query(sql)`, LISTEN, COPY…),
-`prepare`, `execute`, `begin`, `commit`, `rollback` and the three savepoint kinds; the inline `query(sql, args...)` is a
+`prepare`, `execute`, `begin`, `commit`, `rollback` and the three savepoint kinds. The callback forms of `begin()` and `savepoint()` report distinct block and savepoint kinds.
+The coroutine forms, `with_transaction` and `query_stream` report these commands as `simple` with the text in `sql`.
+The inline `query(sql, args...)` is a
 `prepare` then an `execute`. The hook runs on the connection's thread as the query completes, before the query's own
 callback or awaiter; it must not drive the connection, its views die with the call, and an exception escaping it is
 contained and logged. Without a hook a completion pays one predictable branch; the duration costs one clock read per
@@ -587,7 +590,7 @@ qb::metrics::describe(snapshot, db.stats(), {{"connection", "catalog"}, {"core",
 ```
 <!-- src: qbm/pgsql/src/qbm/pgsql/metrics.h:21 -->
 
-The eleven integer fields become exact `qb_pgsql_<field>_total` counters. The last sent
+The twelve integer fields become exact `qb_pgsql_<field>_total` counters. The last sent
 query's duration becomes `qb_pgsql_last_query_duration_seconds`, a gauge in seconds;
 its initial zero is unobserved, not a measured zero-duration query. There is no reconstructed
 histogram, no hook installation and no added query-path instrumentation.
@@ -682,7 +685,7 @@ The **same** object can call the ordinary `connect()` overloads after `disconnec
 clears stale I/O buffers and protocols before installing that transport, and performs a new handshake. This is tested
 with a query that was still queued when the old connection closed. The per-backend state is reset at the same point:
 the new session starts with an empty prepared-statement cache, so a statement prepared on the old backend is refused
-client-side ("not registered") until it is prepared again — until Huly QB-1095 a bare reconnect kept the cache, and
+client-side with a `client_error` (the log names the statement) until it is prepared again — until Huly QB-1095 a bare reconnect kept the cache, and
 such an `execute(name)` failed on the server with 26000. `prepare_reconnect()` remains available to close the old fd
 before the next `connect()`. Do **not** call it while SQL is still queued on this object — drain or fail the queue
 first.
@@ -1120,7 +1123,7 @@ The cancellation timer for an unfinished handshake hook is part of the hook's st
 - **`is_connection_alive()` is local-only.** It reads `SO_ERROR`, not the wire. Use keepalive or treat a query failure
   as the real liveness signal.
 - **Connect-time timeout vs statement timeout are different.** `connect(qb::duration)` and `connect_timeout` bound one
-  *attempt*, from its beginning to ready. `Transaction::set_timeout(qb::duration)` sets PostgreSQL `statement_timeout` for the next `BEGIN` —
+  *attempt*, from its beginning to ready. `Transaction::set_timeout(qb::duration)` sets PostgreSQL `statement_timeout` for each later `begin()` until changed —
   see [transaction.md](./transaction.md). Do not conflate them.
 - **Time types.** Connection deadlines are `qb::duration`. The retired tokens `qb::Timestamp`, `qb::Duration`,
   `qb::TimePoint`, `to_timestamp(`, and `to_time_point(` must not appear in your code — they no longer exist in this

@@ -435,7 +435,7 @@ protected:
 
     // Statement timeout: applied on the server in the same simple-query batch as `BEGIN`
     // (`SET LOCAL statement_timeout`, transaction-scoped). Not socket idle time — see set_timeout().
-    int _query_timeout_ms{0}; ///< Milliseconds for SET LOCAL on next BEGIN (0 = omit)
+    int _query_timeout_ms{0}; ///< Milliseconds for SET LOCAL on each BEGIN (0 = omit)
 
     Transaction() = delete;
 
@@ -1228,12 +1228,12 @@ public:
     [[nodiscard]] pg_reply_awaiter<resultset> execute_file(const std::filesystem::path &file_path);
 
     /**
-     * @brief Set PostgreSQL **statement_timeout** for the **next** `BEGIN` on this connection.
+     * @brief Set PostgreSQL **statement_timeout** for each later `BEGIN` on this connection.
      *
-     * When @p timeout is positive, the following `begin()` (callback or `co_await`) sends
+     * For a positive whole millisecond count, each later `begin()` (callback or `co_await`) sends
      * `SET LOCAL statement_timeout = N` in the **same** simple-query round-trip as `BEGIN`,
      * so the limit is **transaction-scoped** and cleared at `COMMIT`/`ROLLBACK`. Call **before**
-     * `begin()`; use `0` to omit (server default for new transactions).
+     * `begin()`. The connection keeps the setting until changed. Use `qb::duration::zero()` to stop it.
      *
      * @param timeout Statement timeout as a `qb::duration` (zero or negative disables it)
      * @return Transaction& Reference to this transaction for chaining

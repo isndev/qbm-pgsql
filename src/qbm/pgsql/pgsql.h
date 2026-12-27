@@ -369,7 +369,7 @@ public:
         // method is a refusal, never a throw). Contain any
         // handler exception and mark the protocol invalid so the I/O layer disposes and
         // fires event::disconnected, whose handler fails pending queries and resumes a
-        // pending connect awaiter with an error instead of crashing the process.
+        // pending connect awaiter with false.
         try {
             this->_io.on(std::move(message_));
         } catch (std::exception const &e) {
@@ -4863,7 +4863,7 @@ public:
      * establish a connection immediately. Call connect() to initiate the connection.
      *
      * @param opts Connection string in the format
-     * "postgresql://user:password@host:port/database"
+     * "tcp://user:password@host:port[database]". A malformed string throws std::runtime_error.
      */
     explicit Database(std::string const &opts)
         : Transaction(storage_)
@@ -5577,7 +5577,7 @@ public:
      * it evicts is closed on the server as well: `Close('S', name)` travels in the message of the
      * Parse that evicted it, or — after a shrink, which evicts at once — of the next Parse or Bind,
      * so the backend holds no more named statements than the cache does. Executing an evicted
-     * name fails client-side ("not registered"); prepare it again. `0` restores the default.
+     * name fails with a client_error. The log names it. Prepare it again. `0` restores the default.
      *
      * @param capacity Maximum number of cached statements
      * @return *this

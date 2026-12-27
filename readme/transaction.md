@@ -624,7 +624,7 @@ outer callback block continues, and `await()` succeeds if the outer block commit
 An earlier error in the same chain keeps its original status and message. A failure to create the savepoint,
 roll back to it, or release it aborts the outer block. The `name` is **quoted as a SQL
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
-simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
+simple-query string — on **both** the callback (`SavePointQuery` / `ReleaseSavePointQuery` / `RollbackSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
 <!-- src: src/qbm/pgsql/commands.h:358-395,484-510, src/qbm/pgsql/transaction.cpp:158-173, src/qbm/pgsql/queries.h:749-766,808-811,849-852,890-893, src/qbm/pgsql/queries.cpp:229-237 -->
 
@@ -697,18 +697,16 @@ objects.
 
 <!-- src: src/qbm/pgsql/transaction.h:1230-1255, src/qbm/pgsql/commands.h:1765-1773, src/qbm/pgsql/queries.h:625-658 -->
 
-`set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
-following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
+`set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for **every later** `BEGIN` on this connection until you change it.
+Each `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
 round-trip as `BEGIN`, so the limit is **transaction-scoped** and is cleared automatically at `COMMIT`/`ROLLBACK`.
 
 ```cpp
-db.set_timeout(std::chrono::seconds{5}); // applies to the next begin()
+db.set_timeout(std::chrono::seconds{5}); // every later begin(), until changed
 auto b = co_await db.begin();            // BEGIN ; SET LOCAL statement_timeout = 5000
 ```
 
-> **Arm it before the block.** `set_timeout` must be called **before** `begin()` / `with_transaction(...)` — it only
-> colours the *next* `BEGIN`. It has **no effect on autocommit statements** (an `execute`/`query` issued without an open
-> block); for those, send `SET statement_timeout` as raw SQL yourself.
+> Call `set_timeout` before `begin()` or `with_transaction(...)`. The connection keeps the setting after the block ends.
 
 Key facts to get right:
 
@@ -717,8 +715,7 @@ Key facts to get right:
   truncates to 0 and is therefore **omitted entirely** — no `SET LOCAL` is emitted.
 - `set_timeout(qb::duration::zero())` or any zero/negative `qb::duration` disables the injection; new transactions fall
   back to the server default.
-- Call `set_timeout` **before** `begin`. It affects only the next `BEGIN`, not statements issued in autocommit mode (no
-  `begin()`); for those, issue `SET statement_timeout` as raw SQL.
+- For autocommit statements, issue `SET statement_timeout` as SQL.
 - `get_timeout()` returns the stored value as a `qb::duration` (millisecond-rounded). `qb::duration::zero()` means none.
 - This is a **server-side per-statement limit**, not a socket idle timeout and not the connect deadline. For the connect
   deadline, see [connection.md](./connection.md).
@@ -736,8 +733,8 @@ Key facts to get right:
 
 `notify` builds safe `NOTIFY "channel" [, $tag$payload$tag$]` SQL. It quotes the channel as an identifier and chooses
 a dollar-quote tag whose first closing match follows a nonempty payload, even if its suffix overlaps the closing tag.
-Backslashes and quotes stay literal under either `standard_conforming_strings` setting. Use a **normal** `database`
-connection to publish, not a connection dedicated to consuming. An empty payload omits the payload clause; payloads
+Backslashes and quotes stay literal under either `standard_conforming_strings` setting. Any connection can
+publish, including the consumer itself. An empty payload omits the payload clause; payloads
 with `notify_payload_max_bytes` (8000) bytes or more are rejected locally with a `client_error` before SQL is queued.
 The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local error uses the existing
 `code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds

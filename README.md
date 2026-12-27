@@ -113,9 +113,9 @@ sequenceDiagram
     participant L as the core's loop pass
     participant S as PostgreSQL
     A->>D: co_await db.execute("by_id", params)
-    D->>L: Parse, Bind, Execute, Sync queued on the outbound pipe
+    D->>L: Bind, Execute, Sync queued for the prepared statement
     L->>S: the pass writes the bytes
-    S-->>L: RowDescription, DataRow..., CommandComplete, ReadyForQuery
+    S-->>L: BindComplete, DataRow..., CommandComplete, ReadyForQuery
     L->>D: the pass parses each frame as it arrives
     D-->>A: Reply<results> resumes the coroutine, same thread
 ```
@@ -344,7 +344,7 @@ not require actors — but inside `qb::Main` it is what most deployments do, whi
 | **TLS**                   | Available when the framework is built with `QB_HAS_SSL` (OpenSSL). The client sends an `SSLRequest` and upgrades the socket via `qb::pg::tcp::ssl::database`. Without SSL, cleartext TCP only.                                        |
 | **Simple & prepared SQL** | `execute` / `query` (simple protocol); `prepare` + parameterized `execute` (extended protocol) with a bounded prepared-statement LRU (`prepared_cache_capacity`) whose evictions close the statement on the server too; `execute_file` / `prepare_file`. |
 | **Transactions**          | `begin` / `commit` / `rollback`, `transaction_mode` (isolation, read-only, deferrable), nested `savepoint` / `release_savepoint` / `rollback_savepoint`, and the `with_transaction` coroutine wrapper.                                |
-| **Statement timeout**     | `set_timeout(qb::duration)` arms a `SET LOCAL statement_timeout` on the next `BEGIN` (transaction-scoped; distinct from the connect timeout).                                                                                         |
+| **Statement timeout**     | `set_timeout(qb::duration)` arms a `SET LOCAL statement_timeout` on every later `BEGIN` (transaction-scoped; distinct from the connect timeout).                                                                                         |
 | **Results**               | `results` / `row` / `field` views; `field::as<T>()` and `to()`; `std::optional<T>` for NULL columns; `results.json()` with owning output strings. JSON/JSONB element text and array bounds are preserved; binary `timestamptz` values render in UTC.                                                                                                                |
 | **Types**                 | Scalars, `qb::uuid`, `qb::json` / `qb::jsonb`, `bytea`, NUMERIC, DATE/TIME, INTERVAL; `timestamptz` (OID 1184) maps to `qb::wall_time` with integer-microsecond round-trip. See [readme/types.md](./readme/types.md). One-dimensional UUID, timestamptz, NUMERIC, JSON and JSONB arrays are supported too. Arrays decode fail-loud: a NULL element throws `error::value_is_null` unless the column is read as `std::vector<std::optional<T>>`, a multi-dimensional array throws `error::field_type_mismatch` (unnest it server-side), and TEXT-format arrays parse. |
 | **Pub/sub**               | `notify`, `listen` / `unlisten` / `unlisten_all` (replayed on every reconnection), an `on_incoming_notify` hook, a callback-only `notify_cb_consumer` (`on_notify`, `on_gap`) and a `notify_co_consumer` with `co_await receive()`, whose stream marks every hole -- a reconnection, an overflow -- with a gap marker. |
@@ -381,7 +381,7 @@ both modes. `qbm-pgsqlConfig.cmake` fails at configure time if the installed qb 
 this module was compiled against, or disagrees with it about `QB_HAS_SSL`.
 
 `qb_load_modules` adds each module subdirectory; `qbm-pgsql`'s own `CMakeLists.txt` guards on `QB_FOUND` and skips
-itself if the framework is absent. The include path exposes `pgsql/pgsql.h`.
+itself if the framework is absent. Include `<qbm/pgsql/pgsql.h>`.
 
 The C++ standard is inherited from the framework cache variable `QB_CXX_STANDARD` (default `20`, optionally `23`); it is
 not set per module. TLS support is inherited too: when the framework finds OpenSSL it defines `QB_HAS_SSL=1` and the
@@ -423,8 +423,8 @@ minimal root that adds a qb *source* tree first and this module second.
   handshakes again; the transport path clears stale I/O buffers, protocols and the per-backend state (prepared
   statements do not survive a reconnect). `prepare_reconnect()` is optional, to close the old fd earlier.
 - **Connect timeout is not the statement timeout.** The `connect(qb::duration)` timeout bounds the handshake.
-  `set_timeout(qb::duration)` arms a server-side `SET LOCAL statement_timeout` on the next `BEGIN` and is cleared at
-  `COMMIT` / `ROLLBACK`.
+  `set_timeout(qb::duration)` arms a server-side `SET LOCAL statement_timeout` on each later `begin()` until you change it.
+  `COMMIT` and `ROLLBACK` clear only the current transaction’s limit. Use `set_timeout(qb::duration::zero())` to stop setting it.
 - **Timestamps map to `qb::wall_time`.** PostgreSQL `timestamptz` (OID 1184) round-trips as integer microseconds and
   maps to `qb::wall_time` — not `qb::duration`. The retired `qb::Timestamp` / `qb::UtcTimestamp` / `to_timestamp(...)` names no longer exist.
   The wire epoch (microseconds since 2000-01-01, day counts, tz offsets) is an internal native encoding, not a `qb::duration`.
@@ -445,7 +445,7 @@ guessing:
 
 - **[`llms.txt`](./llms.txt)** — the index: a one-paragraph summary, the six rules that decide whether generated qbm-pgsql code is correct, and a link
   list of every document in this repository.
-- **[`llms-full.txt`](./llms-full.txt)** — ~18k tokens: `llm/qbm-pgsql.llm.md` (the mental model, invariants and gotchas) and `llm/qbm-pgsql.llm.api.md` (a deterministic public-API reference, every signature verified against the headers under `src/qbm/pgsql/`), concatenated into one fetch.
+- **[`llms-full.txt`](./llms-full.txt)** — `llm/qbm-pgsql.llm.md` (the mental model, invariants and gotchas) and `llm/qbm-pgsql.llm.api.md` (a deterministic public-API reference, every signature verified against the headers under `src/qbm/pgsql/`), concatenated into one fetch.
 
 Both files are generated by `scripts/gen-llms-txt.py` from `llm/` and checked in CI
 (`scripts/doc-lint.sh` section 1d), so they cannot drift from the documentation they index.
