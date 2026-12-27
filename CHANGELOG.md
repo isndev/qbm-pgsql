@@ -974,13 +974,13 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   memory throws `std::bad_alloc` to the caller in both forms. `SQL file not found` is for a path confirmed missing only.
   Any other path that cannot be opened reports `Cannot open SQL file: <path>`.
 
-- **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** With `cl` 14.51,
+- **An awaited call that throws as it starts unwinds its coroutine rightly under MSVC (Huly QB-1284).** With `cl` 19.51,
   at `/O1` and `/O2`, memory refused as an awaited statement was queued ended in an access violation. The exception now
   reaches the coroutine that awaits.
 
 - **A unit of work takes its frame from the frame pool under MSVC too (Huly QB-1284).** The coroutine frame of
   `with_transaction` was 4,240 bytes in 3.3.0, past the 4,096 the pool keeps, so each unit paid an allocation of its
-  own. With `cl` 14.51 it is 1,920 bytes for a body that answers nothing, and 2,128 for one that answers 32 bytes.
+  own. With `cl` 19.51 it is 1,920 bytes for a body that answers nothing, and 2,128 for one that answers 32 bytes.
 
 - **A unit of work ends its block before it copies anything of an answer (Huly QB-1284).** In 3.3.0, when memory was
   refused as the error of a `transaction_abort` was copied, the unit sent no ROLLBACK: its block stayed open on the
