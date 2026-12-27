@@ -519,7 +519,9 @@ stream out is told its loss itself (Huly QB-1283).
 one of its statements failed the block, and after a `BEGIN` or a `COMMIT` that failed only if the server left the block
 open. It then returns a failed `Reply<T>`, or rethrows what the body threw, `qb::pg::transaction_abort` apart.
 
-The unit is lazy. You can save `auto unit = qb::pg::with_transaction(db, body);` and await it later.
+The unit is lazy. You can save `auto unit = qb::pg::with_transaction(db, body);` and await it later. The first argument is
+the connection, or the `Transaction &` that a callback receives: the unit runs on that object's connection, and the object
+may end first (Huly QB-1406).
 
 The unit owns its body until the unit has ended: a temporary is moved in, one given by name is copied, and
 `std::ref(callback)` shares yours, to be kept alive until the unit has ended. A name whose copy may not be the same

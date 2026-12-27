@@ -25,6 +25,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -737,6 +738,27 @@ TEST_P(UnitBody, ABodyThatAbortsIsOwnedUntilItsFrameIsGone) {
     EXPECT_EQ(seen.said, "the body's own text, long enough to live on the heap");
     expect_the_owned_body_ended_after_its_frame(counts);
     EXPECT_EQ(counts.alive, 0);
+}
+
+// The object a callback receives ends with its statement, before a unit made there runs (Huly QB-1406).
+TEST_P(UnitBody, MadeFromWhatACallbackReceivesItRunsOnTheConnection) {
+    std::optional<async::task<qb::pg::Reply<int>>> unit;
+    Transaction const                             *given = nullptr, *ran_on = nullptr;
+    root.execute("SELECT 1", [&](Transaction &own) {
+        given = &own;
+        unit.emplace(unit_of(own, GetParam(), [&ran_on](Transaction &tr) -> async::task<int> {
+            ran_on           = &tr;
+            const auto reply = co_await tr.execute("SELECT 2");
+            co_return reply.ok() ? 17 : -1;
+        }));
+    });
+    answer(root); // the callback runs, then its object ends
+    ASSERT_TRUE(unit.has_value());
+    ASSERT_NE(given, &root) << "the callback was given the connection itself: the case shows nothing";
+    await_and_run(std::move(*unit));
+    EXPECT_TRUE(seen.ok) << seen.said;
+    EXPECT_EQ(seen.value, 17);
+    EXPECT_EQ(ran_on, &root) << "the body was given an object that has ended";
 }
 
 // A unit never awaited sends nothing, and its body ends with it.

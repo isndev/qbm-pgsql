@@ -1875,6 +1875,40 @@ TEST_F(AdvancedTransactionTest, AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOw
     other.disconnect();
 }
 
+/// Two units made in the callback of a statement of a begin(), from the object that callback receives: the block is open
+/// when the first runs, which is refused; the second runs once that object and the begin()'s have ended (Huly QB-1406).
+TEST_F(AdvancedTransactionTest, AUnitMadeFromWhatACallbackReceivesRunsOnItsConnection) {
+    std::optional<qb::io::async::task<qb::pg::Reply<int>>> early, late;
+    const auto                                             body = [](Transaction &tr) -> qb::io::async::task<int> {
+        auto const one = co_await tr.execute("SELECT 1");
+        co_return one.ok() ? one.result()[0][0].as<int>() : -1;
+    };
+    const auto st =
+        db_->begin(
+               [&](Transaction &t) {
+                   t.execute(
+                       "SELECT 2",
+                       [&](Transaction &own) {
+                           EXPECT_NE(&own, static_cast<Transaction *>(db_.get()));
+                           early.emplace(qb::pg::with_transaction(own, body));
+                           late.emplace(qb::pg::with_transaction(own, transaction_mode{isolation_level::serializable}, body));
+                           qb::io::async::coro_scheduler().spawn([](qb::io::async::task<qb::pg::Reply<int>> unit) -> qb::io::async::task<void> {
+                               auto const r = co_await std::move(unit);
+                               EXPECT_FALSE(r.ok()) << "a unit ran in the block of a begin()";
+                           }(std::move(*early)));
+                       },
+                       [](error::db_error const &e) { ADD_FAILURE() << e.what(); });
+               },
+               [](error::db_error const &e) { ADD_FAILURE() << e.what(); })
+            .await();
+    EXPECT_TRUE(static_cast<bool>(st));
+    ASSERT_TRUE(late.has_value());
+    auto const r = qb::io::async::run_sync(std::move(*late));
+    ASSERT_TRUE(r.ok()) << r.error().what();
+    EXPECT_EQ(r.result(), 1);
+    EXPECT_FALSE(db_->in_transaction());
+}
+
 /// A body that ends its block, begins another by plain SQL, then throws: that block is rolled back, as through 3.3.0,
 /// and the exception reaches the caller (Huly QB-1283).
 TEST_F(AdvancedTransactionTest, AUnitWhoseBodyThrowsRollsBackTheBlockItBeganAfterEndingItsOwn) {

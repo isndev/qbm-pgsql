@@ -376,6 +376,16 @@ with_transaction_owned(Transaction &tr, frame_body_t<F> body, transaction_mode m
     co_return co_await ::qb::pg::detail::with_transaction_impl<T>(tr, std::forward<F>(body), mode);
 }
 
+/// The connection that `tr` is, or is an object of. Read when the unit is made: the object a callback receives ends with its
+/// statement, before the lazy unit runs (Huly QB-1406).
+[[nodiscard]] inline Transaction &
+connection_of(Transaction &tr) noexcept {
+    auto *node = &tr;
+    while (auto *const above = node->parent())
+        node = above;
+    return *node;
+}
+
 /// Only instantiate the coroutine for a body it can take. Otherwise a failed initialisation would hide the remedy.
 template <typename F>
 qb::io::async::task<::qb::pg::Reply<pg_with_transaction_value_t<F>>>
@@ -393,7 +403,7 @@ make_unit(Transaction &tr, F &&f, transaction_mode mode) {
     static_assert(refusal != body_refusal::construction, "with_transaction cannot copy or move this body into its coroutine frame. "
                                                          "Give std::ref(name) and keep the object alive until the unit has ended");
     if constexpr (refusal == body_refusal::none)
-        return ::qb::pg::detail::with_transaction_owned<pg_with_transaction_value_t<F>, F>(tr, qb::detail::to_own<F>(f), mode);
+        return ::qb::pg::detail::with_transaction_owned<pg_with_transaction_value_t<F>, F>(connection_of(tr), qb::detail::to_own<F>(f), mode);
 }
 
 #undef QBM_PGSQL_OUT_OF_FRAME
@@ -432,8 +442,9 @@ namespace qb::pg {
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
  * aborted transaction.
  *
- * @param tr The connection (`tcp::database&`, etc.), never a statement's node -- a callback's `Transaction&` --, which
- *           may end before the unit resumes and would be read after (Huly QB-1283). The connection itself may be
+ * @param tr The connection (`tcp::database&`, etc.), or an object of it, such as the `Transaction&` a callback receives:
+ *           the unit runs on the connection, found when the unit is made, and `tr` may end before the unit runs (Huly
+ *           QB-1406). It is no nested unit: in an open block it is refused all the same. The connection itself may be
  *           destroyed while the unit waits. A unit that waits on the server then, its session live -- for its BEGIN,
  *           a statement of its body or its COMMIT, sent or queued -- is never resumed and answers nothing: the
  *           destruction discards what is queued, runs none of its callbacks and resumes no coroutine that awaits one
@@ -441,7 +452,7 @@ namespace qb::pg {
  *           answer or the session's end had handed to the scheduler before it: that one touches nothing of the
  *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
  *           is unknown; its COMMIT answered, that answer.
- * @param f A callable returning `qb::io::async::task<T>` or `task<void>` when called with `tr`. The unit owns its
+ * @param f A callable returning `qb::io::async::task<T>` or `task<void>` when called with the connection. The unit owns its
  *          body by the statement rule. A temporary is moved in and a name is copied when the unit is made.
  *          The call propagates any exception from the copy or move. A name whose copy may not be the same
  *          callable does not compile, and the message says what to write. Use `std::move(callback)` or
