@@ -330,10 +330,9 @@ them tells you what to expect when a connection misbehaves.
 
 `qb::protocol::pgsql<IO_>::onMessage` is declared `noexcept final` — it is the qb-io seam that hands each decoded frame
 to the message handler. Because it is `noexcept`, any exception thrown by a handler would call `std::terminate` and kill
-the process. A hostile or misconfigured server can provoke a throw **before the connection is even established**: an
-unsupported authentication scheme falls into the `default:` branch of `on_authentication` and throws, and a malformed
-SCRAM-SHA-256 server message makes the attribute parser, the iteration-count parse, or the PBKDF2 step throw. Left
-unguarded, that is a pre-auth denial-of-service: a single crafted startup reply terminates the actor.
+the process. A hostile or misconfigured server can provoke a throw **before the connection is even established**: a
+malformed SCRAM-SHA-256 server message makes the attribute parser, the iteration-count parse, or the PBKDF2 step throw.
+Left unguarded, that is a pre-auth denial-of-service: a single crafted startup reply terminates the actor.
 
 The framer contains it by wrapping the dispatch in `try`/`catch` and converting any escape into a clean drop:
 
@@ -361,8 +360,10 @@ void onMessage(std::size_t) noexcept final {
 
 `not_ok()` marks the protocol invalid; the I/O layer then disposes the transport and fires
 `qb::io::async::event::disconnected`. The disconnect handler fails every pending query and **resumes a
-pending `connect()` awaiter with `false`**. Check `error()` and `down_reason()`. The supported auth methods are `Ok` (0), Cleartext (
-3), MD5 (5), and SCRAM-SHA-256 (10/11/12); anything else reaches the `default:` throw and is contained here.
+pending `connect()` awaiter with `false`**. Check `error()` and `down_reason()`. The supported auth methods are `Ok` (0), Cleartext
+(3), MD5 (5), and SCRAM-SHA-256 (10/11/12). The client refuses any other without throwing: `error()` names it,
+`down_reason()` is `handshake_refused`, and a retry policy makes no other attempt (see
+[connection.md](./connection.md)).
 
 ### Malformed-frame drop via `not_ok()`
 

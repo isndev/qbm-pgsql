@@ -378,6 +378,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`with_transaction` accepts the `Transaction &` that a callback receives (Huly QB-1406).** The unit runs on its
   connection. In 3.3.0 it used that object, which had ended with its statement.
 
+- **`qb::protocol::pgsql<IO_>::reset()` forgets the message under way (Huly QB-1408).** In 3.3.0 it kept the part already
+  read: a program that drives this class itself then read the next stream's first message as the end of the old one. The
+  client does not use it so.
+
 - **A callback may own the last reference to its connection, and end after its result (Huly QB-1351).** With
   `db->execute(sql, [db](auto &&...) { ... }, qb::pg::discard_error)` a connection lives as long as its last statement. In
   3.3.0 the callback ended inside the connection's own read, and the connection with it, which the read then used. What

@@ -225,7 +225,8 @@ did, or that an outcome is unknown (08007): that block's COMMIT in flight when t
 committed by a string that failed at a later statement; the unit reads it from what its own session left, whatever later
 sessions, its body or other coroutines do before it resumes, the connection's *destruction* included --, while a statement its body sends after the loss goes on the
 connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
-block is open there, a block it opens left open --, the unit's own failure the loss whatever its body did; a block a
+block is open there, a block it opens left open --, the unit's own failure the loss, unless its body throws: a
+`transaction_abort` gives its own error, any other exception goes on to the caller; a block a
 stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline

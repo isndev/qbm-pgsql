@@ -433,10 +433,10 @@ namespace qb::pg {
  * statement it sends after the loss goes on the connection's next session like any statement of the connection --
  * outside the unit, committed alone or inside whatever block is open there; a block it opens there is left open, ended
  * by no unit. The first statement the body sent on the lost link was answered with the loss: a body that reads its
- * replies stops there. The unit's own failure is the loss, whatever its body did after it. A block a stream or another
- * unit opened is its owner's, never ended here; and no unit's BEGIN enters a block it did not open: where one is open
- * at its turn, the unit is refused, nothing sent. A unit that must be isolated has a connection of its own;
- * `COMMIT AND CHAIN` commits and goes on inside the unit.
+ * replies stops there. The unit's own failure is the loss, unless its body throws: a `transaction_abort` gives its own
+ * error, any other exception goes on to the caller. A block a stream or another unit opened is its owner's, never ended
+ * here; and no unit's BEGIN enters a block it did not open: where one is open at its turn, the unit is refused, nothing
+ * sent. A unit that must be isolated has a connection of its own; `COMMIT AND CHAIN` commits and goes on inside the unit.
  *
  * If an awaited `execute` / `query` returns `!ok()`, throw `transaction_abort{reply.error()}`
  * so the scope rolls back and you get a failed `Reply` instead of attempting `COMMIT` on an
