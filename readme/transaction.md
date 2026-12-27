@@ -339,7 +339,7 @@ stays valid after the transaction's transient buffers are reused.
 
 ## The callback transaction block: `begin` / `End`
 
-<!-- src: src/qbm/pgsql/commands.h:1263-1289, src/qbm/pgsql/commands.h:66-236 -->
+<!-- src: src/qbm/pgsql/commands.h:1286-1312, src/qbm/pgsql/commands.h:66-236 -->
 
 `begin` does **not** take a `commit` callback. It pushes a `Begin` command, which itself queues an `End` command:
 
@@ -394,7 +394,7 @@ const; `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP 
 A const name is called as const. A function given by name stays a function reference. If the copy throws, the call
 propagates the exception and queues nothing. As in 3.3.0, moving a base reference into a statement takes only the
 base.
-<!-- src: src/qbm/pgsql/commands.h:48-55,1219-1230 -->
+<!-- src: src/qbm/pgsql/commands.h:48-55,1242-1253 -->
 
 ### `then` / `success` / `error` chaining
 
@@ -427,7 +427,7 @@ failed statement is the handshake's (Huly QB-1283).
 
 ## The coroutine transaction block
 
-<!-- src: src/qbm/pgsql/commands.h:1983-2061, tests/integration/api/coro-api.cpp:252-276 -->
+<!-- src: src/qbm/pgsql/commands.h:2006-2084, tests/integration/api/coro-api.cpp:252-276 -->
 
 The coroutine path is imperative: `begin` / `execute` / `commit` (or `rollback`) are explicit, and you branch on `ok()`.
 
@@ -606,7 +606,7 @@ it has no effect on autocommit statements run outside a block.
 
 ## Savepoints
 
-<!-- src: src/qbm/pgsql/commands.h:1308-1331, src/qbm/pgsql/commands.h:2055-2081, src/qbm/pgsql/commands.h:247-520 -->
+<!-- src: src/qbm/pgsql/commands.h:1331-1354, src/qbm/pgsql/commands.h:2078-2104, src/qbm/pgsql/commands.h:247-520 -->
 
 **Callback — open a savepoint sub-block:**
 
@@ -644,8 +644,8 @@ else
 
 **Name validation.** The coroutine `savepoint`, `release_savepoint`, and `rollback_savepoint` reject names that are
 empty, longer than 63 characters, or contain anything other than alphanumerics and underscore
-(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1774-1783`). An invalid name returns a
-pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2055-2081`).
+(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1797-1806`). An invalid name returns a
+pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2078-2104`).
 This pre-check is defense-in-depth on top of the identifier quoting above: even the callback path, which does *not*
 pre-validate, cannot be made to inject SQL because the name is always quoted into a single literal identifier.
 
@@ -698,7 +698,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1230-1255, src/qbm/pgsql/commands.h:1765-1773, src/qbm/pgsql/queries.h:625-658 -->
+<!-- src: src/qbm/pgsql/transaction.h:1230-1255, src/qbm/pgsql/commands.h:1788-1796, src/qbm/pgsql/queries.h:625-658 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for **every later** `BEGIN` on this connection until you change it.
 Each `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -743,7 +743,7 @@ The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local 
 `code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds
 a null byte is refused the same way, by its name and the byte's place; so is the channel of a `listen` or an `unlisten`.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1676-1694,2114-2116 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1699-1717,2137-2139 -->
 
 ```cpp
 // Callback
