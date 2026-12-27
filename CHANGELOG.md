@@ -235,9 +235,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   tag.
 
 - **A message over the limit is refused at its header, with its reason (Huly QB-1330).** The limit is qb-io's
-  `max_message_size()`, whatever the program's own class declares under that name, and the connection ends with
-  `message_too_large`. 3.3.0 read the limit once the whole message had arrived. Raise it before a larger message
-  begins: raised after the header, it no longer saves that message.
+  `max_message_size()`, whatever the program's own class declares under that name. 3.3.0 read it once the whole message
+  had arrived. Two bounds are asked before it, whatever it is: the protocol's, a length from 4 octets to 256 MiB, and a
+  start-up's, before `AuthenticationOk` (Huly QB-1378). A length outside them ends the link as a protocol error. Past
+  them, a size over the limit is qb-io's to refuse: it ends the link with `message_too_large`. The connection's
+  `down_reason` is `protocol` for the three. Raise the limit before a larger message begins: raised after the header, it
+  no longer saves that message.
 
 - **Rebuild users of the PostgreSQL client (Huly QB-1283).** The layout of its classes changes, so everything compiled
   against the headers of 3.3.0 must be compiled again. `qb::pg::connection_options` has two more fields, and
