@@ -353,10 +353,19 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **A connection's start-up reads the start-up's messages, and no other (Huly QB-1286).** As in libpq, any other message
   fails the attempt, and nothing of it is applied. `error()` names its type:
   `a CommandComplete before AuthenticationOk: a protocol violation`. A ReadyForQuery before `AuthenticationOk` fails the
-  attempt when it arrives, not at the attempt's deadline. So does a NegotiateProtocolVersion, because this client asks
-  for protocol 3.0 and for no option. An `on_notice` handler hears the notices that follow `AuthenticationOk`. A
-  notification received there (a login event trigger that listens, from PostgreSQL 17 on) is delivered once the session
-  is ready. `readme/connection.md` lists the messages.
+  attempt when it arrives, not at the attempt's deadline. A NegotiateProtocolVersion is read as the next entry says. An
+  `on_notice` handler hears the notices that follow `AuthenticationOk`. A notification received there (a login event
+  trigger that listens, from PostgreSQL 17 on) is delivered once the session is ready. `readme/connection.md` lists the
+  messages.
+
+- **The start-up answers, bounds and refuses the server's messages as libpq does (Huly QB-1378).** A server that asks for
+  the cleartext password again, as PAM does for each of its prompts, receives the same password each time. Any other
+  request after an answer fails the attempt. Before `AuthenticationOk`, a message is at most 2,000 octets long, or
+  30,000 for an error: a longer one fails the attempt from its header. An authentication request cut short, or an MD5
+  salt of fewer than four octets, is a protocol violation. SCRAM asked of a client with no password is refused, with
+  that reason. A NegotiateProtocolVersion that names only `_pq_.` options the program gave with `set_startup_option()`
+  is accepted: the session goes on without them, and the log has a warning. One that names nothing or anything else, is
+  cut short, or comes twice or after `AuthenticationOk`, fails the attempt.
 
 - **A reconnection run ends on a verdict of authentication (Huly QB-1286).** The verdict is the server's (SQLSTATE class
   28, 3D000). It is this connection's, when the link did not finish the exchange its options require or, by what it
@@ -365,6 +374,9 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   server (53300, 57P03), a message the protocol does not allow where it comes.
 
 ### Fixed
+
+- **`with_transaction` accepts the `Transaction &` that a callback receives (Huly QB-1406).** The unit runs on its
+  connection. In 3.3.0 it used that object, which had ended with its statement.
 
 - **A callback may own the last reference to its connection, and end after its result (Huly QB-1351).** With
   `db->execute(sql, [db](auto &&...) { ... }, qb::pg::discard_error)` a connection lives as long as its last statement. In
