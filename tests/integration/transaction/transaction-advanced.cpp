@@ -27,6 +27,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <gtest/gtest.h>
 #include <optional>
@@ -485,7 +486,7 @@ TEST_F(AdvancedTransactionTest, AWithTransactionBodyOnTheServer) {
         ASSERT_TRUE(db_->execute("DELETE FROM test_advanced_transactions WHERE value LIKE 'body-%'"_own, discard_query, discard_error).await());
         bool ok = !row.ok;
         qb::io::async::run_sync([&]() -> qb::io::async::task<void> {
-            auto r = co_await with_transaction(*db_, row.body);
+            auto r = co_await with_transaction(*db_, std::ref(row.body));
             ok     = r.ok();
             co_return;
         }());

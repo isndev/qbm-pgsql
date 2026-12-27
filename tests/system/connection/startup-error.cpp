@@ -18053,8 +18053,8 @@ refused_in_place(int nth, Call const &call, Ended &ended) {
     return refuse == 0;
 }
 
-/// A unit's body that sends one statement, and one that sends none. with_transaction() keeps a reference to its body: a
-/// function outlives the call that makes the task.
+/// One unit sends a statement and the other sends none. Both bodies are functions given by name.
+/// The unit keeps a function reference, valid for the entire program.
 inline qb::io::async::task<void>
 inserts(qb::pg::detail::Transaction &tr) {
     (void) co_await tr.execute(insert(1));
@@ -18729,26 +18729,29 @@ TEST(PgsqlStartupError, WhatACallbackThrewIsToldWhateverIsRefused) {
     using Throws                      = std::function<void()>;
     using Tells                       = std::function<void(qb::pg::error::db_error const &)>;
     struct Row {
-        char const                                              *name;
-        std::function<void(Db &, Throws const &, Tells const &)> form;
-        bool                                                     ends_the_link;
+        char const                                      *name;
+        std::function<void(Db &, Throws const &, Tells)> form;
+        bool                                             ends_the_link;
     };
     const std::vector<Row> rows{
-        {"begin()", [](Db &db, Throws const &throws, Tells const &tells) { db.begin([throws = throws](Tx &) { throws(); }, tells); }, false},
+        {"begin()", [](Db &db, Throws const &throws, Tells tells) { db.begin([throws = throws](Tx &) { throws(); }, std::move(tells)); },
+         false},
         {"savepoint()",
-         [](Db &db, Throws const &throws, Tells const &tells) {
-             db.begin([throws = throws, tells = tells](Tx &tr) { tr.savepoint("a_savepoint", [throws = throws](Tx &) { throws(); }, tells); },
+         [](Db &db, Throws const &throws, Tells tells) {
+             db.begin([throws = throws, tells = std::move(tells)](
+                          Tx &tr) mutable { tr.savepoint("a_savepoint", [throws = throws](Tx &) { throws(); }, std::move(tells)); },
                       qb::pg::discard_error);
          },
          true},
         {"execute()",
-         [](Db &db, Throws const &throws, Tells const &tells) {
-             db.execute("SELECT 1", [throws = throws](Tx &, qb::pg::resultset) { throws(); }, tells);
+         [](Db &db, Throws const &throws, Tells tells) {
+             db.execute("SELECT 1", [throws = throws](Tx &, qb::pg::resultset) { throws(); }, std::move(tells));
          },
          false},
         {"prepare()",
-         [](Db &db, Throws const &throws, Tells const &tells) {
-             db.prepare(kPrepared, "SELECT 1", {}, [throws = throws](Tx &, qb::pg::detail::PreparedQuery const &) { throws(); }, tells);
+         [](Db &db, Throws const &throws, Tells tells) {
+             db.prepare(
+                 kPrepared, "SELECT 1", {}, [throws = throws](Tx &, qb::pg::detail::PreparedQuery const &) { throws(); }, std::move(tells));
          },
          false}
     };

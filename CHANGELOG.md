@@ -177,33 +177,41 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 - **`Reply::_err` holds an error only where there is one (Huly QB-1284).** The member a program could read beside
   `error()` is a `std::optional<error::db_error>`: `r._err.code` no longer compiles. `r.error().code` reads what it did.
 
-- **A callable given by name is copied (Huly QB-1284).** `begin`, `savepoint`, `execute`, `prepare`, `then`, `success`,
-  `error`, `execute_file`, `prepare_file`, `notify`, `listen`, `unlisten`, `unlisten_all` and `with_transaction` copy a
-  callable given by name, as `std::thread` and `std::bind` do, and move in one given as a temporary or by `std::move`.
-  3.3.0 kept a reference to a named one, and `with_transaction` to a temporary too. A callable given as const is called
-  as const. The exception is the success callable of `listen`, `unlisten` and `unlisten_all`: 3.3.0 copied it already,
-  and its copy is not const. The call makes the copy, throws what it throws, and then queues nothing. A copy whose own
-  destructor throws ends the program when its statement is destroyed. The rules are in `readme/queries.md` and
-  `readme/transaction.md`.
+- **A callable given by name is copied (Huly QB-1284).** In 3.3.0, `begin`, `savepoint`, `execute`, `prepare`, `then`,
+  `success`, `error`, `execute_file`, `prepare_file`, `notify` and the subscription error callbacks kept references
+  to named callbacks. `with_transaction` kept a reference even to a temporary. They now own their callables.
+  A const name is called as const. If a copy throws, the call propagates the exception and queues nothing.
+  A callback destructor that throws when its statement ends terminates the program.
 
-- **A callable with state of its own no longer shares it with the caller's object (Huly QB-1307).** The statement calls
-  its copy. A hand-written functor given by name, or a `mutable` lambda given twice, no longer changes the caller's
-  object. A program that reads that object afterwards gives `std::ref(cb)`, which shares it. The object must then live
-  until the last call.
+  The statement owns its callback until it has been called: a temporary is moved in, one given by name is copied, and
+  `std::ref(callback)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same
+  callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a
+  type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is
+  not const; `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares
+  itself.
 
-- **A named callable whose copy does not compile is given by `std::move` or `std::ref` (Huly QB-1307).** This is a
-  callable whose type declares a copy it cannot make, such as a closure that holds a `std::vector<std::unique_ptr<T>>`.
-  `db.execute(sql, cb)` no longer compiles for it. Write `db.execute(sql, std::move(cb))` or
-  `db.execute(sql, std::ref(cb))`.
+  As in 3.3.0, `listen`, `unlisten` and `unlisten_all` always copy a named success callback as `std::decay_t`, without
+  its const qualification. Move a success callback that cannot be copied or share it with `std::ref(callback)`. Their
+  error callbacks follow the rule for `execute`.
 
-- **Some callables are still kept by reference, as in 3.3.0 (Huly QB-1307).** For a statement they are a named callable
-  whose type has no usable copy, a function, and a named object of a polymorphic class that is not final. Keep it alive
-  until its last call, or move it in. The success callable of `listen`, `unlisten` and `unlisten_all` is always copied.
-  `with_transaction` also keeps by reference, named or temporary, a body that its coroutine frame cannot own: one it
-  cannot build implicitly from what it is given and from a temporary (an `explicit` copy, a deleted move, a const object
-  that only moves), one of a polymorphic class that is not final, even moved in, and one aligned past a cache line. Such
-  a body, and what it reads, lives until the unit has ended: await the unit in its own expression, or keep the body
-  alive.
+- **A callable with state of its own no longer shares it with the caller's object (Huly QB-1307).** In 3.3.0 the
+  statement could change a named object's state. A name whose call can change it is now refused where the
+  compiler can tell. State hidden in a capture or a `mutable` member can still be copied. Use `std::ref(callback)`
+  to keep that state in the original object.
+
+- **A named callable whose copy does not compile is given by `std::move` or `std::ref` (Huly QB-1307).** A name
+  that 3.3.0 took by reference now needs a usable copy. This includes a closure holding a
+  `std::vector<std::unique_ptr<T>>`, whose declared copy fails when instantiated. Write
+  `db.execute(sql, std::move(cb))` or `db.execute(sql, std::ref(cb))`.
+
+- **A transaction body the frame cannot own requires explicit sharing (Huly QB-1307).** In 3.3.0 the unit
+  could outlive the body it referenced. The unit now owns its body until it has ended.
+  `with_transaction` also refuses a body its coroutine frame cannot align, copy or move. Name it and give
+  `std::ref(name)`. Even a moved polymorphic class that is not `final` or a moved CRTP base is refused because moving
+  through a base reference would take only the base. Share the object or pass the complete final class. A function
+  given by name stays a function reference. The call that makes the unit propagates exceptions from the copy or move.
+  Keep a shared body and what it reads alive until the unit completes or is destroyed. A view into an owned body
+  expires with the unit.
 
 - **A file form and a notification report the file or the channel, nothing else (Huly QB-1284).** `execute_file`,
   `prepare_file`, `notify`, `listen` and `unlisten` call their error callback, and throw their own error, for a file
@@ -399,7 +407,8 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   had returned by then (in an actor, almost every call). This was so for every callable of the callback API but the
   success callable of `listen`, `unlisten` and `unlisten_all`. `with_transaction` kept a reference to its body, a
   temporary included: a unit stored in a variable and awaited a statement later ran a closure that had ended. The
-  statement and the unit now own what they are given, but for what Changed lists as kept by reference.
+  statement and the unit now own their callables or refuse the call at compile time. With `std::ref(callback)`,
+  the caller keeps the object alive until its last call or, for a transaction body, until the unit has ended.
 
 - **Floating-point text uses PostgreSQL's default notation.** Binary `results.json()` cells and text parameters,
   including array elements, use plain decimal for exponents −4 through 5 for `float4` and −4 through 14 for

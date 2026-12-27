@@ -34,6 +34,7 @@
 #include <qb/io.h>
 #include <qb/system/container/unordered_map.h>
 #include <qb/utility/branch_hints.h>
+#include <qb/utility/owned_callable.h>
 
 #include "./common.h"
 #include "./error.h"
@@ -575,8 +576,10 @@ describe_query(query_kind kind, std::string_view name = {}, std::string_view sql
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class SqlQuery : public ISqlQuery {
-    CB_SUCCESS _on_success; ///< Success callback
-    CB_ERROR   _on_error;   ///< Error callback
+    static_assert(qb::detail::owns_callable<CB_SUCCESS>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -586,8 +589,8 @@ public:
      * @param error Error callback
      */
     SqlQuery(CB_SUCCESS &&success, CB_ERROR &&error)
-        : _on_success(std::forward<CB_SUCCESS>(success))
-        , _on_error(std::forward<CB_ERROR>(error)) {}
+        : _on_success(qb::detail::to_own<CB_SUCCESS>(success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(error)) {}
 
     virtual ~SqlQuery() = default;
 

@@ -34,6 +34,7 @@
 #include <utility>
 
 #include <qb/io/system/file.h>
+#include <qb/utility/owned_callable.h>
 
 #include "./pg_awaiter.h"
 #include "./pg_notify_sql.h"
@@ -44,22 +45,14 @@
 namespace qb::pg::detail {
 using namespace qb::pg;
 
-/**
- * @brief What a function keeps of a callable it calls after it has returned (Huly QB-1284).
- *
- * A callable given as a temporary or by `std::move` is moved in. One given by name is copied: the caller's object may
- * be gone before the answer -- a lambda named in a function that returns; in an actor, almost every call. `std::ref`
- * shares the caller's object. A const name is kept const. Kept by reference, as through 3.3.0, to be kept alive or
- * moved in: a name whose type cannot be built from it (a function is one), so that what compiled compiles; and one
- * whose class is polymorphic and not final, for a copy could be a slice. Only for a function that kept a reference to
- * every name through 3.3.0: one that copied there keeps `std::decay_t`. The same text in the three modules.
- */
-template <typename F>
-using kept_callable_t =
-    std::conditional_t<std::is_lvalue_reference_v<F>
-                           && (!std::is_constructible_v<std::remove_reference_t<F>, F>
-                               || (std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>) ),
-                       F, std::remove_reference_t<F>>;
+// The statement owns its callback until it has been called: a temporary is moved in, one given by name is copied, and
+// `std::ref(callback)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same
+// callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a type
+// that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not const;
+// `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
+
+// Every error callback can receive a const db_error lvalue from the query or the node. The copies passed by
+// callback_failed_ and the block error paths are temporaries that also bind to db_error const &.
 
 /**
  * @brief Command for ending a transaction
@@ -71,8 +64,9 @@ using kept_callable_t =
  */
 template <typename CB_ERROR>
 class End final : public Transaction {
-    kept_callable_t<CB_ERROR>    _on_error; ///< Error callback
-    std::unique_ptr<Transaction> _kept;     ///< The block that failed in its callback's turn, until this node goes
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
+    std::unique_ptr<Transaction>           _kept;     ///< The block that failed in its callback's turn, until this node goes
 
 public:
     void
@@ -102,15 +96,15 @@ public:
      * @param on_error Callback for error handling
      */
     End(Transaction *parent, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
-        , _on_error(std::forward<CB_ERROR>(on_error)) {}
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {}
 
     /**
      * @brief Gets the error callback
      *
      * @return The error callback this node keeps
      */
-    kept_callable_t<CB_ERROR> &
+    qb::detail::owned_callable_t<CB_ERROR> &
     get_error_callback() {
         return _on_error;
     }
@@ -157,10 +151,11 @@ public:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class Begin final : public Transaction {
-    End<CB_ERROR>              *_end;            ///< End command for this transaction
-    transaction_mode            _mode;           ///< Transaction mode (isolation level, etc.)
-    kept_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
-    bool                        _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
+    End<CB_ERROR>   *_end;  ///< End command for this transaction
+    transaction_mode _mode; ///< Transaction mode (isolation level, etc.)
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
+    bool                                     _aborted{false}; ///< a failure or a throw of this block's subtree: ROLLBACK, cleared by nothing
 
     void
     hook_failed(hook_key) noexcept override {
@@ -186,10 +181,10 @@ public:
      * @param on_success Callback for successful transaction start
      */
     Begin(Transaction *parent, End<CB_ERROR> *end, transaction_mode mode, CB_SUCCESS &&on_success)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>>)
         , _end(end)
         , _mode(mode)
-        , _on_success(std::forward<CB_SUCCESS>(on_success)) {
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success)) {
         push_query(std::unique_ptr<ISqlQuery>(new BeginQuery(
             mode, parent->get_timeout(),
             [this]() {
@@ -250,13 +245,14 @@ public:
  */
 template <typename CB_ERROR>
 class EndSavePoint final : public Transaction {
-    const std::string              _name;                  ///< Savepoint name
-    kept_callable_t<CB_ERROR>      _on_error;              ///< Error callback
-    bool                           _force_rollback{false}; ///< Flag to force rollback
-    bool                           _error_reported{false}; ///< The savepoint terminal callback fires once
-    std::optional<error::db_error> _rollback_cause;        ///< Callback error held until cleanup finishes
-    error_snapshot                 _prior_errors;          ///< Ancestor errors from before the savepoint body
-    std::unique_ptr<Transaction>   _kept;                  ///< The savepoint that failed in its callback's turn
+    const std::string _name; ///< Savepoint name
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error;              ///< Error callback
+    bool                                   _force_rollback{false}; ///< Flag to force rollback
+    bool                                   _error_reported{false}; ///< The savepoint terminal callback fires once
+    std::optional<error::db_error>         _rollback_cause;        ///< Callback error held until cleanup finishes
+    error_snapshot                         _prior_errors;          ///< Ancestor errors from before the savepoint body
+    std::unique_ptr<Transaction>           _kept;                  ///< The savepoint that failed in its callback's turn
 
 public:
     void
@@ -283,9 +279,9 @@ public:
      * @param on_error Callback for error handling
      */
     EndSavePoint(Transaction *parent, std::string &&name, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
         , _name(std::move(name))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {}
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {}
 
     /**
      * @brief Gets the savepoint name
@@ -302,7 +298,7 @@ public:
      *
      * @return The error callback this node keeps
      */
-    kept_callable_t<CB_ERROR> &
+    qb::detail::owned_callable_t<CB_ERROR> &
     get_error_callback() {
         return _on_error;
     }
@@ -410,10 +406,11 @@ private:
  */
 template <typename CB_SUCCESS, typename CB_ERROR>
 class SavePoint final : public Transaction {
-    EndSavePoint<CB_ERROR>     *_end;            ///< End command for this savepoint
-    kept_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
-    bool                        _created{false}; ///< A failed SAVEPOINT cannot be rolled back to
-    bool                        _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
+    EndSavePoint<CB_ERROR> *_end; ///< End command for this savepoint
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success;     ///< Success callback
+    bool                                     _created{false}; ///< A failed SAVEPOINT cannot be rolled back to
+    bool                                     _aborted{false}; ///< its callback threw or its subtree failed: rolled back, its own outcome
 
     void
     hook_failed(hook_key) noexcept override {
@@ -442,9 +439,9 @@ public:
      * @param on_success Callback for successful savepoint creation
      */
     SavePoint(Transaction *parent, EndSavePoint<CB_ERROR> *end, CB_SUCCESS &&on_success)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>>)
         , _end(end)
-        , _on_success(std::forward<CB_SUCCESS>(on_success)) {
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success)) {
         push_query(std::unique_ptr<ISqlQuery>(new SavePointQuery(
             _end->get_name(),
             [this]() {
@@ -528,8 +525,10 @@ class Query final : public Transaction {
         return !_result;
     }
 
-    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
-    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -541,9 +540,10 @@ public:
      * @param on_error Callback for query execution errors
      */
     Query(Transaction *parent, std::string &&expr, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(expr),
             [this]() {
@@ -581,10 +581,12 @@ class ResultQuery final : public Transaction {
         return !_result;
     }
 
-    kept_callable_t<CB_SUCCESS> _on_success;          ///< Success callback
-    kept_callable_t<CB_ERROR>   _on_error;            ///< Error callback
-    result_impl                 _results;             ///< Result data storage
-    bool                        _mixed_shapes{false}; ///< rows were collected under a RowDescription a later one differs from
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &, resultset>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error;            ///< Error callback
+    result_impl                            _results;             ///< Result data storage
+    bool                                   _mixed_shapes{false}; ///< rows were collected under a RowDescription a later one differs from
 
     /// Same column count, types and formats: rows of the two statements decode the same way.
     [[nodiscard]] static bool
@@ -607,9 +609,10 @@ public:
      * @param on_error Callback for query execution errors
      */
     ResultQuery(Transaction *parent, std::string &&expr, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new SimpleQuery(
             std::move(expr),
             [this]() {
@@ -688,7 +691,8 @@ public:
  */
 template <typename CB_SUCCESS>
 class Then final : public Transaction {
-    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
 
 public:
     /**
@@ -698,8 +702,8 @@ public:
      * @param on_success Callback to execute if the parent's result is successful
      */
     Then(Transaction *parent, CB_SUCCESS &&on_success)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>>)
-        , _on_success(std::forward<CB_SUCCESS>(on_success)) {}
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>>)
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success)) {}
 
     ~Then() noexcept override {}
     void
@@ -893,7 +897,8 @@ public:
  */
 template <typename CB_ERROR>
 class Error final : public Transaction {
-    kept_callable_t<CB_ERROR> _on_error; ///< Error callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -903,8 +908,8 @@ public:
      * @param on_error Callback to execute if the parent's result is unsuccessful
      */
     Error(Transaction *parent, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_ERROR>>)
-        , _on_error(std::forward<CB_ERROR>(on_error)) {}
+        : Transaction(parent, ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {}
 
     ~Error() noexcept override {}
     void
@@ -953,9 +958,11 @@ class Prepare final : public Transaction {
         return !_result;
     }
 
-    PreparedQuery               _query;      ///< Query to prepare
-    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
-    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
+    PreparedQuery _query; ///< Query to prepare
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &, PreparedQuery const &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -967,10 +974,11 @@ public:
      * @param on_error Callback for preparation errors
      */
     Prepare(Transaction *parent, PreparedQuery &&query, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
         , _query(std::move(query))
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new ParseQuery(
             _query_storage, _query,
             [this]() {
@@ -1021,9 +1029,11 @@ class ExecutePrepared final : public Transaction {
         return !_result;
     }
 
-    const std::string           _query_name; ///< Name of the prepared query
-    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
-    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
+    const std::string _query_name; ///< Name of the prepared query
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error; ///< Error callback
 
 public:
     /**
@@ -1036,10 +1046,11 @@ public:
      * @param on_error Callback for execution errors
      */
     ExecutePrepared(Transaction *parent, std::string &&query_name, QueryParams &&params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
         , _query_name(std::move(query_name))
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {
         push_query(std::unique_ptr<ISqlQuery>(new ExecuteQuery(
             _query_storage, _query_name, std::move(params),
             [this]() {
@@ -1078,10 +1089,12 @@ class QueryPrepared final : public Transaction {
         return !_result;
     }
 
-    kept_callable_t<CB_SUCCESS> _on_success; ///< Success callback
-    kept_callable_t<CB_ERROR>   _on_error;   ///< Error callback
-    const std::string           _query_name; ///< Name of the prepared query
-    result_impl                 _results;    ///< Result data storage
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &, resultset>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success; ///< Success callback
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error;   ///< Error callback
+    const std::string                      _query_name; ///< Name of the prepared query
+    result_impl                            _results;    ///< Result data storage
 
 public:
     /**
@@ -1094,9 +1107,10 @@ public:
      * @param on_error Callback for execution errors
      */
     QueryPrepared(Transaction *parent, std::string const &query_name, QueryParams &&params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<kept_callable_t<CB_SUCCESS>> && ends_quietly_v<kept_callable_t<CB_ERROR>>)
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error))
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error))
         , _query_name(query_name) {
         push_query(std::unique_ptr<ISqlQuery>(new ExecuteQuery(
             _query_storage, _query_name, std::move(params),
@@ -1202,21 +1216,33 @@ read_sql_file(std::filesystem::path const &path) {
     }
 }
 
-// --- The callback forms: begin, savepoint, execute, prepare, then, success, error, the file forms, notify, listen,
-// unlisten, unlisten_all. Each owns the callables it keeps past its return, to call them later (kept_callable_t, Huly
-// QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
-// object may be gone before the answer --, with the type the name has, const included: a const name is called as a
-// const object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares
-// the caller's object instead: it must then live until the last call. A named callable is kept by reference when its
-// type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that is not final (a
-// copy could slice it): keep it alive until its last call, or move it in. One callable is outside these two cases, as
-// 3.3.0 already copied it whatever its type: the success callable of listen, unlisten and unlisten_all, copied as the
-// type named -- a reference there would take a program that worked into freed memory --, and refused at compile time
-// when it cannot be copied: move it in. A callable is destroyed with its statement -- answered, refused, or dropped
-// with the connection --, whose destructor is noexcept: a copy whose own destructor throws there ends the program. That
-// end may be the connection's: a callable may own the last reference to it. So it comes once the calls of the connection
-// on the stack are over -- in the same pass of the loop for a statement answered under a read (ended_callables, Huly
-// QB-1351).
+// The statement owns its callback until it has been called: a temporary is moved in, one given by name is copied, and
+// `std::ref(callback)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same
+// callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a type
+// that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not const;
+// `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
+//
+// A const name is called as const. If the copy throws, the call propagates the exception and queues nothing.
+// As in 3.3.0, listen, unlisten and unlisten_all always copy a named success callback as std::decay_t.
+// Their error callbacks follow execute. A statement destroys its callback when answered, refused or dropped.
+// Its destructor is noexcept. A callback destructor that throws there ends the program. A callback may own
+// the last reference to the connection, so its destruction waits for calls on the connection to return
+// (ended_callables, Huly QB-1351).
+
+// A failed assertion in a node does not stop every compiler from also diagnosing its abstract member or
+// deleted copy. Check before instantiating the node so only the ownership diagnostic reaches the caller.
+template <typename CB, typename... Args>
+consteval bool
+can_queue_callback() {
+    static_assert(qb::detail::owns_callable<CB, Args...>::value);
+    return qb::detail::ownable_callable<CB, Args...>;
+}
+
+template <typename Success, typename Error, typename... Extra>
+consteval bool
+can_queue_statement() {
+    return can_queue_callback<Success, Transaction &, Extra...>() && can_queue_callback<Error, error::db_error const &>();
+}
 
 /**
  * @brief Begins a new transaction with success and error callbacks
@@ -1235,12 +1261,14 @@ read_sql_file(std::filesystem::path const &path) {
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::begin(CB_SUCCESS &&on_success, CB_ERROR &&on_error, transaction_mode mode) {
-    if (_parent) {
-        on_error((error::db_error) error::query_error("already in transaction"));
-    } else {
-        std::unique_ptr<End<CB_ERROR>> end{new End<CB_ERROR>(this, std::forward<CB_ERROR>(on_error))};
-        std::unique_ptr<Transaction>   opening{new Begin<CB_SUCCESS, CB_ERROR>(this, end.get(), mode, std::forward<CB_SUCCESS>(on_success))};
-        push_block_(std::move(opening), std::move(end));
+    if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR>()) {
+        if (_parent) {
+            on_error((error::db_error) error::query_error("already in transaction"));
+        } else {
+            std::unique_ptr<End<CB_ERROR>> end{new End<CB_ERROR>(this, std::forward<CB_ERROR>(on_error))};
+            std::unique_ptr<Transaction> opening{new Begin<CB_SUCCESS, CB_ERROR>(this, end.get(), mode, std::forward<CB_SUCCESS>(on_success))};
+            push_block_(std::move(opening), std::move(end));
+        }
     }
     return *this;
 }
@@ -1278,9 +1306,11 @@ Transaction::begin(CB_SUCCESS &&on_success, transaction_mode mode) {
 template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::savepoint(std::string_view name, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
-    std::unique_ptr<EndSavePoint<CB_ERROR>> end{new EndSavePoint<CB_ERROR>(this, std::string(name), std::forward<CB_ERROR>(on_error))};
-    std::unique_ptr<Transaction>            opening{new SavePoint<CB_SUCCESS, CB_ERROR>(this, end.get(), std::forward<CB_SUCCESS>(on_success))};
-    push_block_(std::move(opening), std::move(end));
+    if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR>()) {
+        std::unique_ptr<EndSavePoint<CB_ERROR>> end{new EndSavePoint<CB_ERROR>(this, std::string(name), std::forward<CB_ERROR>(on_error))};
+        std::unique_ptr<Transaction> opening{new SavePoint<CB_SUCCESS, CB_ERROR>(this, end.get(), std::forward<CB_SUCCESS>(on_success))};
+        push_block_(std::move(opening), std::move(end));
+    }
     return *this;
 }
 
@@ -1319,11 +1349,13 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::execute(std::string_view expr, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
     if constexpr (std::is_invocable_v<CB_SUCCESS, Transaction &, resultset>) {
-        push_transaction(std::unique_ptr<Transaction>(new ResultQuery<CB_SUCCESS, CB_ERROR>(
-            this, std::string(expr), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+        if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR, resultset>())
+            push_transaction(std::unique_ptr<Transaction>(new ResultQuery<CB_SUCCESS, CB_ERROR>(
+                this, std::string(expr), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
     } else if constexpr (std::is_invocable_v<CB_SUCCESS, Transaction &>) {
-        push_transaction(std::unique_ptr<Transaction>(
-            new Query<CB_SUCCESS, CB_ERROR>(this, std::string(expr), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+        if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR>())
+            push_transaction(std::unique_ptr<Transaction>(new Query<CB_SUCCESS, CB_ERROR>(
+                this, std::string(expr), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
     } else {
         static_assert(std::is_invocable_v<CB_SUCCESS, Transaction &, resultset> || std::is_invocable_v<CB_SUCCESS, Transaction &>,
                       "execute callback must accept (Transaction&) or (Transaction&, resultset)");
@@ -1369,10 +1401,12 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::prepare(std::string_view query_name, std::string_view expr, type_oid_sequence &&types, CB_SUCCESS &&on_success,
                      CB_ERROR &&on_error) {
-    PreparedQuery query{std::string(query_name), std::string(expr), std::move(types), {}};
+    if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR, PreparedQuery const &>()) {
+        PreparedQuery query{std::string(query_name), std::string(expr), std::move(types), {}};
 
-    push_transaction(std::unique_ptr<Transaction>(
-        new Prepare<CB_SUCCESS, CB_ERROR>(this, std::move(query), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+        push_transaction(std::unique_ptr<Transaction>(
+            new Prepare<CB_SUCCESS, CB_ERROR>(this, std::move(query), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+    }
     return *this;
 }
 
@@ -1415,11 +1449,13 @@ template <typename CB_SUCCESS, typename CB_ERROR>
 Transaction &
 Transaction::execute(std::string_view query_name, QueryParams &&params, CB_SUCCESS &&on_success, CB_ERROR &&on_error) {
     if constexpr (std::is_invocable_v<CB_SUCCESS, Transaction &, resultset>) {
-        push_transaction(std::unique_ptr<Transaction>(new QueryPrepared<CB_SUCCESS, CB_ERROR>(
-            this, std::string(query_name), std::move(params), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+        if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR, resultset>())
+            push_transaction(std::unique_ptr<Transaction>(new QueryPrepared<CB_SUCCESS, CB_ERROR>(
+                this, std::string(query_name), std::move(params), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
     } else if constexpr (std::is_invocable_v<CB_SUCCESS, Transaction &>) {
-        push_transaction(std::unique_ptr<Transaction>(new ExecutePrepared<CB_SUCCESS, CB_ERROR>(
-            this, std::string(query_name), std::move(params), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
+        if constexpr (can_queue_statement<CB_SUCCESS, CB_ERROR>())
+            push_transaction(std::unique_ptr<Transaction>(new ExecutePrepared<CB_SUCCESS, CB_ERROR>(
+                this, std::string(query_name), std::move(params), std::forward<CB_SUCCESS>(on_success), std::forward<CB_ERROR>(on_error))));
     } else {
         static_assert(std::is_invocable_v<CB_SUCCESS, Transaction &, resultset> || std::is_invocable_v<CB_SUCCESS, Transaction &>,
                       "execute callback must accept (Transaction&) or (Transaction&, resultset)");
@@ -1476,7 +1512,9 @@ Transaction::execute(std::string_view query_name, CB_SUCCESS &&on_success, Query
 template <typename CB_SUCCESS>
 Transaction &
 Transaction::then(CB_SUCCESS &&on_success) {
-    push_transaction(std::unique_ptr<Transaction>(new Then<CB_SUCCESS>(this, std::forward<CB_SUCCESS>(on_success))));
+    if constexpr (can_queue_callback<CB_SUCCESS, Transaction &>()) {
+        push_transaction(std::unique_ptr<Transaction>(new Then<CB_SUCCESS>(this, std::forward<CB_SUCCESS>(on_success))));
+    }
     return *this;
 }
 
@@ -1492,7 +1530,9 @@ Transaction::then(CB_SUCCESS &&on_success) {
 template <typename CB_SUCCESS>
 Transaction &
 Transaction::success(CB_SUCCESS &&on_success) {
-    push_transaction(std::unique_ptr<Transaction>(new Then<CB_SUCCESS>(this, std::forward<CB_SUCCESS>(on_success))));
+    if constexpr (can_queue_callback<CB_SUCCESS, Transaction &>()) {
+        push_transaction(std::unique_ptr<Transaction>(new Then<CB_SUCCESS>(this, std::forward<CB_SUCCESS>(on_success))));
+    }
     return *this;
 }
 
@@ -1509,7 +1549,9 @@ Transaction::success(CB_SUCCESS &&on_success) {
 template <typename CB_ERROR>
 Transaction &
 Transaction::error(CB_ERROR &&on_error) {
-    push_transaction(std::unique_ptr<Transaction>(new Error<CB_ERROR>(this, std::forward<CB_ERROR>(on_error))));
+    if constexpr (can_queue_callback<CB_ERROR, error::db_error const &>()) {
+        push_transaction(std::unique_ptr<Transaction>(new Error<CB_ERROR>(this, std::forward<CB_ERROR>(on_error))));
+    }
     return *this;
 }
 
@@ -1849,17 +1891,20 @@ class InlineQuery final : public Transaction {
 
     PreparedQuery _query;
     QueryParams   _params;
-    CB_SUCCESS    _on_success;
-    CB_ERROR      _on_error;
-    result_impl   _results;
+    static_assert(qb::detail::owns_callable<CB_SUCCESS, Transaction &, resultset>::value);
+    qb::detail::owned_callable_t<CB_SUCCESS> _on_success;
+    static_assert(qb::detail::owns_callable<CB_ERROR, error::db_error const &>::value);
+    qb::detail::owned_callable_t<CB_ERROR> _on_error;
+    result_impl                            _results;
 
 public:
     InlineQuery(Transaction *parent, std::string sql, QueryParams params, CB_SUCCESS &&on_success, CB_ERROR &&on_error)
-        : Transaction(parent, ends_quietly_v<CB_SUCCESS> && ends_quietly_v<CB_ERROR>)
+        : Transaction(parent,
+                      ends_quietly_v<qb::detail::owned_callable_t<CB_SUCCESS>> && ends_quietly_v<qb::detail::owned_callable_t<CB_ERROR>>)
         , _query{"", std::move(sql), {}, {}}
         , _params(std::move(params))
-        , _on_success(std::forward<CB_SUCCESS>(on_success))
-        , _on_error(std::forward<CB_ERROR>(on_error)) {
+        , _on_success(qb::detail::to_own<CB_SUCCESS>(on_success))
+        , _on_error(qb::detail::to_own<CB_ERROR>(on_error)) {
         _query.param_types.reserve(_params.param_types().size());
         for (integer type : _params.param_types())
             _query.param_types.push_back(static_cast<oid>(type));

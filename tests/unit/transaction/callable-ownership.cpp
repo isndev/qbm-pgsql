@@ -10,12 +10,9 @@
  * @brief Unit: what a statement of the callback API keeps of the callable it is given (Huly QB-1284).
  *
  * A statement calls back when its answer comes, after the call that queued it has returned -- in an actor, after the
- * handler that queued it has returned. So it owns what it calls: a temporary is moved in, a callable given by name is
- * copied with the type the name has, const included, `std::ref` shares the caller's object, and two names are kept by
- * reference, as through 3.3.0, which kept a reference to every name: one whose type cannot be built from it, and one
- * whose class is polymorphic and not final, for a copy of it could be a slice. Those two are for the functions that
- * kept a reference through 3.3.0, and for them alone: the success callable of a subscription was copied there whatever
- * its type, and is still. Every function of the callback API is a case here, once for each callable it takes: queued
+ * handler that queued it has returned. The statement owns a copy of a name or refuses it. A temporary moves in
+ * and `std::ref` shares the caller's object. The three subscription success callbacks still copy any copyable name.
+ * Every function of the callback API is a case here, once for each callable it takes. Each statement is queued
  * on a root that has no server, its caller's object destroyed once the statement is seen to hold one of its own -- a
  * count the callable keeps outside itself, asserted before the original ends --, then answered by hand. The caller's
  * object is declared before the root: a root that goes may call what its statements hold -- a `then` does, a block
@@ -38,10 +35,13 @@
 
 namespace callable_ownership_test {
 
+using qb::detail::callable_refusal;
+using qb::detail::ownable_callable;
+using qb::detail::owned_callable_t;
+using qb::detail::refusal_of_callable;
 using qb::pg::discard_error;
 using qb::pg::discard_prepare;
 using qb::pg::discard_query;
-using qb::pg::detail::kept_callable_t;
 using qb::pg::detail::PreparedQuery;
 using qb::pg::detail::PreparedStorage;
 using qb::pg::detail::QueryParams;
@@ -83,15 +83,15 @@ struct Counts {
     int              alive  = 0;
     int              calls  = 0;
     int              made   = 0; ///< the serial of the last Counted made
+    std::vector<int> called;     ///< serials of the objects called
     std::vector<int> ended;      ///< the serials of the Counted destroyed, in the order of their ends
 };
 
-/// A callable called with `Args`, with state of its own: the calls made on this object.
+/// A callable called with `Args`, with calls recorded by object in the external log.
 template <typename... Args>
 class Counted {
     Counts *_counts;
     int     _serial;
-    int     _own_calls = 0;
 
 public:
     explicit Counted(Counts &counts)
@@ -119,13 +119,13 @@ public:
     }
 
     void
-    operator()(Args...) {
-        ++_own_calls;
+    operator()(Args...) const {
+        _counts->called.push_back(_serial);
         ++_counts->calls;
     }
     [[nodiscard]] int
     own_calls() const noexcept {
-        return _own_calls;
+        return static_cast<int>(std::count(_counts->called.begin(), _counts->called.end(), _serial));
     }
 };
 
@@ -134,7 +134,7 @@ struct Throwing : Counted<Transaction &> {
     using Counted<Transaction &>::Counted;
 
     void
-    operator()(Transaction &tr) {
+    operator()(Transaction &tr) const {
         Counted<Transaction &>::operator()(tr);
         throw std::runtime_error("the callable threw");
     }
@@ -193,6 +193,8 @@ public:
         : _counts(&counts) {
         ++_counts->alive;
     }
+    // A non-const name must use the const copy selected by to_own.
+    CopiedOnly(CopiedOnly &) = delete;
     CopiedOnly(CopiedOnly const &other)
         : _counts(other._counts) {
         ++_counts->alive;
@@ -205,7 +207,7 @@ public:
     }
 
     void
-    operator()(Args...) {
+    operator()(Args...) const {
         ++_counts->calls;
     }
 };
@@ -295,7 +297,7 @@ public:
     }
 
     void
-    operator()(Args...) {
+    operator()(Args...) const {
         ++_counts->calls;
     }
 };
@@ -326,7 +328,7 @@ public:
     virtual ~Base()               = default;
 
     virtual void
-    operator()(Args...) {
+    operator()(Args...) const {
         ++_answers->base;
     }
 };
@@ -338,7 +340,7 @@ public:
     using Base<Args...>::Base;
 
     void
-    operator()(Args...) override {
+    operator()(Args...) const override {
         ++this->_answers->derived;
     }
 };
@@ -350,7 +352,7 @@ public:
     using Base<Args...>::Base;
 
     void
-    operator()(Args...) override {
+    operator()(Args...) const override {
         ++this->_answers->derived;
     }
 };
@@ -408,7 +410,7 @@ public:
     Brittle(Brittle &&) noexcept = default;
 
     void
-    operator()(Args...) {
+    operator()(Args...) const {
         ++_counts->calls;
     }
 };
@@ -445,34 +447,70 @@ using on_prepared = Kind<Transaction &, PreparedQuery const &>;
 template <template <typename...> class Kind>
 using on_error = Kind<qb::pg::error::db_error const &>;
 
-// What a function keeps, as a type: the rule itself.
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted>>, on_done<Counted>>, "a temporary: itself, moved in");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> &>, on_done<Counted>>, "a name: a copy");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const &>, on_done<Counted> const>, "a const name: a copy, kept const");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> const>, on_done<Counted> const>, "a const object moved: itself, kept const");
-static_assert(std::is_same_v<kept_callable_t<on_done<Counted> volatile &>, on_done<Counted> volatile &>,
-              "a volatile name, which builds nothing: the reference");
-static_assert(std::is_same_v<kept_callable_t<on_done<Movable>>, on_done<Movable>>, "a temporary that cannot be copied: itself");
-static_assert(std::is_same_v<kept_callable_t<on_done<Movable> &>, on_done<Movable> &>, "a name that cannot be copied: the reference");
-static_assert(std::is_same_v<kept_callable_t<on_done<Pinned> &>, on_done<Pinned> &>, "a name that cannot be copied: the reference");
-static_assert(std::is_same_v<kept_callable_t<on_done<CopiedOnly> &>, on_done<CopiedOnly>>, "a name that copies and does not move: a copy");
-static_assert(std::is_same_v<kept_callable_t<on_done<FromMutable> &>, on_done<FromMutable>>, "a name its type can be built from: a copy");
-static_assert(std::is_same_v<kept_callable_t<on_done<FromMutable> const &>, on_done<FromMutable> const &>,
-              "a constant name its type cannot be built from: the reference");
-static_assert(std::is_same_v<kept_callable_t<on_done<Base> &>, on_done<Base> &>,
-              "a polymorphic class that is not final, by name: the reference -- a copy could be a slice");
-static_assert(std::is_same_v<kept_callable_t<on_done<Derived> const &>, on_done<Derived> const &>, "the same by a constant name");
-static_assert(std::is_same_v<kept_callable_t<on_done<Base>>, on_done<Base>>, "a polymorphic temporary: itself, moved in");
-static_assert(std::is_same_v<kept_callable_t<on_done<Sealed> &>, on_done<Sealed>>, "a final polymorphic class by name: a copy, whole");
-static_assert(std::is_same_v<kept_callable_t<on_done<Abstract> &>, on_done<Abstract> &>, "an abstract class by name: the reference");
-static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>>>, std::reference_wrapper<on_done<Pinned>>>,
-              "std::ref: the wrapper, which shares the caller's object");
-static_assert(std::is_same_v<kept_callable_t<std::reference_wrapper<on_done<Pinned>> const &>, std::reference_wrapper<on_done<Pinned>> const>,
-              "a const name of the wrapper: a copy of the wrapper, kept const");
-static_assert(std::is_same_v<kept_callable_t<void (&)(Transaction &)>, void (&)(Transaction &)>,
-              "a function: the reference to it, as through 3.3.0 -- a function builds nothing");
-static_assert(std::is_same_v<kept_callable_t<void (*&)(Transaction &)>, void (*)(Transaction &)>, "a named address of a function: a copy");
-static_assert(std::is_same_v<kept_callable_t<void (*)(Transaction &)>, void (*)(Transaction &)>, "the address of a function: itself");
+// Check acceptance and storage together. A refusal has no storage fallback.
+template <typename F, typename Stored, typename... Args>
+constexpr bool owned_as = ownable_callable<F, Args...> && std::is_same_v<owned_callable_t<F>, Stored>;
+
+using Done     = on_done<Counted>;
+using Wrapped  = std::reference_wrapper<on_done<Pinned>>;
+using Function = void(Transaction &);
+static_assert(owned_as<Done, Done, Transaction &>);
+static_assert(owned_as<Done &, Done, Transaction &>);
+static_assert(owned_as<Done const &, Done const, Transaction &>);
+static_assert(owned_as<Done const, Done const, Transaction &>);
+static_assert(owned_as<on_rows<Counted> &, on_rows<Counted>, Transaction &, qb::pg::results>);
+static_assert(owned_as<on_prepared<Counted> &, on_prepared<Counted>, Transaction &, PreparedQuery const &>);
+static_assert(owned_as<on_error<Counted> &, on_error<Counted>, qb::pg::error::db_error const &>);
+static_assert(owned_as<on_done<Movable>, on_done<Movable>, Transaction &>);
+static_assert(owned_as<on_done<CopiedOnly> &, on_done<CopiedOnly>, Transaction &>);
+static_assert(owned_as<on_done<FromMutable> &, on_done<FromMutable>, Transaction &>);
+static_assert(owned_as<on_done<Base>, on_done<Base>, Transaction &>);
+static_assert(owned_as<on_done<Sealed> &, on_done<Sealed>, Transaction &>);
+static_assert(owned_as<Wrapped, Wrapped, Transaction &>);
+static_assert(owned_as<Wrapped const &, Wrapped const, Transaction &>);
+static_assert(owned_as<Function &, Function &, Transaction &>);
+static_assert(owned_as<Function *&, Function *, Transaction &>);
+static_assert(owned_as<Function *, Function *, Transaction &>);
+static_assert(qb::pg::detail::ends_quietly_v<owned_callable_t<Function &>>);
+static_assert(qb::pg::detail::ends_quietly_v<owned_callable_t<Wrapped &>>);
+static_assert(!qb::pg::detail::ends_quietly_v<owned_callable_t<Done &>>);
+
+template <typename Derived>
+struct Crtp {
+    void
+    operator()(Transaction &) const {}
+};
+struct Concrete : Crtp<Concrete> {};
+struct Shared : std::enable_shared_from_this<Shared> {
+    void
+    operator()(Transaction &) const {}
+};
+struct Changing {
+    int calls = 0;
+    template <typename... Args>
+    void
+    operator()(Args &&...) {
+        ++calls;
+    }
+};
+using Counter = decltype([n = 0](Transaction &) mutable { return ++n; });
+static_assert(refusal_of_callable<Done volatile &, Transaction &> == callable_refusal::does_not_copy);
+static_assert(refusal_of_callable<on_done<Movable> &, Transaction &> == callable_refusal::does_not_copy);
+static_assert(refusal_of_callable<on_done<Pinned> &, Transaction &> == callable_refusal::does_not_copy);
+static_assert(refusal_of_callable<on_done<FromMutable> const &, Transaction &> == callable_refusal::does_not_copy);
+static_assert(refusal_of_callable<on_done<Base> &, Transaction &> == callable_refusal::of_a_polymorphic_class);
+static_assert(refusal_of_callable<on_done<Derived> const &, Transaction &> == callable_refusal::of_a_polymorphic_class);
+static_assert(refusal_of_callable<on_done<Abstract> &, Transaction &> == callable_refusal::of_a_polymorphic_class);
+static_assert(refusal_of_callable<Crtp<Concrete> &, Transaction &> == callable_refusal::is_a_crtp_base);
+static_assert(refusal_of_callable<Shared &, Transaction &> == callable_refusal::shares_itself);
+static_assert(refusal_of_callable<Counter &, Transaction &> == callable_refusal::changed_by_its_call);
+static_assert(refusal_of_callable<std::function<Function> &, Transaction &> == callable_refusal::changed_by_its_call);
+static_assert(refusal_of_callable<Changing &, Transaction &> == callable_refusal::changed_by_its_call);
+static_assert(refusal_of_callable<Changing &, Transaction &, qb::pg::results> == callable_refusal::changed_by_its_call);
+static_assert(refusal_of_callable<Changing &, Transaction &, PreparedQuery const &> == callable_refusal::changed_by_its_call);
+static_assert(refusal_of_callable<Changing &, qb::pg::error::db_error const &> == callable_refusal::changed_by_its_call);
+static_assert(owned_as<Counter, Counter, Transaction &>);
+static_assert(owned_as<std::reference_wrapper<Counter>, std::reference_wrapper<Counter>, Transaction &>);
 
 /// A file that holds one statement, for the file forms; removed with the case.
 class SqlFile {
@@ -823,17 +861,14 @@ class CallbackStatementThatBorrowed : public ::testing::Test {};
 template <typename Door>
 class CallbackStatementThatCopied : public ::testing::Test {};
 
-// The two kinds of function, read at the tag v3.3.0. These kept a reference to every name there (`CB _on_success;`
-// in a node whose `CB` a forwarding reference deduced): they take kept_callable_t, whose two by-reference clauses
-// keep what such a function did. Their node is the callable's only holder, built once from what the caller gave.
+// In 3.3.0 these kept a reference to every name. Now their node owns the callback or refuses it.
 using every_door_that_borrowed =
     ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
                      prepared_ok, prepared_rows, prepared_error, prepared_rows_error, prepared_alone, prepared_alone_reversed, execute_file_ok,
                      execute_file_error, execute_file_alone, prepare_file_ok, prepare_file_error, prepare_file_alone, notify_ok, notify_error,
                      notify_bare_ok, notify_bare_error, begin_ok, begin_error, begin_alone, savepoint_ok, savepoint_error, savepoint_alone,
                      then, success, error, listen_error, unlisten_error, unlisten_all_error>;
-// These copied a name there, whatever its type (`cb = std::forward<CB_SUCCESS>(on_success)` in the closure that
-// records the subscription): they keep that copy, and the clauses of kept_callable_t are not for them.
+// Subscription success callbacks already copied every name in 3.3.0.
 using every_door_that_copied = ::testing::Types<listen_ok, unlisten_ok, unlisten_all_ok>;
 using every_door =
     ::testing::Types<execute_ok, execute_rows, execute_error, execute_rows_error, execute_alone, prepare_ok, prepare_error, prepare_alone,
@@ -913,14 +948,12 @@ TYPED_TEST(CallbackStatement, GivenThroughStdRefSharesTheCallersObject) {
     EXPECT_EQ(counts.alive, 1);
 }
 
-// What compiled against 3.3.0 compiles, and keeps the reference it kept. (On a function that copied, such a name did
-// not compile, and does not: no case can hold a refusal made inside a closure's capture.)
-TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCannotBeCopiedIsKeptByReference) {
+TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCannotBeCopiedIsSharedThroughStdRef) {
     typename TypeParam::template callable<Pinned> pinned;
     {
         Prepared prepared;
         Root     root(prepared.storage);
-        TypeParam::submit(root, pinned);
+        TypeParam::submit(root, std::ref(pinned));
         answer_head(root, TypeParam::ok);
     }
     EXPECT_EQ(pinned.calls, 1);
@@ -931,7 +964,7 @@ TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCannotBeCopiedIsKeptByReferen
     {
         Prepared prepared;
         Root     root(prepared.storage);
-        TypeParam::submit(root, named);
+        TypeParam::submit(root, std::ref(named));
         EXPECT_EQ(counts.moves, 0) << "a name is never moved from";
         answer_head(root, TypeParam::ok);
     }
@@ -939,8 +972,8 @@ TYPED_TEST(CallbackStatementThatBorrowed, ANameThatCannotBeCopiedIsKeptByReferen
 }
 
 // A reference to a base class names an object of another: a copy made through it would be the base alone, and the
-// base's operator would answer, silently. It is kept by reference, as through 3.3.0.
-TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByNameIsAnsweredByTheDerivedClass) {
+// base's operator would answer, silently. std::ref preserves virtual dispatch.
+TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByStdRefIsAnsweredByTheDerivedClass) {
     using Given  = typename TypeParam::template callable<Derived>;
     using AsBase = typename TypeParam::template callable<Base>;
     Answers answers;
@@ -949,7 +982,7 @@ TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByNameIsAnsweredByTheDe
     {
         Prepared prepared;
         Root     root(prepared.storage);
-        TypeParam::submit(root, base);
+        TypeParam::submit(root, std::ref(base));
         EXPECT_EQ(answers.copies, 0) << "a copy made through the base class is a slice";
         answer_head(root, TypeParam::ok);
     }
@@ -957,9 +990,22 @@ TYPED_TEST(CallbackStatementThatBorrowed, ABaseClassGivenByNameIsAnsweredByTheDe
     EXPECT_EQ(answers.base, 0) << "the base class answered for the derived one";
 }
 
-// A function that copied through 3.3.0 copies still, a polymorphic class as any other: there, a callable given by name
-// whose caller's object is gone before the answer worked, and works. Kept by reference, as a function that borrowed
-// keeps a polymorphic name, it would be called after its end.
+// Each subscription owns a fresh copy even when the call changes the named success callback.
+TYPED_TEST(CallbackStatementThatCopied, ANameThatChangesIsStillCopied) {
+    std::vector<int> calls;
+    auto             counter = [&calls, n = 0](auto &&...) mutable {
+        calls.push_back(++n);
+    };
+    Prepared prepared;
+    Root     root(prepared.storage);
+    TypeParam::submit(root, counter);
+    TypeParam::submit(root, counter);
+    answer_head(root, true);
+    answer_head(root, true);
+    EXPECT_EQ(calls, (std::vector<int>{1, 1}));
+}
+
+// The subscription recorder still copies a polymorphic name, so it outlives the original.
 TYPED_TEST(CallbackStatementThatCopied, APolymorphicCallableGivenByNameIsAliveAfterTheCallersObject) {
     using Given = typename TypeParam::template callable<Derived>;
     Answers  answers;
@@ -1331,7 +1377,7 @@ TEST(CallbackStatementPaths, ACopyThatThrowsInANotificationFormIsNotARefusedChan
     EXPECT_EQ(told.calls, 4);
 }
 
-// What a 3.3.0 program can see change: a callable with state of its own, given twice by name, is two objects.
+// Give each statement its own counter explicitly, then share a single counter with std::ref.
 TEST(CallbackStatementPaths, StateOfItsOwnIsSharedThroughStdRefOnly) {
     Prepared prepared;
     Root     root(prepared.storage);
@@ -1339,8 +1385,10 @@ TEST(CallbackStatementPaths, StateOfItsOwnIsSharedThroughStdRefOnly) {
     auto     counter = [n = 0, &last](Transaction &) mutable {
         last = ++n;
     };
-    root.execute("SELECT 1", counter);
-    root.execute("SELECT 1", counter);
+    auto first  = counter;
+    auto second = counter;
+    root.execute("SELECT 1", std::move(first));
+    root.execute("SELECT 1", std::move(second));
     answer_head(root, true);
     EXPECT_EQ(last, 1);
     answer_head(root, true);

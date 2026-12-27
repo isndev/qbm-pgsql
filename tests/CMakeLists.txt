@@ -95,9 +95,18 @@ qpg_test(unit module-surface unit/misc/module-surface.cpp)
 qpg_test(unit program-names unit/misc/program-names.cpp)
 qpg_test(unit metrics unit/metrics/metrics.cpp EXTRA_LABELS metrics)
 qpg_test(unit savepoint-command-order unit/transaction/savepoint-command-order.cpp)
-# What a callback statement keeps of the callable it is given: a temporary moved in, a name copied, std::ref shared, a
-# name that cannot be copied kept by reference -- every function of the callback API, answered by hand (Huly QB-1284).
+# Every callback form, answered by hand, and the two public calls that must refuse a name whose call changes it.
 qpg_test(unit callable-ownership unit/transaction/callable-ownership.cpp)
+foreach (call IN ITEMS execute with-transaction)
+    qb_add_build_contract(MODULE qbm-pgsql NAME ${call}-name-that-changes
+            SOURCE unit/build-contracts/owned-callable/${call}.cpp
+            LINK qbm-pgsql CONTROL_DEFINITION QB_CONTRACT_CONTROL
+            MESSAGE "a call may change this one, the copy and not your object: give std::ref.name.")
+endforeach ()
+qb_add_build_contract(MODULE qbm-pgsql NAME execute-no-copy
+        SOURCE unit/build-contracts/owned-callable/execute-no-copy.cpp
+        LINK qbm-pgsql CONTROL_DEFINITION QB_CONTRACT_CONTROL
+        MESSAGE "this one does not copy: give std::move.name. to hand it over, or std::ref.name.")
 
 # Each deliberately invalid execute form is compiled by CTest in the module's normal
 # build context. A failure only counts when the intended callback diagnostic appears.

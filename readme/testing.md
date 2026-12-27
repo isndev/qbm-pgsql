@@ -22,10 +22,9 @@ govern how you run them:
   on at its own root `CMakeLists.txt:38` — named in prose rather than as a `src:` citation, because a
   bare `CMakeLists.txt` token resolves against THIS module and would silently range-check
   `qbm/pgsql/CMakeLists.txt` instead — so a default build already produces the binaries.
-- **Integration suites need a live server.** Unit suites and two compile-negative callback checks have no socket, and
-  the system suites run with no daemon; the integration suites connect to
-  PostgreSQL; each gates its fixture on a successful connect and calls `GTEST_SKIP()` when the server is unreachable, so
-  on a machine with no database a suite of which no case ran reads Skipped, by its exit code, rather than failing.
+- **Integration suites need a live server.** Unit suites and the five callback compile checks use no sockets.
+  System suites run without a daemon. Integration fixtures call `GTEST_SKIP()` when PostgreSQL is unreachable.
+  CTest reports the suite as skipped when no case ran.
 
 ## Concepts
 
@@ -36,7 +35,7 @@ daemon (a connect-to-dead-host timeout), and `integration/` needs a live server.
 
 | Tier        | Suites                                                                                                                                                                                                                                                                              | Server required |
 |-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------|
-| Unit        | `unserializer-primitives`, `typeconverter-codecs`, `result-format-routing`, `param-serializer-encode`, `typeconverter-{scalar,numeric,temporal,array,json,adversarial}`, `datastructures`, `oid-stream`, `protocol-message-codec`, `identifier-quoting`, `dsn-parse`, `scram-and-cancel`, `prepared-storage-lru`, `prepared-storage-stale`, `module-surface`, `metrics`, `savepoint-command-order`, `callable-ownership`, `program-names` (a program's own `detail`, `internal` and `impl` beside the module's), `begin-text-alloc-failure` (where the test can refuse memory), and two `invalid-{simple,prepared}-execute-callback` compile-negative checks | No |
+| Unit        | `unserializer-primitives`, `typeconverter-codecs`, `result-format-routing`, `param-serializer-encode`, `typeconverter-{scalar,numeric,temporal,array,json,adversarial}`, `datastructures`, `oid-stream`, `protocol-message-codec`, `identifier-quoting`, `dsn-parse`, `scram-and-cancel`, `prepared-storage-lru`, `prepared-storage-stale`, `module-surface`, `metrics`, `savepoint-command-order`, `callable-ownership`, `program-names` (a program's own `detail`, `internal` and `impl` beside the module's), `begin-text-alloc-failure` (where the test can refuse memory), two `invalid-{simple,prepared}-execute-callback` compile-negative checks, and the `execute-name-that-changes`, `execute-no-copy` and `with-transaction-name-that-changes` build contracts | No |
 | System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `auth-exchange` (the authentication against scripted servers: every order their messages may come in, and one that verifies), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts, `unit-body-ownership` (a unit of work kept and awaited later owns its body, on a root answered by hand), `startup-error` (what a session's end, a refusal and an attempt that fails are told as, on scripted servers), `unsendable-text` (a text that holds a null byte), `callback-owns-connection` (a callback that holds the last reference to its connection), `queued-wake-teardown` (a coroutine destroyed at each step of a query or of a `connect()`), `client-static-exit` (a client of static storage at the program's end), `connect-alloc-failure` and `scram-alloc-failure` (each allocation refused in turn); none needs a daemon | No |
 | Integration | `connection-lifecycle`, `queries`, `inline-query`, `prepared-statements`, `transaction-basic`, `transaction-advanced`, `datatypes-roundtrip`, `wire-formats`, `listen-notify`, `coro-api`, `copy-owner`, `await-in-actors` (an `await()` in one or two actors on a core), `errors-sqlstate`, `database-api-extra`, `param-roundtrip`, `resilience`, `reconnect-contract`, `lifecycle-in-query-callback`, and `connection-ssl` (TLS only) | Yes |
 
@@ -44,7 +43,7 @@ The unit suites exercise wire-format encoding and decoding, parameter serializat
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
 handshake, prepared statements, transactions, type round-trips, and asynchronous NOTIFY delivery against a server.
 
-<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-119,121-241 -->
+<!-- src: qbm/pgsql/tests/CMakeLists.txt:60-128,130-250 -->
 
 ### How a missing server is handled
 
@@ -118,7 +117,7 @@ accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` f
 
 The TLS suites are conditional: `tls-warning-race` and `auth-exchange` have `REQUIRES ssl`, and `connection-ssl`
 is registered inside `if (QB_HAS_SSL)` with the same gate. They need what exists only with OpenSSL: the
-`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:125,187,239-240 -->).
+`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:134,196,248-249 -->).
 
 ## Configuring the server
 

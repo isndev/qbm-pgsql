@@ -338,7 +338,7 @@ stays valid after the transaction's transient buffers are reused.
 
 ## The callback transaction block: `begin` / `End`
 
-<!-- src: src/qbm/pgsql/commands.h:1237-1261, src/qbm/pgsql/commands.h:73-241 -->
+<!-- src: src/qbm/pgsql/commands.h:1263-1289, src/qbm/pgsql/commands.h:66-236 -->
 
 `begin` does **not** take a `commit` callback. It pushes a `Begin` command, which itself queues an `End` command:
 
@@ -359,7 +359,7 @@ path.
 
 **Error routing.** A failed `BeginQuery` routes to the `on_error` you passed to `begin`; commit/rollback failures route
 to the same `End` error callback. If your `on_success` body **throws**, `Begin` catches it, marks the block failed, and
-forwards a `qb::pg::error::client_error` carrying `what()` to `End`'s error callback (`src/qbm/pgsql/commands.h:194-207`).
+forwards a `qb::pg::error::client_error` carrying `what()` to `End`'s error callback (`src/qbm/pgsql/commands.h:189-202`).
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -382,19 +382,22 @@ void run(qb::pg::tcp::database& db) {
 
 A two-argument `begin(on_success, mode)` overload exists; it installs an empty error callback.
 
-`begin`, `savepoint`, `then`, `success` and `error` own their callbacks as every callback statement does (Huly
-QB-1284): a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's
-object may be gone before the answer --, with the type the name has, const included: a const name is called as a const
-object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares the
-caller's object instead: it must then live until the last call. A named callable is kept by reference when its type
-cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that is not final (a copy
-could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by the type it is named
-with, as in 3.3.0: `std::move` of a reference to a base class moves the base alone.
-<!-- src: src/qbm/pgsql/commands.h:47-62 -->
+The same rule applies to `begin`, `savepoint`, `then`, `success` and `error`.
+
+The statement owns its callback until it has been called: a temporary is moved in, one given by name is copied, and
+`std::ref(callback)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same
+callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a
+type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not
+const; `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
+
+A const name is called as const. A function given by name stays a function reference. If the copy throws, the call
+propagates the exception and queues nothing. As in 3.3.0, moving a base reference into a statement takes only the
+base.
+<!-- src: src/qbm/pgsql/commands.h:48-55,1219-1230 -->
 
 ### `then` / `success` / `error` chaining
 
-<!-- src: src/qbm/pgsql/transaction.h:1257-1285, src/qbm/pgsql/commands.h:690-721,895-937 -->
+<!-- src: src/qbm/pgsql/transaction.h:1257-1285, src/qbm/pgsql/commands.h:693-725,899-942 -->
 
 - `then(cb)` and `success(cb)` (aliases) push a `Then` command. When it is popped, if the parent's result is still
   success, `cb(*parent())` runs with the same `Transaction&` you chained from.
@@ -403,7 +406,7 @@ with, as in 3.3.0: `std::move` of a reference to a base class moves the base alo
 - An exception from `then(cb)` becomes a client error on that chain. A following `error(cb)` sees it, and `await()`
   reports failure even when the chain is attached directly to `database`. SQL completed before the callback is not
   undone merely because the callback threw.
-<!-- src: src/qbm/pgsql/commands.h:709-720, src/qbm/pgsql/transaction.cpp:146-156 -->
+<!-- src: src/qbm/pgsql/commands.h:713-724, src/qbm/pgsql/transaction.cpp:146-156 -->
 
 These lambdas execute **when the command is popped during queue draining**, in FIFO order relative to the other
 sub-commands — not inline after the C++ statement. Where you chain matters:
@@ -423,7 +426,7 @@ failed statement is the handshake's (Huly QB-1283).
 
 ## The coroutine transaction block
 
-<!-- src: src/qbm/pgsql/commands.h:1938-2016, tests/integration/api/coro-api.cpp:252-276 -->
+<!-- src: src/qbm/pgsql/commands.h:1983-2061, tests/integration/api/coro-api.cpp:252-276 -->
 
 The coroutine path is imperative: `begin` / `execute` / `commit` (or `rollback`) are explicit, and you branch on `ok()`.
 
@@ -509,24 +512,28 @@ stream out is told its loss itself (Huly QB-1283).
 
 ### `with_transaction` (coroutine sugar)
 
-<!-- src: src/qbm/pgsql/with_transaction.h:270-336, tests/integration/api/coro-api.cpp:317-354 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:271-337, tests/integration/api/coro-api.cpp:317-354 -->
 
 `qb::pg::with_transaction(db, body)` wraps the begin → body → commit/rollback dance. It runs `BEGIN`, awaits your
 `body(tr)` (which must return `qb::io::async::task<T>`), then `COMMIT`. It sends `ROLLBACK` when the body throws, when
 one of its statements failed the block, and after a `BEGIN` or a `COMMIT` that failed only if the server left the block
 open. It then returns a failed `Reply<T>`, or rethrows what the body threw, `qb::pg::transaction_abort` apart.
 
-The unit is lazy -- nothing of it runs before it is awaited -- and it owns its body (Huly QB-1284), so a unit kept
-(`auto unit = qb::pg::with_transaction(db, body);`) and awaited later is as safe as one awaited in its own expression.
-A callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may
-be gone before the unit runs. The copy and the move are made by the call that makes the unit, which throws what they
-throw. `std::ref` shares the caller's object instead. Kept by reference, as in 3.3.0, by name or as a temporary: a body
-the coroutine frame cannot take by value (a copy or a move that is `explicit` or deleted, a const object that only
-moves, a type that copies and does not move), one whose class is polymorphic and not final (a copy could slice it), one
-aligned past a cache line, and a function. A body kept by reference, and whatever it reads, lives until the unit has
-ended -- completed or destroyed --, not until its last call: await such a unit in its own expression, or keep its body
-alive. An owned body runs as the unit's own copy: a view it returns into itself ends with the unit.
-<!-- src: src/qbm/pgsql/with_transaction.h:338-388,448-464 -->
+The unit is lazy. You can save `auto unit = qb::pg::with_transaction(db, body);` and await it later.
+
+The unit owns its body until the unit has ended: a temporary is moved in, one given by name is copied, and
+`std::ref(callback)` shares yours, to be kept alive until the unit has ended. A name whose copy may not be the same
+callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a
+type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is not
+const; `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares itself.
+
+`with_transaction` also refuses a body its coroutine frame cannot align, copy or move. Name it and give
+`std::ref(name)`. Even a moved polymorphic class that is not `final` or a moved CRTP base is refused because moving
+through a base reference would take only the base. Share the object or pass the complete final class. A function given
+by name stays a function reference. The call that makes the unit propagates exceptions from the copy or move. Keep a
+shared body and what it reads alive until the unit completes or is destroyed. A view into an owned body expires with
+the unit.
+<!-- src: src/qbm/pgsql/with_transaction.h:339-397,455-469 -->
 
 To abort a block from a statement failure without a noisy throw, raise `transaction_abort{reply.error()}` — the scope
 rolls back and you get a failed `Reply` instead of an attempted `COMMIT` on an aborted transaction:
@@ -590,13 +597,13 @@ it has no effect on autocommit statements run outside a block.
 > transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
-<!-- src: src/qbm/pgsql/with_transaction.h:273-280,290-292, src/qbm/pgsql/transaction.h:538-541 -->
+<!-- src: src/qbm/pgsql/with_transaction.h:274-281,291-293, src/qbm/pgsql/transaction.h:538-541 -->
 
 ---
 
 ## Savepoints
 
-<!-- src: src/qbm/pgsql/commands.h:1280-1301, src/qbm/pgsql/commands.h:2010-2036, src/qbm/pgsql/commands.h:252-523 -->
+<!-- src: src/qbm/pgsql/commands.h:1308-1331, src/qbm/pgsql/commands.h:2055-2081, src/qbm/pgsql/commands.h:247-520 -->
 
 **Callback — open a savepoint sub-block:**
 
@@ -619,7 +626,7 @@ roll back to it, or release it aborts the outer block. The `name` is **quoted as
 identifier** (double-quoted, embedded `"` doubled, matching libpq's `PQescapeIdentifier`) before it enters the
 simple-query string — on **both** the callback (`SavePointQuery` / `EndSavePointQuery`) and coroutine paths — so a name
 can never inject a second statement.
-<!-- src: src/qbm/pgsql/commands.h:362-399,487-513, src/qbm/pgsql/transaction.cpp:158-173, src/qbm/pgsql/queries.h:746-763,805-808,846-849,887-890, src/qbm/pgsql/queries.cpp:229-237 -->
+<!-- src: src/qbm/pgsql/commands.h:358-395,484-510, src/qbm/pgsql/transaction.cpp:158-173, src/qbm/pgsql/queries.h:749-766,808-811,849-852,890-893, src/qbm/pgsql/queries.cpp:229-237 -->
 
 **Coroutine — explicit control:**
 
@@ -634,8 +641,8 @@ else
 
 **Name validation.** The coroutine `savepoint`, `release_savepoint`, and `rollback_savepoint` reject names that are
 empty, longer than 63 characters, or contain anything other than alphanumerics and underscore
-(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1732-1741`). An invalid name returns a
-pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2010-2036`).
+(`pg_savepoint_name_ok`, `src/qbm/pgsql/commands.h:1774-1783`). An invalid name returns a
+pre-failed awaiter carrying `qb::pg::error::client_error` — no SQL is sent (`src/qbm/pgsql/commands.h:2055-2081`).
 This pre-check is defense-in-depth on top of the identifier quoting above: even the callback path, which does *not*
 pre-validate, cannot be made to inject SQL because the name is always quoted into a single literal identifier.
 
@@ -688,7 +695,7 @@ objects.
 
 ## Statement timeout
 
-<!-- src: src/qbm/pgsql/transaction.h:1230-1255, src/qbm/pgsql/commands.h:1723-1731, src/qbm/pgsql/queries.h:622-655 -->
+<!-- src: src/qbm/pgsql/transaction.h:1230-1255, src/qbm/pgsql/commands.h:1765-1773, src/qbm/pgsql/queries.h:625-658 -->
 
 `set_timeout(qb::duration)` arms a PostgreSQL `statement_timeout` for the **next** `BEGIN` on this connection. The
 following `begin()` (callback *or* coroutine) appends `; SET LOCAL statement_timeout = N` to the same simple-query
@@ -736,7 +743,7 @@ The bound counts bytes: 7,999 bytes are accepted, 8,000 are rejected. The local 
 `code == "00000"` and does not publish a notification or make the connection unusable. A payload or a channel that holds
 a null byte is refused the same way, by its name and the byte's place; so is the channel of a `listen` or an `unlisten`.
 The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`.
-<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1634-1652,2069-2071 -->
+<!-- src: src/qbm/pgsql/pg_notify_sql.cpp:92-108; src/qbm/pgsql/error.cpp:145-156; src/qbm/pgsql/commands.h:1676-1694,2114-2116 -->
 
 ```cpp
 // Callback

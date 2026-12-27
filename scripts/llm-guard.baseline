@@ -13,3 +13,7 @@
 # The public qb-io pump named by the module guide lives in qb, not qbm-pgsql. The root guard
 # resolves it against the qb source; this standalone module guard records that boundary.
 llm/qbm-pgsql.llm.md	symbol:run_once	qb::io::async::run_once is defined in qb/src/qb/io/async/listener.h:2412; qbm-pgsql only calls it.
+
+# Both guides show the standard library wrapper used to share a callback.
+llm/qbm-pgsql.llm.api.md	symbol:ref	std::ref is declared in <functional> by the C++ standard library.
+llm/qbm-pgsql.llm.md	symbol:ref	std::ref is declared in <functional> by the C++ standard library.

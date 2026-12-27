@@ -215,7 +215,7 @@ struct tcp {
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.
       The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`
       (`src/qbm/pgsql/transaction.h:1015-1027`, `src/qbm/pgsql/pg_notify_sql.cpp:92-108`,
-      `src/qbm/pgsql/error.cpp:145-156`, `src/qbm/pgsql/commands.h:1634-1652,2069-2071`).
+      `src/qbm/pgsql/error.cpp:145-156`, `src/qbm/pgsql/commands.h:1676-1694,2114-2116`).
     - `savepoint(...)`: Creates a savepoint within a transaction. A handled child failure rolls back to and releases it, then the outer block continues; failed creation or cleanup aborts the outer block. The savepoint error callback runs once after cleanup, including when its success callback throws.
     - `then(...)`: Chains an operation to be executed if the previous one succeeds. A thrown callback becomes a client error visible to `error(...)` and `await()`; completed SQL is not undone.
     - `error(...)`: Registers an error handler for the preceding operation(s).
@@ -363,14 +363,32 @@ namespace qb::pg {
 } // namespace qb::pg
 ```
 **Key Fluent API Callbacks:**
-- `on_success` for `begin`, `savepoint`, `prepare`, `execute` (simple query without results): `void(qb::pg::transaction& tr)`
+- `on_success` for `begin`, `savepoint`, `execute` (simple query without results): `void(qb::pg::transaction& tr)`
 - `on_success` for `execute` (query with results): `void(qb::pg::transaction& tr, qb::pg::results results)`
 - Any other `execute` success signature fails compilation for both simple and prepared statements.
 - `on_success` for `prepare`: `void(qb::pg::transaction& tr, const qb::pg::detail::PreparedQuery& prepared_query_details)`
 - `on_error` for all operations: `void(const qb::pg::error::db_error& err)`
 - `then`/`success`: `void(qb::pg::transaction& tr)`
 - `error` (error handler attachment): `void(const qb::pg::error::db_error& err)`
-- Ownership, every callback above: a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone before the answer --, with the type the name has, const included: a const name is called as a const object. The copy is made by the call, which throws what the copy throws and queues nothing. `std::ref` shares the caller's object instead: it must then live until the last call. A named callable is kept by reference when its type cannot be built from the name -- no usable copy; a function --, or is a polymorphic class that is not final (a copy could slice it): keep it alive until its last call, or move it in. A callable moved in is taken by the type it is named with, as in 3.3.0: `std::move` of a reference to a base class moves the base alone. The body of `qb::pg::with_transaction`: a callable given as a temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone before the unit runs. The copy and the move are made by the call that makes the unit, which throws what they throw. `std::ref` shares the caller's object instead. Kept by reference, as in 3.3.0, by name or as a temporary: a body the coroutine frame cannot take by value (a copy or a move that is `explicit` or deleted, a const object that only moves, a type that copies and does not move), one whose class is polymorphic and not final (a copy could slice it), one aligned past a cache line, and a function. A body kept by reference, and whatever it reads, lives until the unit has ended -- completed or destroyed --, not until its last call: await such a unit in its own expression, or keep its body alive. An owned body runs as the unit's own copy: a view it returns into itself ends with the unit. The success callback of `listen`, `unlisten` and `unlisten_all` is outside these two cases, as in 3.3.0, which already copied it: given by name it is always copied, as the type named without its const, and one that cannot be copied does not compile -- move it in. A callable may own the last reference to its connection: it ends once the connection's own calls on the stack are over -- in the same loop pass when told from the loop, after the pass's other handlers, before what `async::defer` queued and before an `await()` made outside every callback returns; as the last step of the call when told inside one of the program's (`disconnect()`, a refused `execute()`, a setter of a hook), after which nothing of the connection may be read --, at once when its type is trivially destructible. (Huly QB-1351)
+- The statement owns its callback until it has been called: a temporary is moved in, one given by name is copied, and
+  `std::ref(callback)` shares yours, to be kept alive until it has been called. A name whose copy may not be the same
+  callable does not compile, and the message says what to write. `std::move(callback)` or `std::ref(callback)` for a
+  type that does not copy, a `std::function`, a `mutable` lambda with a capture or an object whose call operator is
+  not const; `std::ref(callback)` for a polymorphic class that is not `final`, a CRTP base or a class that shares
+  itself.
+- A const name is called as const. A function given by name stays a function reference. If the copy throws, the call
+  propagates the exception and queues nothing. As in 3.3.0, moving a base reference into a statement takes only the
+  base.
+- As in 3.3.0, `listen`, `unlisten` and `unlisten_all` always copy a named success callback as `std::decay_t`, without
+  its const qualification. Move a success callback that cannot be copied or share it with `std::ref(callback)`. Their
+  error callbacks follow the rule for `execute`.
+- `qb::pg::with_transaction` owns its body by the same rule until the unit has ended. `with_transaction` also refuses
+  a body its coroutine frame cannot align, copy or move. Name it and give `std::ref(name)`. Even a moved polymorphic
+  class that is not `final` or a moved CRTP base is refused because moving through a base reference would take only
+  the base. Share the object or pass the complete final class. A function given by name stays a function reference.
+  The call that makes the unit propagates exceptions from the copy or move. Keep a shared body and what it reads alive
+  until the unit completes or is destroyed. A view into an owned body expires with the unit.
+- A callable may own the last reference to its connection: it ends once the connection's own calls on the stack are over -- in the same loop pass when told from the loop, after the pass's other handlers, before what `async::defer` queued and before an `await()` made outside every callback returns; as the last step of the call when told inside one of the program's (`disconnect()`, a refused `execute()`, a setter of a hook), after which nothing of the connection may be read --, at once when its type is trivially destructible. (Huly QB-1351)
 
 ## Connection Handling
 
@@ -487,7 +505,7 @@ namespace qb::pg {
   Copies rebuild their own LRU iterators; self-move assignment preserves the cache. A move (construction or assignment) carries the entries, their marks and the pending Closes; the moved-from storage is left as `clear()` leaves it (no entry, no pending Close, no mark counted). `get()` promotes recency even on a const storage object.
   Every eviction of a named statement queues its server-side Close: `make_room_for(name)` runs as a Parse is written (so the Close rides in that message), `set_max_size()` evicts down to the new bound at once, and the next Parse or Bind drains the queue (`has_pending_close()` / `take_pending_close()`, prefixed by `close_evicted_statements_before`). That message is made first and the cache changed last: one that throws evicts nothing and loses no Close; `evicts_for(name)` and `pending_close()` say what it closes. `clear()` drops the queue with the cache. `hits()` / `misses()` count named executions found / refused at dispatch (`lookup_for_execute`); the unnamed `""` slot is not counted. (Huly QB-207) `mark_stale(name)` records a statement whose cached plan the server reported stale, `has_stale()` is the one test an execution pays, `is_stale(name)` decides that its execution re-prepares first, and `refresh(name, description)` stores the re-preparation's columns and clears the mark; an eviction or `clear()` drops the mark with the entry. (Huly QB-114)
   ```cpp
-  class PreparedStorage {      // queries.h:89 — `PreparedQueryStorage` is the ALIAS (queries.h:358)
+  class PreparedStorage {      // queries.h:90 — `PreparedQueryStorage` is the ALIAS (queries.h:359)
   public:
       bool has(std::string_view name) const;
       const PreparedQuery& push(PreparedQuery &&query);

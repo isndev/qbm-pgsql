@@ -22,6 +22,7 @@
 
 #include <qb/io/async/coroutine.h>
 #include <qb/utility/compat.h>
+#include <qb/utility/owned_callable.h>
 
 #include "./commands.h" // pg_not_connected_error(), begin_watched(), block_owner, sync_point(), resumed_error()
 #include "./common.h"
@@ -335,56 +336,64 @@ with_transaction_impl(Transaction &tr, F &&f, transaction_mode mode) {
     co_return ::qb::pg::detail::unit_answer<T>(owner.alive, failure, value);
 }
 
-/**
- * @brief Whether a coroutine's frame can own a body given as `F`: the two initialisations a frame performs, no other test.
- * @details A coroutine owns what it takes by value, in two steps: its parameter is copy-initialised from the argument,
- *          then the frame's own copy is built from that parameter, as an rvalue. A copy or a move that is `explicit`, a
- *          const object that only moves, a type that copies and does not move fail one of the two: no frame owns such
- *          a body. The parameter is declared without `const` -- no part of a function's type, and a const parameter enters its
- *          frame by a second copy under clang and g++ --: the body is called with the qualification it was given in
- *          all the same (with_transaction_owned). And one thing no initialisation tells: an rvalue of a polymorphic
- *          class that is not final may be `std::move` of a reference to a base -- built by the type it is named with,
- *          it would be the base alone, and the base's body would run. A callback statement takes such an rvalue by
- *          that type, as through 3.3.0; a unit kept the reference through 3.3.0, and keeps it. And one thing a frame
- *          cannot give: a place aligned past what its allocator guarantees (CoroutineFrameAllocator::kAlign, a cache
- *          line) -- the frame of a `task` is laid out from the address the pool returns, and an object aligned past
- *          it would sit where its type forbids.
- */
-template <typename F, bool = std::is_reference_v<kept_callable_t<F>>>
-inline constexpr bool frame_can_own_v = false; // what a callback statement keeps by reference, a frame keeps by reference
+/// A body given as const is called as const. The parameter itself has no const so it can move into the frame.
+/// A function given by name stays a function reference.
 template <typename F>
-inline constexpr bool frame_can_own_v<F, false> =
-    !(std::is_polymorphic_v<std::remove_cvref_t<F>> && !std::is_final_v<std::remove_cvref_t<F>>)
-    && alignof(std::remove_cvref_t<F>) <= ::qb::io::async::detail::CoroutineFrameAllocator::kAlign
-    && std::is_convertible_v<F, std::remove_cv_t<kept_callable_t<F>>>
-    && std::is_constructible_v<std::remove_cv_t<kept_callable_t<F>>, std::remove_cv_t<kept_callable_t<F>>>;
+using frame_body_t = std::remove_cv_t<qb::detail::owned_callable_t<F>>;
 
-/**
- * @brief What a unit's frame keeps of its body: what a callback statement keeps (kept_callable_t), where a frame can own it.
- * @details A body no frame can own (frame_can_own_v) stays the reference it was through 3.3.0, a temporary included, so
- *          that what compiled compiles: such a unit is awaited in its own expression, or its body kept alive until the
- *          unit has ended.
- */
+enum class body_refusal { none, name, polymorphic, crtp, alignment, construction };
+
+/// Check the name first so that a refused name gets only the framework's diagnostic. A moved base would lose
+/// the derived part too. The frame allocator guarantees kAlign and the coroutine performs two initialisations.
+/// Its parameter is copy-initialised from to_own and the frame constructs its body from that parameter as an rvalue.
 template <typename F>
-using kept_body_t = std::conditional_t<frame_can_own_v<F>, std::remove_cv_t<kept_callable_t<F>>, F &&>;
+consteval body_refusal
+refusal_of_body() {
+    using Body = frame_body_t<F>;
+    if constexpr (!qb::detail::ownable_callable<F, Transaction &>)
+        return body_refusal::name;
+    else if constexpr (std::is_reference_v<Body> || qb::detail::is_reference_wrapper<Body>)
+        return body_refusal::none;
+    else if constexpr (!std::is_lvalue_reference_v<F> && !qb::detail::names_its_own_class<Body>)
+        return body_refusal::polymorphic;
+    else if constexpr (!std::is_lvalue_reference_v<F> && qb::detail::is_crtp_base<Body>)
+        return body_refusal::crtp;
+    else if constexpr (alignof(Body) > qb::io::async::detail::CoroutineFrameAllocator::kAlign)
+        return body_refusal::alignment;
+    else if constexpr (!std::is_convertible_v<decltype(qb::detail::to_own<F>(std::declval<F &>())), Body>
+                       || !std::is_constructible_v<Body, Body>)
+        return body_refusal::construction;
+    else
+        return body_refusal::none;
+}
 
-/**
- * @brief The unit its caller holds: the frame that owns the body (Huly QB-1284).
- * @details A unit is lazy -- nothing of it runs before it is awaited --, and `auto unit = with_transaction(db, [..] {..});`
- *          awaited a statement later is as legal as a unit awaited in its own expression. So this frame keeps the body as
- *          every function that calls a callable later keeps it (kept_body_t): a temporary moved in, a name copied, by
- *          reference what no frame can own (frame_can_own_v). Through 3.3.0 it kept a reference to all of them, and a
- *          temporary ends with its expression. The cost against 3.3.0: the body moved twice for a temporary -- into this
- *          parameter, then into the frame --, copied then moved for a name, when the unit is made, where a copy that
- *          throws is thrown; no frame more. A body that is itself a coroutine reads its captures out of the object it
- *          was called on: that object is this frame's parameter, destroyed after the awaited unit and, inside it, the
- *          body's own frame. The body is called as it was given, as through 3.3.0: an lvalue for a name, an rvalue for
- *          a temporary, a const object where it was const -- the frame's copy carries none, std::forward gives it back.
- */
+/// The lazy unit owns its body before it can suspend. A temporary moves into the parameter and then into
+/// the frame. A name costs one copy and one move. The frame outlives the body's coroutine, which can read
+/// the body's captures on each resumption. Forwarding restores the original qualification and value category.
 template <typename T, typename F>
 qb::io::async::task<::qb::pg::Reply<T>>
-with_transaction_owned(Transaction &tr, kept_body_t<F> body, transaction_mode mode) {
+with_transaction_owned(Transaction &tr, frame_body_t<F> body, transaction_mode mode) {
     co_return co_await ::qb::pg::detail::with_transaction_impl<T>(tr, std::forward<F>(body), mode);
+}
+
+/// Only instantiate the coroutine for a body it can take. Otherwise a failed initialisation would hide the remedy.
+template <typename F>
+qb::io::async::task<::qb::pg::Reply<pg_with_transaction_value_t<F>>>
+make_unit(Transaction &tr, F &&f, transaction_mode mode) {
+    constexpr auto refusal = refusal_of_body<F>();
+    static_assert(qb::detail::owns_callable<F, Transaction &>::value);
+    static_assert(refusal != body_refusal::polymorphic,
+                  "with_transaction cannot move a polymorphic body that is not final through a possible base reference. "
+                  "Name it and give std::ref(name), keeping it alive until the unit has ended, or declare the class final");
+    static_assert(refusal != body_refusal::crtp,
+                  "with_transaction cannot move a CRTP base without losing the derived object. "
+                  "Name it and give std::ref(name), keeping it alive until the unit has ended, or pass the final derived class");
+    static_assert(refusal != body_refusal::alignment, "with_transaction cannot align this body in its coroutine frame. "
+                                                      "Give std::ref(name) and keep the object alive until the unit has ended");
+    static_assert(refusal != body_refusal::construction, "with_transaction cannot copy or move this body into its coroutine frame. "
+                                                         "Give std::ref(name) and keep the object alive until the unit has ended");
+    if constexpr (refusal == body_refusal::none)
+        return ::qb::pg::detail::with_transaction_owned<pg_with_transaction_value_t<F>, F>(tr, qb::detail::to_own<F>(f), mode);
 }
 
 #undef QBM_PGSQL_OUT_OF_FRAME
@@ -432,24 +441,21 @@ namespace qb::pg {
  *           answer or the session's end had handed to the scheduler before it: that one touches nothing of the
  *           connection and answers the refusal -- or, its COMMIT in flight when the session ended, that its outcome
  *           is unknown; its COMMIT answered, that answer.
- * @param f Callable such that `f(tr)` returns `qb::io::async::task<T>` (or `task<void>`). The unit owns it, so that a
- *          unit kept and awaited later is as safe as one awaited in its own expression. A callable given as a
- *          temporary or by `std::move` is moved in; one given by name is copied -- the caller's object may be gone
- *          before the unit runs. The copy and the move are made by the call that makes the unit, which throws what
- *          they throw. `std::ref` shares the caller's object instead. Kept by reference, as in 3.3.0, by name or as a
- *          temporary: a body the coroutine frame cannot take by value (a copy or a move that is `explicit` or deleted,
- *          a const object that only moves, a type that copies and does not move), one whose class is polymorphic and
- *          not final (a copy could slice it), one aligned past a cache line, and a function. A body kept by reference,
- *          and whatever it reads, lives until the unit has ended -- completed or destroyed --, not until its last
- *          call: await such a unit in its own expression, or keep its body alive. An owned body runs as the unit's own
- *          copy: a view it returns into itself ends with the unit. A body that is a coroutine lambda reads its
- *          captures out of the object it runs as, at each resumption.
+ * @param f A callable returning `qb::io::async::task<T>` or `task<void>` when called with `tr`. The unit owns its
+ *          body by the statement rule. A temporary is moved in and a name is copied when the unit is made.
+ *          The call propagates any exception from the copy or move. A name whose copy may not be the same
+ *          callable does not compile, and the message says what to write. Use `std::move(callback)` or
+ *          `std::ref(callback)` for a type that does not copy, a `std::function`, a `mutable` lambda with a capture
+ *          or an object whose call operator is not const. Use `std::ref(callback)` for a polymorphic class that
+ *          is not `final`, a CRTP base or a class that shares itself. The unit also refuses a moved polymorphic
+ *          class that is not `final`, a moved CRTP base and a body its frame cannot align, copy or move.
+ *          Keep a shared body and what it reads alive until the unit has ended. A view into an owned body
+ *          expires with the unit.
  */
 template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, F &&f) {
-    using T = detail::pg_with_transaction_value_t<F>;
-    return detail::with_transaction_owned<T, F>(tr, std::forward<F>(f), transaction_mode{});
+    return detail::make_unit(tr, std::forward<F>(f), transaction_mode{});
 }
 
 /**
@@ -459,8 +465,7 @@ with_transaction(detail::Transaction &tr, F &&f) {
 template <detail::pg_with_transaction_fn F>
 [[nodiscard]] inline qb::io::async::task<Reply<detail::pg_with_transaction_value_t<F>>>
 with_transaction(detail::Transaction &tr, transaction_mode mode, F &&f) {
-    using T = detail::pg_with_transaction_value_t<F>;
-    return detail::with_transaction_owned<T, F>(tr, std::forward<F>(f), mode);
+    return detail::make_unit(tr, std::forward<F>(f), mode);
 }
 
 } // namespace qb::pg
