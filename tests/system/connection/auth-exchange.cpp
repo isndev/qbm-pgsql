@@ -1884,7 +1884,7 @@ TEST(AuthExchange, ANegotiateProtocolVersionThatAnswersAnOptionOfThisClientIsAdm
     };
     const auto why = [](std::vector<std::vector<std::uint8_t>> const &before_ok, bool with_option = true) {
         return attempt_once(
-            [before_ok](AuthIo &io) {
+            [before_ok = before_ok](AuthIo &io) {
                 if (!read_startup_io(io))
                     return;
                 for (auto const &message : before_ok)
