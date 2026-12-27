@@ -1013,14 +1013,15 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 ### Security
 
-- **A connection string's `?ssl_verify=full` was not read by 3.3.0 (Huly QB-1283).** 3.3.0 dropped everything after the
-  `[database]` of a connection string. A `tcp::ssl::database` connected from such a string encrypted its link and did
-  not verify the server. 3.4.0 applies each parameter it knows (`channel_binding`, `require_auth`, `ssl_verify`) or
-  refuses the string and names it. On 3.3.0, set the field on the options, and connect a `tcp::ssl::database` that is
-  idle or down with them: `auto o = qb::pg::connection_options::parse(dsn); o.ssl_verify =
-  qb::pg::ssl_verify_mode::full; bool ok = co_await db.connect(o);`. Test `ok` before use. Check every connection string
-  that was written to verify the server. 3.3.0 also ignored that field on a type that makes no TLS: a `tcp::database`
-  given it connected in cleartext. 3.4.0 refuses it before any link, and names the TLS type.
+- **Each parameter of a connection string is applied, `?ssl_verify=full` among them, or the string is refused (Huly
+  QB-1283).** 3.3.0 dropped everything after the `[database]` of a connection string. A `tcp::ssl::database` connected
+  from such a string encrypted its link and did not verify the server. 3.4.0 applies each parameter it knows
+  (`channel_binding`, `require_auth`, `ssl_verify`) or refuses the string and names it. On 3.3.0, set the field on the
+  options, and connect a `tcp::ssl::database` that is idle or down with them: `auto o =
+  qb::pg::connection_options::parse(dsn); o.ssl_verify = qb::pg::ssl_verify_mode::full; bool ok = co_await
+  db.connect(o);`. Test `ok` before use. Check every connection string that was written to verify the server. 3.3.0 also
+  ignored that field on a type that makes no TLS: a `tcp::database` given it connected in cleartext. 3.4.0 refuses it
+  before any link, and names the TLS type.
 
 ## [3.3.0] - 2026-10-26
 
