@@ -228,11 +228,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   propagates as it is and no callback is called for it. The file forms of 3.3.0 report it as `Error reading SQL file`
   and call the error callback.
 
-- **PostgreSQL reads group small fragments (Huly QB-1283).** The client checks a message against the connection's limit
-  as soon as its header arrives. It then waits for 256 bytes or the complete message, whichever comes first, and copies
-  only new bytes after that. A handler can retain the message after the next read. A reset, a rejected message or a
-  disconnected session releases the partial copy. A message whose tag is not assigned is an unknown message, whatever
-  the value of the tag.
+- **A PostgreSQL message is copied once, when it is whole (Huly QB-1283, QB-1410).** The client checks a message against
+  the connection's limit as soon as its header arrives, then copies it when its last byte is there. 3.3.0 copied what
+  each read brought into a buffer that grew: a large message now takes one allocation of its size. A handler can retain
+  the message after the next read. A message whose tag is not assigned is an unknown message, whatever the value of the
+  tag.
 
 - **A message over the limit is refused at its header, with its reason (Huly QB-1330).** The limit is qb-io's
   `max_message_size()`, whatever the program's own class declares under that name, and the connection ends with

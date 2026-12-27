@@ -413,7 +413,7 @@ private:
     /// of them move all that is already written.
     void make_room(std::size_t more);
 
-    // The framer validated the header. Own the available prefix, which may be the whole frame.
+    // A frame that is here whole, its header validated by the framer: the message owns a copy of it.
     template <typename It>
     message(It first, It last)
         : payload(first, last)

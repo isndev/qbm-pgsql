@@ -378,10 +378,9 @@ limits for the complete frame, including the tag. Lowering the message limit als
 A shorter header waits for the next read. An oversized frame disconnects with `message_too_large` as soon as
 the header is complete.
 
-The pipe collects the first 256 bytes or the entire frame, whichever comes first. The framer then copies the available
-bytes into an owned message. Each later read appends only new bytes up to that frame's end. The next frame stays in the
-pipe. A declared length alone never allocates space for a missing body. Resetting the protocol discards the partial
-message.
+The pipe collects the frame. Once its last byte is there, the framer copies it into an owned message, once. The next
+frame stays in the pipe. A declared length alone never allocates space for a missing body. Resetting the protocol
+forgets the frame under way.
 
 An invalid length marks the protocol for disposal before any part of the message is copied. So does a message there is no
 memory for: the link ends, and each statement waiting is told `database disconnected`.

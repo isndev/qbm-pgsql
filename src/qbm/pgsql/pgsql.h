@@ -269,11 +269,10 @@ public:
     /**
      * @brief Calculate the size of a complete PostgreSQL message
      *
-     * The pipe retains the entire prefix until a complete frame is consumed. Decode
-     * the length once and copy only bytes received for this frame, in ranges.
-     * Never reserve a body from the wire length alone. A handler can retain its
-     * message after the pipe advances. A frame there is no memory for ends the link,
-     * as an invalid one does, and what waited is told (Huly QB-1284).
+     * The pipe retains the entire prefix until a complete frame is consumed. Decode the length once, and copy the frame
+     * once, when its last octet is here (Huly QB-1410): never reserve a body from the wire length alone. A handler can
+     * retain its message after the pipe advances. A frame there is no memory for ends the link, as an invalid one does,
+     * and what waited is told (Huly QB-1284).
      *
      * @return The frame size including the tag; zero if the frame is incomplete or invalid. A frame over the io's
      *         limit gives its size as soon as its header is here, with no message behind it: the io refuses that size.
@@ -330,23 +329,18 @@ public:
                 return refused_size;
             }
         }
-        const auto received = std::min(available, frame_size_);
+        if (available < frame_size_)
+            return 0;
         try {
-            if (!message_) {
-                // Let the pipe collect tiny fragments up to the usual initial capacity or the end of the frame.
-                if (received < frame_size_ && received < pg::detail::message::initial_capacity)
-                    return 0;
-                message_.reset(new pg::detail::message(first, first + received));
-            } else if (auto &payload = message_->payload; payload.size() < received) {
-                payload.insert(payload.end(), first + payload.size(), first + received);
-            }
+            if (!message_)
+                message_.reset(new pg::detail::message(first, first + frame_size_));
         } catch (...) {
             QB_LOG_CRIT("[pgsql] no memory for a message of " << frame_size_ << " octets; dropping connection");
             reset();
             this->not_ok();
             return 0;
         }
-        return received == frame_size_ ? frame_size_ : 0;
+        return frame_size_;
     }
 
     /**
@@ -6852,7 +6846,7 @@ public:
         const ended_callables::frame under{_ended};
         _link_ending = true;         // a loss the peer or the socket caused begins its teardown here
         _auth        = std::nullopt; // the link is gone: its exchange with it -- the observers read false
-        this->protocol()->reset();   // release the framer's partial copy before calling any teardown hook
+        this->protocol()->reset();   // the framer forgets the frame under way before any teardown hook is called
         const bool was_ready = _session_ready;
         const bool was_live  = _session_live;
         _session_ready       = false;

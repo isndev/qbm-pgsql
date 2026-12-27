@@ -437,7 +437,7 @@ TEST(ProtocolMessageFraming, ARefusedPartialFrameLeavesNoStateForTheNextStream) 
     std::memcpy(prefix.data() + 1, &network, sizeof(network));
     io.limit = length + 1;
     std::memcpy(io.in().allocate_back(prefix.size()), prefix.data(), prefix.size());
-    ASSERT_EQ(framing.getMessageSize(), 0u); // the framer owns a partial copy after 256 bytes
+    ASSERT_EQ(framing.getMessageSize(), 0u); // the framer holds the frame's length
 
     --io.limit;
     ASSERT_EQ(framing.getMessageSize(), length + 1); // qb-io refuses this reported size
@@ -464,7 +464,7 @@ TEST(ProtocolMessageFraming, AnInvalidatedHandlerDiscardsItsPartialFrame) {
     ASSERT_EQ(framing.getMessageSize(), 0u);
 
     framing.not_ok();
-    framing.onMessage(prefix.size()); // a defensive call after invalidation must release the partial copy
+    framing.onMessage(prefix.size()); // a defensive call after invalidation must forget the frame
     io.in().reset();
     constexpr std::array<char, 6> ready = {'Z', 0, 0, 0, 5, 'I'};
     std::memcpy(io.in().allocate_back(ready.size()), ready.data(), ready.size());
@@ -492,7 +492,8 @@ TEST(ProtocolMessageFraming, DatabaseDisconnectHandlerResetsItsPartialFrame) {
     EXPECT_EQ(framing->getMessageSize(), ready.size());
 }
 
-TEST(ProtocolMessageFraming, DecodesOnceAndCopiesOnlyTheNewRange) {
+// The length is decoded once, and the frame copied once, when its last octet is here (Huly QB-1410).
+TEST(ProtocolMessageFraming, DecodesOnceAndCopiesTheFrameOnceItIsWhole) {
     using protocol_message_codec_test::FramingProbeIO;
     FramingProbeIO                      io;
     qb::protocol::pgsql<FramingProbeIO> framing{io};
@@ -508,39 +509,45 @@ TEST(ProtocolMessageFraming, DecodesOnceAndCopiesOnlyTheNewRange) {
     io.in().begin()[4] = 5;
     std::memcpy(io.in().allocate_back(252), wire.data() + 5, 252);
     ASSERT_EQ(framing.getMessageSize(), 0u);
-    // The first range is now owned by the message. Re-reading it would pick up this marker.
+    // Nothing of it was copied yet: the message reads this octet as it is when the frame ends.
     io.in().begin()[5] = 'y';
     std::memcpy(io.in().allocate_back(5), wire.data() + 257, 5);
+    ASSERT_EQ(framing.getMessageSize(), wire.size());
+    // It is the message's own now.
+    io.in().begin()[5] = 'z';
     ASSERT_EQ(framing.getMessageSize(), wire.size());
     framing.onMessage(wire.size());
     ASSERT_TRUE(io.delivered);
     char first = 0;
     ASSERT_TRUE(io.delivered->read(first));
-    EXPECT_EQ(first, 'x');
+    EXPECT_EQ(first, 'y');
 }
 
-TEST(ProtocolMessageFraming, BatchesSmallFragmentsAndAllocatesOnlyForReceivedBytes) {
+TEST(ProtocolMessageFraming, AsksForNoMemoryBeforeTheFrameIsWholeThenForItsSizeOnce) {
     if (!qb::test::global_allocation::replaced)
         GTEST_SKIP() << "The sanitizer runtime owns global allocation";
     using protocol_message_codec_test::FramingProbeIO;
     FramingProbeIO                      io;
     qb::protocol::pgsql<FramingProbeIO> framing{io};
-    constexpr std::size_t               batch = 256;
-    constexpr std::array<char, batch>   wire  = {'d', 1, 0, 0, 0}; // 16 MiB announced
-    for (std::size_t i = 0; i < batch; ++i) {
-        *io.in().allocate_back(1) = wire[i];
-        largest                   = 0;
-        counting                  = true;
-        const auto size           = framing.getMessageSize();
-        counting                  = false;
+    constexpr std::size_t               block = 4096, blocks = 256;
+    std::vector<char>                   wire(block * blocks); // 1 MiB, a block at a read
+    wire[0]           = 'd';
+    const auto length = htonl(static_cast<std::uint32_t>(wire.size() - 1));
+    std::memcpy(wire.data() + 1, &length, sizeof(length));
+    for (std::size_t i = 0; i < blocks; ++i) {
+        std::memcpy(io.in().allocate_back(block), wire.data() + i * block, block);
+        largest         = 0;
+        counting        = true;
+        const auto size = framing.getMessageSize();
+        counting        = false;
         ASSERT_TRUE(framing.ok());
-        ASSERT_EQ(size, 0u);
-        if (i + 1 < batch) {
-            ASSERT_EQ(largest, 0u);
+        ASSERT_EQ(size, i + 1 < blocks ? 0u : wire.size());
+        if (i + 1 < blocks) {
+            ASSERT_EQ(largest, 0u) << "after " << i + 1 << " blocks";
         }
     }
-    EXPECT_GE(largest, batch);
-    EXPECT_LT(largest, 4 * batch);
+    EXPECT_GE(largest, wire.size());
+    EXPECT_LT(largest, wire.size() + block); // a standard library may ask for a little more, to align it
 }
 
 TEST(ProtocolMessageFraming, ReadyForQueryCompletesAcrossHeaderAndBodyFragments) {
@@ -623,7 +630,7 @@ TEST(ProtocolMessageFraming, AFragmentedBinaryMessageKeepsItsBytesAndLeavesTheNe
 
 TEST(ProtocolMessageFraming, ResetDiscardsThePartialFrameFromThePreviousStream) {
     using protocol_message_codec_test::FramingProbeIO;
-    // A cached length alone, then a prefix already copied to the owned message.
+    // The frame's length is held at each of them.
     for (const auto received : {6u, 256u, 261u}) {
         SCOPED_TRACE(received);
         FramingProbeIO                      io;
