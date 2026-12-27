@@ -352,6 +352,24 @@ TEST(ProtocolMessageFraming, CountsTheTagAgainstTheCurrentLimitFromTheFirstCompl
     }
 }
 
+// A limit smaller than the shortest frame, five octets: every frame is over it, told at its header (Huly QB-1409).
+TEST(ProtocolMessageFraming, ALimitNoFrameFitsRefusesEachAtItsHeader) {
+    using protocol_message_codec_test::LimitedIO;
+    constexpr std::array<char, 5> wire = {'c', 0, 0, 0, 4};
+    for (const auto limit : {0u, 4u}) {
+        SCOPED_TRACE(limit);
+        LimitedIO                      io;
+        qb::protocol::pgsql<LimitedIO> framing{io};
+        io.limit = limit;
+        std::memcpy(io.in().allocate_back(4), wire.data(), 4);
+        ASSERT_EQ(framing.getMessageSize(), 0u);
+        *io.in().allocate_back(1) = wire[4];
+        EXPECT_EQ(framing.getMessageSize(), wire.size());
+        EXPECT_TRUE(framing.ok()); // qb-io assigns message_too_large from the reported size
+        EXPECT_EQ(io.count, 0);
+    }
+}
+
 TEST(ProtocolMessageFraming, OversizedHeaderDisconnectsWithMessageTooLargeBeforeItsBody) {
     using namespace std::chrono_literals;
     qb::io::async::init();

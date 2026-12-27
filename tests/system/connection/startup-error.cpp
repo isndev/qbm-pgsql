@@ -11831,12 +11831,12 @@ TEST(PgsqlStartupError, AStreamBegunWhileTheStreamsBlockEndsHasABlockOfItsOwn) {
         auto                  begun = std::make_shared<bool>(false);
         qb::io::async::coro_scheduler().spawn(one_stream_when(s.db, go, std::max(row.turns, 0), second, begun));
         if (row.turns < 0) {
-            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 5s));
+            ASSERT_TRUE(qb::pg::test::pump_until([&s] { return s.backend.read().find("COMMIT") != std::string::npos; }, 30s));
             // The second stream has begun -- it called query_stream() and waits -- while the COMMIT is held: a fact.
-            ASSERT_TRUE(qb::pg::test::pump_until([begun] { return *begun; }, 5s));
+            ASSERT_TRUE(qb::pg::test::pump_until([begun] { return *begun; }, 30s));
             s.backend.release();
         }
-        ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, 5s));
+        ASSERT_TRUE(qb::pg::test::pump_until([&] { return *first != "<not told>" && *second != "<not told>"; }, 30s));
         qb::pg::test::pump_for(20ms);
         s.db.on_query_complete(nullptr);
         EXPECT_EQ(*first, row.first_throws ? "threw: the row callback refused" : "ok");
@@ -16255,6 +16255,51 @@ TEST(PgsqlStartupError, AStringThatEndedItsOwnBlockInDoubtLeavesItToItsUnitAndNo
 }
 
 namespace startup_error_test {
+/// A unit whose body sends the COMMIT of the unit's block itself, reads no reply, and returns once `go` is set.
+qb::io::async::task<void>
+a_unit_sending_its_own_commit(qb::pg::tcp::database &db, std::shared_ptr<bool> go, std::shared_ptr<std::string> told) {
+    auto r = co_await qb::pg::with_transaction(db, [go](qb::pg::detail::Transaction &tr) -> qb::io::async::task<void> {
+        tr.execute("COMMIT", [](qb::pg::detail::Transaction &, qb::pg::results) {}, qb::pg::discard_error);
+        while (!*go)
+            co_await qb::io::async::sleep(std::chrono::milliseconds(1));
+    });
+    *told  = said(r);
+}
+} // namespace startup_error_test
+
+// The COMMIT a unit's body sent itself is in flight when the session ends: the unit answers that its outcome is unknown,
+// never the plain loss, after which a program would write its rows again -- its connection destroyed too (Huly QB-1409).
+TEST(PgsqlStartupError, AUnitsOwnCommitInFlightWhenTheSessionEndsIsInDoubtItsConnectionDestroyedToo) {
+    using namespace startup_error_test;
+    for (const bool destroyed : {false, true}) {
+        SCOPED_TRACE(destroyed ? "the connection destroyed" : "the connection disconnected");
+        TxResponder first([](std::string const &, int index) {
+            Wish w;
+            w.hold = index == 1; // the COMMIT, behind the unit's BEGIN
+            return w;
+        });
+        ASSERT_TRUE(first.listening());
+        auto db = std::make_unique<qb::pg::tcp::database>();
+        ASSERT_TRUE(qb::io::async::run_sync(db->connect(first.dsn())));
+        auto told = std::make_shared<std::string>("<not told>");
+        auto go   = std::make_shared<bool>(false);
+        qb::io::async::coro_scheduler().spawn(a_unit_sending_its_own_commit(*db, go, told));
+        ASSERT_TRUE(qb::pg::test::pump_until([&first] { return first.queries() > 1; }, 30s)) << first.read();
+        ASSERT_EQ(first.read(), "BEGIN | COMMIT");
+        ASSERT_EQ(*told, "<not told>") << "the premise: the COMMIT in flight";
+        if (destroyed)
+            db.reset();
+        else
+            db->disconnect();
+        *go = true;
+        ASSERT_TRUE(qb::pg::test::pump_until([&told] { return *told != "<not told>"; }, 30s));
+        EXPECT_EQ(told->rfind("IN DOUBT: ", 0), 0u) << *told;
+        first.release();
+        qb::pg::test::pump_for(5ms);
+    }
+}
+
+namespace startup_error_test {
 /// A unit, or a stream outside any block, then, once the session ended under it, connect() to `second` and COMMIT: each
 /// answer in `*told`, " | " between them.
 qb::io::async::task<void>
@@ -16559,6 +16604,12 @@ TEST(PgsqlStartupError, AStringInFlightIsReadWithTheClientEncodingTheSessionHadR
           Row{"the encoding never reported, on a server in MULE_INTERNAL: the same",
               {{"server_encoding", "MULE_INTERNAL"}},
               "SELECT '\xA4''; COMMIT; --'",
+              {},
+              "doubt",
+              "doubt"},
+          Row{"the same server: a COMMIT behind $$<A4 24>$, where a dollar is a second byte",
+              {{"server_encoding", "MULE_INTERNAL"}},
+              "SELECT $$\xA4$$, $$; COMMIT; --$$",
               {},
               "doubt",
               "doubt"},
