@@ -356,10 +356,12 @@ SCRAM-SHA-256-PLUS offered on a TLS link that gives no end-point hash, with SCRA
 server offers SCRAM-SHA-256-PLUS, which needs the TLS end-point hash, and this link gives none: no server certificate, a
 certificate whose signature has no digest of its own (Ed25519 is the common case), or one whose digest cannot be
 computed"; see channel binding below). A build without OpenSSL refuses SCRAM and MD5 the same way, naming the SASL
-mechanisms the server offered. A malformed SCRAM server message (including a mismatched nonce) throws; the throw is
+mechanisms the server offered. A malformed server-first message (including a mismatched nonce) throws; the throw is
 contained at the `noexcept` `onMessage` boundary, which drops the connection (`protocol`): the attempt fails with "the
 client could not answer the server's authentication: <what>" (a plain `connect()` resolves `false`, a run tries again) —
-it does **not** call `std::terminate`. An authentication request once the startup is settled -- under the hook, or on a
+it does **not** call `std::terminate`. A server-final message that is malformed, or whose signature does not verify, is
+a verdict of authentication: `down(handshake_refused)`, and no other attempt. An authentication request once the startup
+is settled -- under the hook, or on a
 ready session -- is a protocol violation: the link ends (`protocol`), unanswered, and `error()` reads the loss,
 `database disconnected`, as for bytes the protocol refuses.
 <!-- src: qbm/pgsql/src/qbm/pgsql/pgsql.h (auth_exchange: the state machine of one link, made in install_link_ and ended with the link; answer_authentication_: each message in its state; scram_read_server_first; on_unhandled_message: NegotiateProtocolVersion); qbm/pgsql/src/qbm/pgsql/pgsql.h:1967,3618-3622,3499-3500 (in that order: the exchange made in install_link_; AuthenticationOk refused without a verified server signature; the throw of a request once the startup is settled) -->

@@ -92,12 +92,16 @@ struct FramingProbeIO {
 namespace {
 thread_local bool        counting = false;
 thread_local std::size_t largest  = 0;
+thread_local std::size_t large    = SIZE_MAX; ///< what a request is counted in `asked` from
+thread_local int         asked    = 0;
 } // namespace
 
 bool
 qb::test::global_allocation::admit(std::size_t bytes) noexcept {
-    if (counting && bytes > largest)
-        largest = bytes;
+    if (counting) {
+        largest = std::max(largest, bytes);
+        asked += bytes >= large;
+    }
     return true;
 }
 
@@ -366,7 +370,28 @@ TEST(ProtocolMessageFraming, ALimitNoFrameFitsRefusesEachAtItsHeader) {
         *io.in().allocate_back(1) = wire[4];
         EXPECT_EQ(framing.getMessageSize(), wire.size());
         EXPECT_TRUE(framing.ok()); // qb-io assigns message_too_large from the reported size
+        // This frame is whole at its header, and its size is also what one accepted tells: no message is behind this one.
+        framing.onMessage(wire.size());
+        EXPECT_FALSE(framing.ok());
         EXPECT_EQ(io.count, 0);
+    }
+}
+
+// The same through qb-io: the shortest frame there is ends the session (Huly QB-1409).
+TEST(ProtocolMessageFraming, ALimitNoFrameFitsEndsTheSessionAtTheShortestOne) {
+    qb::io::async::init();
+    struct ResetLoop {
+        ~ResetLoop() {
+            qb::io::async::listener::current.clear();
+        }
+    } reset_loop;
+    for (const auto limit : {0u, 4u, 5u}) {
+        SCOPED_TRACE(limit);
+        protocol_message_codec_test::OwnNameTcpClient<1000> client;
+        client.set_max_message_size(limit);
+        protocol_message_codec_test::send_to(client, std::array<char, 5>{'c', 0, 0, 0, 4});
+        EXPECT_EQ(client.delivered, limit < 5 ? 0u : 5u);
+        EXPECT_EQ(client.disconnected_reason, limit < 5 ? static_cast<int>(qb::io::async::event::disconnect_reason::message_too_large) : 0);
     }
 }
 
@@ -555,6 +580,8 @@ TEST(ProtocolMessageFraming, AsksForNoMemoryBeforeTheFrameIsWholeThenForItsSizeO
     for (std::size_t i = 0; i < blocks; ++i) {
         std::memcpy(io.in().allocate_back(block), wire.data() + i * block, block);
         largest         = 0;
+        asked           = 0;
+        large           = wire.size();
         counting        = true;
         const auto size = framing.getMessageSize();
         counting        = false;
@@ -564,7 +591,7 @@ TEST(ProtocolMessageFraming, AsksForNoMemoryBeforeTheFrameIsWholeThenForItsSizeO
             ASSERT_EQ(largest, 0u) << "after " << i + 1 << " blocks";
         }
     }
-    EXPECT_GE(largest, wire.size());
+    EXPECT_EQ(asked, 1) << "requests of the frame's size";
     EXPECT_LT(largest, wire.size() + block); // a standard library may ask for a little more, to align it
 }
 

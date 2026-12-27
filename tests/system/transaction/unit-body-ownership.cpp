@@ -743,9 +743,10 @@ TEST_P(UnitBody, ABodyThatAbortsIsOwnedUntilItsFrameIsGone) {
 // The object a callback receives ends with its statement, before a unit made there runs (Huly QB-1406).
 TEST_P(UnitBody, MadeFromWhatACallbackReceivesItRunsOnTheConnection) {
     std::optional<async::task<qb::pg::Reply<int>>> unit;
-    Transaction const                             *given = nullptr, *ran_on = nullptr;
+    Transaction const                             *ran_on    = nullptr;
+    bool                                           an_object = false; // read while it lives
     root.execute("SELECT 1", [&](Transaction &own) {
-        given = &own;
+        an_object = &own != &root;
         unit.emplace(unit_of(own, GetParam(), [&ran_on](Transaction &tr) -> async::task<int> {
             ran_on           = &tr;
             const auto reply = co_await tr.execute("SELECT 2");
@@ -754,7 +755,7 @@ TEST_P(UnitBody, MadeFromWhatACallbackReceivesItRunsOnTheConnection) {
     });
     answer(root); // the callback runs, then its object ends
     ASSERT_TRUE(unit.has_value());
-    ASSERT_NE(given, &root) << "the callback was given the connection itself: the case shows nothing";
+    ASSERT_TRUE(an_object) << "the callback was given the connection itself: the case shows nothing";
     await_and_run(std::move(*unit));
     EXPECT_TRUE(seen.ok) << seen.said;
     EXPECT_EQ(seen.value, 17);

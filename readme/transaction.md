@@ -226,8 +226,8 @@ committed by a string that failed at a later statement; the unit reads it from w
 sessions, its body or other coroutines do before it resumes, the connection's *destruction* included --, while a statement its body sends after the loss goes on the
 connection's next session like any statement of the connection -- outside the unit, committed alone or inside whatever
 block is open there, a block it opens left open --, the unit's own failure the loss, unless its body throws: a
-`transaction_abort` gives its own error, any other exception goes on to the caller; a block a
-stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
+`transaction_abort` gives its own error -- the connection destroyed, the refusal above in its place --, any other
+exception goes on to the caller; a block a stream or another unit opened is its owner's, never ended by a unit. Its own COMMIT failed: the status of that COMMIT's ReadyForQuery decides -- `E`, the
 block left open and failed, ROLLBACK; `I`, the server ended the block, nothing is sent. Its waits are the connection's,
 ended as every statement's wait is: by the answer, by the link's loss, or by the caller's own deadline
 (`with_deadline()`), which destroys the wrapper -- never by the connection's destruction, which resumes no coroutine
@@ -597,8 +597,9 @@ it has no effect on autocommit statements run outside a block.
 > on inside a unit, use `COMMIT AND CHAIN`: the block stays the unit's.
 
 > **Nesting.** Do not issue a second `BEGIN` on the same connection inside an open block — PostgreSQL does not support
-> nested transaction blocks. `with_transaction` now **rejects** this up front: called on a connection already in a
-> transaction (`in_transaction()`), it fails fast with a `client_error` rather than sending a second `BEGIN` that
+> nested transaction blocks. `with_transaction` **rejects** this: a unit that starts on a connection in a transaction
+> (`in_transaction()`) fails at once with a `client_error`, and so does one that finds a block open when its `BEGIN`
+> gets its turn. Both are judged as the unit runs, not as it is made. It never sends a second `BEGIN` that
 > PostgreSQL would warn `25001` on and silently flatten (the inner scope's COMMIT/ROLLBACK would end the *outer*
 > transaction, losing isolation). Use savepoints for nested units of work.
 <!-- src: src/qbm/pgsql/with_transaction.h:274-281,291-293, src/qbm/pgsql/transaction.h:538-541 -->

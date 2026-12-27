@@ -363,7 +363,8 @@ void onMessage(std::size_t) noexcept final {
 pending `connect()` awaiter with `false`**. Check `error()` and `down_reason()`. The supported auth methods are `Ok` (0), Cleartext
 (3), MD5 (5), and SCRAM-SHA-256 (10/11/12). The client refuses any other without throwing: `error()` names it,
 `down_reason()` is `handshake_refused`, and a retry policy makes no other attempt (see
-[connection.md](./connection.md)).
+[connection.md](./connection.md)). A request that comes out of the exchange's order, whatever its method, is a protocol
+violation first: that attempt fails, and a policy makes the next one.
 
 ### Malformed-frame drop via `not_ok()`
 
@@ -376,8 +377,9 @@ frame, including the tag, against `max_message_size()` as soon as the header arr
 100 MiB. For larger rows, call `db.set_max_message_size(bytes)` before reading them. Above 200 MiB, also call
 `db.set_max_read_buffer_size(bytes)` because the TCP input buffer has its own 200 MiB default limit. Size both
 limits for the complete frame, including the tag. Lowering the message limit also affects a frame still arriving.
-A shorter header waits for the next read. An oversized frame disconnects with `message_too_large` as soon as
-the header is complete.
+A shorter header waits for the next read. A frame over the message limit disconnects with `message_too_large` as soon as
+the header is complete. The wire's own bounds and those of a start-up (see [connection.md](./connection.md)) are asked
+first: a length outside them ends the link as a protocol error (`protocol`), whatever the limit is.
 
 The pipe collects the frame. Once its last byte is there, the framer copies it into an owned message, once. The next
 frame stays in the pipe. A declared length alone never allocates space for a missing body. Resetting the protocol

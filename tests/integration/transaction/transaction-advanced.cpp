@@ -1879,7 +1879,12 @@ TEST_F(AdvancedTransactionTest, AUnitCommitsTheBlockItsBodyBeganAfterEndingItsOw
 /// when the first runs, which is refused; the second runs once that object and the begin()'s have ended (Huly QB-1406).
 TEST_F(AdvancedTransactionTest, AUnitMadeFromWhatACallbackReceivesRunsOnItsConnection) {
     std::optional<qb::io::async::task<qb::pg::Reply<int>>> early, late;
-    const auto                                             body = [](Transaction &tr) -> qb::io::async::task<int> {
+    struct Told {
+        bool        done = false, ran = false, in_block = false;
+        std::string error;
+    };
+    const auto told = std::make_shared<Told>(); // the first unit's, written by a coroutine nothing awaits
+    const auto body = [](Transaction &tr) -> qb::io::async::task<int> {
         auto const one = co_await tr.execute("SELECT 1");
         co_return one.ok() ? one.result()[0][0].as<int>() : -1;
     };
@@ -1890,18 +1895,28 @@ TEST_F(AdvancedTransactionTest, AUnitMadeFromWhatACallbackReceivesRunsOnItsConne
                        "SELECT 2",
                        [&](Transaction &own) {
                            EXPECT_NE(&own, static_cast<Transaction *>(db_.get()));
-                           early.emplace(qb::pg::with_transaction(own, body));
+                           early.emplace(qb::pg::with_transaction(own, [told](Transaction &) -> qb::io::async::task<int> {
+                               told->ran = true;
+                               co_return 0;
+                           }));
                            late.emplace(qb::pg::with_transaction(own, transaction_mode{isolation_level::serializable}, body));
-                           qb::io::async::coro_scheduler().spawn([](qb::io::async::task<qb::pg::Reply<int>> unit) -> qb::io::async::task<void> {
-                               auto const r = co_await std::move(unit);
-                               EXPECT_FALSE(r.ok()) << "a unit ran in the block of a begin()";
-                           }(std::move(*early)));
+                           qb::io::async::coro_scheduler().spawn([](qb::io::async::task<qb::pg::Reply<int>> unit, qb::pg::tcp::database *db,
+                                                                    std::shared_ptr<Told> told) -> qb::io::async::task<void> {
+                               told->in_block = db->in_transaction();
+                               auto const r   = co_await std::move(unit);
+                               told->error    = r.ok() ? "" : r.error().what();
+                               told->done     = true;
+                           }(std::move(*early), db_.get(), told));
                        },
                        [](error::db_error const &e) { ADD_FAILURE() << e.what(); });
                },
                [](error::db_error const &e) { ADD_FAILURE() << e.what(); })
             .await();
     EXPECT_TRUE(static_cast<bool>(st));
+    ASSERT_TRUE(told->done) << "the first unit never ended";
+    EXPECT_TRUE(told->in_block) << "it began once the block had ended: the case shows nothing";
+    EXPECT_FALSE(told->ran) << "its body ran in the block of a begin()";
+    EXPECT_EQ(told->error.rfind("with_transaction: a transaction block is open", 0), 0u) << told->error;
     ASSERT_TRUE(late.has_value());
     auto const r = qb::io::async::run_sync(std::move(*late));
     ASSERT_TRUE(r.ok()) << r.error().what();

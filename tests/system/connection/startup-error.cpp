@@ -1840,11 +1840,12 @@ public:
     }
 
 private:
+    /// Held until the case releases it, or ends: an answer let go on a time of its own would come while the case still
+    /// takes it for held.
     void
     wait_release() {
-        const int  want  = ++_holds;
-        const auto until = std::chrono::steady_clock::now() + 8s;
-        while (_releases.load() < want && std::chrono::steady_clock::now() < until)
+        const int want = ++_holds;
+        while (_releases.load() < want)
             std::this_thread::sleep_for(1ms);
     }
     /// A statement without its leading and trailing blanks and its leading comments: what its keywords are read from.

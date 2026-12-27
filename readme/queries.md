@@ -232,8 +232,10 @@ returns.
 Cost is two server round-trips (Parse+Describe, then Bind+Execute) — the same as a manual `prepare`+`execute`, but one
 call. Both phases stay in one queued command: another coroutine on the connection cannot replace the unnamed statement
 between Parse and Bind. It returns **`qb::io::async::task<Reply<resultset>>`**, which owns the text and the values: they are
-read by the call, so the task may be kept, returned from a function or spawned. The overload requires at least one bound argument, so
-`query(sql)` with no args still resolves to the simple-query awaiter above. For a hot, repeated query prefer a **named**
+read by the call, so the task may be kept, returned from a function or spawned. The object it is called on has to live until
+the task starts, as with every task of the connection: a spawned task starts at a later turn of the loop, and the
+`Transaction &` a callback receives ends with its statement -- call `query` on the connection there. The overload requires at
+least one bound argument, so `query(sql)` with no args still resolves to the simple-query awaiter above. For a hot, repeated query prefer a **named**
 `prepare` (one round-trip after the first).
 
 ---

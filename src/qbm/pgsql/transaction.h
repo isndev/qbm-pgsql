@@ -987,7 +987,9 @@ public:
      * server round-trips. For a hot, repeated query, prefer a named `prepare`.
      *
      * The arguments are read by the call itself, as every other form reads its own: the task may be kept, returned or
-     * spawned, and nothing it was given has to outlive the call. A conversion that throws throws from the call.
+     * spawned, and nothing it was given has to outlive the call. A conversion that throws throws from the call. This
+     * object has to live until the task starts: a spawned one starts at a later turn of the loop, and the object a callback
+     * receives ends with its statement (call it on the connection there).
      *
      * Constrained to at least one bound argument so it never shadows `query(sql)`.
      */
