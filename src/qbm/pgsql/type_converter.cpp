@@ -1106,6 +1106,19 @@ TypeConverter<numeric>::append_text_from_binary(std::string &out, std::span<cons
     append_pg_numeric_text(out, buffer.data(), buffer.size());
 }
 
+QB_NOINLINE double
+read_numeric_as_double(std::string_view const what, oid const column, std::span<const byte> const value) {
+    if (column != oid::numeric)
+        throw error::field_type_mismatch(std::string(what) + " is of type OID " + std::to_string(static_cast<int>(column))
+                                         + ", which is no number");
+    // The decoder writes one canonical number ("NaN" and "Infinity" included): parsed whole, or not at all.
+    const std::string number = decode_pg_numeric(value.data(), value.size());
+    const auto        parsed = qb::to_number<double>(number);
+    if (!parsed)
+        throw error::client_error(std::string(what) + ": NUMERIC value '" + number + "' could not be decoded as a floating-point number");
+    return *parsed;
+}
+
 // ============================================================================
 // TypeConverter<qb::date>
 // ============================================================================

@@ -1559,9 +1559,14 @@ check_binary_column(std::string_view const what, oid const column) {
     }
 }
 
-/// A floating-point value from the binary value of any numeric column, or of an array's element, by the type it has.
+/// The value of a NUMERIC @p column as a double; `error::field_type_mismatch` for any other, which is no number. Out of line: it
+/// decodes through a text, and what read_floating keeps is the read of a fixed width (Huly QB-1452).
+double read_numeric_as_double(std::string_view what, oid column, std::span<const byte> value);
+
+/// A floating-point value from the binary value of any numeric column, or of an array's element, by the type it has. Inlined,
+/// which MSVC does not do unasked: an array calls it for each element, and a call hands it the element through memory.
 template <typename T>
-T
+QB_MSVC_FORCEINLINE T
 read_floating(std::string_view const what, oid const column, std::span<const byte> const value) {
     static ParamUnserializer unserializer;
     switch (column) {
@@ -1575,18 +1580,8 @@ read_floating(std::string_view const what, oid const column, std::span<const byt
             return static_cast<T>(unserializer.read_integer(value));
         case oid::int8:
             return static_cast<T>(unserializer.read_bigint(value));
-        case oid::numeric: {
-            // The decoder writes one canonical number ("NaN" and "Infinity" included): parsed whole, or not at all.
-            const std::string number = decode_pg_numeric(value.data(), value.size());
-            const auto        parsed = qb::to_number<double>(number);
-            if (!parsed)
-                throw error::client_error(std::string(what) + ": NUMERIC value '" + number
-                                          + "' could not be decoded as a floating-point number");
-            return static_cast<T>(*parsed);
-        }
         default:
-            throw error::field_type_mismatch(std::string(what) + " is of type OID " + std::to_string(static_cast<int>(column))
-                                             + ", which is no number");
+            return static_cast<T>(read_numeric_as_double(what, column, value));
     }
 }
 
