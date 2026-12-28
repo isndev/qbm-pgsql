@@ -661,7 +661,9 @@ json_field_text(const resultset::row::value_type &field, const field_description
             return binary_array_text<double>(field);
         case oid::text_array:
         case oid::varchar_array:
-            return render_binary_array(field, append_text_array_element);
+            // A lambda, as for the other arrays: called through its address, the function is not inlined, and with MSVC the element
+            // it is handed through memory is read back as one value of 16 octets before its two stores have ended (Huly QB-1452).
+            return render_binary_array(field, [](std::string &out, std::string_view element) { append_text_array_element(out, element); });
         case oid::uuid_array:
             return binary_array_text<qb::uuid>(field);
         case oid::time_array:
