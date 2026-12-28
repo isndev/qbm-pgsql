@@ -291,9 +291,9 @@ prefixed_value(std::span<const byte> buffer, std::size_t width, const char *type
                               + ": select the column as one (column::" + type + ")");
 }
 
-inline std::span<const byte>
+inline const byte *
 fixed_width_value(std::span<const byte> buffer, std::size_t width, const char *type) {
-    return buffer.size() == width ? buffer : prefixed_value(buffer, width, type);
+    return buffer.size() == width ? buffer.data() : prefixed_value(buffer, width, type).data();
 }
 
 /// The seconds east of UTC that @p zone spells, whole: "+HH[:MM[:SS]]" or "Z".
@@ -1155,7 +1155,7 @@ namespace {
 inline std::int32_t
 pg_days_from_binary(std::span<const byte> buffer) {
     std::int32_t net_days = 0;
-    std::memcpy(&net_days, fixed_width_value(buffer, sizeof(net_days), "date").data(), sizeof(net_days));
+    std::memcpy(&net_days, fixed_width_value(buffer, sizeof(net_days), "date"), sizeof(net_days));
     return qb::endian::from_big_endian(net_days);
 }
 
@@ -1246,7 +1246,7 @@ TypeConverter<qb::time_of_day>::to_binary(const value_type &t, std::vector<byte>
 TypeConverter<qb::time_of_day>::value_type
 TypeConverter<qb::time_of_day>::from_binary(std::span<const byte> buffer) {
     int64_t net_micros = 0;
-    std::memcpy(&net_micros, fixed_width_value(buffer, sizeof(net_micros), "time").data(), sizeof(net_micros));
+    std::memcpy(&net_micros, fixed_width_value(buffer, sizeof(net_micros), "time"), sizeof(net_micros));
     return qb::time_of_day::from_micros(qb::endian::from_big_endian(net_micros));
 }
 
@@ -1279,8 +1279,8 @@ TypeConverter<qb::time_of_day_tz>::from_binary(std::span<const byte> buffer) {
     int64_t    net_micros = 0;
     int32_t    net_offset = 0;
     const auto value      = fixed_width_value(buffer, sizeof(net_micros) + sizeof(net_offset), "timetz");
-    std::memcpy(&net_micros, value.data(), sizeof(net_micros));
-    std::memcpy(&net_offset, value.data() + sizeof(net_micros), sizeof(net_offset));
+    std::memcpy(&net_micros, value, sizeof(net_micros));
+    std::memcpy(&net_offset, value + sizeof(net_micros), sizeof(net_offset));
     return qb::time_of_day_tz{
         qb::time_of_day::from_micros(qb::endian::from_big_endian(net_micros)),
         std::chrono::seconds{-static_cast<std::int64_t>(qb::endian::from_big_endian(net_offset))}
@@ -1363,7 +1363,7 @@ TypeConverter<qb::calendar_interval>::from_binary(std::span<const byte> buffer) 
         std::memcpy(&v, p, sizeof(v));
         return qb::endian::from_big_endian(v);
     };
-    const byte *p = fixed_width_value(buffer, 16, "interval").data();
+    const byte *p = fixed_width_value(buffer, 16, "interval");
     return qb::calendar_interval{rd32(p + 12), rd32(p + 8), std::chrono::microseconds{rd64(p + 0)}};
 }
 
