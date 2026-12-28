@@ -1416,6 +1416,16 @@ TEST(ResultsetPopulated, JsonArrayDimensions) {
     EXPECT_EQ(project(oid::int4_array, array_wire(23, {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}}, {std::nullopt})), "{{{{{NULL}}}}}");
     const auto six = array_wire(23, {{1, -2}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {2, 3}}, {wire_bytes("00000001"), std::nullopt});
     EXPECT_EQ(project(oid::int4_array, six), "[-2:-2][1:1][1:1][1:1][1:1][3:4]={{{{{{1,NULL}}}}}}");
+
+    // Dimensions of unequal lengths: a brace closes where its own dimension ends, and the values keep the row order.
+    std::vector<std::optional<std::string>> twelve;
+    for (char value = 1; value <= 12; ++value)
+        twelve.emplace_back(std::string{'\0', '\0', '\0', value});
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{3, 1}, {4, 1}}, twelve)), "{{1,2,3,4},{5,6,7,8},{9,10,11,12}}");
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{2, 1}, {3, 1}, {2, 1}}, twelve)), "{{{1,2},{3,4},{5,6}},{{7,8},{9,10},{11,12}}}");
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{4, 1}, {1, 1}, {3, 1}}, twelve)), "{{{1,2,3}},{{4,5,6}},{{7,8,9}},{{10,11,12}}}");
+    EXPECT_EQ(project(oid::int4_array, array_wire(23, {{2, 0}, {1, 1}, {2, 1}, {3, 1}}, twelve)),
+              "[0:1][1:1][1:2][1:3]={{{{1,2,3},{4,5,6}}},{{{7,8,9},{10,11,12}}}}");
 }
 
 TEST(ResultsetPopulated, JsonArrayFraming) {

@@ -442,7 +442,7 @@ binary_temporal_text(const resultset::row::value_type &field, AppendValue append
 std::int32_t
 array_header_int(std::span<const std::byte> wire, std::size_t offset) {
     if (offset > wire.size() || wire.size() - offset < sizeof(std::int32_t))
-        throw error::client_error("results::json(): truncated binary array header");
+        detail::throw_client_error("results::json(): truncated binary array header");
     std::int32_t network;
     std::memcpy(&network, wire.data() + offset, sizeof(network));
     return qb::endian::from_big_endian(network);
@@ -451,16 +451,33 @@ array_header_int(std::span<const std::byte> wire, std::size_t offset) {
 void
 append_array_bound(std::string &out, std::int32_t length, std::int32_t lower) {
     if (length <= 0)
-        throw error::client_error("results::json(): invalid dimension size for a bounded binary array");
+        detail::throw_client_error("results::json(): invalid dimension size for a bounded binary array");
     const std::int64_t upper = static_cast<std::int64_t>(lower) + length - 1;
     if (upper < std::numeric_limits<std::int32_t>::min() || upper > std::numeric_limits<std::int32_t>::max())
-        throw error::client_error("results::json(): binary array upper bound overflows int32");
+        detail::throw_client_error("results::json(): binary array upper bound overflows int32");
     char digits[11]; // an int32 in decimal
     out += '[';
     out.append(digits, std::to_chars(std::begin(digits), std::end(digits), lower).ptr);
     out += ':';
     out.append(digits, std::to_chars(std::begin(digits), std::end(digits), static_cast<std::int32_t>(upper)).ptr);
     out += ']';
+}
+
+// What separates two runs of an array's last dimension, in row order: a brace closes the run and each dimension above it that
+// ends there and, after the comma, one opens for each. For each dimension above the last, `written` counts its elements already
+// written and `lengths` holds how many it has. False once the array is written.
+bool
+next_array_run(std::string &out, std::span<std::int32_t> written, std::span<const std::int32_t> lengths) {
+    auto open = written.size(); // the dimensions that go on
+    while (open && ++written[open - 1] == lengths[open - 1])
+        written[--open] = 0;
+    if (!open)
+        return false;
+    const auto braces = written.size() - open + 1;
+    out.append(braces, '}');
+    out += ',';
+    out.append(braces, '{');
+    return true;
 }
 
 // Keep the dimensions on the wire. A flat vector cannot represent the nested
@@ -472,10 +489,10 @@ render_binary_array(const resultset::row::value_type &field, AppendElement appen
     const auto    ndim           = array_header_int(wire, 0);
     constexpr int max_dimensions = 6; // PostgreSQL MAXDIM
     if (ndim < 0 || ndim > max_dimensions || wire.size() < 12)
-        throw error::client_error("results::json(): invalid binary array header");
+        detail::throw_client_error("results::json(): invalid binary array header");
     std::size_t pos = 12 + 8 * static_cast<std::size_t>(ndim);
     if (pos > wire.size())
-        throw error::client_error("results::json(): truncated binary array dimensions");
+        detail::throw_client_error("results::json(): truncated binary array dimensions");
     std::array<std::int32_t, max_dimensions> lengths{};
     bool                                     bounded   = false;
     auto                                     remaining = (wire.size() - pos) / 4; // at least one int32 length per element
@@ -485,7 +502,7 @@ render_binary_array(const resultset::row::value_type &field, AppendElement appen
         if (!n && ndim == 1 && lower == 1 && pos == wire.size())
             return "{}"; // the parameter encoder also writes an empty 1-D array
         if (n <= 0 || static_cast<std::size_t>(n) > remaining)
-            throw error::client_error("results::json(): invalid binary array dimension");
+            detail::throw_client_error("results::json(): invalid binary array dimension");
         remaining /= static_cast<std::size_t>(n);
         lengths[i] = n;
         bounded |= lower != 1;
@@ -498,32 +515,32 @@ render_binary_array(const resultset::row::value_type &field, AppendElement appen
             append_array_bound(out, lengths[i], array_header_int(wire, 16 + 8 * i));
         out += '=';
     }
-    const auto dimension = [&](auto &self, int depth) -> void {
-        out += '{';
-        for (int i = 0; i < lengths[depth]; ++i) {
+    // The last dimension runs once for each element of the dimensions above it: its elements are written here, in one loop for
+    // every depth, and next_array_run writes between two runs the braces that close and open there. An array without a dimension
+    // is written as an empty one.
+    const auto                               depth = static_cast<std::size_t>(ndim ? ndim : 1);
+    std::array<std::int32_t, max_dimensions> written{};
+    out.append(depth, '{');
+    do {
+        for (int i = 0; i < lengths[depth - 1]; ++i) {
             if (i)
                 out += ',';
-            if (depth + 1 < ndim) {
-                self(self, depth + 1);
-                continue;
-            }
             const auto length = array_header_int(wire, pos);
             pos += 4;
             if (length == -1) {
-                out += "NULL";
+                out.append("NULL", 4);
                 continue;
             }
             if (length < 0 || static_cast<std::size_t>(length) > wire.size() - pos)
-                throw error::client_error("results::json(): invalid binary array element length");
+                detail::throw_client_error("results::json(): invalid binary array element length");
             const auto size = static_cast<std::size_t>(length);
             append_element(out, std::string_view{reinterpret_cast<const char *>(wire.data() + pos), size});
             pos += size;
         }
-        out += '}';
-    };
-    dimension(dimension, 0);
+    } while (next_array_run(out, std::span{written}.first(depth - 1), std::span{lengths}.first(depth - 1)));
+    out.append(depth, '}');
     if (pos != wire.size())
-        throw error::client_error("results::json(): trailing bytes after binary array");
+        detail::throw_client_error("results::json(): trailing bytes after binary array");
     return out;
 }
 
@@ -584,10 +601,10 @@ binary_json_array_text(const resultset::row::value_type &field, bool jsonb) {
     return render_binary_array(field, [jsonb](std::string &out, std::string_view element) {
         if (jsonb) {
             if (element.size() < 2 || element.front() != '\x01')
-                throw error::client_error("results::json(): unsupported JSONB array element version or empty payload");
+                detail::throw_client_error("results::json(): unsupported JSONB array element version or empty payload");
             element.remove_prefix(1);
         } else if (element.empty()) {
-            throw error::client_error("results::json(): empty JSON array element payload");
+            detail::throw_client_error("results::json(): empty JSON array element payload");
         }
         append_text_array_element(out, element);
     });
