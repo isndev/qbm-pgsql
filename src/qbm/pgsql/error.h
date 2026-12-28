@@ -602,6 +602,10 @@ inline constexpr char const no_error_yet[] = "unknown error";
 /// memory for it is refused, the error says that, in the words it has for a std::bad_alloc a callback throws (Huly QB-1284).
 [[nodiscard]] error::db_error thrown_error(char const *what) noexcept;
 
+/// Throws `error::client_error{what}`, out of line. An error holds strings: built where it is thrown, it gives the function that
+/// reads a value the frame of an error and, with MSVC, a stack cookie on every call, and a caller no longer inlines it (Huly QB-1452).
+[[noreturn]] void throw_client_error(char const *what);
+
 } // namespace detail
 } // namespace pg
 } // namespace qb

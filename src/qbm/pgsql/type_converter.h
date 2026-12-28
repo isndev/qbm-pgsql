@@ -550,7 +550,7 @@ public:
                 const bigint wide =
                     buffer.size() == sizeof(integer) ? bigint{unserializer.read_integer(buffer)} : unserializer.read_bigint(buffer);
                 if (wide > bigint{std::numeric_limits<smallint>::max()} || wide < bigint{std::numeric_limits<smallint>::min()}) {
-                    throw error::client_error("Integer value out of range for int16");
+                    throw_client_error("Integer value out of range for int16");
                 }
                 return static_cast<smallint>(wide);
             }
@@ -564,7 +564,7 @@ public:
                 const bigint wide = unserializer.read_bigint(buffer);
                 if (wide > static_cast<bigint>(std::numeric_limits<integer>::max())
                     || wide < static_cast<bigint>(std::numeric_limits<integer>::min())) {
-                    throw error::client_error("Integer value out of range for int32");
+                    throw_client_error("Integer value out of range for int32");
                 }
                 return static_cast<integer>(wide);
             }
@@ -584,7 +584,7 @@ public:
             // The field value buffer never contains a length prefix — that is stripped
             // by the protocol layer before this function is called.
             if (buffer.empty()) {
-                throw error::client_error("Empty buffer for boolean value");
+                throw_client_error("Empty buffer for boolean value");
             }
             return buffer[0] != 0;
         } else if constexpr (std::is_same_v<value_type, bytea> || std::is_same_v<value_type, std::vector<byte>>) {
@@ -594,7 +594,7 @@ public:
         } else if constexpr (std::is_same_v<value_type, qb::uuid>) {
             // Its sixteen octets, from a uuid or a bytea.
             if (buffer.size() != 16) {
-                throw error::client_error("Invalid UUID binary data size");
+                throw_client_error("Invalid UUID binary data size");
             }
 
             // Create UUID from binary data
@@ -1129,7 +1129,7 @@ struct TypeConverter<std::chrono::duration<Rep, Period>> {
         } else if (buffer.size() >= sizeof(integer) + 16) {
             base = sizeof(integer);
         } else {
-            throw error::client_error("Invalid INTERVAL binary format");
+            throw_client_error("Invalid INTERVAL binary format");
         }
 
         auto rd64 = [](const byte *p) {

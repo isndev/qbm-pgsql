@@ -23,6 +23,7 @@
 #include "./error.h"
 #include <new>
 #include <utility>
+#include <qb/utility/branch_hints.h>
 
 namespace qb {
 namespace pg {
@@ -224,6 +225,11 @@ thrown_error(char const *what) noexcept {
     } catch (std::bad_alloc const &) {
         return copy_error(refused_memory());
     }
+}
+
+QB_NOINLINE QB_COLD void
+throw_client_error(char const *what) {
+    throw error::client_error{what};
 }
 
 } // namespace detail
