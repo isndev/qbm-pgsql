@@ -507,7 +507,7 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1909-1953 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1904-1948 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -638,7 +638,7 @@ The payload limit is exclusive and measured in bytes: 7,999 bytes are accepted, 
 8,000 or more fail locally before SQL is queued. The failure is `error::client_error`
 with the existing `code == "00000"`. The callback form invokes its error callback and
 rethrows that error; the coroutine form returns a failed `Reply<void>`
-(`src/qbm/pgsql/pg_notify_sql.cpp:92-108`, `src/qbm/pgsql/error.cpp:145-156`,
+(`src/qbm/pgsql/pg_notify_sql.cpp:92-108`, `src/qbm/pgsql/error.cpp:146-157`,
 `src/qbm/pgsql/commands.h:1699-1717,2137-2139`).
 
 For a queue-based consumer use the dedicated client:
@@ -1170,7 +1170,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   BYTEA uses `\x` hex, SQL NULL becomes JSON null and supported binary arrays retain
   up to six dimensions and NULL elements. If any lower bound differs from 1,
   all bounds precede the literal (`[1:2][0:1]={{1,NULL},{3,4}}`). Unsupported binary OIDs throw.
-  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:691-706 -->
+  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:710-725 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

@@ -169,6 +169,12 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   question checked the row and the column again. An `int4` field is read in 4.1 ns on an Apple M4 Pro, against
   10.5 ns in 3.3.0, with the check of the column's type that this version adds. What it throws is the same.
 
+- **A number is read, and an array written as JSON, by shorter code (Huly QB-1452).** The read of a fixed width is in
+  the header, and the error a conversion may throw is built outside the path of one that succeeds. `results.json()`
+  writes the elements of an array in one loop, whatever its dimensions. With MSVC on an Intel Core i9-12900K, decoding
+  an `int4` takes 0.63 ns against 1.03 ns in 3.3.0, an `int4[]` of 1000 elements 1.67 µs against 1.92 µs, and a row
+  with an `int4[]` of 32 elements is written in 520 ns against 645 ns. No value, no text and no error changes.
+
 - **The message of a prepared execution is asked for once (Huly QB-1326).** Bind, Execute and Sync are written in one
   buffer whose size is known before the first byte: on an Apple M4 Pro, 0.14 µs for three parameters and eight
   columns, against 0.29 µs in 3.3.0, and 0.29 µs against 3.3 µs with a text of 4 KiB and forty columns. A message made

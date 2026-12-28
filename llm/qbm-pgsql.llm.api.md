@@ -215,7 +215,7 @@ struct tcp {
       fail locally before SQL is queued, with `error::client_error` and `code == "00000"`.
       The callback form invokes its error callback and rethrows; the coroutine form returns a failed `Reply<void>`
       (`src/qbm/pgsql/transaction.h:1018-1030`, `src/qbm/pgsql/pg_notify_sql.cpp:92-108`,
-      `src/qbm/pgsql/error.cpp:145-156`, `src/qbm/pgsql/commands.h:1699-1717,2137-2139`).
+      `src/qbm/pgsql/error.cpp:146-157`, `src/qbm/pgsql/commands.h:1699-1717,2137-2139`).
     - `savepoint(...)`: Creates a savepoint within a transaction. A handled child failure rolls back to and releases it, then the outer block continues; failed creation or cleanup aborts the outer block. The savepoint error callback runs once after cleanup, including when its success callback throws.
     - `then(...)`: Chains an operation to be executed if the previous one succeeds. A thrown callback becomes a client error visible to `error(...)` and `await()`; completed SQL is not undone.
     - `error(...)`: Registers an error handler for the preceding operation(s).
@@ -846,7 +846,7 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 `smallint`, `integer`, `bigint`, `float`, `double`, `std::string`, `qb::uuid`, `qb::wall_time`,
 `qb::pg::detail::numeric`, `qb::json` and `qb::jsonb`. The last five map to `uuid[]` (2951),
 `timestamptz[]` (1185), `numeric[]` (1231), `json[]` (199) and `jsonb[]` (3807).
-<!-- src: src/qbm/pgsql/type_converter.h:2052-2056 -->
+<!-- src: src/qbm/pgsql/type_converter.h:2047-2051 -->
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
@@ -864,7 +864,7 @@ The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:469-594; src/qbm/pgsql/type_converter.h:1909-1953,1962-2003 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.h:1904-1948,1957-1998 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw

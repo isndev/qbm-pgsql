@@ -94,7 +94,7 @@ TEST(ModuleSurface, InitRunsWithoutThrowing) {
 }
 
 // ---------------------------------------------------------------------------
-// error::client_error wrapping an existing exception (error.cpp:166)
+// error::client_error wrapping an existing exception (error.cpp:167)
 // ---------------------------------------------------------------------------
 
 /// The exception-wrapping ctor prefixes the wrapped message with "Client thrown exception: "

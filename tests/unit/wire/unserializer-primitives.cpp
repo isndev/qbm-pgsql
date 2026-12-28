@@ -9,7 +9,7 @@
  * so a wrong endianness conversion in the reader is caught (this is decode-vs-bytes,
  * not a serializer self-round-trip).
  *
- * The auto-detect heuristic in ParamUnserializer::read_string (param_unserializer.cpp:178)
+ * The auto-detect heuristic in ParamUnserializer::read_string (param_unserializer.cpp:43)
  * has a documented limitation for large BYTEA-shaped buffers whose first bytes look
  * like a binary length prefix; HeuristicMisfiresOnLengthPrefixShapedBytea pins that
  * exact behavior (replacing the prior `result[0] == 4` bug-baked-in assertion).
@@ -183,7 +183,7 @@ TEST_F(UnserializerPrimitives, ReadBinaryStringStripsLengthPrefix) {
 }
 
 // read_binary_string needs the full 4-byte length prefix; anything shorter cannot even
-// read the length and throws (param_unserializer.cpp:220).
+// read the length and throws (param_unserializer.cpp:85).
 TEST_F(UnserializerPrimitives, ReadBinaryStringThrowsOnBufferShorterThanLengthPrefix) {
     for (std::size_t n = 0; n < 4; ++n) {
         std::vector<byte> buf(n);
@@ -193,7 +193,7 @@ TEST_F(UnserializerPrimitives, ReadBinaryStringThrowsOnBufferShorterThanLengthPr
 
 // A 0xFFFFFFFF big-endian length prefix decodes to -1 (negative), which read_binary_string
 // treats as SQL NULL and returns "" — any trailing payload bytes are ignored
-// (param_unserializer.cpp:228).
+// (param_unserializer.cpp:93).
 TEST_F(UnserializerPrimitives, ReadBinaryStringNegativeLengthIsSqlNull) {
     // '\xFF' rather than byte(0xFF): `byte` is `char` (pg_types.h:131), which is SIGNED on
     // MSVC, so the functional cast of 255 is a truncating cast and warns (C4310) x8. The
@@ -230,7 +230,7 @@ TEST_F(UnserializerPrimitives, ReadStringRecoversTruncatedPrefix) {
 // Documented heuristic limitation (was: ASSERT_EQ(result[0], 4) bug-baked-in).
 //
 // read_string auto-detects binary format when buffer.size() in [4, 1 MiB] and one
-// of the first three bytes is 0 (param_unserializer.cpp:178). A 1 MiB BYTEA filled
+// of the first three bytes is 0 (param_unserializer.cpp:43). A 1 MiB BYTEA filled
 // with i % 256 begins 00 01 02 03 ... : byte[0] == 0 triggers the binary path,
 // the first 4 bytes are read as a big-endian length (0x00010203 = 66051), and the
 // returned string starts at offset 4 (value 0x04). The prior test asserted
@@ -326,7 +326,7 @@ TEST_F(UnserializerPrimitives, ReadBoolRawSingleByteLastResort) {
 }
 
 // ---------------------------------------------------------------------------
-// read_string binary-detection branch (param_unserializer.cpp:178 TRUE path):
+// read_string binary-detection branch (param_unserializer.cpp:43 TRUE path):
 // a small buffer whose first bytes look like a length prefix is read as binary.
 // ---------------------------------------------------------------------------
 
