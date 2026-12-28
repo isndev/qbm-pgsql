@@ -14,12 +14,17 @@
  */
 #pragma once
 
+#include <bit>
+#include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+#include <qb/system/endian.h>
 
 #include "./common.h"
+#include "./error.h"
 #include "./pg_types.h"
 
 namespace qb::pg::detail {
@@ -70,8 +75,12 @@ public:
      *
      * @param buffer The buffer containing binary data
      * @return smallint The extracted 2-byte integer value
+     * @throws error::client_error If the buffer holds fewer octets than the value has
      */
-    smallint read_smallint(std::span<const byte> buffer);
+    smallint
+    read_smallint(std::span<const byte> buffer) {
+        return read_fixed<smallint>(buffer, "Buffer too small for smallint");
+    }
 
     /**
      * @brief Read a 4-byte integer from a binary buffer
@@ -81,8 +90,12 @@ public:
      *
      * @param buffer The buffer containing binary data
      * @return integer The extracted 4-byte integer value
+     * @throws error::client_error If the buffer holds fewer octets than the value has
      */
-    integer read_integer(std::span<const byte> buffer);
+    integer
+    read_integer(std::span<const byte> buffer) {
+        return read_fixed<integer>(buffer, "Buffer too small for integer");
+    }
 
     /**
      * @brief Read an 8-byte integer from a binary buffer
@@ -92,8 +105,12 @@ public:
      *
      * @param buffer The buffer containing binary data
      * @return bigint The extracted 8-byte integer value
+     * @throws error::client_error If the buffer holds fewer octets than the value has
      */
-    bigint read_bigint(std::span<const byte> buffer);
+    bigint
+    read_bigint(std::span<const byte> buffer) {
+        return read_fixed<bigint>(buffer, "Buffer too small for bigint");
+    }
 
     /**
      * @brief Read a single-precision floating point value from a binary buffer
@@ -103,8 +120,12 @@ public:
      *
      * @param buffer The buffer containing binary data
      * @return float The extracted single-precision floating point value
+     * @throws error::client_error If the buffer holds fewer octets than the value has
      */
-    float read_float(std::span<const byte> buffer);
+    float
+    read_float(std::span<const byte> buffer) {
+        return std::bit_cast<float>(read_fixed<std::uint32_t>(buffer, "Buffer too small for float"));
+    }
 
     /**
      * @brief Read a double-precision floating point value from a binary buffer
@@ -114,8 +135,12 @@ public:
      *
      * @param buffer The buffer containing binary data
      * @return double The extracted double-precision floating point value
+     * @throws error::client_error If the buffer holds fewer octets than the value has
      */
-    double read_double(std::span<const byte> buffer);
+    double
+    read_double(std::span<const byte> buffer) {
+        return std::bit_cast<double>(read_fixed<std::uint64_t>(buffer, "Buffer too small for double"));
+    }
 
     /**
      * @brief Read a string from a binary buffer
@@ -160,6 +185,23 @@ public:
      * @return bool The extracted boolean value
      */
     bool read_bool(std::span<const byte> buffer);
+
+private:
+    /// The first octets of @p buffer as a @p T, which PostgreSQL sends big-endian; `error::client_error{too_small}` where it holds
+    /// fewer than a T has. Defined here, with the five reads above, so that a converter is a few instructions where it is called.
+    /// Out of line, with MSVC, a read is handed its span through memory, and a converter that is not inlined copies those sixteen
+    /// octets in one load after its caller wrote them as two: that load is not forwarded, it waits for both writes to retire,
+    /// 5.5 ns for each element of an array on a Core i9-12900K (Huly QB-1452).
+    template <typename T>
+    [[nodiscard]] static T
+    read_fixed(std::span<const byte> buffer, char const *too_small) {
+        if (buffer.size() < sizeof(T))
+            throw_client_error(too_small);
+        // memcpy, not a union whose other member is read: that is undefined.
+        T value;
+        std::memcpy(&value, buffer.data(), sizeof(T));
+        return qb::endian::from_big_endian(value);
+    }
 };
 
 } // namespace qb::pg::detail
