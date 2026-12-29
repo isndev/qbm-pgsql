@@ -11,11 +11,11 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **`Reply<T>::error()` on an rvalue gives the error away, as `result()` does the value (Huly QB-1284).** On a reply
   that is not const and is a temporary or given by `std::move`, `error()` now returns an `error::db_error` by value:
-  `auto const &e = (co_await db.execute(sql)).error();` keeps the error alive, where 3.3.0 left a dangling reference. On
-  any other reply, a const temporary included, it is the `const &` it was: copy the error to keep it. The strings move
-  and the server's fields stay shared. With MSVC the exception's text may be copied with `malloc` even on a move. If
-  that copy fails, a client error reads `Unknown exception`, and a server's message still comes from the shared fields.
-  `&Reply<T>::error` names two functions now: name the type of the pointer.
+  `auto const &e = (co_await db.execute(sql)).error();` keeps the error alive, where 3.3.0 left a dangling reference. A
+  const temporary gives a copy (Huly QB-1472). On a reply that has a name it is the `const &` it was: copy the error to
+  keep it. The strings move and the server's fields stay shared. With MSVC the exception's text may be copied with
+  `malloc` even on a move. If that copy fails, a client error reads `Unknown exception`, and a server's message still
+  comes from the shared fields. `&Reply<T>::error` names two functions now: name the type of the pointer.
 
 - **`connection_options::channel_binding` and `require_auth`, on libpq's model (Huly QB-1283).** Two new fields say how
   the client may authenticate. `channel_binding` is an enumeration, `channel_binding_mode`, `prefer` by default.
@@ -129,9 +129,10 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
 
 - **A reply that is a temporary gives its payload by value (Huly QB-1307).** `for (auto const &row : (co_await
   db.execute(sql)).result())` read the rows of a reply that the statement had destroyed, in 3.3.0 too. `result()` and
-  `operator*` of a temporary reply now return the `T` itself, moved out, as `error()` does. A reply that has a name
-  lends it as before, and `result()` reads a const one too. `T &&rows = std::move(reply).result();` keeps a value of its
-  own, and the reply has given its payload up. The type of a pointer to `result()` has changed.
+  `operator*` of a temporary reply now return the `T` itself, moved out, as `error()` does. A const temporary gives a
+  copy (Huly QB-1472): name the reply to read a `T` that has none. A reply that has a name lends it as before, and
+  `result()` reads a const one too. `T &&rows = std::move(reply).result();` keeps a value of its own, and the reply has
+  given its payload up. The type of a pointer to `result()` has changed.
 
 - **A text read from a message is copied once with GCC 13 too (Huly QB-1284).** Each text of a message -- an error's fields,
   a notice's, a command's tag, a column in text format -- was assigned from the buffer's iterators. libstdc++ before 14
@@ -384,6 +385,31 @@ All notable changes to the qbm-pgsql module are documented here. The format is b
   server (53300, 57P03), a message the protocol does not allow where it comes.
 
 ### Fixed
+
+- **A column is read by its name as by its position (Huly QB-1472).** `row["d"].to(day)` and `row.to({"d"}, day)` threw
+  an `error::db_error` in 3.3.0 for a type such as `qb::date`, when the column was in binary format, a prepared
+  statement's. They now read what `as<T>()` reads, with the same errors: `error::value_is_null` for a NULL that the
+  target cannot hold, `error::field_type_mismatch` for a column of another type.
+
+- **A `qb::date` read from a text checks all of it (Huly QB-1472).** A date may be read from the text of a timestamp:
+  its day is taken. What follows the day must now be a time, a zone, ` BC`, or nothing: `2024-03-15 25:00:00` and
+  `2024-03-15 12:34:56+01x` throw `error::client_error`. The blanks that a `char(n)` column adds are passed over, behind
+  ` BC` too.
+
+- **A `qb::time_of_day_tz` written as text keeps the seconds of its offset (Huly QB-1472).** The elements of an array
+  parameter are written so. In 3.3.0 the offset `-00:00:01` was written `+00:00`.
+
+- **The connection strings `tcp:` and `tcp:/` are refused (Huly QB-1472).** The error is `invalid connection string`, as
+  for `tcp:x`. 3.3.0 accepted them, without a host.
+
+- **`rows_affected()` is the count of the last command that has one (Huly QB-1477).** Several commands may be sent as
+  one text. In 3.3.0 a command without a count whose name has two words, `CREATE TABLE`, put the count of the `UPDATE`
+  before it back to 0. It leaves it now, as `COMMIT` always did.
+
+- **`row[-1]` throws, and `empty()` answers for a field and for a row (Huly QB-1477).** A negative index throws
+  `std::out_of_range`, as `row[row.size()]` does; 3.3.0 returned a field of no column. `field::empty()` was declared and
+  never defined: a program that called it did not link. It is true of a value of zero bytes, false of a NULL.
+  `row::empty()` is true of a row without a column, where it was always false.
 
 - **`with_transaction` accepts the `Transaction &` that a callback receives (Huly QB-1406).** The unit runs on its
   connection. In 3.3.0 it used that object, which had ended with its statement. A unit first awaited once its connection
