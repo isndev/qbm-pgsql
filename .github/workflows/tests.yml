@@ -428,10 +428,24 @@ jobs:
           PY
 
       - name: Run the qbm-pgsql suite
+        env:
+          GTEST_COLOR: 'no'
+          GTEST_OUTPUT: 'xml:${{ runner.temp }}/pgsql-cases/'
         run: |
+          mkdir -p "${RUNNER_TEMP}/pgsql-cases"
           ctest --test-dir build -L 'module:qbm-pgsql' \
                 --output-on-failure \
+                --test-output-size-passed 1048576 --test-output-size-failed 1048576 \
                 --output-junit "${RUNNER_TEMP}/results.xml"
+
+      # CTest can report a passing binary even if some of its GoogleTest cases skipped.
+      # The row without the logger has a list of its own.
+      - name: Check each skipped GoogleTest case against the row's list
+        env:
+          LIST: ${{ matrix.logging == 'OFF' && 'nolog/qbm-pgsql-nolog' || 'qbm-pgsql' }}
+        run: |
+          python3 qb/scripts/ci-gtest-skips.py --single-row "${RUNNER_TEMP}/pgsql-cases" --row "${LIST##*/}" \
+            --junit "${RUNNER_TEMP}/results.xml" --list "module/.github/ci/gtest-skips/${LIST}.txt"
 
       # THE anti-vacuity gate. ctest already exited 0 above -- including in the world where
       # every integration test skipped itself because the daemon was unreachable. This reads

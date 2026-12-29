@@ -1,0 +1,2 @@
+# qbm-pgsql: the cases this row skips, measured from a run (each reason: the run's [skip] lines)
+ReconnectContract.AUnixSocketIsReachedByEitherSpellingOfItsScheme
