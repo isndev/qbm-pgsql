@@ -12,18 +12,18 @@
 # WHY IT NEEDS A CHECKOUT OF isndev/qb
 # ------------------------------------
 # This module cannot be configured on its own, and says so with a FATAL_ERROR at the top of
-# CMakeLists.txt: it calls qb_status_message() / qb_register_module() / qb_add_test(), which
-# are development-time helpers in qb/cmake/qbFunctions.cmake that an INSTALLED qb does not
-# ship. CMAKE_PREFIX_PATH pointed at an installed qb does not help. What works -- verified,
-# not assumed -- is a minimal root that add_subdirectory()es a qb SOURCE tree first and this
+# CMakeLists.txt. The build needs qb_status_message() from qb/cmake/qbConfig.cmake
+# and qb_register_module() and qb_register_module_test() from qb/cmake/qbFunctions.cmake.
+# An installed qb omits these helpers. The public driver uses a minimal root that
+# adds the qb source tree first and this
 # module second. That root is committed here at .github/ci/superbuild/CMakeLists.txt, is
 # byte-identical in the three qbm repositories, and is documented in .github/ci/README.md.
 #
 # WHICH qb
 # --------
-# The branch of the same name: qb, the three modules and the superproject all carry `main`
-# (released) and `develop` (next version) and move together, so a PR against develop is
-# tested against qb's develop. The ref is resolved and then PROVEN to exist on the remote --
+# The release branch is `main`. Development targets `develop`. For pull requests
+# the workflow selects the qb branch matching the target branch of the change.
+# It checks that the requested ref exists on the remote because
 # a silent fallback to some other branch would test the wrong pairing and still report green.
 #
 # WHY THE POSTGRES IS NOT A PLAIN SERVICE CONTAINER
@@ -40,10 +40,10 @@
 # start before any step runs. So the postgres is started with `docker run` after a self-signed
 # cert is generated.
 #
-# QB_PG_SSL_DSN is then PINNED on purpose. Both tests above treat an unset QB_PG_SSL_DSN as
-# "TLS simply isn't available here, skip"; with it set they FAIL instead. Pinning it converts
-# the soft skips into a hard gate -- listen-notify's TLS cases included, which no Skipped count
-# would show -- and that is the whole point of running them here.
+# CI sets QB_PG_SSL_DSN for both fixtures. A TLS failure on a reachable server
+# fails the test. An initial network refusal can still skip the TLS cases.
+# CTest reports the skip of an entire connection-ssl run. It cannot count
+# individual skipped cases inside a passing listen-notify run.
 #
 # WHAT THIS LANE DOES NOT COVER
 # -----------------------------
@@ -54,9 +54,9 @@
 #
 # ANTI-VACUITY
 # ------------
-# ctest counts `Skipped` as passed, and 20 of these 67 tests are `REQUIRES live` -- with no
-# reachable PostgreSQL this lane would run them, skip every one, exit 0 and print `100% tests
-# passed`. So it asserts, separately: a registration floor before the build (module total AND
+# Of the 67 tests, 20 need a live PostgreSQL server. CTest can report 100% passed
+# when it skipped every test that needed a server. The workflow therefore checks
+# a registration floor before the build (module total AND
 # the integration tier on its own), a non-zero translation-unit count, an executable on disk
 # for every registered test, an EXECUTED floor, and skipped == 0. Same discipline as the
 # superproject's qbm-tests.yml, from which the checks are taken.
@@ -354,13 +354,13 @@ jobs:
           echo "QBM_TEST_FLOOR=67" >> "${GITHUB_ENV}"
           exit "${fail}"
 
-      # Build this module's test binaries only -- not qb's own ~174, which this lane does not
+      # Build this module's test binaries only -- not qb's own tests, which this lane does not
       # run and which qb's own CI already builds.
       #
       # A ctest name is a target name for every qb_register_module_test() entry, but the names
-      # are INTERSECTED with the real target list rather than trusted: qbm-http has one
-      # hand-written add_test() that re-runs an existing binary and is not a target, and this
-      # step is kept identical across the three modules so it cannot rot differently in each.
+      # are INTERSECTED with the real target list. A test can run another entry's executable,
+      # inspect its symbols or invoke a separate build. Those entries have no same-named
+      # target. All three modules select targets the same way.
       # Nothing is weakened -- a test whose binary genuinely never got built is caught twice
       # below, by the executables-exist step and by ctest itself, which reports a missing
       # executable as a FAILURE and never as a skip.

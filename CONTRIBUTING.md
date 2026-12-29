@@ -19,11 +19,11 @@ qb_load_modules("${CMAKE_CURRENT_SOURCE_DIR}/qbm")
 target_link_libraries(your_target PRIVATE qbm::pgsql)
 ```
 
-To build and run the module's test suite, configure the framework with tests enabled and build from the
-repository root:
+From this repository's root, use the [test build](.github/ci/README.md) with a matching qb source
+checkout at `../qb`. The driver enables tests for both projects.
 
 ```bash
-cmake -DCMAKE_BUILD_TYPE=Release -DQB_BUILD_TESTS=ON -B build
+cmake -S .github/ci/superbuild -B build -DCMAKE_BUILD_TYPE=Release -DQBM_CI_QB_DIR="$PWD/../qb" -DQBM_CI_MODULE_DIR="$PWD"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure -R qbm-pgsql
 ```
@@ -37,7 +37,7 @@ both the success and the malformed-input paths when your change touches wire-pro
 Use the `qb::pg` namespace and include the module's umbrella header (the CMake link target is
 `qbm::pgsql`, but the C++ namespace is `qb::pg`). Express time with the
 `qb::duration` / `qb::wall_time` vocabulary: connect, statement, and transaction timeouts are
-`qb::duration`, and `timestamptz` values are `qb::wall_time`. The PostgreSQL wire epoch (microseconds since
+`qb::duration`, and `timestamptz` values are `qb::wall_time`. PostgreSQL encodes timestamps
+as microseconds since 2000-01-01. Keep that representation inside the wire protocol.
 
-2000) is an internal encoding detail and stays native. Never use the removed `qb::Timestamp` /
-      `qb::Duration` types.
+Use the current types throughout. `qb::Timestamp` and `qb::Duration` were removed.

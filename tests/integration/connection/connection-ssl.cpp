@@ -63,9 +63,9 @@ ssl_dsn_pinned() noexcept {
  * @brief Connect @p db over TLS, or signal "skip when not pinned".
  * @return true on a successful TLS connect.
  *
- * On failure: if `QB_PG_SSL_DSN` is unset the caller should GTEST_SKIP (TLS simply isn't
- * available in this environment); if it IS set, a failure is a real error the caller asserts -- and so is one after a
- * connection of this process reached that DSN (`pg_reached_before`, noted by `pg_try_connect`).
+ * SetUp skips before connecting when `QB_PG_SSL_DSN` is unset. An initial network
+ * refusal can also skip the fixture. Other probe failures, including loss of a
+ * previously reachable server, fail the test.
  */
 [[nodiscard]] bool
 ssl_connect(qb::pg::tcp::ssl::database &db) {

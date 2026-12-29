@@ -37,7 +37,7 @@ daemon (a connect-to-dead-host timeout), and `integration/` needs a live server.
 |-------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------|
 | Unit        | `unserializer-primitives`, `typeconverter-codecs`, `result-format-routing`, `param-serializer-encode`, `typeconverter-{scalar,numeric,temporal,array,json,adversarial}`, `datastructures`, `oid-stream`, `protocol-message-codec`, `identifier-quoting`, `dsn-parse`, `scram-and-cancel`, `prepared-storage-lru`, `prepared-storage-stale`, `module-surface`, `metrics`, `savepoint-command-order`, `callable-ownership`, `program-names` (a program's own `detail`, `internal` and `impl` beside the module's), `begin-text-alloc-failure` (where the test can refuse memory), two `invalid-{simple,prepared}-execute-callback` compile-negative checks, and the `execute-name-that-changes`, `execute-no-copy` and `with-transaction-name-that-changes` build contracts | No |
 | System      | `connect-timeout` (dead host), `tls-warning-race` (separate TLS clients), `scram-mitm-refuse` (SCRAM refusal), `cancel-request-wire` (fake backend), `inline-query-order` (inline completion), `adopted-transport` (`connect(dsn, raw_io)` on fake backends, a TLS one with OpenSSL), `prepared-replan-wire` (a stale cached plan re-prepared, on a scripted backend), `auth-exchange` (the authentication against scripted servers: every order their messages may come in, and one that verifies), `handshake-slot-teardown` (a handshake frame destroyed while it waits on its startup slot) and `completion-after-loop` (a completion delivered after the thread's event loop is destroyed), both on a loopback listener that never accepts, `unit-body-ownership` (a unit of work kept and awaited later owns its body, on a root answered by hand), `startup-error` (what a session's end, a refusal and an attempt that fails are told as, on scripted servers), `unsendable-text` (a text that holds a null byte), `callback-owns-connection` (a callback that holds the last reference to its connection), `queued-wake-teardown` (a coroutine destroyed at each step of a query or of a `connect()`), `client-static-exit` (a client of static storage at the program's end), `connect-alloc-failure` and `scram-alloc-failure` (each allocation refused in turn); none needs a daemon | No |
-| Integration | `connection-lifecycle`, `queries`, `inline-query`, `prepared-statements`, `transaction-basic`, `transaction-advanced`, `datatypes-roundtrip`, `wire-formats`, `listen-notify`, `coro-api`, `copy-owner`, `await-in-actors` (an `await()` in one or two actors on a core), `errors-sqlstate`, `database-api-extra`, `param-roundtrip`, `resilience`, `reconnect-contract`, `lifecycle-in-query-callback`, and `connection-ssl` (TLS only) | Yes |
+| Integration | `connection-lifecycle`, `queries`, `inline-query`, `prepared-statements`, `transaction-basic`, `transaction-advanced`, `datatypes-roundtrip`, `wire-formats`, `listen-notify`, `coro-api`, `copy-owner`, `await-in-actors` (an `await()` in one or two actors on a core), `errors-sqlstate`, `database-api-extra`, `param-roundtrip`, `resilience`, `reconnect-contract`, `lifecycle-in-query-callback`, `client-static-exit` (live server, SSL build), and `connection-ssl` (TLS only) | Yes |
 
 The unit suites exercise wire-format encoding and decoding, parameter serialization, type conversion, and
 protocol-message framing in isolation — they pass on any host. The integration suites drive a real wire
@@ -47,7 +47,7 @@ handshake, prepared statements, transactions, type round-trips, and asynchronous
 
 ### How a missing server is handled
 
-Each integration fixture connects in `SetUp()` and skips when the connect fails. There is no global "is the database
+The shared integration fixture tries to connect in `SetUp()` and classifies a failure as described below. There is no global "is the database
 up?" probe; the skip is per fixture.
 
 ```cpp
@@ -85,7 +85,7 @@ drop the same temp objects at once. The build serializes them with a CTest resou
 
 ```cmake
 # src: qbm/pgsql/tests/CMakeLists.txt:39-48
-# Every integration suite is registered through qpg_itest, which forwards the lock:
+# qpg_itest forwards the lock. The live client-static-exit registration sets it directly.
 function(qpg_itest NAME RELPATH)
     qb_register_module_test(
             MODULE_NAME pgsql TIER integration TEST_NAME ${NAME}
@@ -113,9 +113,9 @@ directory (<!-- src: qb/cmake/qbFunctions.cmake:655-656, qb/cmake/qbFunctions.cm
 from qb's test `main()`, or from one of its own that returns the same (`tests/shared/pg_test_main.h`), so it
 accepts the usual `--gtest_filter`, `--gtest_list_tests`, and `--gtest_repeat` flags.
 
-The TLS suites are conditional: `tls-warning-race` and `auth-exchange` have `REQUIRES ssl`, and `connection-ssl`
-is registered inside `if (QB_HAS_SSL)` with the same gate. They need what exists only with OpenSSL: the
-`qb::pg::tcp::ssl::database` alias, and the SCRAM client (<!-- src: qbm/pgsql/tests/CMakeLists.txt:134,197,249-250 -->).
+The SSL build enables `tls-warning-race` and `auth-exchange` through `REQUIRES ssl`. It also
+registers `connection-ssl` and the live `client-static-exit`. The scripted `client-static-exit`
+runs in both builds (<!-- src: qbm/pgsql/tests/CMakeLists.txt:134,197,208-224,249-250 -->).
 
 ## Configuring the server
 
@@ -167,7 +167,7 @@ when it is set a failed probe is a hard failure -- the client's own verdict incl
 refused its address -- no server there: the suite's one rule, a skip (<!-- src: qbm/pgsql/tests/integration/connection/connection-ssl.cpp:56-60,84-97 -->). On a build without OpenSSL the suite is not
 compiled at all, so there is nothing to skip.
 
-Every case of `connection-ssl` needs TLS: with `QB_PG_SSL_DSN` not set, or no server serving TLS at it, none runs, and
+Every case of `connection-ssl` needs TLS: if `QB_PG_SSL_DSN` is unset or the network refuses the connection, none runs, and
 qb's test main exits with its no-case-ran code -- the entry's `SKIP_RETURN_CODE` --: CTest reports the binary
 **Skipped**, never Passed. No printed phrase decides an entry's verdict, in this module: CTest's
 `SKIP_REGULAR_EXPRESSION` outranks the exit code, so a binary in which one case printed the phrase read Skipped, a case

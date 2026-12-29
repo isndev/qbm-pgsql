@@ -3456,7 +3456,7 @@ TEST(PgsqlStartupError, ADisconnectWithNoSessionToEndKeepsTheError) {
     EXPECT_EQ(seen.downs, (std::vector<qb::io::down_reason>{qb::io::down_reason::peer}));
 }
 
-// Under AddressSanitizer (the last release has it too): the client's refusal of
+// Under AddressSanitizer (also reproduced in 3.3.0): the client's refusal of
 // an unknown statement is called back from execute() itself, outside the read dispatch, so its disconnect() completes
 // the teardown inside the call and nothing was owed any more: a connect() awaited under that callback installed its
 // link at once, and the new session's first ReadyForQuery popped the Transaction that owns the callback -- its closure
