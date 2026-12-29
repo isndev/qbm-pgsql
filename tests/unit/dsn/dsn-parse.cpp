@@ -420,6 +420,11 @@ TEST(DsnParse, MalformedSingleSlashAfterSchemaThrows) {
     EXPECT_THROW((void) parse("tcp:/localhost:5432[db]"), std::runtime_error);
 }
 
+TEST(DsnParse, EndOfInputCannotSupplyASlash) {
+    for (const char *text : {"tcp:", "tcp:/", "tcp:x", "tcp:/x"})
+        EXPECT_EQ(refusal_of(text), "invalid connection string") << text;
+}
+
 /// A schema with no slashes at all (`tcp:host`) hits the slash state on a non-`/` byte.
 TEST(DsnParse, MalformedNoSlashAfterSchemaThrows) {
     EXPECT_THROW((void) parse("tcp:host[db]"), std::runtime_error);

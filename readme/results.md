@@ -36,7 +36,7 @@ You include nothing extra: `#include <qbm/pgsql/pgsql.h>` pulls `resultset.h` th
 
 ### Ownership: owning vs borrowing result sets
 
-`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:812`), so copying one is cheap and copies
+`results` is internally a `std::shared_ptr<const result_impl>` (`resultset.h:762`), so copying one is cheap and copies
 are safe. There are two flavors:
 
 - An **owning** result set holds a real allocation and keeps its rows alive. `deep_snapshot()` and the coroutine path
@@ -67,7 +67,7 @@ use `rows_affected()` (`resultset.h:298`), which returns the count parsed from t
 ### Binary vs text decoding is per column
 
 Each column carries a `field_description::format_code` (`Text` or `Binary`). `field::as<T>()` branches on it: binary
-fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:591-592,602,612`). After an
+fields go through `TypeConverter<T>::from_binary`, text fields through `from_text` (`resultset.h:584-585,595,605`). After an
 extended-query execute, the client rewrites the row description's format codes to match what `Bind` requested, so
 columns from a prepared/parameterized query are often binary while the same columns from a simple query stay text. You
 do not choose the format — `as<T>()` reads it and dispatches correctly.
@@ -79,8 +79,8 @@ do not choose the format — `as<T>()` reads it and dispatches correctly.
 ### From a coroutine
 
 `co_await` returns a `Reply<resultset>`. Check `reply.ok()` (or `if (reply)`), then take the rows with `reply.result()`.
-The `&&` overload (`std::move(reply).result()`, or that of a temporary reply) moves the value out and returns it; the `&`
-overloads return an lvalue reference (`pg_reply.h:81,86,96`).
+A named reply lends its rows. A temporary returns the value itself. It moves the value if it can and copies it
+from a const temporary (`pg_reply.h:81,86,96,101`). Name a const reply to borrow a move-only value.
 
 <!-- src: qbm/pgsql/tests/integration/api/coro-api.cpp:108-109, :148-149 (co_await query: ok(), then result()) -->
 ```cpp
@@ -221,7 +221,7 @@ row.to({"id", "name", "active"}, id, name, active);
 ```
 
 The named form requires at least as many names as targets, or it throws `error::db_error` with message
-`"Not enough names in row data extraction"` before changing any target (`resultset.h:945-955`). Each target decodes through the same path as
+`"Not enough names in row data extraction"` before changing any target (`resultset.h:895-905`). Each target decodes through the same path as
 `field::as<T>()`, so a NULL into a non-`std::optional` target throws `value_is_null` (see below).
 
 ### Typed tuples & structured bindings
@@ -273,7 +273,7 @@ A `results::field` is a non-owning view of one cell. Its core members:
 ### Typed conversion: `as<T>()`
 
 `as<T>()` is the primary accessor. It reads the field's `format_code`, picks the binary or text path, and returns
-`std::decay_t<T>` (`resultset.h:553-567`):
+`std::decay_t<T>` (`resultset.h:546-560`):
 
 <!-- src: qbm/pgsql/tests/integration/datatypes/datatypes-roundtrip.cpp:290-295 -->
 ```cpp
@@ -293,9 +293,9 @@ not use them.
 ### NULL handling
 
 A direct `as<T>()` (or `to(T&)`) on a NULL cell, where `T` is not nullable, throws `error::value_is_null(name())` (
-`resultset.h:566`, `resultset.h:632`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
+`resultset.h:559`, `resultset.h:518`). To read a possibly-NULL cell without exceptions, extract into `std::optional<U>`:
 
-<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:553 -->
+<!-- src: qbm/pgsql/src/qbm/pgsql/resultset.h:546 -->
 ```cpp
 // as<optional> — empty when NULL
 std::optional<std::string> maybe = field.as<std::optional<std::string>>();
@@ -314,7 +314,7 @@ if (!field.is_null())
 `results::json()` checks SQL NULL directly, so a present empty TEXT value remains `""` while SQL NULL becomes JSON null
 (`resultset.cpp:710-725`).
 `field.as<std::optional<T>>()` uses the same NULL metadata; a present value is decoded through `T`, preserving
-empty text and the column-OID conversion for binary numerics (`resultset.h:560-588,597-602`).
+empty text and the column-OID conversion for binary numerics (`resultset.h:553-581,590-595`).
 
 ### Type mismatches
 
@@ -322,7 +322,7 @@ A binary column whose type a `T` is not read from throws `error::field_type_mism
 type: a `numeric` read as an `int64_t`, a `timestamptz` read as an `int64_t`, a `uuid` read as a `std::chrono::duration`. Which
 columns each type reads is in [types.md](./types.md#binary-versus-text-on-the-wire). `field.to(value)` throws
 `error::db_error` for a `T` that has no binary parser. See [error_handling.md](./error_handling.md).
-<!-- src: src/qbm/pgsql/resultset.h:595-598 -->
+<!-- src: src/qbm/pgsql/resultset.h:588-591 -->
 
 ---
 
@@ -361,7 +361,7 @@ the exact-text guarantee above applies to JSON/JSONB element content and to pres
 A date is written from its own value, not through `qb::wall_time`, and every one PostgreSQL holds has the text a text-format
 column gives it in a session in UTC: its year with as many digits as it has (`9999-12-31`, `10000-01-01`), ` BC` at the end
 before the year 1 (`0044-03-15 BC`), `infinity` and `-infinity`. Times and timestamps omit trailing fractional zeros
-(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:150-168,339-351,391-393,1154-1162,1217-1219 -->
+(`00:00:00.5`), including array elements. <!-- src: src/qbm/pgsql/type_converter.cpp:150-168,357-369,409-411,1172-1180,1235-1237 -->
 This export is convenient for diagnostics and admin endpoints; use typed `as<T>()` in hot paths.
 
 ---
@@ -382,9 +382,9 @@ This export is convenient for diagnostics and admin endpoints; use typed `as<T>(
   iterators, different rows — trips an assert (`resultset.cpp:110,230-231`).
 - **Do not share a result set across cores/threads.** Text-format `as<T>()` uses a function-local
   `static ParamUnserializer`; this is safe only because an actor/connection runs on a single `VirtualCore` (one thread).
-  Sharing a `results` across cores is a data race (`resultset.h:610`).
+  Sharing a `results` across cores is a data race (`resultset.h:603`).
 - **NULL into a non-`std::optional` target throws.** Always decode possibly-NULL columns as `std::optional<U>`, or guard
-  with `is_null()` (`resultset.h:560-568`, `:482`).
+  with `is_null()` (`resultset.h:553-561`, `:482`).
 - **Retired time tokens are gone.** `timestamptz` maps to `qb::wall_time`; `qb::Timestamp` / `qb::UtcTimestamp` /
   `to_timestamp(...)` no longer exist in this API.
 - **A multi-statement simple query yields ONE result.** `execute("SELECT …; SELECT …", …)` collects every statement's

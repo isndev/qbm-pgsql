@@ -96,6 +96,11 @@ struct Reply {
     result() && {
         return std::move(_value);
     }
+    /// @return A copy of the value of a const temporary.
+    [[nodiscard]] T
+    result() const && {
+        return _value;
+    }
 
     /// @return The stored database error (meaningful only when `!ok()`); of a success, an error that says nothing has
     ///         failed, one object every reply shares: a success makes none.
@@ -113,6 +118,11 @@ struct Reply {
     [[nodiscard]] error::db_error
     error() && noexcept {
         return _err ? std::move(*_err) : detail::copy_error(detail::no_error());
+    }
+    /// @return A copy of the error of a const temporary.
+    [[nodiscard]] error::db_error
+    error() const && noexcept {
+        return detail::copy_error(error());
     }
 
     /// @return True if a value is present (alias for `ok()`).
@@ -134,6 +144,11 @@ struct Reply {
     [[nodiscard]] T
     operator*() && noexcept(std::is_nothrow_move_constructible_v<T>) {
         return std::move(_value);
+    }
+    /// @return A copy of the value of a const temporary.
+    [[nodiscard]] T
+    operator*() const && noexcept(std::is_nothrow_copy_constructible_v<T>) {
+        return _value;
     }
     /// @return Pointer to the value for member access (check `ok()` first).
     [[nodiscard]] T *
@@ -263,6 +278,11 @@ struct Reply<void> {
     [[nodiscard]] error::db_error
     error() && noexcept {
         return _err ? std::move(*_err) : detail::copy_error(detail::no_error());
+    }
+    /// @return A copy of the error of a const temporary.
+    [[nodiscard]] error::db_error
+    error() const && noexcept {
+        return detail::copy_error(error());
     }
 
     /// @return True if the operation succeeded (alias for `ok()`).

@@ -345,6 +345,29 @@ TEST(TypeConverterTemporalText, TimeRoundTrips) {
     EXPECT_EQ(TypeConverter<qb::time_of_day_tz>::to_text(qb::time_of_day_tz::from_hms_offset(8, 0, 0, 0, -8 * 3600)), "08:00:00-08:00");
 }
 
+TEST(TypeConverterTemporalText, DateReadsTheWholeSuffixBeforeDiscardingTheTime) {
+    using Date    = TypeConverter<qb::date>;
+    const auto bc = qb::date::from_ymd(-43, 3, 15);
+    for (const char *text :
+         {"0044-03-15 BC", "0044-03-15 BC  ", "0044-03-15 12:34:56.5+02 BC  ", "0044-03-15T12:34:56Z BC", "0044-03-15 12:34:56 UTC BC"})
+        EXPECT_EQ(Date::from_text(text), bc) << text;
+    for (const char *tail : {"", "  ", "T00:00:00Z", " 23:59:59.5-00:00:01 ", " 12:34:56 GMT"})
+        EXPECT_EQ(Date::from_text(std::string("2024-02-29") + tail), qb::date::from_ymd(2024, 2, 29)) << tail;
+    for (const char *tail :
+         {" BC x", " AD", " BC BC", " junk BC", "T", "T12:34", " 25:00:00", " 12:34:56junk", " 12:34:56+01x", " 12:34:56+0200", " 12:34:56 CET",
+          " BC\t"})
+        EXPECT_THROW((void) Date::from_text(std::string("2024-03-15") + tail), error::client_error) << tail;
+}
+
+TEST(TypeConverterTemporalText, TimetzTextKeepsOffsetSeconds) {
+    using Zone = TypeConverter<qb::time_of_day_tz>;
+    for (const char *text : {"12:34:56-00:00:01", "12:34:56+00:00:01", "12:34:56.123456-05:30:45"}) {
+        const auto time = Zone::from_text(text);
+        EXPECT_EQ(Zone::to_text(time), text);
+        EXPECT_EQ(Zone::from_text(Zone::to_text(time)), time);
+    }
+}
+
 // DATE and INTERVAL inline to_text / from_text (the converter delegates to
 // qb::date::to_string / qb::date::parse and qb::calendar_interval::to_string).
 TEST(TypeConverterTemporalText, DateAndIntervalToFromText) {

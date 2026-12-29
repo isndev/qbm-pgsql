@@ -835,7 +835,7 @@ public:
 // Specializations: qb::uuid, qb::wall_time (timestamptz/timestamp), qb::json, qb::jsonb,
 // std::chrono::duration (type_converter.h:1093), std::string (:1203), numeric (:1298),
 // qb::date (type_converter.h:1339), qb::time_of_day (:1362), qb::time_of_day_tz (:1382),
-// qb::calendar_interval (type_converter.h:1402), std::vector<std::byte> (:1425)
+// qb::calendar_interval (type_converter.h:1399), std::vector<std::byte> (:1422)
 // (the retired qb::Timestamp / qb::UtcTimestamp / qb::LocalTimestamp are NOT specialized).
 } // namespace qb::pg::detail
 ```
@@ -846,7 +846,7 @@ for both `std::vector<T>` and `std::vector<std::optional<T>>`. Supported element
 `smallint`, `integer`, `bigint`, `float`, `double`, `std::string`, `qb::uuid`, `qb::wall_time`,
 `qb::pg::detail::numeric`, `qb::json` and `qb::jsonb`. The last five map to `uuid[]` (2951),
 `timestamptz[]` (1185), `numeric[]` (1231), `json[]` (199) and `jsonb[]` (3807).
-<!-- src: src/qbm/pgsql/type_converter.h:2047-2051 -->
+<!-- src: src/qbm/pgsql/type_converter.h:2044-2048 -->
 
 `from_binary` consumes array value bytes without a length prefix; `to_binary` writes the
 length prefix. `from_text` and `to_text` consume/produce PostgreSQL array literals.
@@ -864,7 +864,7 @@ The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.h:1904-1948,1957-1998 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.h:1901-1945,1954-1995 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw
@@ -876,7 +876,7 @@ and special values; integer limb formatting and transfer of the decoded string c
 `TypeConverter<qb::wall_time>::append_text` writes `to_text`'s text into a caller's string, and
 `decode_pg_numeric`, `from_binary` and `append_text_from_binary` decode through
 `append_pg_numeric_text`, which writes the digits in place (Huly QB-1087).
-<!-- src: src/qbm/pgsql/type_converter.cpp:425-443,883-956,1084-1107 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:443-461,901-974,1102-1125 -->
 
 ## Error Handling
 

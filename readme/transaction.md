@@ -316,15 +316,15 @@ nothing queued made during a later handshake reports the earlier drain's failure
 
 ### `Reply<T>` (coroutine results)
 
-<!-- src: src/qbm/pgsql/pg_reply.h:30-116,209-213 -->
+<!-- src: src/qbm/pgsql/pg_reply.h:30-126,224-228,267-286 -->
 
 Coroutine overloads return `pg_reply_awaiter<T>`; awaiting one yields `qb::pg::Reply<T>`:
 
 - `r.ok()` / `if (r)` — success flag.
 - `r.result()` — the value (`resultset` for queries, `PreparedQuery` for `prepare`); `Reply<void>` carries no value (
   used by `notify`, `listen`, and `with_transaction` over `task<void>` bodies).
-- `r.error()` — `qb::pg::error::db_error` on failure. A success makes none: its `error()` is one object every reply
-  shares, whose text is `unknown error`.
+- `r.error()` — `qb::pg::error::db_error` on failure. A named success shares the error with text
+  `unknown error`. A temporary gives you its error by value, even when the reply is const.
 
 Coroutine results are delivered through `resultset::deep_snapshot()`, so a `Reply<resultset>` owns a deep copy that
 stays valid after the transaction's transient buffers are reused.

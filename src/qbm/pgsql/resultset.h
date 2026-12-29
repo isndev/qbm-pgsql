@@ -515,7 +515,8 @@ public:
         template <typename T>
         bool
         to(T &val) const {
-            return to_nullable(val, io::traits::is_nullable<T>());
+            val = as<T>();
+            return true;
         }
 
         /**
@@ -530,16 +531,8 @@ public:
         template <typename T>
         bool
         to(std::optional<T> &val) const {
-            if (is_null()) {
-                val = std::optional<T>();
-                return true;
-            } else {
-                typename std::decay<T>::type tmp;
-                to_impl(tmp, io::traits::has_parser<T, pg::protocol_data_format::Binary>());
-                val = std::optional<T>(tmp);
-                return true;
-            }
-            return false;
+            val = as<std::optional<T>>();
+            return true;
         }
 
         /**
@@ -611,49 +604,6 @@ public:
                 std::string                      text_value = unserializer.read_text_string(data);
                 return detail::TypeConverter<result_type>::from_text(text_value);
             }
-        }
-
-        template <typename T>
-        bool
-        to_nullable(T &val, std::true_type const &) const {
-            typedef io::traits::nullable_traits<T> nullable_traits;
-
-            if (is_null()) {
-                nullable_traits::set_null(val);
-                return true;
-            }
-            return to_impl(val, io::traits::has_parser<T, pg::protocol_data_format::Binary>());
-        }
-
-        template <typename T>
-        bool
-        to_nullable(T &val, std::false_type const &) const {
-            if (is_null())
-                throw error::value_is_null(name());
-            return to_impl(val, io::traits::has_parser<T, pg::protocol_data_format::Binary>());
-        }
-
-        template <typename T>
-        bool
-        to_impl(T &val, std::true_type const &) const {
-            // as<T>() performs the actual format-aware conversion (binary or
-            // text per the field's declared format_code). The previous body
-            // read the buffer but never wrote `val`, so field::to(val) /
-            // row::to(...) silently left every target unchanged while returning
-            // true — an indeterminate read for the caller.
-            val = as<T>();
-            return true;
-        }
-
-        template <typename T>
-        bool
-        to_impl(T &val, std::false_type const &) const {
-            field_description const &fd = description();
-            if (fd.format_code == pg::protocol_data_format::Binary) {
-                throw error::db_error{"Cannot find pg::protocol_data_format::Binary parser for field " + fd.name};
-            }
-            val = as<T>();
-            return true;
         }
 
         field_buffer input_buffer() const;

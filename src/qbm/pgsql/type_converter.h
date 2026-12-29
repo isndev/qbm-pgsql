@@ -1386,13 +1386,10 @@ struct TypeConverter<qb::time_of_day_tz> {
     get_oid() {
         return static_cast<integer>(oid::timetz);
     }
-    static void to_binary(const value_type &z, std::vector<byte> &buffer);
-    static std::string
-    to_text(const value_type &z) {
-        return z.to_string();
-    }
-    static value_type from_binary(std::span<const byte> buffer);
-    static value_type from_text(const std::string &text);
+    static void        to_binary(const value_type &z, std::vector<byte> &buffer);
+    static std::string to_text(const value_type &z);
+    static value_type  from_binary(std::span<const byte> buffer);
+    static value_type  from_text(const std::string &text);
 };
 
 /// PostgreSQL INTERVAL: int64 micros + int32 days + int32 months. qb::calendar_interval

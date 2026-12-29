@@ -28,6 +28,7 @@
 #include <istream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -117,6 +118,52 @@ TEST(ResultsetPopulated, ALongAndALongLongReadAColumn) {
     if constexpr (sizeof(long) == 8) {
         EXPECT_TRUE(rs[0][0].to(ll));
         EXPECT_EQ(ll, 42);
+    }
+}
+
+TEST(ResultsetPopulated, ABlankPaddedDateKeepsItsEra) {
+    PopulatedResult pr({"d"}, {{"0044-03-15 BC"}, {"0044-03-15 BC  "}, {"0044-03-15 BC more"}});
+    pr.impl.row_description()[0].type_oid = oid::bpchar;
+    const auto rs                         = pr.rs();
+    for (unsigned i : {0, 1})
+        EXPECT_EQ(static_cast<int>(rs[i][0].as<qb::date>().year_month_day().year()), -43);
+    EXPECT_THROW((void) rs[2][0].as<qb::date>(), error::client_error);
+}
+
+TEST(ResultsetPopulated, EveryDateReaderUsesTheColumnFormat) {
+    const auto epoch = qb::date::from_ymd(2000, 1, 1);
+    for (auto format : {protocol_data_format::Text, protocol_data_format::Binary}) {
+        const std::string bytes = format == protocol_data_format::Text ? "2000-01-01" : std::string(4, 0);
+        PopulatedResult   pr({"d"}, {{bytes}, {""}}, {false, true});
+        auto             &column = pr.impl.row_description()[0];
+        column.type_oid          = oid::date;
+        column.format_code       = format;
+        const auto rs            = pr.rs();
+        const auto row           = rs[0];
+        EXPECT_EQ(row[0].as<qb::date>(), epoch);
+        qb::date positional, field, named, tied;
+        row.to(positional);
+        EXPECT_EQ(positional, epoch);
+        EXPECT_NO_THROW(row[0].to(field));
+        EXPECT_EQ(field, epoch);
+        EXPECT_NO_THROW(row.to({"d"}, named));
+        EXPECT_EQ(named, epoch);
+        std::tuple<qb::date> tuple;
+        row.to({"d"}, tuple);
+        EXPECT_EQ(std::get<0>(tuple), epoch);
+        row.to({"d"}, std::tie(tied));
+        EXPECT_EQ(tied, epoch);
+        std::optional<qb::date> optional;
+        EXPECT_NO_THROW(row.to({"d"}, optional));
+        EXPECT_EQ(optional, epoch);
+        optional = epoch;
+        rs[1].to({"d"}, optional);
+        EXPECT_FALSE(optional);
+        EXPECT_THROW(rs[1].to({"d"}, named), error::value_is_null);
+        if (format == protocol_data_format::Binary) {
+            column.type_oid = oid::int4;
+            EXPECT_THROW(row.to({"d"}, named), error::field_type_mismatch);
+        }
     }
 }
 
@@ -1848,17 +1895,11 @@ TEST(ReplyMonadicDataStructure, ASuccessBuildsItsPayloadOnceFromTheValue) {
 }
 
 // Huly QB-1284: a reply that is a temporary gives its payload, it does not lend it. `for (auto const &row : (co_await
-// db.execute(sql)).result())` read the rows of a reply that the statement had destroyed. The types are read first: where
-// they are references, the lines after them read a reply that is gone.
+// db.execute(sql)).result())` read the rows of a reply that the statement had destroyed. The typed tests below check the return
+// types.
 TEST(ReplyMonadicDataStructure, ATemporaryReplyGivesItsPayloadByValue) {
     using Names = std::vector<std::string>;
     using R     = qb::pg::Reply<Names>;
-    ASSERT_TRUE((std::is_same_v<decltype(std::declval<R>().result()), Names>) ) << "a temporary reply lends its payload";
-    ASSERT_TRUE((std::is_same_v<decltype(*std::declval<R>()), Names>) );
-    EXPECT_TRUE((std::is_same_v<decltype(std::declval<R &>().result()), Names &>) ) << "a reply that has a name still lends it";
-    EXPECT_TRUE((std::is_same_v<decltype(std::declval<R const &>().result()), Names const &>) );
-    EXPECT_TRUE((std::is_same_v<decltype(*std::declval<R &>()), Names &>) );
-    EXPECT_TRUE((std::is_same_v<decltype(*std::declval<R const &>()), Names const &>) );
     EXPECT_TRUE(noexcept(*std::declval<R>()));
 
     const Names names{std::string(40, 'a'), std::string(40, 'b')};
@@ -1872,6 +1913,9 @@ TEST(ReplyMonadicDataStructure, ATemporaryReplyGivesItsPayloadByValue) {
     auto const &kept = *answered();
     EXPECT_EQ(kept, names);
 
+    const auto fixed = answered();
+    EXPECT_EQ(std::move(fixed).result(), names);
+    EXPECT_EQ(*std::move(fixed), names);
     auto        named = answered();
     auto const *text  = named.result().front().data();
     const Names taken = std::move(named).result();
@@ -1880,19 +1924,31 @@ TEST(ReplyMonadicDataStructure, ATemporaryReplyGivesItsPayloadByValue) {
 
 template <typename T>
 class ReplyError : public ::testing::Test {};
-using ReplyErrorTypes = ::testing::Types<void, int, std::string>;
+using ReplyErrorTypes = ::testing::Types<void, int, std::string, std::unique_ptr<int>>;
 TYPED_TEST_SUITE(ReplyError, ReplyErrorTypes);
 
 // An rvalue gives its error away, as result() gives the value: its texts are taken, not copied (Huly QB-1284).
-TYPED_TEST(ReplyError, IsTakenFromAnRvalueAndReadFromAnyOther) {
+TYPED_TEST(ReplyError, IsOwnedOnRvaluesAndBorrowedOnLvalues) {
     using qb::pg::error::db_error;
     using R = qb::pg::Reply<TypeParam>;
+    if constexpr (!std::is_void_v<TypeParam>) {
+        static_assert(std::is_same_v<decltype(std::declval<R &>().result()), TypeParam &>);
+        static_assert(std::is_same_v<decltype(std::declval<R const &>().result()), TypeParam const &>);
+        static_assert(std::is_same_v<decltype(std::declval<R &&>().result()), TypeParam>);
+        static_assert(std::is_same_v<decltype(std::declval<R const &&>().result()), TypeParam>);
+        static_assert(std::is_same_v<decltype(*std::declval<R &>()), TypeParam &>);
+        static_assert(std::is_same_v<decltype(*std::declval<R const &>()), TypeParam const &>);
+        static_assert(std::is_same_v<decltype(*std::declval<R &&>()), TypeParam>);
+        static_assert(std::is_same_v<decltype(*std::declval<R const &&>()), TypeParam>);
+    }
     static_assert(std::is_same_v<decltype(std::declval<R &>().error()), db_error const &>);
     static_assert(std::is_same_v<decltype(std::declval<R const &>().error()), db_error const &>);
-    static_assert(std::is_same_v<decltype(std::declval<R const &&>().error()), db_error const &>);
+    static_assert(std::is_same_v<decltype(std::declval<R const &&>().error()), db_error>);
     static_assert(std::is_same_v<decltype(std::declval<R &&>().error()), db_error>);
     static_assert(noexcept(std::declval<R &&>().error()) && std::is_nothrow_move_constructible_v<db_error>);
-    auto        reply = R::failure(db_error{"refused", "ERROR", "23505", std::string(200, 'd')});
+    auto       reply = R::failure(db_error{"refused", "ERROR", "23505", std::string(200, 'd')});
+    const auto copy  = std::move(std::as_const(reply)).error();
+    EXPECT_EQ(copy.detail, std::string(200, 'd'));
     auto const *text  = reply.error().detail.data();
     const auto  taken = std::move(reply).error();
     EXPECT_STREQ(taken.what(), "refused");

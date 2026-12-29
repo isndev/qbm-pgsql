@@ -336,6 +336,24 @@ scan_clock(std::string_view clock) noexcept {
     return qb::time_of_day::from_micros(*of_day);
 }
 
+/// Whether @p rest, what follows the day in a text, is that of a timestamp, whole: nothing, or its time and the zone after it, then
+/// " BC" in either. A date reads the day alone, but what it leaves out must be that.
+bool
+follows_a_day(std::string_view rest) noexcept {
+    if (rest.ends_with(" BC"))
+        rest.remove_suffix(3);
+    if (rest.empty())
+        return true;
+    if (rest.front() != ' ' && rest.front() != 'T')
+        return false;
+    rest.remove_prefix(1);
+    const auto clock = rest.substr(0, rest.find_first_not_of("0123456789:."));
+    auto       zone  = rest.substr(clock.size());
+    if (zone.starts_with(' '))
+        zone.remove_prefix(1);
+    return scan_clock(clock) && (zone.empty() || zone == "UTC" || zone == "GMT" || scan_zone(zone));
+}
+
 /// Read @p text again without the blanks a `char(n)` column pads it with; one that has none is no @p type.
 template <typename T>
 [[nodiscard]] QB_NOINLINE typename TypeConverter<T>::value_type
@@ -1220,9 +1238,8 @@ TypeConverter<qb::date>::from_text(const std::string &text) {
         throw_no_date(text);
     std::size_t pos  = 0;
     const auto  days = scan_civil_day(text, pos);
-    // What follows the day, if anything does, is the time of a timestamp, or " BC".
-    if (!days || (pos < text.size() && text[pos] != ' ' && text[pos] != 'T'))
-        throw_unreadable("date", text);
+    if (!days || !follows_a_day(std::string_view{text}.substr(pos)))
+        return unpadded<qb::date>("date", text);
     const qb::date day = qb::date::from_days_since_epoch(*days);
     if (day.days_since_epoch() != *days)
         throw_no_date(text);
@@ -1303,6 +1320,35 @@ TypeConverter<qb::time_of_day_tz>::from_text(const std::string &text) {
     return qb::time_of_day_tz{*time, std::chrono::seconds{*offset}};
 }
 
+namespace {
+
+// A parameter keeps the minutes even on the hour. A JSON result drops trailing zero fields.
+char *
+put_offset(char *out, std::int64_t east, bool trim) noexcept {
+    const auto offset = east < 0 ? std::uint64_t{0} - static_cast<std::uint64_t>(east) : static_cast<std::uint64_t>(east);
+    *out++            = east < 0 ? '-' : '+';
+    out               = qb::detail::put_padded(out, offset / 3600, 2);
+    if (!trim || offset % 3600) {
+        *out++ = ':';
+        out    = qb::detail::put_two(out, static_cast<unsigned>(offset / 60 % 60));
+    }
+    if (offset % 60) {
+        *out++ = ':';
+        out    = qb::detail::put_two(out, static_cast<unsigned>(offset % 60));
+    }
+    return out;
+}
+
+} // namespace
+
+std::string
+TypeConverter<qb::time_of_day_tz>::to_text(const value_type &z) {
+    auto out = z.tod.to_string();
+    char zone[24]; // sign, up to 16 digits of hours, :MM:SS
+    out.append(zone, put_offset(zone, z.offset.count(), false));
+    return out;
+}
+
 void
 append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone) {
     const auto value = with_zone ? TypeConverter<qb::time_of_day_tz>::from_binary(buffer)
@@ -1313,20 +1359,10 @@ append_pg_time(std::string &out, std::span<const byte> buffer, bool with_zone) {
     char  text[24]; // HH:MM:SS.ffffff+HH:MM:SS
     auto *end = put_clock(text, static_cast<unsigned>(us / 1000000), static_cast<unsigned>(us % 1000000), true);
     if (with_zone) {
-        const auto east   = value.offset.count();
-        const auto offset = static_cast<unsigned>(east < 0 ? -east : east);
-        if (offset >= 16 * 3600)
+        const auto east = value.offset.count();
+        if (east <= -16 * 3600 || east >= 16 * 3600)
             throw error::client_error("results::json(): timetz offset outside -15:59:59 to +15:59:59");
-        *end++ = east < 0 ? '-' : '+';
-        end    = qb::detail::put_two(end, offset / 3600);
-        if (offset % 3600) {
-            *end++ = ':';
-            end    = qb::detail::put_two(end, offset / 60 % 60);
-        }
-        if (offset % 60) {
-            *end++ = ':';
-            end    = qb::detail::put_two(end, offset % 60);
-        }
+        end = put_offset(end, east, true);
     }
     out.append(text, end);
 }

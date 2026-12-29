@@ -397,6 +397,8 @@ struct connect_string_parser {
                 }
             }
         }
+        if (state == schema_slash1 || state == schema_slash2)
+            throw std::runtime_error("invalid connection string");
         // The string ended before its `]`. A host read and no [database] after it, or a [database] with no `]`: what was
         // read would be dropped -- refused, as a '?' list there is (Huly QB-1283).
         if (state == database)

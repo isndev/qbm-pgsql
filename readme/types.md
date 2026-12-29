@@ -106,7 +106,7 @@ the microsecond, all PostgreSQL holds of a clock of nanoseconds; one the wire fo
 sent, and one past PostgreSQL's own range is refused by the server. To
 store "no end", bind the text `infinity` (`$1::text::timestamptz`).
 `results.json()` writes every value, the infinities included, and throws for none of them.
-<!-- src: src/qbm/pgsql/type_converter.h:118-147; src/qbm/pgsql/type_converter.cpp:369-383,1147-1150 -->
+<!-- src: src/qbm/pgsql/type_converter.h:118-147; src/qbm/pgsql/type_converter.cpp:387-401,1165-1168 -->
 
 `connect`, `statement`, and `transaction` timeouts are a different concern — they are `qb::duration` (
 see [connection.md](./connection.md) and [transaction.md](./transaction.md)), not part of the type-mapping table.
@@ -160,7 +160,7 @@ The NUMERIC binary decoder retains scale and its existing special-value behavior
 (`append_pg_numeric_text`): into the owning `numeric` carrier, or, for a binary `numeric[]` that `results::json()`
 exports, straight into the array literal (Huly QB-1087); the public value remains an owned string. Typed array
 rendering reads that carrier directly without an intermediate text copy.
-<!-- src: src/qbm/pgsql/type_converter.cpp:883-956,1084-1107; src/qbm/pgsql/type_converter.h:1939-1940 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:901-974,1102-1125; src/qbm/pgsql/type_converter.h:1936-1937 -->
 
 ### Text and binary blobs
 
@@ -198,14 +198,14 @@ PostgreSQL number would change **decimal value** when parsed into that DOM; this
 whose decimal value changes and decimals rounded by `double`, even inside arrays or objects. Equal
 values with different spellings, such as `1.2300` and `1.23`, remain readable. A valid number beyond
 the DOM floating range (for example `1e400`) also throws `client_error`; malformed JSON throws an
-`error::db_error` that is no `client_error`. <!-- src: src/qbm/pgsql/type_converter.cpp:673-772 -->
+`error::db_error` that is no `client_error`. <!-- src: src/qbm/pgsql/type_converter.cpp:691-790 -->
 
 Typed decoding validates each floating lexeme while building the DOM in supported
 nlohmann configurations. Other versions or configurations retain the checked public
 parser with the same value and error contract. A later rejection may follow allocation
 of an owning DOM prefix; that prefix is destroyed and never returned. Exact canonical
 text access avoids DOM construction. Library and consumer JSON build flags must agree.
-<!-- src: src/qbm/pgsql/type_converter.cpp:726-772 -->
+<!-- src: src/qbm/pgsql/type_converter.cpp:744-790 -->
 
 For an exact value, read the server's canonical JSONB text directly from the field:
 
@@ -246,7 +246,7 @@ specializations), and a column whose array can hold NULL elements is read as `st
 same specialisations, for every element type below, on both the result and the parameter side (a `nullopt` element
 binds as the NULL element, has-null flag raised). The TEXT format (a column served by the simple query protocol) is
 parsed and rendered too: `from_text` reads the `{a,"b c",NULL}` literal with its quoting and escapes, `to_text` writes
-it. <!-- src: src/qbm/pgsql/param_serializer.h:596-620; src/qbm/pgsql/type_converter.h:1611-2051 -->
+it. <!-- src: src/qbm/pgsql/param_serializer.h:596-620; src/qbm/pgsql/type_converter.h:1608-2048 -->
 
 ```cpp
 #include <qbm/pgsql/pgsql.h>
@@ -285,14 +285,14 @@ From a `const qb::json`, build the element explicitly — `std::optional<qb::jso
 nlohmann 3.12, MSVC rejects copy-initialising the optional from it, and a brace list such as
 `{doc, std::nullopt}` then fails to compile or falls back to `vector(count, value)`, converting
 the document to a count.
-<!-- src: src/qbm/pgsql/common.h:512-525; src/qbm/pgsql/type_converter.h:1904-1998 -->
+<!-- src: src/qbm/pgsql/common.h:512-525; src/qbm/pgsql/type_converter.h:1901-1995 -->
 
 Limits:
 
 - **1-D only, loudly.** A multi-dimensional array — `ndim > 1` on the binary wire, a nested `{` in the text literal —
   throws `field_type_mismatch`: a flat `std::vector<T>` cannot hold its shape, and until 3.2 the decoder flattened it
   row-major in silence. Unnest it in SQL (`ARRAY(SELECT unnest(col))`) or read the column as text. The send path
-  declares a 1-D array. <!-- src: src/qbm/pgsql/type_converter.h:1636-1639 -->
+  declares a 1-D array. <!-- src: src/qbm/pgsql/type_converter.h:1633-1636 -->
 - **Decoding covers the element types above; binding goes further.** `as<std::vector<T>>()` decodes the listed types. A
   `std::vector<T>` *parameter* binds for any element type with a scalar converter and a PostgreSQL array companion —
   including `qb::date`, `qb::time_of_day`, `qb::time_of_day_tz` and `qb::calendar_interval`
@@ -305,7 +305,7 @@ Limits:
   element, and until 3.2 it default-constructed the slot (`{1,NULL,3}` read as `{1,0,3}`). Read the column as
   `std::vector<std::optional<T>>` and the element is `std::nullopt`. A malformed value (a truncated header, an element
   running past the buffer, an unterminated literal) throws `client_error`, never an empty or partial vector.
-  <!-- src: src/qbm/pgsql/type_converter.h:1658-1665, :1866-1875 -->
+  <!-- src: src/qbm/pgsql/type_converter.h:1655-1662, :1863-1872 -->
 
 To declare an array parameter type explicitly in `prepare`, pass the array OID (the `oid` enum carries `*_array`
 members, e.g. `oid::int4_array`).
@@ -364,7 +364,7 @@ Each individual bind value is also framed as `[int32 byte-length][payload]`, so 
 rejected — `params` throws a `std::length_error` that names it (`parameter $3 is longer than ...`) rather than let the
 signed `int32` length wrap while the true bytes are still appended (which would desynchronize the Bind message). One
 guard, `checked_param_length`, covers every variable-length
-bind write: scalar strings, `bytea`, arrays, and `json`/`jsonb`. <!-- src: src/qbm/pgsql/pg_types.h:63-70; src/qbm/pgsql/type_converter.h:333-355,1746; src/qbm/pgsql/param_serializer.cpp:50,114,119,124,129 -->
+bind write: scalar strings, `bytea`, arrays, and `json`/`jsonb`. <!-- src: src/qbm/pgsql/pg_types.h:63-70; src/qbm/pgsql/type_converter.h:333-355,1743; src/qbm/pgsql/param_serializer.cpp:50,114,119,124,129 -->
 
 If you omit a type (`type_oid_sequence{}` or fewer entries than parameters), the server infers it. Explicit OIDs are
 safer for overloaded operators and for `NULL` parameters whose type the server cannot infer.
@@ -397,7 +397,7 @@ A **simple** query (`execute("SELECT …")` without a prepared statement) common
 regardless of OID; `field::as<T>()` branches on the actual `format_code` and routes to `from_text` or `from_binary`
 accordingly, so the same `as<T>()` call works on either path. An `as<std::optional<T>>()` read first checks SQL NULL
 metadata, then decodes a present value as `T`; empty text stays present and binary numeric values keep their
-column-OID conversion. <!-- src: src/qbm/pgsql/resultset.h:560-588,592,602,612 -->
+column-OID conversion. <!-- src: src/qbm/pgsql/resultset.h:553-581,585,595,605 -->
 
 An OID the whitelist does not name — every extension type, `citext` among them — therefore arrives as **text**, which
 `as<std::string>()` reads correctly; there is no "silently classified as binary" direction to guard against. To move a
@@ -407,7 +407,7 @@ type onto the binary path, implement its `TypeConverter::from_binary` and add it
 A binary column is read as the types that hold its values, and as no other: `sum(bigint)` is a `numeric`, and read as an
 `int64_t` it throws `error::field_type_mismatch`, which names the column and its type. Cast it in the query
 (`sum(n)::bigint`) or read it as what it is. 3.3.0 read the octets as they were: 5 came out as 281474976710656.
-<!-- src: src/qbm/pgsql/type_converter.h:1504-1544 -->
+<!-- src: src/qbm/pgsql/type_converter.h:1501-1541 -->
 
 | `T`                                                       | Binary columns `as<T>()` reads                                       |
 |:----------------------------------------------------------|:---------------------------------------------------------------------|
@@ -498,7 +498,7 @@ row.to(std::tie(a, b, c));
 ```
 
 `row_to_impl` expands into one `as<T>()` per column, matched to the tuple element at the same index — so each element
-is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:852-856,864-868,966-980 -->
+is converted per its own declared type. <!-- src: src/qbm/pgsql/resultset.h:802-806,814-818,916-930 -->
 
 ---
 
