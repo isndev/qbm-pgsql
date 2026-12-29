@@ -283,13 +283,13 @@ with_byte_span(InputIterator begin, std::size_t n, Fn &&fn) {
 template <typename T>
 struct binary_reader {
     /**
-     * @brief Read binary data into a value
+     * @brief Default reader for a type without a binary specialization.
      *
-     * @tparam InputIterator Iterator type
-     * @param begin Start iterator
-     * @param end End iterator
-     * @param value Value to read into
-     * @return InputIterator Iterator after the read value
+     * @tparam InputIterator Iterator type.
+     * @param begin Start of the input range.
+     * The unnamed end iterator and destination are unused.
+     * The input and the destination stay unchanged.
+     * @return begin
      */
     template <typename InputIterator>
     static InputIterator
@@ -526,13 +526,13 @@ struct binary_reader<qb::uuid> {
 template <typename T>
 struct text_reader {
     /**
-     * @brief Read text data into a value
+     * @brief Default reader for a type without a text specialization.
      *
-     * @tparam InputIterator Iterator type
-     * @param begin Start iterator
-     * @param end End iterator
-     * @param value Value to read into
-     * @return InputIterator Iterator after the read value
+     * @tparam InputIterator Iterator type.
+     * @param begin Start of the input range.
+     * The unnamed end iterator and destination are unused.
+     * The input and the destination stay unchanged.
+     * @return begin
      */
     template <typename InputIterator>
     static InputIterator

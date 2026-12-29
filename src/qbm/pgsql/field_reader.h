@@ -90,13 +90,13 @@ private:
     /**
      * @brief Reads a value from a buffer
      *
-     * Base template for reading values from binary buffers.
-     * Specialized for each supported type.
+     * The primary template handles unsupported types.
+     * Overloads below read the supported scalar and optional types.
      *
-     * @tparam T Type of the value to read
-     * @param buffer Buffer containing the data
-     * @param value Value to fill
-     * @return true if reading succeeded
+     * @tparam T Type of the destination.
+     * The input buffer and destination are both unused here.
+     * The destination keeps its previous value.
+     * @return false
      */
     template <typename T>
     static bool

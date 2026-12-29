@@ -1275,7 +1275,7 @@ can_queue_statement() {
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param on_success Callback invoked when transaction begins successfully
  * @param on_error Callback invoked if transaction fails to begin
  * @param mode Transaction isolation mode
@@ -1320,7 +1320,7 @@ Transaction::begin(CB_SUCCESS &&on_success, transaction_mode mode) {
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param name Name of the savepoint to create
  * @param on_success Callback invoked when savepoint is created successfully
  * @param on_error Callback invoked if savepoint creation fails
@@ -1362,7 +1362,7 @@ Transaction::savepoint(std::string_view name, CB_SUCCESS &&on_success) {
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param expr SQL expression to execute
  * @param on_success Callback invoked when query succeeds
  * @param on_error Callback invoked if query fails
@@ -1393,7 +1393,7 @@ Transaction::execute(std::string_view expr, CB_SUCCESS &&on_success, CB_ERROR &&
  * Simplified version that uses an empty error callback.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param expr SQL expression to execute
  * @param on_success Callback invoked when query succeeds
  * @return Reference to this transaction for method chaining
@@ -1412,7 +1412,7 @@ Transaction::execute(std::string_view expr, CB_SUCCESS &&on_success) {
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name to assign to the prepared statement
  * @param expr SQL expression with parameter placeholders
  * @param types Sequence of PostgreSQL OIDs for parameter types
@@ -1439,7 +1439,7 @@ Transaction::prepare(std::string_view query_name, std::string_view expr, type_oi
  * Simplified version that uses an empty error callback.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name to assign to the prepared statement
  * @param expr SQL expression with parameter placeholders
  * @param types Sequence of PostgreSQL OIDs for parameter types
@@ -1461,7 +1461,7 @@ Transaction::prepare(std::string_view query_name, std::string_view expr, type_oi
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name of the prepared statement to execute
  * @param params Parameters to bind to the prepared statement
  * @param on_success Callback invoked when execution succeeds
@@ -1492,7 +1492,7 @@ Transaction::execute(std::string_view query_name, QueryParams &&params, CB_SUCCE
  * Simplified version that uses an empty error callback.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name of the prepared statement to execute
  * @param params Parameters to bind to the prepared statement
  * @param on_success Callback invoked when execution succeeds
@@ -1510,7 +1510,7 @@ Transaction::execute(std::string_view query_name, QueryParams &&params, CB_SUCCE
  * Alternative overload with reordered parameters for convenience.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name of the prepared statement to execute
  * @param on_success Callback invoked when execution succeeds
  * @param params Parameters to bind to the prepared statement
@@ -1589,7 +1589,7 @@ Transaction::error(CB_ERROR &&on_error) {
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name to assign to the prepared statement
  * @param file_path Path to the file containing the SQL query
  * @param types Sequence of PostgreSQL OIDs for parameter types
@@ -1621,7 +1621,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
  * Simplified version that uses an empty error callback.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param query_name Name to assign to the prepared statement
  * @param file_path Path to the file containing the SQL query
  * @param types Sequence of PostgreSQL OIDs for parameter types
@@ -1646,7 +1646,7 @@ Transaction::prepare_file(std::string_view query_name, const std::filesystem::pa
  *
  * @tparam CB_SUCCESS Type of success callback function
  * @tparam CB_ERROR Type of error callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param file_path Path to the file containing the SQL query
  * @param on_success Callback invoked when execution succeeds
  * @param on_error Callback invoked if execution fails (called before exception is thrown)
@@ -1675,7 +1675,7 @@ Transaction::execute_file(const std::filesystem::path &file_path, CB_SUCCESS &&o
  * Simplified version that uses an empty error callback.
  *
  * @tparam CB_SUCCESS Type of success callback function
- * @tparam Dummy SFINAE enabler (not used in implementation)
+ *
  * @param file_path Path to the file containing the SQL query
  * @param on_success Callback invoked when execution succeeds
  * @return Reference to this transaction for method chaining

@@ -21,8 +21,8 @@
  * - Row-to-tuple conversion utilities
  * - Field metadata access
  *
- * @see the merged definitions at the tail of this file (was: resultset.inl)
- * @see field.h
+ * @see resultset::row for access by column name or index.
+ * @see resultset::field for typed access to a value.
  *
  * @author qb - C++ Actor Framework
  * @copyright Copyright (c) 2011-2026 qb - isndev (cpp.actor)
@@ -79,24 +79,24 @@ struct is_tuple<std::tuple<Ts...>> : std::true_type {};
  * Usage example:
  * @code
  * void
- * handle_results(transaction_ptr tran, resultset res, bool complete)
+ * handle_results(qb::pg::transaction &, qb::pg::results res)
  * {
- *     if (complete) { // This is the last callback for the command
- *         // C++11 style iteration
- *         for (resultset::row const& row : res) {
- *             for (resultset::field const& field : row) {
+ *     if (!res.empty()) {
+ *         // Range-based iteration
+ *         for (auto const &row : res) {
+ *             for (auto const &field : row) {
  *                 // Process each field
  *             }
  *         }
  *
- *         // Oldschool iteration
- *        for (resultset::const_iterator row = res.begin(); row != res.end(); ++row) {
- *            // Do something with the row
- *            for (resultset::const_field_iterator f = row.begin(); f != row.end(); ++f)
- * {
- *               // Process each field
- *            }
- *        }
+ *         // Equivalent iteration with explicit iterators
+ *         for (auto it = res.begin(); it != res.end(); ++it) {
+ *             auto row = *it;
+ *             for (auto f = row.begin(); f != row.end(); ++f)
+ *             {
+ *                 // Process *f here.
+ *             }
+ *         }
  *     }
  * }
  * @endcode
@@ -115,7 +115,7 @@ public:
 
     class const_row_iterator;
 
-    /** Shared pointer to internal implementation */
+    /** Borrowed pointer to the row storage. */
     typedef detail::result_impl *result_impl_ptr;
 
     //@{
@@ -151,7 +151,7 @@ public:
     /**
      * @brief Constructs a resultset with the pointer to internal implementation
      * Used internally by the library
-     * @param Shared pointer to result set
+     * The caller keeps the row storage alive.
      */
     resultset(result_impl_ptr) noexcept;
 
@@ -186,7 +186,7 @@ public:
 
     /**
      * Access a row by index.
-     * In case of index out-of-range situation will rase an assertion
+     * The index must be in range. Debug builds check it with an assertion.
      * @param index index of the row
      * @return @c row object
      */
@@ -385,7 +385,7 @@ public:
 
         /**
          * Get the row as a tuple of typed values
-         * @param target tuple
+         * Fill the supplied tuple in column order.
          */
         template <typename... T>
         void to(std::tuple<T...> &) const;
@@ -488,18 +488,18 @@ public:
          *
          * The bytes are the field's representation in its current format
          * (`description().format_code`): the text encoding for a text column, the
-         * binary encoding for a binary column. The view points into the result
-         * set's row storage, so it stays valid only while THIS result set is
-         * alive. Empty for a NULL or empty field. Use this (or @ref text()) to
+         * binary encoding for a binary column. The view borrows the row
+         * storage. Keep that storage alive while reading the bytes.
+         * A NULL or empty field gives an empty view. Use this or @ref text() to
          * read a field without the copy `as<T>()` makes.
          */
         [[nodiscard]] std::span<const std::byte> view() const;
 
         /**
-         * @brief Zero-copy std::string_view of the field bytes — no allocation,
-         *        valid only while this result set is alive. For a text-format
-         *        column this is the value; prefer it over `as<std::string>()` to
-         *        read a text column without copying.
+         * @brief Read the field bytes as a string view without allocating.
+         *        The view borrows the underlying row storage. For a text
+         *        column it contains the value itself. Use it to avoid
+         *        the copy made by `as<std::string>()`.
          */
         [[nodiscard]] std::string_view text() const;
 
@@ -510,7 +510,7 @@ public:
          * @tparam T type of target variable
          * @param val Target variable for the field value.
          * @return true if parsing the buffer was a success.
-         * @exception tip::db::pg::value_is_null
+         * @throws error::value_is_null for SQL NULL with a non-nullable target.
          */
         template <typename T>
         bool
@@ -519,13 +519,13 @@ public:
         }
 
         /**
-         * Parse the value buffer to the type specified by value passed as
-         * target. std::optional is used as to specify a 'nullable' type
-         * concept.
+         * Parse a non-null value into the optional. For SQL NULL,
+         * clear the optional without attempting a conversion.
+         * The target can hold a value of type T.
          * @tparam T type of target variable.
          * @param val Target variable for the field value.
          * @return true if parsing the buffer was a success.
-         * @exception tip::db::pg::value_is_null
+         * SQL NULL is a successful conversion to an empty optional.
          */
         template <typename T>
         bool
@@ -546,8 +546,8 @@ public:
          * Cast the field value to the type requested.
          * @tparam T requested data type
          * @return field buffer as requested data type
-         * @exception tip::db::pg::value_is_null if the value is null and the
-         *     type requested is not 'nullable'.
+         * @throws error::value_is_null if the field is null and the
+         *         requested type is not nullable.
          */
         template <typename T>
         typename std::decay<T>::type
@@ -784,7 +784,7 @@ public:
      * Get the field description of field by it's name.
      * @param name name of the field. must be present in the result set.
      * @return constant reference to the field description
-     * @throws out_of_range exception
+     * @throws std::runtime_error if the name is absent.
      */
     field_description const &field(std::string const &name) const;
 
@@ -806,8 +806,8 @@ private:
     // them. A default resultset, and one made of a result_impl_ptr -- the live
     // row buffer handed to a synchronous on_success callback --, own nothing: a
     // pointer without an owner, which neither allocates, nor frees, nor extends
-    // what it points at. Field/row views stay valid for the lifetime of the
-    // resultset that vends them.
+    // what it points at. A row or field needs both its resultset and the
+    // underlying rows to stay alive. Use deep_snapshot() to keep a copy.
     typedef const detail::result_impl         *const_result_impl_ptr;
     std::shared_ptr<const detail::result_impl> pimpl_;
 

@@ -25,13 +25,13 @@ ParamUnserializer FieldReader::unserializer;
  * to set up the field reader components. It ensures that the unserializer
  * is properly configured before any field reading operations take place.
  *
- * Currently, no additional initialization is needed as the unserializer
- * is automatically constructed with appropriate default settings.
- * Future versions may require additional configuration steps.
+ * FieldReader::unserializer has static storage duration.
+ * Its definition above supplies the shared instance used by
+ * the scalar overloads in field_reader.cpp.
  */
 void
 initialize_field_reader() {
-    // No initialization needed at this point
+    // The static object needs no explicit setup.
 }
 
 } // namespace qb::pg::detail

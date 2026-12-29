@@ -77,8 +77,8 @@ resultset::row::rend() const {
 
 resultset::row::reference
 resultset::row::operator[](size_type col_index) const {
-    // OPTIMIZED: Added bounds checking (P0-12 fix)
-    // Previously had TODO to check index - now implemented
+    // Check the upper bound before constructing a field view.
+    // The column count is the first index past the last field.
     size_type col_count = size();
     if (col_index >= col_count) {
         throw std::out_of_range("Column index " + std::to_string(col_index) + " is out of bounds [0.." + std::to_string(col_count) + ")");

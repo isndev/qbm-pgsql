@@ -161,10 +161,10 @@ result_impl::build_name_cache() const {
  * @brief Get column index by field name (O(1) with cache)
  *
  * Uses a lazily-built hash map for O(1) average lookup time.
- * Falls back to linear search only if cache is not yet built.
+ * The first lookup builds the cache before searching it.
  *
  * @param name Field name to look up
- * @return Column index, or npos (-1) if not found
+ * @return The column index, or the largest usmallint value if the name is absent.
  */
 usmallint
 result_impl::column_index_of(const std::string &name) const {

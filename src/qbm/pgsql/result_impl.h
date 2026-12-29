@@ -172,7 +172,7 @@ public:
      * Builds the name cache on first call for this result set.
      *
      * @param name Field name to look up
-     * @return Column index, or npos if not found
+     * @return The column index, or the largest usmallint value if the name is absent.
      */
     usmallint column_index_of(const std::string &name) const;
 

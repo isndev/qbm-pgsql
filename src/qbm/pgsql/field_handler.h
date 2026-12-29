@@ -183,7 +183,7 @@ private:
      * @tparam Is Index sequence for the tuple elements
      * @param row Row reference containing the field data
      * @param tuple Output tuple to receive the converted values
-     * @param is Index sequence instance (compile-time parameter)
+     * The unnamed index sequence selects the matching tuple elements.
      */
     template <typename Tuple, std::size_t... Is>
     static void

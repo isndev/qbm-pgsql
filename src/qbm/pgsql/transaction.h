@@ -807,14 +807,14 @@ public:
     /**
      * @brief Called when a query returns a row description
      *
-     * @param Row description metadata from the result
+     * The unnamed argument carries the column descriptions.
      */
     virtual void on_new_row_description(row_description_type &&);
 
     /**
      * @brief Called when a query returns a data row
      *
-     * @param data Row data from the result
+     * The unnamed argument carries the row data.
      */
     virtual void on_new_data_row(row_data &&);
 

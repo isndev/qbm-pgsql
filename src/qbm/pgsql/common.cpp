@@ -166,15 +166,15 @@ struct connect_string_parser {
         : state(alias) {}
 
     /**
-     * @brief Parses a connection string into connection options
+     * @brief Apply the options after the database name.
      *
-     * Processes the input string character by character, advancing through
-     * parser states based on special delimiter characters ('=', ':', '@', '[', ']')
-     * and collecting the relevant connection parameters.
+     * Read the query parameters in order. Each name may appear once.
+     * An empty suffix or trailing whitespace leaves the options unchanged.
+     * A parameter without a name or an equals sign is invalid.
      *
-     * @param literal The connection string to parse
-     * @return A populated connection_options structure
-     * @throws std::runtime_error If the connection string has invalid format
+     * @param opts Connection options to update.
+     * @param rest Text following the closing bracket.
+     * @throws std::runtime_error for an invalid suffix or option.
      */
     /// After the database: white space only, or `?name=value&...` (libpq's URI form) then white space.
     static void
@@ -495,7 +495,7 @@ detail::require_auth_methods(std::string const &list, std::string &refusal) {
  * ```
  *
  * @param v The string literal to convert to a database alias
- * @param n The length of the string literal (unused, automatically provided by compiler)
+ * The compiler supplies a length as well. This overload ignores it.
  * @return A new database alias object containing the specified string
  */
 qb::pg::dbalias
@@ -512,7 +512,7 @@ operator""_db(const char *v, size_t) {
  * ```
  *
  * @param literal The connection string to parse
- * @param n The length of the string literal (unused, automatically provided by compiler)
+ * The compiler supplies a length as well. This overload ignores it.
  * @return A new connection_options object populated from the connection string
  */
 qb::pg::connection_options

@@ -45,9 +45,9 @@ namespace pg {
 /**
  * @brief Buffer type for field data from PostgreSQL query results
  *
- * An input iterator buffer that provides efficient streaming access to field data
- * returned from PostgreSQL queries. This allows processing large data fields
- * without loading the entire content into memory at once.
+ * The buffer exposes iterators into a field in a stored row.
+ * It reads directly from those bytes without copying them.
+ * Keep the row storage alive while using the buffer.
  */
 using field_buffer = qb::util::input_iterator_buffer;
 
@@ -58,8 +58,8 @@ using field_buffer = qb::util::input_iterator_buffer;
  * connection strings. Database aliases provide a convenient way to refer to
  * database connections without repeating the full connection parameters.
  *
- * @see @ref connstring
- * @see qb::pg::db_service
+ * @see connection_options::alias
+ * @see connection_options::parse
  */
 struct dbalias : std::string {
     /** @brief Base string type */
@@ -278,7 +278,7 @@ struct connection_options {
      * @param connstr The connection string to parse
      * @return A populated connection_options structure
      * @throws std::runtime_error If the connection string has invalid format, naming what is wrong
-     * @see connstring
+     * @see operator""_pg
      */
     static connection_options parse(std::string const &connstr);
 };

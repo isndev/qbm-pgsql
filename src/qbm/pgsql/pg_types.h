@@ -181,8 +181,8 @@ struct bytea : std::vector<byte> {
  * representing PostgreSQL's NULL value concept.
  *
  * @tparam T The type that can be nullable
- * @see [std::optional
- * documentation](http://www.boost.org/doc/libs/1_58_0/libs/optional/doc/html/index.html)
+ * @see std::optional
+ * The disengaged state represents SQL NULL.
  */
 template <typename T>
 using nullable = std::optional<T>;
