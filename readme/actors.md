@@ -396,7 +396,7 @@ int main() {
     engine.addActor<UserStore>(0);
     engine.start();
     engine.join();
-    return 0;
+    return engine.hasError() ? 1 : 0;
 }
 ```
 
