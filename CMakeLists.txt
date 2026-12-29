@@ -94,7 +94,7 @@ qb_register_module(
         #
         # field_handler.h writes get<T>(field) and convert_to(row, tuple) over the live decode
         # path, which is resultset.h's merged tail (field::as<T> at
-        # resultset.h:554, resultset::row::to at resultset.h:1004). No TU of this module, of the
+        # resultset.h:547, resultset::row::to at resultset.h:916). No TU of this module, of the
         # superproject or of the examples includes it; one test does, first in its unit
         # (tests/unit/types/datastructures.cpp), so that it compiles alone as every other header
         # does. In 3.3.0 it did not -- 11 errors: a type named through `typename`, a
