@@ -864,7 +864,7 @@ The parameter writer `render_pg_array_text` still quotes every string
 through `append_pg_array_element`.
 Temporary element views are internal to that rendering call; the exported JSON owns its strings.
 No public array converter for `std::vector<std::string_view>` is provided.
-<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.h:1901-1945,1954-1995 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:485-610; src/qbm/pgsql/type_converter.h:1901-1945,1954-1995 -->
 
 `TypeConverter<qb::wall_time>::to_text` writes UTC text with its `+00` suffix, and a year before the
 year 1 as PostgreSQL does (`0044-03-15 00:00:00+00 BC`). `from_binary` and `from_text` throw

@@ -236,14 +236,34 @@ TEST(ResultsetPopulated, AtThrowsOnOutOfRange) {
     EXPECT_THROW(rs.at(99), std::out_of_range);
 }
 
-// row::operator[] bounds check (the P0-12 fix) throws on a too-large column.
+// Check the index when the field is requested, before any read of its value.
 TEST(ResultsetPopulated, RowColumnOutOfRangeThrows) {
     PopulatedResult pr({"a", "b"}, {{"x", "y"}});
     resultset       rs = pr.rs();
 
     EXPECT_NO_THROW((void) rs[0][1]);
+    EXPECT_THROW(rs[0][-1], std::out_of_range);
     EXPECT_THROW(rs[0][2], std::out_of_range);
     EXPECT_THROW(rs[0][100], std::out_of_range);
+}
+
+TEST(ResultsetPopulated, OnlyARowWithoutColumnsIsEmpty) {
+    PopulatedResult no_columns({}, {{}});
+    PopulatedResult one_null({"a"}, {{""}}, {true});
+    ASSERT_EQ(no_columns.rs().size(), 1u);
+    EXPECT_EQ(no_columns.rs()[0].size(), 0);
+    EXPECT_TRUE(no_columns.rs()[0].empty());
+    EXPECT_FALSE(one_null.rs()[0].empty());
+}
+
+TEST(ResultsetPopulated, OnlyANonNullFieldOfZeroBytesIsEmpty) {
+    PopulatedResult pr({"value", "empty", "null"}, {{"x", "", ""}}, {false, false, true});
+    resultset       rs = pr.rs();
+    EXPECT_FALSE(rs[0][0].empty());
+    EXPECT_FALSE(rs[0][1].is_null());
+    EXPECT_TRUE(rs[0][1].empty());
+    EXPECT_TRUE(rs[0][2].is_null());
+    EXPECT_FALSE(rs[0][2].empty());
 }
 
 // NULL handling: is_null true/false, and as<optional> yields nullopt for NULL.
@@ -776,6 +796,22 @@ TEST(ResultsetPopulated, FieldDescriptionByNameAndMissingThrows) {
     EXPECT_EQ(rs.field(0).name, "alpha");
     EXPECT_EQ(rs.field_name(1), "beta");
     EXPECT_THROW(rs.field("nope"), std::runtime_error);
+}
+
+// The tags of "BEGIN; UPDATE ...; COMMIT" sent as one text, then of a text that ends with a two-word tag.
+TEST(ResultsetPopulated, TheCountIsThatOfTheLastCommandThatCountsRows) {
+    PopulatedResult pr({"id"}, {{"1"}});
+    resultset       rs    = pr.rs();
+    const auto      after = [&](const char *tag) {
+        pr.impl.set_command_tag(tag);
+        return rs.rows_affected();
+    };
+    EXPECT_EQ(after("BEGIN"), 0);
+    EXPECT_EQ(after("UPDATE 3"), 3);
+    EXPECT_EQ(after("COMMIT"), 3);
+    EXPECT_EQ(after("CREATE TABLE"), 3);
+    EXPECT_EQ(after("INSERT 0 5"), 5);
+    EXPECT_EQ(after("DELETE 0"), 0);
 }
 
 // rows_affected + command tag parsing, and deep_snapshot of a populated set.

@@ -507,7 +507,7 @@ literal in place, appending bounds and elements to one output string without a t
 a string per element (Huly QB-1087). For `text[]`, `varchar[]`, `json[]` and `jsonb[]` it quotes only empty strings,
 case-insensitive `NULL` and elements with ASCII whitespace or array syntax. In `{true,"null",NULL}`,
 the first element is bare and the quotes distinguish JSON `null` from SQL NULL.
-<!-- src: src/qbm/pgsql/resultset.cpp:486-611; src/qbm/pgsql/type_converter.cpp:901-974,1102-1125; src/qbm/pgsql/type_converter.h:1901-1945 -->
+<!-- src: src/qbm/pgsql/resultset.cpp:485-610; src/qbm/pgsql/type_converter.cpp:901-974,1102-1125; src/qbm/pgsql/type_converter.h:1901-1945 -->
 
 `qb::wall_time` parameters use UTC with `+00` and six digits for a fraction. In `results.json()`,
 binary times and timestamps omit trailing fractional zeros, including in arrays.
@@ -1170,7 +1170,7 @@ if (!co_await db.connect(dsn)) { /* db.down_reason(), db.error() */ }
   BYTEA uses `\x` hex, SQL NULL becomes JSON null and supported binary arrays retain
   up to six dimensions and NULL elements. If any lower bound differs from 1,
   all bounds precede the literal (`[1:2][0:1]={{1,NULL},{3,4}}`). Unsupported binary OIDs throw.
-  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:710-725 -->
+  Each exported row owns its values and moves into the output array; repeated exports preserve the source. <!-- src: src/qbm/pgsql/resultset.cpp:709-724 -->
 - **`execute_file` / `prepare_file` read the file synchronously** (blocking) on
   the I/O thread.
 - **Never use the retired time tokens** (§3.6). `timestamptz`/`timestamp` →

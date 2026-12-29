@@ -37,14 +37,11 @@ namespace detail {
 void
 result_impl::set_command_tag(std::string tag) {
     command_tag_ = std::move(tag);
-    // Parse the last whitespace-delimited token as the row count.
-    const auto pos = command_tag_.rfind(' ');
-    if (pos != std::string::npos) {
-        // The trailing token is an exact whole integer (no surrounding
-        // whitespace by construction); a non-numeric/out-of-range tag
-        // (e.g. "BEGIN") best-effort defaults to 0, as the old catch did.
-        rows_affected_ = qb::to_number<long long>(command_tag_.substr(pos + 1)).value_or(0);
-    }
+    // "UPDATE 3", "INSERT 0 5": a command that counts rows ends its tag with their number. "COMMIT" and "CREATE TABLE" count none
+    // and leave the number of the statement before them in the same text: "BEGIN; UPDATE ...; COMMIT" gives the UPDATE's.
+    if (const auto pos = command_tag_.rfind(' '); pos != std::string::npos)
+        if (const auto rows = qb::to_number<long long>(std::string_view{command_tag_}.substr(pos + 1)))
+            rows_affected_ = *rows;
 }
 
 /**

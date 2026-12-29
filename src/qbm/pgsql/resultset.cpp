@@ -48,9 +48,7 @@ resultset::row::size() const {
 
 bool
 resultset::row::empty() const {
-    // A row in a valid result set is never empty as it always contains column values
-    // (even if they're NULL values)
-    return false;
+    return size() == 0;
 }
 
 resultset::row::const_iterator
@@ -77,10 +75,8 @@ resultset::row::rend() const {
 
 resultset::row::reference
 resultset::row::operator[](size_type col_index) const {
-    // Check the upper bound before constructing a field view.
-    // The column count is the first index past the last field.
-    size_type col_count = size();
-    if (col_index >= col_count) {
+    const auto col_count = size();
+    if (col_index < 0 || col_index >= col_count) {
         throw std::out_of_range("Column index " + std::to_string(col_index) + " is out of bounds [0.." + std::to_string(col_count) + ")");
     }
     return reference(result_, row_index_, col_index);
@@ -88,11 +84,8 @@ resultset::row::operator[](size_type col_index) const {
 
 resultset::row::reference
 resultset::row::operator[](std::string const &name) const {
-    // index_of_name returns the FULL-WIDTH resultset::size_type (uint32_t); its miss sentinel is
-    // npos (0xFFFFFFFF). Assigning that straight into the row's int16_t size_type narrows it to -1,
-    // which then slips past `col_index >= col_count` (-1 >= N is false) and returns a bogus field
-    // whose misuse only throws a misleading garbage-index error later. Check the miss at full width
-    // and raise a clear no-such-column error here instead.
+    // Check npos before narrowing it to the row's signed index type.
+    // A missing column should be reported by name.
     resultset::size_type const idx = result_->index_of_name(name);
     if (idx == resultset::npos) {
         throw std::out_of_range("No column named '" + name + "' in result set");
@@ -160,6 +153,12 @@ resultset::field::description() const {
 bool
 resultset::field::is_null() const {
     return result_->is_null(row_index_, field_index_);
+}
+
+bool
+resultset::field::empty() const {
+    std::span<const byte> bytes;
+    return read(bytes) && bytes.empty();
 }
 
 field_buffer

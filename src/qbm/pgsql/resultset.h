@@ -353,9 +353,9 @@ public:
         /** @name Field container interface */
         size_type size() const; /**< Number of fields */
         /**
-         * Is row empty.
-         * Actually, shouln'd happen in a non-empty result set.
-         * @return
+         * @brief Check whether the row has any columns.
+         * A NULL field still counts as a column.
+         * @return true if size() is zero.
          */
         bool empty() const;
 
@@ -481,7 +481,7 @@ public:
 
         bool is_null() const; /**< @brief Is field value null */
 
-        bool empty() const; /**< @brief Is field value empty (not null) */
+        bool empty() const; /**< @brief True for a value of zero bytes. False for SQL NULL. */
 
         /**
          * @brief Zero-copy view of the raw field value bytes on the wire.
