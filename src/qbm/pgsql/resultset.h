@@ -79,22 +79,40 @@ struct is_tuple<std::tuple<Ts...>> : std::true_type {};
  * Usage example:
  * @code
  * void
+<<<<<<< ours
  * handle_results(qb::pg::transaction &, qb::pg::results res)
  * {
  *     if (!res.empty()) {
  *         // Range-based iteration
  *         for (auto const &row : res) {
  *             for (auto const &field : row) {
+=======
+ * handle_results(resultset const &res)
+ * {
+ *     if (!res.empty()) { // The command returned at least one row
+ *         // C++11 style iteration
+ *         for (auto const& row : res) {
+ *             for (auto const& field : row) {
+>>>>>>> theirs
  *                 // Process each field
  *             }
  *         }
  *
+<<<<<<< ours
  *         // Equivalent iteration with explicit iterators
  *         for (auto it = res.begin(); it != res.end(); ++it) {
  *             auto row = *it;
  *             for (auto f = row.begin(); f != row.end(); ++f)
  *             {
  *                 // Process *f here.
+=======
+ *         // Oldschool iteration
+ *         for (resultset::const_iterator row = res.begin(); row != res.end(); ++row) {
+ *             // Do something with the row
+ *             for (resultset::const_field_iterator f = (*row).begin(); f != (*row).end(); ++f)
+ *             {
+ *                 // Process each field
+>>>>>>> theirs
  *             }
  *         }
  *     }
