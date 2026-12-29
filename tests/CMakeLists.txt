@@ -258,7 +258,7 @@ qpg_bench(param-encode benchmark/wire/param-encode-bench.cpp EXTRA_LABELS wire)
 qpg_bench(prepared-throughput benchmark/wire/prepared-throughput-bench.cpp REQUIRES live EXTRA_LABELS wire)
 qpg_bench(prepared-storage-promotion benchmark/cache/prepared-storage-promotion-bench.cpp EXTRA_LABELS prepared)
 
-# UNIT -- compile the public header as a consumer and every library source with DEBUG=1 (Huly QB-1284). The header probe
+# UNIT -- compile the public header as a consumer and every library source with DEBUG=1 (Huly QB-1461). The header probe
 # refuses a compile without the macro; it is syntax-checked only, and adds no object to the module or the default build.
 add_library(qbm-pgsql-debug-headers OBJECT EXCLUDE_FROM_ALL unit/build-contracts/debug-macro/public-headers.cpp)
 target_link_libraries(qbm-pgsql-debug-headers PRIVATE qbm-pgsql)
