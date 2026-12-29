@@ -65,7 +65,7 @@ qb ref through `qb_ref`.
 
 ### Daemons — and why the CI postgres is not a `services:` container
 
-20 of the 67 tests in the SSL build are `REQUIRES live`: they need a reachable PostgreSQL with the role, password and
+20 of the 68 tests in the SSL build are `REQUIRES live`: they need a reachable PostgreSQL with the role, password and
 database all `test` on `localhost:5432` (`tests/shared/test_config.hpp`), exported as `QB_PG_DSN`.
 
 Two of them additionally need the server to have **TLS on**, and the official `postgres` image ships
@@ -74,8 +74,8 @@ certificate rather than using a `services:` container: a service container start
 runs, so the certificate could not exist yet.
 CI sets `QB_PG_SSL_DSN` for `connection-ssl` and the TLS cases in `listen-notify`.
 An unset value skips these cases. With it set, a network refusal can still cause a skip.
-CI checks server readiness and rejects skipped binaries. Individual TLS cases skipped
-inside a passing `listen-notify` run are invisible to the CTest count.
+CI checks server readiness and rejects skipped binaries. CTest does not count a case skipped
+inside a passing run: each row holds those against its list, in `.github/ci/gtest-skips/`.
 
 Locally:
 
