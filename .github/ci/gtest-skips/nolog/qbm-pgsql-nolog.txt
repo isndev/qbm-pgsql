@@ -1,0 +1,3 @@
+# qbm-pgsql-nolog: the cases this row skips, measured from a run (each reason: the run's [skip] lines)
+PgsqlStartupError.ALogLineRefusedItsMemoryFailsNoCall
+ReconnectContract.AUnixSocketIsReachedByEitherSpellingOfItsScheme
